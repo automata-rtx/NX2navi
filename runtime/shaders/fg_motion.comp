@@ -25,6 +25,17 @@ float cost(sampler2D tex, vec3 reference[9], vec2 p) {
     return error;
 }
 
+void tryMatch(vec3 samples[9], vec2 q, float z, inout vec2 best, inout float error) {
+    if (error < .0001) return;
+    if (any(lessThan(q, vec2(1))) || any(greaterThanEqual(q, pc.size - 1))) return;
+    if (abs(imageLoad(previousDepth, ivec2(q)).r - z) > .06 * z) return;
+    float score = cost(previousColor, samples, q);
+    if (score < error) {
+        error = score;
+        best = q;
+    }
+}
+
 void main() {
     ivec2 tile = ivec2(gl_GlobalInvocationID.xy) * 4;
     ivec2 hi = ivec2(pc.size) - 1;
@@ -33,29 +44,41 @@ void main() {
     vec2 p = vec2(center) + .5;
     vec2 camera = imageLoad(motion, center).xy;
     vec2 origin = p + camera + pc.jitterDelta;
-    if (any(lessThan(origin, vec2(42))) || any(greaterThan(origin, pc.size - 42))) return;
+    if (any(lessThan(origin, vec2(0))) || any(greaterThanEqual(origin, pc.size))) return;
     float z = imageLoad(currentDepth, center).r;
     if (z <= 0) return;
+    // Where a foreground surface moved away, its old colour cannot identify
+    // the newly visible background. Keep the depth-reprojected vector there.
+    float oldDepth = imageLoad(previousDepth, ivec2(origin)).r;
+    if (oldDepth > 0 && oldDepth < .94 * z) return;
     vec3 currentSamples[9];
     for (int i = 0; i < 9; ++i)
         currentSamples[i] = value(currentColor, p + tap[i]);
     float initial = cost(previousColor, currentSamples, origin);
-    if (initial < .15) return;
+    if (initial < .025) return;
     vec2 best = origin;
     float error = initial;
+    // A coarse search starting at 16 pixels can jump past a better match at
+    // 2, 4 or 8 pixels and then refine the wrong patch. Test both directions
+    // from the original camera prediction before refining the winning match.
+    for (int distance = 2; distance <= 64; distance *= 2) {
+        vec2 offset = vec2(float(distance), 0);
+        tryMatch(currentSamples, origin + offset, z, best, error);
+        tryMatch(currentSamples, origin - offset, z, best, error);
+        tryMatch(currentSamples, origin + offset.yx, z, best, error);
+        tryMatch(currentSamples, origin - offset.yx, z, best, error);
+    }
+    for (int distance = 24; distance < 64; distance += 16) {
+        vec2 offset = vec2(float(distance), 0);
+        tryMatch(currentSamples, origin + offset, z, best, error);
+        tryMatch(currentSamples, origin - offset, z, best, error);
+    }
     for (int stepSize = 16; stepSize > 0; stepSize /= 2) {
         vec2 base = best;
         for (int y = -1; y <= 1; ++y)
             for (int x = -1; x <= 1; ++x) {
                 if (x == 0 && y == 0) continue;
-                vec2 q = base + vec2(x, y) * stepSize;
-                float oldZ = imageLoad(previousDepth, ivec2(q)).r;
-                if (abs(oldZ - z) > .06 * z) continue;
-                float score = cost(previousColor, currentSamples, q);
-                if (score < error) {
-                    error = score;
-                    best = q;
-                }
+                tryMatch(currentSamples, base + vec2(x, y) * stepSize, z, best, error);
             }
     }
     if (error > .5 * initial || length(best - origin) < 1.5) return;
@@ -76,11 +99,17 @@ void main() {
             ivec2 k = tile + ivec2(x, y);
             if (any(greaterThan(k, hi))) continue;
             vec2 here = vec2(k) + .5, there = here + vector + pc.jitterDelta;
+            if (any(lessThan(there, vec2(0))) || any(greaterThanEqual(there, pc.size))) continue;
             float depth = imageLoad(currentDepth, k).r;
             if (abs(depth - z) > .04 * z || abs(imageLoad(previousDepth, ivec2(there)).r - depth) > .06 * depth) continue;
             vec3 c = value(currentColor, here);
             vec2 old = here + imageLoad(motion, k).xy + pc.jitterDelta;
+            if (any(lessThan(old, vec2(0))) || any(greaterThanEqual(old, pc.size))) continue;
+            float previousZ = imageLoad(previousDepth, ivec2(old)).r;
+            if (previousZ > 0 && previousZ < .94 * depth) continue;
             float before = length(c - value(previousColor, old));
-            if (length(c - value(previousColor, there)) + .005 < .75 * before) imageStore(motion, k, vec4(vector, 0, 0));
+            // A flat pixel on a matched surface moves with its textured
+            // neighbours even if its own colour is identical at both positions.
+            if (length(c - value(previousColor, there)) <= .75 * before + .002) imageStore(motion, k, vec4(vector, 0, 0));
         }
 }

@@ -1874,7 +1874,10 @@ evaluated:
         int use_target = scene && shown == e->out && (grade_target || !vk_hdr_wanted());
         hudless(cb, use_target ? dst->image : e->out, ow, oh);
     }
-    ui_begin(cb, e, scene && vk_dlssg_active() ? dst->image : VK_NULL_HANDLE);
+    // Ocarina's tinted HUD layers transmit a different fraction of the scene
+    // in each RGB channel. A single opacity would hide moving scenery under
+    // the minimap. Give frame generation the clean scene and final color.
+    ui_begin(cb, e, scene && rt_game_version != 111 && vk_dlssg_active() ? dst->image : VK_NULL_HANDLE);
     ex->recorded += 4;
     vk_exec_draw_new_cb();   // NGX bound pipelines and descriptor sets of its own: the next draw binds everything again
     D.jdepth = z->image;

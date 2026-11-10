@@ -112,5 +112,14 @@ int main() {
     nx2sl_frame(nullptr, VK_NULL_HANDLE, &depth, &motion, &hudless, &alpha, &camera, 1920, 1080, requested);
     assert(!active);
     expect_restart();
+    // Start a fresh swapchain on the HUD-less path used for Ocarina's tinted overlays.
+    nx2sl_suspend(1);
+    nx2sl_suspend(0);
+    g_wait_for_present = false;
+    for (int i = 0; i < 120; ++i) {
+        int result = nx2sl_frame(&token, VK_NULL_HANDLE, &depth, &motion, &hudless, nullptr, &camera, 1920, 1080, requested);
+        assert(result != NX2SL_REBUILD_SWAPCHAIN && active == (i >= 11));
+    }
+    assert(!ui_composed && nx2sl_active_multiplier() == requested);
     return 0;
 }
