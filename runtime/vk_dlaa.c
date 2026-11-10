@@ -372,6 +372,7 @@ static struct {
         VmaAllocation dist_mem[2];
         VkImageView dist_view[2];
         int dist_cur, dist_ok;   // as chars_cur and chars_ok
+        float prev_jitter[2];    // raster offset of the stored depth and character masks
         NgxHandle *feat;
         uint64_t used;           // evals count when it last ran
     } sizes[5], *last;           // last: the one the previous DLAA frame ran with
@@ -380,13 +381,16 @@ static struct {
     int failed, reset;
     uint64_t evals, frames_missed;
     int share_off;   // frames left that pick the output pass without the mode's share (vk_dlaa_pass, vk_dlaa_frame)
-    // jitter (vk_dlaa_viewport)
+    // jitter (vk_dlaa_draw_jitter)
     VkImage jdepth;              // the scene depth of the last frame DLAA ran on: passes drawing with it are jittered
     float jx, jy;                // the offset the next scene draws take, render pixels (window x right, y down)
     float ux, uy;                // the offset this frame's scene draws took (DLSS and the motion vectors get these)
     uint32_t jframe;
     int jit_ok, jit_used, hold;  // jitter allowed this frame / a draw used it / frames left without it
-    uint64_t holds;
+    uint64_t holds, jittered;
+    int geometry_jitter;
+    VkImage depth_copies[8];
+    unsigned depth_copies_n;
     // camera (vk_dlaa_draw) and motion vectors (mv_pass)
     uint64_t cam_addr;           // this frame's scene camera block (vk_dlaa_draw), 0: none seen
     uint32_t cam_size, cam_vp;   // its size and the offset of its view-projection rows
@@ -688,6 +692,7 @@ typedef struct {
     float size[2], jitter[2], bias, prev_ok, zfit, zprev_ok;
     float dz[4];   // the projection's [2][2], [2][3], [3][2], [3][3]
     float zmask;
+    float pad, prev_jitter[2];    // std430 aligns vec2 to eight bytes
 } MvPush;
 
 static int mv_init(void) {
@@ -1047,7 +1052,7 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
     MvPush pc = {{(float)w, (float)h}, {jx, jy}, use ? bias : 0.0f, use && e->chars_ok ? 1.0f : 0.0f,
                  zfit ? 1.0f : 0.0f, zfit && e->dist_ok ? 1.0f : 0.0f,
                  {zfit ? cr[38] : 0.0f, zfit ? cr[39] : 0.0f, zfit ? cr[42] : 0.0f, zfit ? cr[43] : 0.0f},
-                 zfit ? bias : 0.0f};
+                 zfit ? bias : 0.0f, 0.0f, {e->prev_jitter[0], e->prev_jitter[1]}};
     vkCmdPushConstants(cb, D.mv_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
     full_barrier(cb);
@@ -1065,6 +1070,7 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
     else e->chars_ok = 0;
     if (zfit && bias > 0) D.masked++;
     e->dist_cur ^= 1, e->dist_ok = zfit;
+    e->prev_jitter[0] = jx, e->prev_jitter[1] = jy;
     *masked = use || (zfit && bias > 0);
     return 1;
 }
@@ -1292,19 +1298,43 @@ void vk_dlaa_release(void) {
 }
 
 // ---------------------------------------------------------------- jitter
-// The scene's draws (every pass drawing with the scene depth, until the DLAA point) have their viewport moved by a
-// sub-pixel Halton(2,3) offset, which shifts what they rasterise as a jittered projection would; full-screen passes
-// that shade by window position are unaffected. Jitter only follows a frame DLSS ran on: a jittered frame that DLSS
-// does not resolve shakes on screen, so a missed DLAA point stops the jitter for a second.
+// Move scene geometry by a sub-pixel Halton(2,3) viewport offset before the temporal resolve.
+// A missed resolve suspends jitter so that an unresolved offset does not keep shaking the picture.
 static float halton(uint32_t i, uint32_t b) {
     float f = 1, r = 0;
     for (; i; i /= b) f /= (float)b, r += f * (float)(i % b);
     return r;
 }
 
-void vk_dlaa_viewport(VkExec *ex, VkViewport *v) {
-    if (!D.jit_ok || D.ended || !ex->depth.image || ex->depth.image != D.jdepth) return;
-    v->x += D.jx, v->y += D.jy;
+static int scene_jitter_depth(VkImage image) {
+    if (image == D.jdepth) return 1;
+    for (unsigned i = 0; i < D.depth_copies_n; ++i)
+        if (image == D.depth_copies[i]) return 1;
+    return 0;
+}
+
+void vk_dlaa_depth_copy(VkImage src, VkImage dst, int whole) {
+    if (!D.geometry_jitter || !D.jit_ok || D.ended || src == dst) return;
+    int belongs = whole && scene_jitter_depth(src);
+    for (unsigned i = 0; i < D.depth_copies_n; ++i) {
+        if (D.depth_copies[i] != dst) continue;
+        if (!belongs) D.depth_copies[i] = D.depth_copies[--D.depth_copies_n];
+        return;
+    }
+    if (belongs && dst != D.jdepth && D.depth_copies_n < sizeof D.depth_copies / sizeof D.depth_copies[0])
+        D.depth_copies[D.depth_copies_n++] = dst;
+}
+
+void vk_dlaa_draw_jitter(const VkExec *ex, int mesh, float *x, float *y) {
+    *x = *y = 0.0f;
+    if (!D.jit_ok || D.ended || !ex->depth.image || !scene_jitter_depth(ex->depth.image)) return;
+    if (D.geometry_jitter) {
+        const ds_st *ds = &ex->pipe.ds;
+        const p_bind_buf *camera = &ex->ubo[0][0];
+        if (!ds->dt || ds->df == NVN_DEPTH_FUNC_ALWAYS || ds->df == NVN_DEPTH_FUNC_NEVER) return;
+        if (!mesh && (!camera->addr || camera->size != OCAM_BLOCK)) return;
+    }
+    *x = D.jx, *y = D.jy;
     D.ux = D.jx, D.uy = D.jy, D.jit_used = 1;
 }
 
@@ -1384,7 +1414,7 @@ void vk_dlaa_draw(VkExec *ex) {
 // switch, which shifted that order). Jitter needs a frame DLSS ran on; a frame without the DLAA point stops it.
 // The sequence is as long as NVIDIA's DLSS guide asks for the upscaling ratio, 8 x (output / scene)^2 phases (18 in
 // Quality, 24 in Balanced, 32 in Performance, 72 in Ultra Performance), and 16 at least, the length DLAA has used from the start.
-static void next_jitter(uint32_t w, uint32_t ow) {
+static void next_jitter(uint32_t w, uint32_t ow, int resolved_scene_with_motion) {
     static int nj = -1;
     if (nj < 0) nj = !rt_knob("DLAA_JITTER", "1");   // NX2NAVI_DLAA_JITTER=0: no jitter (test)
     double r = w ? (double)ow / w : 1.0;
@@ -1393,10 +1423,10 @@ static void next_jitter(uint32_t w, uint32_t ow) {
     if (phases > 72) phases = 72;
     uint32_t i = D.jframe++ % phases + 1;
     D.jx = halton(i, 2) - 0.5f, D.jy = halton(i, 3) - 0.5f;
-    // Jitter only where the camera is known (vk_dlaa_draw), and not on Ocarina's frame: with it the picture went white
-    // within seconds (no matter the motion vectors; without it the same frames look right), so DLSS there keeps its
-    // history along the camera's motion but samples the same spot of each pixel.
-    D.jit_ok = !D.hold && !nj && D.cam_size == CAM_BLOCK;
+    // A viewport shift on every draw bound to Ocarina's scene depth also moves screen-space composite passes.
+    // The reconstructed image consumes these samples before the HUD is drawn.
+    D.geometry_jitter = D.cam_size == OCAM_BLOCK && resolved_scene_with_motion;
+    D.jit_ok = !D.hold && !nj && (D.cam_size == CAM_BLOCK || D.geometry_jitter);
 }
 
 // The DLSS model (NX2NAVI_DLSS_PRESET, live): default takes NVIDIA's model per mode (evaluate: K for DLAA, Quality and
@@ -1850,16 +1880,17 @@ evaluated:
     D.fg_depth_usage = z->img->usage;
     D.fg_mv_view = e->mv_view;
     D.fg_jx = jx, D.fg_jy = jy, D.fg_fresh = 1;
-    next_jitter(w, ow);
+    D.jittered += D.jit_used != 0;
+    next_jitter(w, ow, scene && mv == 1);
     if (++D.evals == 1 || D.evals == 300 || D.evals % 3600 == 0)   // 300: one early line with the frames counted
         rt_log("dlaa: %llu frames anti-aliased (scene %ux%u, output %ux%u; %llu frames without the DLAA point, %llu with camera "
-               "motion, %llu with the characters' mask, %llu without a camera, %llu jitter holds; resets: %llu size, %llu "
+               "motion, %llu with the characters' mask, %llu without a camera, %llu jittered, %llu jitter holds; resets: %llu size, %llu "
                "camera, %llu target; reactive mask %llu, without its copy %llu; no camera: %llu without a scene-context "
                "draw, %llu not in DLSS's submission; %llu kept with zero motion, %llu runs past %d; %llu cameras read at the "
                "draw)",
                (unsigned long long)D.evals, w, h, ow, oh, (unsigned long long)D.frames_missed,
                (unsigned long long)D.mv_frames, (unsigned long long)D.masked, (unsigned long long)D.mv_none,
-               (unsigned long long)D.holds, (unsigned long long)D.why[0], (unsigned long long)D.why[1],
+               (unsigned long long)D.jittered, (unsigned long long)D.holds, (unsigned long long)D.why[0], (unsigned long long)D.why[1],
                (unsigned long long)D.why[2], (unsigned long long)R.made, (unsigned long long)R.missed,
                (unsigned long long)D.cam_none_draw, (unsigned long long)D.cam_none_snap, (unsigned long long)D.cam_kept,
                (unsigned long long)D.cam_kept_max, KEEP_MAX, (unsigned long long)D.cam_at_draw);
@@ -2121,6 +2152,7 @@ static void preset_check(void) {
 }
 
 void vk_dlaa_frame(void) {
+    D.depth_copies_n = 0;
     vk_dlaa_swap_img = NULL, vk_dlaa_swap_view = VK_NULL_HANDLE;
     dlss_mode();
     static uint64_t last_fg_evaluation;
