@@ -49,7 +49,8 @@ static struct {
     PFN_nx2sl_output_frames shown;
     PFN_nx2sl_reflex_mode reflex;
     uint32_t game;   // the game's presents (vk_dlssg_game_present)
-    uint32_t cur;    // the frame the present thread blits and presents next (vk_dlssg_present_frame)
+    void *game_token;      // protected by frame_lock until handed to the replay job
+    void *present_token;   // owned by the present thread
     uint32_t started;      // the last frame vk_dlssg_frame_start started
     uint64_t hosted_ns;    // kern_now_ns after the last host present
     PFN_nx2sl_shutdown shutdown;
@@ -262,11 +263,12 @@ static PlatMutex frame_lock = PLAT_MUTEX_INIT;
 static void start_frame(uint32_t frame, int submit) {
     if (frame != S.started) {
         uint64_t hosted = __atomic_load_n(&S.hosted_ns, __ATOMIC_RELAXED);
-        if (!S.token(frame, 1, reflex_mode() && hosted && kern_now_ns() - hosted < HOLD_IDLE_NS)) return;
+        S.game_token = S.token(frame, 1, reflex_mode() && hosted && kern_now_ns() - hosted < HOLD_IDLE_NS);
+        if (!S.game_token) return;
         S.started = frame;
     }
     if (submit && frame != S.submitting) {
-        S.submit(S.token(frame, 0, 0), 0);
+        S.submit(S.game_token, 0);
         S.submitting = frame;
     }
 }
@@ -285,20 +287,22 @@ void vk_dlssg_submit_start(void) {
     plat_mutex_unlock(&frame_lock);
 }
 
-void vk_dlssg_game_present(void) {
-    if (!S.active) return;
+void *vk_dlssg_game_present(void) {
+    if (!S.active) return NULL;
     plat_mutex_lock(&frame_lock);
     start_frame(++S.game, 1);
+    void *token = S.game_token;
     plat_mutex_unlock(&frame_lock);
+    return token;
 }
 
 void vk_dlssg_submitted(void) {
-    if (S.active) S.submit(S.token(S.cur, 0, 0), 1);
+    if (S.active) S.submit(S.present_token, 1);
 }
 
 void vk_dlssg_suspend(int suspend) { if (S.active) S.suspend(suspend); }
 
-void vk_dlssg_present_frame(uint64_t frame) { S.cur = (uint32_t)frame; }
+void vk_dlssg_present_frame(void *token) { S.present_token = token; }
 
 uint64_t vk_dlssg_shown(void) { return S.active ? S.shown() : 0; }
 
@@ -336,7 +340,7 @@ void vk_dlssg_frame(VkCommandBuffer cb, VkExtent2D ext, const int to[4], int sce
         k.output_rect = (VkRect2D){{to[0], to[1]}, {(uint32_t)to[2], (uint32_t)to[3]}};
         k.reset = reset;
     }
-    int result = S.frame(S.token(S.cur, 0, 0), cb, have ? &zd : NULL, have ? &zm : NULL, hudless, ui, have ? &k : NULL, ext.width, ext.height,
+    int result = S.frame(S.present_token, cb, have ? &zd : NULL, have ? &zm : NULL, hudless, ui, have ? &k : NULL, ext.width, ext.height,
             on ? multiplier_wanted() : 0);
     if (result == NX2SL_REBUILD_SWAPCHAIN) gfx_window_mark_dirty();
 }

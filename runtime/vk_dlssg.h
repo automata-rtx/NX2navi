@@ -23,12 +23,12 @@ VkResult vk_dlssg_present(VkQueue q, const VkPresentInfoKHR *pi);
 void vk_dlssg_frame(VkCommandBuffer cb, VkExtent2D ext, const int to[4], int scene, const Nx2SlImage *hudless, const Nx2SlImage *ui);   // each present, before its command buffer is submitted
 // Frames are numbered by the game's presents (frame n ends with the n-th). Reflex's frame timing while active:
 void vk_dlssg_frame_start(void);    // the game starts a frame (nvn_api_obj.c nvnWindowAcquireTexture): Reflex's sleep
-void vk_dlssg_game_present(void);   // the game presents it (vk_backend.c vk_be_present): counts it
+void *vk_dlssg_game_present(void);  // finish the guest frame and carry its token with the queued picture
 // Mark the first guest render submission and the final host queue submission for this frame.
 void vk_dlssg_submit_start(void);
 void vk_dlssg_submitted(void);
 void vk_dlssg_suspend(int suspend);
-void vk_dlssg_present_frame(uint64_t frame);   // the present thread's next blit and present are of this frame
+void vk_dlssg_present_frame(void *token);   // the token paired with the queued picture
 uint64_t vk_dlssg_shown(void);   // the frames the display got, generated ones included (present thread); 0 when off
 void vk_dlssg_release(void);
 

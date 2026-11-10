@@ -34,7 +34,7 @@
 
 #define WEAK __attribute__((weak))
 
-typedef struct { VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value; } PresentJob;
+typedef struct { void *fg_token; VkImage image; VkFormat format; int w, h, has_crop, crop[4]; uint64_t frame, at, queued, value; } PresentJob;
 
 static PlatMutex pl = PLAT_MUTEX_INIT;
 static PlatCond pcv = PLAT_COND_INIT;   // job queued, job taken, job submitted
@@ -60,7 +60,7 @@ static void present_main(void *arg) {
         plat_cond_broadcast(&pcv);
         plat_mutex_unlock(&pl);
         if (flight_on || vk_dump_white) vk_thumbs_frame(j.frame);   // NX2NAVI_DUMP_WHITE reads them too
-        vk_dlssg_present_frame(j.frame);
+        vk_dlssg_present_frame(j.fg_token);
         vk_present_blit(j.image, VK_IMAGE_LAYOUT_GENERAL, j.format, j.w, j.h, j.has_crop ? j.crop : NULL);
         uint64_t f = vk_sync_submit(NULL, 0);   // a timeline value after the blit: deferred destruction waits for the blit too
         if (j.value && f != j.value)
@@ -99,7 +99,7 @@ void vk_present_drain(void) {
 
 // The present after the frame count: resolves the image and hands the blit to the present thread. queued: when the game
 // presented; value: the timeline value queued for this present (asynchronous replay), 0 for the next one (synchronous).
-static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uint64_t queued, uint64_t frame,
+static void present_image(void *fg_token, const tex_t *t, const int crop[4], uint64_t at_ns, uint64_t queued, uint64_t frame,
                           uint64_t value) {
     static volatile int32_t n_skipped;
     vk_exec_frame_log(t, frame);
@@ -122,7 +122,7 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
         }
         return;
     }
-    PresentJob j = {.image = img->image, .format = img->format, .w = (int)img->width, .h = (int)img->height, .frame = frame,
+    PresentJob j = {.fg_token = fg_token, .image = img->image, .format = img->format, .w = (int)img->width, .h = (int)img->height, .frame = frame,
                     .at = at_ns, .queued = queued, .value = value};
     vk_hdr_present_source(img, &j.image, &j.format);   // NX2NAVI_HDR: the float picture the game copied into it, same size
     if (crop) {
@@ -146,6 +146,7 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
 // ---- Asynchronous replay
 enum { RI_SUBMIT, RI_PRESENT, RI_RELEASE };
 typedef struct {
+    void *fg_token;
     int kind, n, has_crop, crop[4];
     uint64_t value, submit_no, at, queued;
     uint64_t *h;
@@ -207,6 +208,7 @@ uint64_t gfx_replayed_submits(void) {
 // the replay on the submitting thread, as the event order. NX2NAVI_PRESENT_HELD=0: every present goes out at once.
 #define PH_MAX 8
 static struct {
+    void *fg_token;
     int on;                      // a present waits
     const tex_t *t;
     int crop[4], has_crop;
@@ -243,7 +245,7 @@ static void ph_flush(uint64_t *why) {
                             (unsigned long long)(vk_exec_submit_seq - PH.since), vk_exec_held(),
                             why == &PH.after ? "the held work was replayed" : why == &PH.capped ? "PH_MAX reached"
                                                                                          : "the next present came");
-    present_image(PH.t, PH.has_crop ? PH.crop : NULL, PH.at_ns, PH.queued, PH.frame, 0);
+    present_image(PH.fg_token, PH.t, PH.has_crop ? PH.crop : NULL, PH.at_ns, PH.queued, PH.frame, 0);
     if (PH.waited % 600 == 0)
         rt_log("vk: presents that waited for held work: %llu (held work run at the present %llu times; out after it %llu, "
                "at %d submissions %llu, at the next present %llu)", (unsigned long long)PH.waited,
@@ -292,7 +294,7 @@ static void replay_main(void *arg) {
         } else {
             uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
 
-            present_image(it.tex, it.has_crop ? it.crop : NULL, it.at, it.queued, frame, it.value);
+            present_image(it.fg_token, it.tex, it.has_crop ? it.crop : NULL, it.at, it.queued, frame, it.value);
         }
         plat_mutex_lock(&rl);
         if (it.kind == RI_SUBMIT) r_submit_done = it.submit_no;
@@ -397,7 +399,7 @@ void gfx_exit_log(void) {
 
 static void vk_be_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     vk_sync_start();
-    vk_dlssg_game_present();
+    void *fg_token = vk_dlssg_game_present();
     if (!gfx_replay_async()) {
         uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
 
@@ -408,13 +410,13 @@ static void vk_be_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
             if (PH.on) held_resume(), ph_flush(&PH.next);   // the last present still waits: out now
             if (vk_exec_held()) held_resume();
             if (vk_exec_held()) {
-                PH.on = 1, PH.t = t, PH.has_crop = crop != NULL, PH.at_ns = at_ns, PH.queued = queued, PH.frame = frame;
+                PH.on = 1, PH.fg_token = fg_token, PH.t = t, PH.has_crop = crop != NULL, PH.at_ns = at_ns, PH.queued = queued, PH.frame = frame;
                 if (crop) memcpy(PH.crop, crop, sizeof PH.crop);
                 PH.since = vk_exec_submit_seq, PH.waited++;
                 return;
             }
         }
-        present_image(t, crop, at_ns, queued, frame, 0);
+        present_image(fg_token, t, crop, at_ns, queued, frame, 0);
         return;
     }
     // Frame bound: the replay thread handled the previous present before this one is queued.
@@ -430,7 +432,7 @@ static void vk_be_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
     uint64_t frame = ++game_frames;
     perf_present(frame);
     if (frame % 1800 == 0) replay_log(frame, 0);
-    ReplayItem it = {.kind = RI_PRESENT, .tex = t, .at = at_ns, .queued = kern_now_ns()};
+    ReplayItem it = {.fg_token = fg_token, .kind = RI_PRESENT, .tex = t, .at = at_ns, .queued = kern_now_ns()};
     if (crop) {
         it.has_crop = 1;
         for (int i = 0; i < 4; i++) it.crop[i] = crop[i];

@@ -1868,7 +1868,12 @@ evaluated:
     full_barrier(cb);
     if (!scene && dst != t) vk_dlaa_swap_img = t->img, vk_dlaa_swap_view = e->out_view;
     D.hl_fresh = 0;
-    if (vk_dlaa_hudless_wanted) hudless(cb, grade_target ? dst->image : e->out, ow, oh);
+    // The HUD blends over the packed game target. Its rounding is already
+    // visible in the final picture, including SDR resolves without a saved grade.
+    if (vk_dlaa_hudless_wanted) {
+        int use_target = scene && shown == e->out && (grade_target || !vk_hdr_wanted());
+        hudless(cb, use_target ? dst->image : e->out, ow, oh);
+    }
     ui_begin(cb, e, scene && vk_dlssg_active() ? dst->image : VK_NULL_HANDLE);
     ex->recorded += 4;
     vk_exec_draw_new_cb();   // NGX bound pipelines and descriptor sets of its own: the next draw binds everything again
