@@ -1332,6 +1332,7 @@ static int npend, cpend, nwbl, cwbl;
 static VkBufferCopy *mregions;         // replay: vkCmdCopyBuffer regions
 static int cregions;
 static PlatMutex flush_lock = PLAT_MUTEX_INIT;
+static int gpa_flush_pending;
 static int flush_cap = FLUSH_RANGES;   // ranges a pool keeps; 1 with NX2NAVI_FLUSH_SPAN=1
 static int flush_upload;               // NX2NAVI_FLUSH_UPLOAD=1: flush ranges are copied where the write watch sees them too
 
@@ -2148,6 +2149,7 @@ void nvn_pool_flushed(const pool_t *p, uint64_t off, uint64_t size) {
         __atomic_store_n(&r->fl_n, flush_add(r->fl, r->fl_n, a, b, flush_cap), __ATOMIC_RELEASE);
         r->fl_calls++, r->fl_sum += size;
         plat_mutex_unlock(&flush_lock);
+        __atomic_store_n(&gpa_flush_pending, 1, __ATOMIC_RELEASE);
     }
     plat_mutex_unlock_shared(&pool_lock);
 }
@@ -2200,6 +2202,16 @@ void vk_mem_mirror_begin(void) {
     mrep.presnap_bytes += ww_bytes - b0;
     if (freeze_idle) freeze_pass();
     plat_mutex_unlock(&gen_lock);
+    // Culling shaders can write draw counts through device addresses without binding their pool.
+    // Upload CPU edits before those writes so a later buffer bind cannot restore stale counters.
+    if (__atomic_exchange_n(&gpa_flush_pending, 0, __ATOMIC_ACQ_REL)) {
+        for (int i = 0; i < nm; i++) {
+            PoolRec *r = mlist[i];
+            if (!r->gpa_rec || !__atomic_load_n(&r->fl_n, __ATOMIC_ACQUIRE)) continue;
+            if (shadow_on) shadow_touch(r);
+            mirror_sync(r);
+        }
+    }
     plat_mutex_unlock_shared(&pool_lock);
     mrep.subs++;
     mrep.presnap_queries += q;
