@@ -1833,6 +1833,10 @@ evaluated:
     if (vk_dlssg_active() && mv == 1 && D.fg_cam_ok && scene && scene->image) {
         full_barrier(cb);
         fg_motion(cb, e, scene->image, jx, jy);
+        if (z->width == w && z->height == h && zv && vk_fg_pose_prepare(D.cam_addr, z->image) && !D.reset) {
+            full_barrier(cb);
+            vk_mvobj_execute(ex, D.cam_addr, e->mv_view, zv, z->format, w, h);
+        }
     }
     D.fg_reset = D.reset;
     D.reset = 0;
