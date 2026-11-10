@@ -352,7 +352,7 @@ static struct {
         uint32_t w, h, ow, oh;   // render size, output size
         VkImage out, mv;
         VmaAllocation out_mem, mv_mem;
-        VkImageView out_view, mv_view;
+        VkImageView out_view, grade_view, mv_view;
         VkImage mask, chars[2];  // the bias mask DLSS reads, the character class mask of this and last frame (R8)
         VmaAllocation mask_mem, chars_mem[2];
         VkImageView mask_view, chars_view[2];
@@ -409,6 +409,8 @@ static struct {
     uint64_t gap_logged, miss_logged, target_logged, second_logged;
     uint64_t seq_present;        // vk_exec_submit_seq at the last present (vk_dlaa_frame)
     uint64_t seconds;            // present intervals with a second scene after DLSS ran
+    uint64_t evaluated_extent;    // render and output widths published to the present thread for material samplers
+    int pre_tonemap;
     int on;                      // the dlaa setting, read at each present (the menu switches it live)
     int preset, preset_dirty;    // the DLSS model features are created with (preset_value); a change pending
     VkExecTarget ids;            // this frame's G-buffer target 0 (object classes in green), valid with ids_ok
@@ -505,6 +507,7 @@ static int image2d(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage, 
 // has. Whatever was not made is skipped, so a half-made size goes the same way.
 static void destroy_size(struct Size *e) {
     const VkCtx *c = vk_ctx();
+    if (e->grade_view) vkDestroyImageView(c->device, e->grade_view, NULL);
     if (e->out_view) vkDestroyImageView(c->device, e->out_view, NULL);
     if (e->mv_view) vkDestroyImageView(c->device, e->mv_view, NULL);
     if (e->out) vmaDestroyImage(c->vma, e->out, e->out_mem);
@@ -1373,7 +1376,7 @@ static void window_line(void) {
 }
 
 // dst: the target DLSS's picture goes to, NULL for the light target itself (DLAA in place).
-static void hudless(VkCommandBuffer cb, struct Size *e, uint32_t w, uint32_t h);
+static void hudless(VkCommandBuffer cb, VkImage image, uint32_t w, uint32_t h);
 
 // Another light target than last frame's: a new history. The first few are logged with the new target's size, to tell a
 // target the game made anew from two it alternates between.
@@ -1385,7 +1388,13 @@ static void target_changed(const VkExecTarget *t) {
     D.reset = 1, D.why[2]++, D.last_color = t->image;
 }
 
-static void evaluate(VkExec *ex, const VkExecTarget *dst) {
+typedef struct {
+    VkImage image;
+    VkImageView view, grade_target;
+} SceneInput;
+
+static void evaluate(VkExec *ex, const VkExecTarget *dst, const SceneInput *scene) {
+    VkImageView grade_target = scene ? scene->grade_target : VK_NULL_HANDLE;
     const VkExecTarget *t = &D.color, *z = &D.depth;
     if (!dst) dst = t;
     uint32_t w = t->width, h = t->height, ow = dst->width, oh = dst->height;
@@ -1398,6 +1407,15 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     }
     struct Size *e = size_for(cb, w, h, ow, oh);
     if (!e) return dl_fail("work image creation", 0);
+    if (grade_target && !e->grade_view) {
+        // The original packed RGB input supplies one in the alpha channel.
+        VkImageViewCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = e->out,
+            .format = VK_FORMAT_R16G16B16A16_SFLOAT, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .components = {.a = VK_COMPONENT_SWIZZLE_ONE}, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        if (vkCreateImageView(vk_ctx()->device, &ci, NULL, &e->grade_view) != VK_SUCCESS) grade_target = VK_NULL_HANDLE;
+    }
+    if (!!grade_target != D.pre_tonemap) D.reset = 1, D.pre_tonemap = !!grade_target;
+
     if (e != D.last) D.reset = 1, D.why[0]++, e->chars_ok = 0;   // another size's history is from another moment
     // Read once: vk_dlaa_frame runs on the present's thread and can clear fsr_frame while this replay is between the
     // checks below, which would send the rest of this function to DLSS's path without NGX after all.
@@ -1473,6 +1491,11 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst) {
     }
     if (D.last_color != t->image) target_changed(t);
     NgxResourceVK rc = res_image(cv, t->image, t->format, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+    if (scene) {
+        VkImage image = grade_target ? vk_scene_grade.raw : scene->image;
+        VkImageView view = grade_target ? vk_scene_grade.scene.imageView : scene->view;
+        rc = res_image(view, image, VK_FORMAT_B10G11R11_UFLOAT_PACK32, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
+    }
     NgxResourceVK ro = res_image(e->out_view, e->out, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, VK_IMAGE_ASPECT_COLOR_BIT, 1);
     NgxResourceVK rz = res_image(zv, z->image, z->format, w, h, VK_IMAGE_ASPECT_DEPTH_BIT, 0);
     NgxResourceVK rm = res_image(e->mv_view, e->mv, VK_FORMAT_R16G16_SFLOAT, w, h, VK_IMAGE_ASPECT_COLOR_BIT, 0);
@@ -1511,6 +1534,7 @@ evaluated:
     if (timed) times_mark(cb, T_DL1);   // through the recorder, after NGX's own commands
     D.reset = 0;
     D.last = e, e->used = D.evals + 1;
+    __atomic_store_n(&D.evaluated_extent, ((uint64_t)w << 32) | ow, __ATOMIC_RELAXED);
     full_barrier(cb);
     vk_mvcheck_output(cb, e->out, ow, oh);   // NX2NAVI_MV_CHECK (test)
     // the result into the scene target (DLAA: the bloom, the post passes and the HUD read it and draw over it) or into
@@ -1528,10 +1552,19 @@ evaluated:
     // (NX2NAVI_DLAA_MASKDEBUG=1 shows whichever bias mask DLSS got: the reactive one, or the characters')
     VkImage shown = mvdebug ? e->mv : maskdebug && mk ? mk->mask : maskdebug && masked ? e->mask : e->out;
     if (shown != e->out) b.srcOffsets[1] = (VkOffset3D){(int32_t)w, (int32_t)h, 1};
-    vkCmdBlitImage(cb, shown, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
+    if (grade_target && shown == e->out) {
+        vk_scene_grade_record(cb, &vk_scene_grade, e->grade_view, grade_target, ow, oh);
+        static int told;
+        if (!told) {
+            rt_log("dlaa: reconstructing pre-tonemap HDR; guest tonemap and bloom at %ux%u", ow, oh);
+            told = 1;
+        }
+    } else {
+        vkCmdBlitImage(cb, shown, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
+    }
     full_barrier(cb);
-    if (dst != t) vk_dlaa_swap_img = t->img, vk_dlaa_swap_view = e->out_view;   // the scaling draw reads DLSS's picture
-    if (vk_dlaa_hudless_wanted) hudless(cb, e, ow, oh);   // frame generation keeps the HUD out of its generated frames
+    if (!scene && dst != t) vk_dlaa_swap_img = t->img, vk_dlaa_swap_view = e->out_view;
+    if (vk_dlaa_hudless_wanted) hudless(cb, grade_target ? dst->image : e->out, ow, oh);
     ex->recorded += 4;
     vk_exec_draw_new_cb();   // NGX bound pipelines and descriptor sets of its own: the next draw binds everything again
     D.jdepth = z->image;
@@ -1562,7 +1595,7 @@ evaluated:
 // (vk_hdr_encode): DLSS's output is kept as RGBA16F for the same encode. The game's own HDR (native) encodes inside the
 // game, which this cannot follow: no HUD-less picture there.
 int vk_dlaa_hudless_wanted;
-static void hudless(VkCommandBuffer cb, struct Size *e, uint32_t w, uint32_t h) {
+static void hudless(VkCommandBuffer cb, VkImage image, uint32_t w, uint32_t h) {
     const VkCtx *c = vk_ctx();
     int hdr = vk_hdr_wanted() && !vk_hdr_native();
     if (vk_hdr_native()) return;
@@ -1602,7 +1635,7 @@ static void hudless(VkCommandBuffer cb, struct Size *e, uint32_t w, uint32_t h) 
     }
     VkImageBlit b = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}},
                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {(int32_t)w, (int32_t)h, 1}}};
-    vkCmdBlitImage(cb, e->out, VK_IMAGE_LAYOUT_GENERAL, hdr ? D.hl : D.hl_srgb, VK_IMAGE_LAYOUT_GENERAL, 1, &b,
+    vkCmdBlitImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, hdr ? D.hl : D.hl_srgb, VK_IMAGE_LAYOUT_GENERAL, 1, &b,
                    VK_FILTER_NEAREST);
     full_barrier(cb);
     if (hdr) {
@@ -1637,6 +1670,50 @@ static int srgb8(VkFormat f) { return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FO
 static int output_target(VkFormat f) { return srgb8(f) || vk_hdr_native_picture(f); }
 
 double wide_dlss_share(void);   // widescreen.c: the DLSS mode's share of the picture (1 DLAA), 0 off
+
+int vk_dlaa_scene_wanted(void) {
+    return rt_game_version == 111 && dl_active() && N.ngx_up && D.armed && !D.done && D.cam_size == OCAM_BLOCK;
+}
+
+int vk_dlaa_scene_resolve(VkExec *ex, uint64_t source, uint64_t destination) {
+    view_t sv, dv;
+    int hs = 0, hd = 0;
+    vk_texture_lock();
+    const VkTexImage *src = vk_texture_by_id_locked(NVN_HANDLE_TEX(source), &sv, &hs);
+    const VkTexImage *dst = vk_texture_by_id_locked(NVN_HANDLE_TEX(destination), &dv, &hd);
+    int valid = src && dst && src->layers == 1 && src->levels == 1 && dst->layers == 1 && dst->levels == 1 &&
+                !(hs && sv.set_format && sv.format != NVN_FORMAT_R11G11B10F) &&
+                !(hd && dv.set_format && dv.format != NVN_FORMAT_R11G11B10F) && src->image != dst->image && src->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+                dst->format == src->format && src->width == D.color.width && src->height == D.color.height &&
+                src->samples == 1 && dst->samples == 1 && src->type == VK_IMAGE_TYPE_2D && dst->type == VK_IMAGE_TYPE_2D &&
+                dst->width >= src->width && dst->height >= src->height && (dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    VkExecTarget output = {0};
+    VkImage input = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE, grade_target = VK_NULL_HANDLE;
+    if (valid) {
+        output = (VkExecTarget){.image = dst->image, .width = dst->width, .height = dst->height};
+        input = src->image;
+        view = vk_exec_target_view(src, src->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0);
+        if (vk_scene_grade.fence == ex->fence && vk_scene_grade.graded == src->image &&
+            vk_scene_grade.frame == __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) &&
+            vk_scene_grade.raw != dst->image && (dst->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+            grade_target = vk_exec_target_view(dst, dst->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0);
+        vk_texture_storage_bound_locked(dst);
+    }
+    vk_texture_unlock();
+    if (!view) return 0;
+    uint64_t previous = D.evals;
+    evaluate(ex, &output, &(SceneInput){input, view, grade_target});
+    vk_scene_grade.graded = VK_NULL_HANDLE;
+    if (D.evals == previous) return 0;
+    D.ended = D.done = 1;
+    static int told;
+    if (!told) {
+        rt_log("dlaa: scene resolve bypasses the complete SMAA sequence");
+        told = 1;
+    }
+    return 1;
+}
 
 void vk_dlaa_pass(VkExec *ex) {
     const VkExecTarget *c = &ex->color[0], *z = &ex->depth;
@@ -1688,6 +1765,7 @@ void vk_dlaa_pass(VkExec *ex) {
         return;
     }
     if (!D.armed) return;
+    if (rt_game_version == 111 && N.ngx_up) return;   // the scene scaler owns this output
     if (!deferred) {   // Ocarina's shape: the output pass ends the scene and runs DLSS
         int one = ex->pass_ncolor == 1 && c->image && !z->image && c->image != D.color.image && c->samples <= 1 &&
                   !c->is3d;
@@ -1701,25 +1779,25 @@ void vk_dlaa_pass(VkExec *ex) {
         int big = D.share_off || share <= 0 || share >= 1 || c->width >= 0.95 * D.color.width / share;
         if (one && big && c->width > D.color.width && c->height > D.color.height) {
             D.ended = D.done = D.up = 1;
-            evaluate(ex, c);
+            evaluate(ex, c, NULL);
         } else if (one && output_target(c->format) && c->width == D.color.width &&
                    c->height == D.color.height) {
             D.ended = D.done = 1;
-            evaluate(ex, NULL);
+            evaluate(ex, NULL, NULL);
         }
         return;
     }
     if (!D.ended) {
         if (!ex->pass_w || ex->pass_w * 4 > D.color.width) return;
         D.ended = 1;
-        if (D.color.width >= o[0]) D.done = 1, evaluate(ex, NULL);   // DLAA in place; else wait for the scaling pass
+        if (D.color.width >= o[0]) D.done = 1, evaluate(ex, NULL, NULL);   // DLAA in place; else wait for the scaling pass
         return;
     }
     // the game's scaling pass: one colour target of the output size, no depth
     if (ex->pass_ncolor == 1 && c->image && !z->image && scene_color(c->format) && c->width > D.color.width &&
         c->width == o[0] && c->height == o[1] && c->samples <= 1 && !c->is3d) {
         D.done = D.up = 1;
-        evaluate(ex, c);
+        evaluate(ex, c, NULL);
     }
 }
 
@@ -1727,16 +1805,27 @@ void vk_dlaa_pass(VkExec *ex) {
 // texture bias that goes with it while DLSS runs.
 static void dlss_mode(void) {
     static char mode[32];
-    static int bias_on = -1;
+    static float previous_bias;
     const char *m = dynres_override();   // dynamic resolution's step (dynres.c) while it differs from the setting
     if (!m) m = cfg_value("NX2NAVI_DLSS");
     if (strcmp(m, mode)) {
         snprintf(mode, sizeof mode, "%s", m);
         res_dlss_mode(m);
-        bias_on = -1;
     }
-    int b = dl_active();
-    if (b != bias_on) bias_on = b, vk_sampler_dlss_bias(b ? res_dlss_lod_bias() : 0.0f);
+    float bias = 0;
+    if (dl_active()) {
+        uint64_t extent = __atomic_load_n(&D.evaluated_extent, __ATOMIC_RELAXED);
+        uint32_t w = extent >> 32, ow = (uint32_t)extent;
+        if (use_fsr()) bias = res_dlss_lod_bias();
+        else if (w && w <= ow) bias = log2f((float)w / ow) - 1.0f;
+    } else {
+        __atomic_store_n(&D.evaluated_extent, 0, __ATOMIC_RELAXED);
+    }
+    if (bias != previous_bias) {
+        vk_sampler_dlss_bias(bias);
+        rt_log("dlaa: material mip bias %.3f", bias);
+        previous_bias = bias;
+    }
 }
 
 

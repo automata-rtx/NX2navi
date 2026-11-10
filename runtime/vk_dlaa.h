@@ -44,6 +44,8 @@ int vk_dlaa_available(void);
 // scene's light target or, at the first quarter-width pass after it, runs DLAA on that target. Each present ends the
 // frame (vk_dlaa_frame).
 typedef struct VkExec VkExec;
+int vk_dlaa_scene_wanted(void);
+int vk_dlaa_scene_resolve(VkExec *ex, uint64_t source, uint64_t destination);
 void vk_dlaa_pass(VkExec *ex);
 void vk_dlaa_frame(void);
 // vk_exec_draw.c, each draw before its fixed state is recorded: notes the scene camera block (vk_dlaa_draw), and moves

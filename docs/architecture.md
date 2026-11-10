@@ -120,6 +120,7 @@ keeps per-core data without locks and relies on that, so the host models it (`ru
   holds the HDR picture relative to the HUD's white; the game's FSR 1 pass loses its output clamp; the present reads
   the float picture in place of the window texture and `shaders/hdr_encode.comp` writes PQ for an HDR10 swapchain.
   `NX2NAVI_HDR=native` reports an HDR10 display to the game, which then renders and presents its own PQ picture.
+- On game 1.1.1 the NVIDIA reconstruction path recognizes the scene scaler's command sequence, skips its SMAA clears and dispatches, and reconstructs the scene before the HUD. When the original color-grade draw is available, NGX reads its HDR lighting input and the guest's bloom and tonemap run at output resolution. Material sampler mip correction follows the actual render-to-output width ratio.
 - ASTC textures are uploaded as they are where the device samples ASTC, and decoded by a compute shader everywhere
   else (`vk_astc.c`); under 20 GiB of video memory the decoder encodes them to BC3.
 - Occlusion queries never block the CPU; a result that is not ready counts as visible.
