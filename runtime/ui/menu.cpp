@@ -897,7 +897,7 @@ static void row_hdr(void) {
     opt_slider("NX2NAVI_HDR_GRADE", UI_MENU_HDR_GRADE, 0, 100, UI_MENU_HDR_GRADE_DESC, 5, "%.0f %%");
 }
 
-// DLSS frame generation's multiplier (NX2NAVI_FRAMEGEN_MULTIPLIER, vk_dlssg.c, at once): 2x, 3x or 4x as far as this
+// DLSS frame generation's multiplier (NX2NAVI_FRAMEGEN_MULTIPLIER, vk_dlssg.c, at once): 2x through 6x as far as this
 // GPU and driver allow (vk_dlssg_multiplier_max, from Streamline). While DLSS's frame generation runs, the row lists only
 // those and shows the value in effect, a higher setting clamped to it, with a note saying why the rest are missing;
 // before the restart that starts it, or before Streamline reported its limit, it lists all three. Left out while it is
@@ -908,10 +908,10 @@ static void row_framegen_mult(bool restart) {
     const char *note = nullptr;
     static char upto[64];
     if (max == 2) note = menu_text(old_dll ? UI_MENU_FRAMEGEN_MULT_OLD_DLL : UI_MENU_FRAMEGEN_MULT_RTX50);
-    else if (max == 3) snprintf(upto, sizeof upto, menu_text(UI_MENU_FRAMEGEN_MULT_UPTO), max), note = upto;
-    if (!max) max = 4;   // not known yet: every multiplier, the setting as it is
-    static const char *const values[] = {"2", "3", "4"};
-    static const char *const names[] = {"2x", "3x", "4x"};
+    else if (max > 2 && max < NX2SL_MAX_MULTIPLIER) snprintf(upto, sizeof upto, menu_text(UI_MENU_FRAMEGEN_MULT_UPTO), max), note = upto;
+    if (!max) max = NX2SL_MAX_MULTIPLIER;   // not known yet: every multiplier, the setting as it is
+    static const char *const values[] = {"2", "3", "4", "5", "6"};
+    static const char *const names[] = {"2x", "3x", "4x", "5x", "6x"};
     int n = max - 1, cur = vk_dlssg_multiplier_of(cfg_value("NX2NAVI_FRAMEGEN_MULTIPLIER"), max, nullptr) - 2;
     int nv = opt_choice_index("NX2NAVI_FRAMEGEN_MULTIPLIER", UI_MENU_FRAMEGEN_MULT, names, n, cur, 0,
                               UI_MENU_FRAMEGEN_MULT_DESC, note);

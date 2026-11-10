@@ -327,11 +327,8 @@
 # rate.
 # fsr3 takes effect at once, dlss (on or off) at the next start.
 # framegen = off
-# DLSS frame generation's multiplier: the frames on screen for each frame the game draws, 2, 3 or 4 (one, two or three
-# generated). 2 needs an RTX 40 GPU or newer, 3 and 4 an RTX 50 and a current driver. A value above what the GPU and
-# driver allow (Streamline reports it) is lowered to that, with a line in the log; the menu offers only what they allow.
-# Each step adds a little latency, and on a 60 Hz display 4 leaves the game drawing 15 fps. Changes while the game runs
-# take effect at once.
+# Frames displayed per rendered frame, from 2 to 6. The GPU and driver's reported limit applies.
+# The frame limit counts displayed frames. The multiplier can be changed during play.
 # framegen_multiplier = 2
 
 # HDR output: hdr = 1 sends the picture as HDR10 through the HDR tone mapper, hdr = native as the game renders it in

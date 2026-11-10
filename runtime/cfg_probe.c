@@ -163,7 +163,7 @@ int probe_cfg(void) {
     CHECK(cfg_meta("BIND_A") == NULL && cfg_meta("FPS_COUNTER") == NULL && cfg_meta("NO_SUCH") == NULL,
           "meta: keys the menu does not show are NULL");
     m = cfg_meta("FRAMEGEN_MULTIPLIER");
-    CHECK(m && EQ(m->def, "2") && EQ(m->values, "2|3|4") && m->live, "meta: framegen_multiplier is 2|3|4, 2 by default, live");
+    CHECK(m && EQ(m->def, "2") && EQ(m->values, "2|3|4|5|6") && m->live, "meta: framegen_multiplier is 2|3|4|5|6, 2 by default, live");
 
     // DLSS frame generation's multiplier (vk_dlssg.c): the setting clamped to what the GPU and driver allow, with the
     // reason vk_dlssg_frame logs when it is not taken as it is
@@ -172,7 +172,9 @@ int probe_cfg(void) {
     CHECK(vk_dlssg_multiplier_of("4x", 4, &why) == 4 && !why, "multiplier: 4x reads as 4");
     CHECK(vk_dlssg_multiplier_of("4", 2, &why) == 2 && why, "multiplier: 4 where 2x is the most is 2, with a reason");
     CHECK(vk_dlssg_multiplier_of("4", 3, &why) == 3 && why, "multiplier: 4 where 3x is the most is 3, with a reason");
-    CHECK(vk_dlssg_multiplier_of("9", 0, &why) == 4 && why, "multiplier: above 4 is 4, with a reason");
+    CHECK(vk_dlssg_multiplier_of("9", 0, &why) == 6 && why, "multiplier: values above six clamp to six");
+    CHECK(vk_dlssg_multiplier_of("6x", 5, &why) == 5 && why, "multiplier: 6x on a five-frame driver");
+    CHECK(vk_dlssg_multiplier_of("6", 6, &why) == 6 && !why, "multiplier: 6x on a six-frame driver");
     CHECK(vk_dlssg_multiplier_of("1", 4, &why) == 2 && why, "multiplier: below 2 is 2, with a reason");
     CHECK(vk_dlssg_multiplier_of("fast", 4, &why) == 2 && why, "multiplier: not a number is 2, with a reason");
     CHECK(vk_dlssg_multiplier_of("3y", 4, &why) == 2 && why, "multiplier: a number with other text after it is 2");

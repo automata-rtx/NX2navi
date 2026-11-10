@@ -2,6 +2,7 @@
 #pragma once
 #include "vk.h"
 #include "vk_ffx.h"
+#include "dlssg/nx2_sl.h"
 
 // The narrowest scene the DLSS pass and the motion passes recognise by its D32F depth: Ultra Performance at a 1080p
 // output renders 640 wide, smaller windows less.
@@ -19,9 +20,9 @@ int vk_dlaa_fg_inputs(VkFfxImage *depth, VkFfxImage *mv, float *jx, float *jy, i
 typedef struct {
     float view_to_clip[16], clip_to_view[16], clip_to_prev_clip[16], prev_clip_to_clip[16];
     float pos[3], up[3], right[3], fwd[3];
-    float fov_y, aspect;
+    float znear, zfar, fov_y, aspect;
 } VkDlaaCamera;
-int vk_dlaa_fg_views(VkImageView *depth, VkImageView *mv);
+int vk_dlaa_fg_views(VkImageView *depth, VkImageView *mv, VkImageUsageFlags usage[2]);
 // The picture without the HUD at the size of the game's picture, in *fmt: RGBA8 UNORM bytes like it (sRGB-encoded), or
 // RGBA16F linear with HDR on; made at each evaluation while vk_dlaa_hudless_wanted (frame generation sets it); 1 once per
 // evaluation.
@@ -46,6 +47,10 @@ int vk_dlaa_available(void);
 typedef struct VkExec VkExec;
 int vk_dlaa_scene_wanted(void);
 int vk_dlaa_scene_resolve(VkExec *ex, uint64_t source, uint64_t destination);
+VkImageView vk_dlaa_ui_attachment(const VkExec *ex);
+void vk_dlaa_ui_invalidate(VkImage image);
+void vk_dlaa_ui_draw(VkPipeState *s);
+int vk_dlaa_ui_image(Nx2SlImage *image);
 void vk_dlaa_pass(VkExec *ex);
 void vk_dlaa_frame(void);
 // vk_exec_draw.c, each draw before its fixed state is recorded: notes the scene camera block (vk_dlaa_draw), and moves

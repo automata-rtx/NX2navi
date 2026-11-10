@@ -16,6 +16,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,7 @@
 #include "platform/platform.h"
 #include "vk.h"
 #include "vk_dlaa.h"
+#include "vk_dlssg.h"
 #include "vk_exec.h"
 #include "vk_ffx.h"
 #include "vk_rec.h"
@@ -350,6 +352,15 @@ static struct {
     int ended, up;               // this frame: the scene is drawn (jitter over), DLSS wrote the scaled output
     struct Size {                // a DLSS feature and its work images per scene size (dynamic resolution flips it)
         uint32_t w, h, ow, oh;   // render size, output size
+        VkImage flow_color[2];
+        VkImageView flow_view[2];
+        VmaAllocation flow_mem[2];
+        float flow_jitter[2];
+        unsigned flow_slot;
+        uint64_t flow_frame;
+        VkImage ui;
+        VkImageView ui_view;
+        VmaAllocation ui_mem;
         VkImage out, mv;
         VmaAllocation out_mem, mv_mem;
         VkImageView out_view, grade_view, mv_view;
@@ -419,6 +430,7 @@ static struct {
     uint64_t last_eval_ns;       // plat_now_ns of the previous evaluation (FrameTimeDeltaInMsec)
     VkFfxImage fg_depth, fg_mv;  // the last evaluation's depth and motion vectors, for frame generation
     VkImageView fg_depth_view, fg_mv_view;
+    VkImageUsageFlags fg_depth_usage;
     VkDlaaCamera fg_cam;         // this frame's camera (mv_pass), fg_cam_ok when known
     int fg_cam_ok;
     float fg_jx, fg_jy;
@@ -426,6 +438,8 @@ static struct {
     // the picture without the HUD for frame generation (vk_dlaa_fg_hudless): DLSS's output encoded to sRGB as the game's
     // last pass encodes its picture, then copied bit for bit into an RGBA8 UNORM image, the format the present reads; with
     // HDR on, DLSS's output as RGBA16F, as the game's float picture the present encodes (hl_srgb unused)
+    VkImage ui_target;
+    int ui_valid;
     VkImage hl_srgb, hl;
     VmaAllocation hl_srgb_mem, hl_mem;
     VkImageView hl_view;
@@ -456,8 +470,12 @@ int vk_dlaa_fg_hudless(VkImage *img, VkImageView *view, uint32_t *w, uint32_t *h
     return 1;
 }
 
-int vk_dlaa_fg_views(VkImageView *depth, VkImageView *mv) {
+static const VkImageUsageFlags motion_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+int vk_dlaa_fg_views(VkImageView *depth, VkImageView *mv, VkImageUsageFlags usage[2]) {
     *depth = D.fg_depth_view, *mv = D.fg_mv_view;
+    usage[0] = D.fg_depth_usage, usage[1] = motion_usage;
     return D.fg_depth_view && D.fg_mv_view;
 }
 
@@ -470,7 +488,7 @@ int vk_dlaa_fg_camera(VkDlaaCamera *c) {
 int vk_dlaa_fg_inputs(VkFfxImage *depth, VkFfxImage *mv, float *jx, float *jy, int *reset) {
     if (!D.fg_fresh || D.failed) return 0;
     D.fg_fresh = 0;
-    *depth = D.fg_depth, *mv = D.fg_mv, *jx = D.fg_jx, *jy = D.fg_jy, *reset = 0;
+    *depth = D.fg_depth, *mv = D.fg_mv, *jx = D.fg_jx, *jy = D.fg_jy, *reset = D.fg_reset;
     return 1;
 }
 
@@ -508,6 +526,8 @@ static int image2d(uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage, 
 static void destroy_size(struct Size *e) {
     const VkCtx *c = vk_ctx();
     if (e->grade_view) vkDestroyImageView(c->device, e->grade_view, NULL);
+    if (e->ui_view) vkDestroyImageView(c->device, e->ui_view, NULL);
+    if (e->ui) vmaDestroyImage(c->vma, e->ui, e->ui_mem);
     if (e->out_view) vkDestroyImageView(c->device, e->out_view, NULL);
     if (e->mv_view) vkDestroyImageView(c->device, e->mv_view, NULL);
     if (e->out) vmaDestroyImage(c->vma, e->out, e->out_mem);
@@ -515,6 +535,8 @@ static void destroy_size(struct Size *e) {
     if (e->mask_view) vkDestroyImageView(c->device, e->mask_view, NULL);
     if (e->mask) vmaDestroyImage(c->vma, e->mask, e->mask_mem);
     for (int i = 0; i < 2; i++) {
+        if (e->flow_view[i]) vkDestroyImageView(c->device, e->flow_view[i], NULL);
+        if (e->flow_color[i]) vmaDestroyImage(c->vma, e->flow_color[i], e->flow_mem[i]);
         if (e->chars_view[i]) vkDestroyImageView(c->device, e->chars_view[i], NULL);
         if (e->chars[i]) vmaDestroyImage(c->vma, e->chars[i], e->chars_mem[i]);
         if (e->dist_view[i]) vkDestroyImageView(c->device, e->dist_view[i], NULL);
@@ -548,7 +570,7 @@ static struct Size *size_for(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_
                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VkImageUsageFlags u8 = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     if (!image2d(ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT, u, &e->out, &e->out_mem, &e->out_view) ||
-        !image2d(w, h, VK_FORMAT_R16G16_SFLOAT, u | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &e->mv, &e->mv_mem, &e->mv_view) ||
+        !image2d(w, h, VK_FORMAT_R16G16_SFLOAT, motion_usage, &e->mv, &e->mv_mem, &e->mv_view) ||
         !image2d(w, h, VK_FORMAT_R8_UNORM, u8, &e->mask, &e->mask_mem, &e->mask_view) ||
         !image2d(w, h, VK_FORMAT_R8_UNORM, u8, &e->chars[0], &e->chars_mem[0], &e->chars_view[0]) ||
         !image2d(w, h, VK_FORMAT_R8_UNORM, u8, &e->chars[1], &e->chars_mem[1], &e->chars_view[1]) ||
@@ -779,13 +801,28 @@ static void fg_store(float out[16], const double m[16]) {
     for (int r = 0; r < 4; r++)
         for (int k = 0; k < 4; k++) out[r * 4 + k] = (float)m[k * 4 + r];
 }
-static void fg_camera(const float *v, const double m[16]) {
-    double P[16], Pi[16], mi[16];
+static int fg_camera(const float *v, const double m[16], VkDlaaCamera *c) {
+    double P[16], Pi[16], reproj[16], mi[16];
     for (int i = 0; i < 16; i++) P[i] = v[28 + i];
-    if (!inv4(P, Pi) || !inv4(m, mi)) return;
-    VkDlaaCamera *c = &D.fg_cam;
+    // The motion shader reconstructs guest clip Z as 2 * depth - 1. Streamline
+    // feeds the stored depth directly into these matrices. Map the projection's
+    // output and both ends of the reprojection into the stored depth convention.
+    memcpy(reproj, m, sizeof reproj);
+    for (int k = 0; k < 4; k++) {
+        P[8 + k] = 0.5 * (P[8 + k] + P[12 + k]);
+        reproj[8 + k] = 0.5 * (m[8 + k] + m[12 + k]);
+    }
+    for (int r = 0; r < 4; r++) {
+        reproj[4 * r + 3] -= reproj[4 * r + 2];
+        reproj[4 * r + 2] *= 2.0;
+    }
+    if (!inv4(P, Pi) || !inv4(reproj, mi) || !P[10]) return 0;
+    double near_z = fabs(P[11] / P[10]);
+    double far_z = P[10] == P[14] ? FLT_MAX : fabs((P[15] - P[11]) / (P[10] - P[14]));
+    if (!(near_z > 0 && far_z > near_z && far_z <= FLT_MAX)) return 0;
+    c->znear = (float)near_z, c->zfar = (float)far_z;
     fg_store(c->view_to_clip, P), fg_store(c->clip_to_view, Pi);
-    fg_store(c->clip_to_prev_clip, m), fg_store(c->prev_clip_to_clip, mi);
+    fg_store(c->clip_to_prev_clip, reproj), fg_store(c->prev_clip_to_clip, mi);
     for (int i = 0; i < 3; i++) {
         c->right[i] = v[i], c->up[i] = v[4 + i], c->fwd[i] = -v[8 + i];
         // the position: -R^T t, R the view's 3x3 and t its last column
@@ -793,7 +830,46 @@ static void fg_camera(const float *v, const double m[16]) {
     }
     c->fov_y = P[5] != 0 ? 2.0f * (float)atan(1.0 / fabs(P[5])) : 1.0f;
     c->aspect = P[0] != 0 ? (float)fabs(P[5] / P[0]) : 1.777f;
-    D.fg_cam_ok = 1;
+    return 1;
+}
+
+// Check the row-vector matrices handed to Streamline against the guest projection and
+// the motion shader's signed clip-depth convention, including perspective division.
+int probe_fg_depth(void) {
+    float v[44] = {0};
+    v[0] = v[5] = v[10] = 1;
+    float *p = v + 28;
+    p[0] = 1.2f; p[5] = 2; p[10] = -1.02f; p[11] = -2.02f; p[14] = -1;
+    double m[16] = {1,0,.25,.1, 0,1,0,0, 0,0,.8,.08, 0,0,.1,1};
+    VkDlaaCamera c;
+    if (!fg_camera(v, m, &c) || fabs(c.znear - 1) > .0001 || fabs(c.zfar - 101) > .001) return 1;
+    const double distances[] = {1, 2, 11, 100, 101};
+    for (unsigned i = 0; i < sizeof distances / sizeof distances[0]; i++) {
+        double z = -distances[i], clip_w = -z;
+        double signed_z = (p[10] * z + p[11]) / clip_w;
+        double d = .5 * (signed_z + 1);
+        double proj_z = c.view_to_clip[10] * z + c.view_to_clip[14];
+        double proj_w = c.view_to_clip[11] * z + c.view_to_clip[15];
+        double restored = (c.clip_to_view[10] * d + c.clip_to_view[14]) /
+                          (c.clip_to_view[11] * d + c.clip_to_view[15]);
+        if (fabs(proj_z / proj_w - d) > 1e-6 || fabs(restored - z) > .001) return 1;
+        double clip[4] = {.3,-.2,d,1}, prev[4] = {0}, back[4] = {0};
+        for (int j = 0; j < 4; ++j)
+            for (int k = 0; k < 4; ++k) prev[j] += clip[k] * c.clip_to_prev_clip[k*4+j];
+        double w = .1 * signed_z + 1;
+        if (fabs(prev[0]/prev[3] - (.3 + .25*signed_z + .1)/w) > 1e-6 ||
+            fabs(prev[2]/prev[3] - .5*(1 + (.8*signed_z + .08)/w)) > 1e-6) return 1;
+        for (int j = 0; j < 4; ++j) {
+            for (int k = 0; k < 4; ++k) back[j] += prev[k] * c.prev_clip_to_clip[k*4+j];
+            if (fabs(back[j] - clip[j]) > 1e-6) return 1;
+        }
+    }
+    p[10] = -1; p[11] = -2;
+    if (!fg_camera(v, m, &c) || c.zfar != FLT_MAX) return 1;
+    memset(p, 0, 16 * sizeof *p);
+    if (fg_camera(v, m, &c)) return 1;
+    rt_log("fg depth: near/far, five depths, reprojection, inverse, infinite far and invalid projection passed");
+    return 0;
 }
 
 // Frames without a camera (dlaa_cam_keep, NX2NAVI_DLAA_CAM_KEEP; 1 by default, 0 restores the old handling). Measured in
@@ -899,7 +975,7 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
         }
     }
     D.fg_cam_ok = 0;
-    if (cr && have_m && D.cam_size == OCAM_BLOCK) fg_camera(cr, m);
+    if (cr && have_m && D.cam_size == OCAM_BLOCK) D.fg_cam_ok = fg_camera(cr, m, &D.fg_cam);
     int s = D.cam_slot, had_prev = D.cam_prev_ok;
     if (D.cam_size == CAM_BLOCK) {   // the whole block, for the per-object motion pass (the deferred engine's only)
         VkBufferCopy bc = {cam.offset, (VkDeviceSize)s * CAM_SLOT, CAM_BLOCK};
@@ -1388,6 +1464,197 @@ static void target_changed(const VkExecTarget *t) {
     D.reset = 1, D.why[2]++, D.last_color = t->image;
 }
 
+#include "fg_motion_spv.h"
+static struct {
+    int ok;
+    VkPipeline pipe;
+    VkPipelineLayout layout;
+    VkDescriptorSetLayout dsl;
+    VkSampler sampler;
+} flow = {.ok = -1};
+
+static int flow_init(void) {
+    if (flow.ok >= 0) return flow.ok;
+    flow.ok = 0;
+    const VkCtx *c = vk_ctx();
+    VkDescriptorSetLayoutBinding b[5] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+                                         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+                                         {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+                                         {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+                                         {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
+    VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                           .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+                                           .bindingCount = 5,
+                                           .pBindings = b};
+    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkShaderModuleCreateInfo mi = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof fg_motion_spv, .pCode = fg_motion_spv};
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (vkCreateDescriptorSetLayout(c->device, &dci, NULL, &flow.dsl) != VK_SUCCESS) goto fail;
+    VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                     .setLayoutCount = 1,
+                                     .pSetLayouts = &flow.dsl,
+                                     .pushConstantRangeCount = 1,
+                                     .pPushConstantRanges = &pr};
+    if (vkCreatePipelineLayout(c->device, &li, NULL, &flow.layout) != VK_SUCCESS ||
+        vkCreateShaderModule(c->device, &mi, NULL, &m) != VK_SUCCESS)
+        goto fail;
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                                                .module = m,
+                                                .pName = "main"},
+                                      .layout = flow.layout};
+    VkResult r = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &ci, NULL, &flow.pipe);
+    vkDestroyShaderModule(c->device, m, NULL);
+    if (r != VK_SUCCESS) goto fail;
+    VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                              .magFilter = VK_FILTER_LINEAR,
+                              .minFilter = VK_FILTER_LINEAR,
+                              .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+    if (vkCreateSampler(c->device, &si, NULL, &flow.sampler) != VK_SUCCESS) goto fail;
+    return flow.ok = 1;
+fail:
+    rt_log("dlssg: motion refinement pipeline unavailable");
+    return 0;
+}
+
+static void discard_for_transfer(VkCommandBuffer cb, VkImage image) {
+    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                               .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                               .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                               .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                               .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                               .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .image = image,
+                               .subresourceRange = range};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
+// The reconstructed scene already consumed its camera vectors. Correct the field
+// supplied to frame generation using two consecutive pre-reconstruction images.
+static void fg_motion(VkCommandBuffer cb, struct Size *e, VkImage linear, float jx, float jy) {
+    if (!e->dist_ok || !flow_init()) return;
+    uint32_t w = (e->w + 1) / 2, h = (e->h + 1) / 2, cur = e->flow_slot & 1;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!e->flow_color[cur] &&
+        !image2d(w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage, &e->flow_color[cur], &e->flow_mem[cur], &e->flow_view[cur]))
+        return;
+    if (!e->flow_view[cur]) return;
+    discard_for_transfer(cb, e->flow_color[cur]);
+    VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        .srcOffsets = {{0, 0, 0}, {(int)e->w, (int)e->h, 1}},
+                        .dstOffsets = {{0, 0, 0}, {(int)w, (int)h, 1}}};
+    vkCmdBlitImage(cb, linear, VK_IMAGE_LAYOUT_GENERAL, e->flow_color[cur], VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_LINEAR);
+    full_barrier(cb);
+    if (!D.reset && D.last == e && e->flow_frame == D.evals && e->flow_view[cur ^ 1] && e->flow_slot) {
+        VkDescriptorImageInfo images[5] = {{flow.sampler, e->flow_view[cur], VK_IMAGE_LAYOUT_GENERAL},
+                                           {flow.sampler, e->flow_view[cur ^ 1], VK_IMAGE_LAYOUT_GENERAL},
+                                           {0, e->mv_view, VK_IMAGE_LAYOUT_GENERAL},
+                                           {0, e->dist_view[e->dist_cur ^ 1], VK_IMAGE_LAYOUT_GENERAL},
+                                           {0, e->dist_view[e->dist_cur], VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet wr[5];
+        for (unsigned i = 0; i < 5; i++)
+            wr[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                           .dstBinding = i,
+                                           .descriptorCount = 1,
+                                           .descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                                                   : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                           .pImageInfo = &images[i]};
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, flow.pipe);
+        rec_push(vk_pipeline_push_fn(), cb, VK_PIPELINE_BIND_POINT_COMPUTE, flow.layout, 0, 5, wr);
+        float pc[4] = {(float)e->w, (float)e->h, e->flow_jitter[0] - jx, e->flow_jitter[1] - jy};
+        vkCmdPushConstants(cb, flow.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+        vkCmdDispatch(cb, (e->w + 31) / 32, (e->h + 31) / 32, 1);
+        full_barrier(cb);
+    }
+    ++e->flow_slot;
+    e->flow_frame = D.evals + 1;
+    e->flow_jitter[0] = jx;
+    e->flow_jitter[1] = jy;
+}
+
+static const VkImageUsageFlags ui_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+static void ui_begin(VkCommandBuffer cb, struct Size *e, VkImage target) {
+    D.ui_target = target;
+    D.ui_valid = 0;
+    if (!target) return;
+    if (!e->ui && !image2d(e->ow, e->oh, VK_FORMAT_R8_UNORM, ui_usage, &e->ui, &e->ui_mem, &e->ui_view)) return;
+    if (!e->ui_view) return;
+    discard_for_transfer(cb, e->ui);
+    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkClearColorValue zero = {0};
+    vkCmdClearColorImage(cb, e->ui, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+    full_barrier(cb);
+    D.ui_valid = 1;
+}
+
+VkImageView vk_dlaa_ui_attachment(const VkExec *ex) {
+    if (!D.ui_target || ex->color[0].image != D.ui_target || !D.last) return VK_NULL_HANDLE;
+    if (ex->pass_ncolor != 1 || ex->pass_samples != 1 || ex->pass_layers != 1 || ex->color[0].level || ex->color[0].base_layer)
+        D.ui_valid = 0;
+    return D.ui_valid ? D.last->ui_view : VK_NULL_HANDLE;
+}
+
+void vk_dlaa_ui_invalidate(VkImage image) {
+    if (image && image == D.ui_target) D.ui_valid = 0;
+}
+
+void vk_dlaa_ui_draw(VkPipeState *s) {
+    // The pass already has two attachments. Even a draw with unrepresentable blending
+    // needs a compatible pipeline. Its RGB output continues normally.
+    s->color_fmt[1] = NVN_FORMAT_R8;
+    s->chmask.mask &= ~0xf0u;
+    uint32_t write = vk_pipeline_target_wmask(s, 0) & 7;
+    if (!write) return;
+    if (write != 7 || s->color.logic_op != NVN_LOGIC_OP_COPY) {
+        D.ui_valid = 0;
+        return;
+    }
+    unsigned dst = s->color.blend_en & 1 ? s->blend[0].dst_rgb : NVN_BLEND_FUNC_ZERO;
+    // Additive glows transmit all of the background. They contribute light,
+    // while the opacity accumulated by the layers underneath stays intact.
+    if (dst == NVN_BLEND_FUNC_ONE && s->blend[0].eq_rgb == NVN_BLEND_EQUATION_ADD) return;
+    int multiply = dst == NVN_BLEND_FUNC_SRC_COLOR && s->blend[0].src_rgb == NVN_BLEND_FUNC_ZERO;
+    if (multiply) dst = NVN_BLEND_FUNC_SRC_ALPHA;
+    unsigned src = dst == NVN_BLEND_FUNC_ZERO                  ? NVN_BLEND_FUNC_ONE
+                   : dst == NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA ? NVN_BLEND_FUNC_SRC_ALPHA
+                   : dst == NVN_BLEND_FUNC_SRC_ALPHA           ? NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA
+                                                               : 0;
+    const GfxShader *fs = src ? gfx_shader_ui_coverage(s->fs, multiply) : NULL;
+    if (!fs || ((s->color.blend_en & 1) && s->blend[0].eq_rgb != NVN_BLEND_EQUATION_ADD)) {
+        static unsigned warnings;
+        if (warnings++ < 8)
+            rt_log("dlssg: HUD alpha unavailable for blend %u/%u equation %u, outputs %#x, variant %d",
+                   (unsigned)s->blend[0].src_rgb, dst, (unsigned)s->blend[0].eq_rgb, s->fs ? gfx_shader_outputs(s->fs, NULL) : 0,
+                   fs != NULL);
+        D.ui_valid = 0;
+        return;
+    }
+    s->fs = fs;
+    s->chmask.mask |= 0x10;
+    s->color.blend_en |= 2;
+    s->blend[1] = (blend_st){1, src, dst, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO,
+                             NVN_BLEND_EQUATION_ADD, NVN_BLEND_EQUATION_ADD};
+}
+
+int vk_dlaa_ui_image(Nx2SlImage *image) {
+    if (!D.ui_valid || !D.last) return 0;
+    *image = (Nx2SlImage){D.last->ui, D.last->ui_view, VK_FORMAT_R8_UNORM, D.last->ow, D.last->oh,
+                          VK_IMAGE_LAYOUT_GENERAL, ui_usage};
+    return 1;
+}
+
 typedef struct {
     VkImage image;
     VkImageView view, grade_target;
@@ -1401,7 +1668,7 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst, const SceneInput *scen
     VkCommandBuffer cb = ex->cb;
     vk_exec_barrier(ex);   // what drew the scene is done (no pass is open here)
     if (D.preset_dirty) {   // another model: features are created with it, so every size gets a new one
-        for (int i = 0; i < 3; i++)
+        for (unsigned i = 0; i < sizeof D.sizes / sizeof D.sizes[0]; ++i)
             if (D.sizes[i].out) free_size(&D.sizes[i]);
         D.last = NULL, D.preset_dirty = 0;
     }
@@ -1428,6 +1695,7 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst, const SceneInput *scen
     float jx = D.jit_used ? D.ux : 0.0f, jy = D.jit_used ? D.uy : 0.0f;
     static int no_mv = -1;
     if (no_mv < 0) no_mv = !rt_knob("DLAA_MV", "1");   // NX2NAVI_DLAA_MV=0: zero motion (test)
+    D.fg_cam_ok = 0;
     int masked = 0, mv = no_mv ? 0 : mv_pass(ex, e, zv, jx, jy, char_bias(), &masked);
     if (mv != 1) {
         VkClearColorValue zero = {{0, 0, 0, 0}};
@@ -1532,6 +1800,11 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst, const SceneInput *scen
     if (!NGX_OK(r)) return dl_fail("DLSS evaluation", r);
 evaluated:
     if (timed) times_mark(cb, T_DL1);   // through the recorder, after NGX's own commands
+    if (vk_dlssg_active() && mv == 1 && D.fg_cam_ok && scene && scene->image) {
+        full_barrier(cb);
+        fg_motion(cb, e, scene->image, jx, jy);
+    }
+    D.fg_reset = D.reset;
     D.reset = 0;
     D.last = e, e->used = D.evals + 1;
     __atomic_store_n(&D.evaluated_extent, ((uint64_t)w << 32) | ow, __ATOMIC_RELAXED);
@@ -1564,14 +1837,18 @@ evaluated:
     }
     full_barrier(cb);
     if (!scene && dst != t) vk_dlaa_swap_img = t->img, vk_dlaa_swap_view = e->out_view;
+    D.hl_fresh = 0;
     if (vk_dlaa_hudless_wanted) hudless(cb, grade_target ? dst->image : e->out, ow, oh);
+    ui_begin(cb, e, scene && vk_dlssg_active() ? dst->image : VK_NULL_HANDLE);
     ex->recorded += 4;
     vk_exec_draw_new_cb();   // NGX bound pipelines and descriptor sets of its own: the next draw binds everything again
     D.jdepth = z->image;
     // for frame generation at this frame's present (vk_dlaa_fg_inputs)
     D.fg_depth = (VkFfxImage){z->image, z->format, w, h, 0};
     D.fg_mv = (VkFfxImage){e->mv, VK_FORMAT_R16G16_SFLOAT, w, h, 1};
-    D.fg_depth_view = zv, D.fg_mv_view = e->mv_view;
+    D.fg_depth_view = mv == 1 && z->width == w && z->height == h && z->samples <= 1 && z->level == 0 && z->base_layer == 0 && z->img->levels == 1 && z->img->layers == 1 ? zv : VK_NULL_HANDLE;
+    D.fg_depth_usage = z->img->usage;
+    D.fg_mv_view = e->mv_view;
     D.fg_jx = jx, D.fg_jy = jy, D.fg_fresh = 1;
     next_jitter(w, ow);
     if (++D.evals == 1 || D.evals == 300 || D.evals % 3600 == 0)   // 300: one early line with the frames counted
@@ -1846,6 +2123,11 @@ static void preset_check(void) {
 void vk_dlaa_frame(void) {
     vk_dlaa_swap_img = NULL, vk_dlaa_swap_view = VK_NULL_HANDLE;
     dlss_mode();
+    static uint64_t last_fg_evaluation;
+    if (vk_dlssg_active() && last_fg_evaluation == D.evals)
+        D.fg_fresh = D.hl_fresh = D.ui_valid = 0;
+    last_fg_evaluation = D.evals;
+    D.ui_target = VK_NULL_HANDLE;
     preset_check();
     if (!N.ngx_up) {   // FSR 3.1 follows the setting
         fsr_frame = fsr3();

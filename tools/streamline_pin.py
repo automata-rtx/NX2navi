@@ -9,6 +9,7 @@ SDKs License, which licenses it only for use on systems with NVIDIA GPUs. The no
 version and each file's sha256.
 """
 import shutil
+import struct
 import sys
 import zipfile
 from pathlib import Path
@@ -20,6 +21,7 @@ SHA256 = '32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b'
 
 DLL = 'nx2navi_dlssg.dll'   # this repository's runtime/dlssg/, built by tools/build_dlssg.py
 # The set tools/make_game.py DLSSG_FILES names: without all of it the game leaves DLSS Frame Generation off.
+BRIDGE_EXPORTS = frozenset({'nx2sl_token', 'nx2sl_active_multiplier', 'nx2sl_frame', 'nx2sl_suspend', 'nx2sl_present_marker'})
 FILES = (DLL, 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.pcl.dll', 'sl.reflex.dll', 'nvngx_dlssg.dll')
 NOTICE = 'dlssg-NOTICE.txt'
 # The SDK's files the set takes, by their path in the SDK, with their sha256.
@@ -95,6 +97,36 @@ def extract(archive, dest):
             (dest / n).write_bytes(data)
 
 
+def bridge_exports(path):
+    """Read the named exports of an x64 PE32+ bridge without loading its code."""
+    d = path.read_bytes()
+    try:
+        pe = struct.unpack_from('<I', d, 60)[0]
+        machine, sections = struct.unpack_from('<HH', d, pe + 4)
+        opt = pe + 24
+        if d[pe:pe + 4] != b'PE\0\0' or machine != 0x8664 or struct.unpack_from('<H', d, opt)[0] != 0x20b:
+            return set()
+        first = opt + struct.unpack_from('<H', d, pe + 20)[0]
+
+        def offset(rva):
+            for i in range(sections):
+                address, size, raw = struct.unpack_from('<III', d, first + 40 * i + 12)
+                if address <= rva < address + size:
+                    return raw + rva - address
+            raise ValueError('outside PE sections')
+
+        directory = offset(struct.unpack_from('<I', d, opt + 112)[0])
+        count, _, names = struct.unpack_from('<III', d, directory + 24)
+        table = offset(names)
+        exports = set()
+        for (rva,) in struct.iter_unpack('<I', memoryview(d)[table:table + count * 4]):
+            start = offset(rva)
+            exports.add(d[start:d.index(0, start)].decode('ascii'))
+        return exports
+    except (struct.error, ValueError):
+        return set()
+
+
 def place(dll, sdk, dest):
     """DLSS Frame Generation into dest (a release's or the kit's bin/dlssg/): nx2navi_dlssg.dll, Streamline's
     interposer and the plugins it loads, and NGX's nvngx_dlssg.dll from the SDK folder resolve returned, the two
@@ -102,6 +134,8 @@ def place(dll, sdk, dest):
     dll, sdk, dest = Path(dll), Path(sdk), Path(dest)
     if not dll.is_file():
         raise SystemExit(f'{dll} does not exist')
+    if not BRIDGE_EXPORTS.issubset(bridge_exports(dll)):
+        raise SystemExit(f'{dll} lacks the frame-generation input interface. Rebuild it with tools/build_dlssg.py.')
     srcs = {n: (dll if n == DLL else sdk / 'bin' / 'x64' / n) for n in FILES}
     dest.mkdir(parents=True, exist_ok=True)
     lines = ['DLSS Frame Generation for NX2navi. nx2navi_dlssg.dll is NX2navi\'s own code (runtime/dlssg/), built',

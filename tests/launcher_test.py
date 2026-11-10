@@ -1855,7 +1855,10 @@ class MakeGameTest(Tmp):
             dll = self.tmp / 'nx2navi_dlssg.dll'
             dll.write_bytes(b'our frame generation shim')
             dest = self.tmp / 'bin' / 'dlssg'
-            streamline_pin.place(dll, sdk, dest)
+            with self.assertRaisesRegex(SystemExit, 'input interface'):
+                streamline_pin.place(dll, sdk, dest)
+            with mock.patch.object(streamline_pin, 'bridge_exports', return_value=streamline_pin.BRIDGE_EXPORTS):
+                streamline_pin.place(dll, sdk, dest)
         self.assertEqual(sorted(p.name for p in dest.iterdir()),
                          sorted((*streamline_pin.FILES, *streamline_pin.TEXTS, streamline_pin.NOTICE)))
         self.assertEqual((dest / 'streamline-LICENSE.txt').read_bytes(), files['license.txt'])
