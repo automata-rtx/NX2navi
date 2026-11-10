@@ -8,6 +8,7 @@ import io
 import json
 import re
 import sys
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -313,6 +314,40 @@ class LiftKeyTest(unittest.TestCase):
         (self.dest / 'mods' / 'Cheats' / 'romfs').mkdir()
         (self.dest / 'mods' / 'Cheats' / 'romfs' / 'a.txt').write_text('a RomFS file')
         self.assertEqual(self.key(), before)
+
+
+class PreparedCacheTest(unittest.TestCase):
+    def test_current_uses_device_translations_and_archive_groups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dest = Path(directory)
+            ctx = SimpleNamespace(dest=dest, layout=SimpleNamespace(xlate=dest / 'xlate.exe'))
+            ctx.layout.xlate.write_bytes(b'translator')
+            (dest / 'romfs-patches').mkdir()
+            (dest / 'romfs-patches/manifest.tsv').touch()
+            for name, magic, stride in [('shader-prepared.bin', b'NX2NSPRP', 36), ('mesh-programs.bin', b'NX2NMSID', 96),
+                                        ('vertex-programs.bin', b'NX2NVSID', 96)]:
+                (dest / name).write_bytes(struct.pack('<8sII', magic, 1, stride) + bytes(stride))
+            step = steps.Prepare()
+            ready = ('shader-cache-id device A\nshader-storage cache\nshader-driver-cache-ready 1\n'
+                     'shader-driver-cache-bytes 16384\nshader-translations-ready 1\n')
+            result = SimpleNamespace(returncode=0, stdout=ready, stderr='')
+            with mock.patch.object(steps.subprocess, 'run', return_value=result):
+                carried = 'ab' * 32
+                result.stdout += f'shader-carry-id {carried}\n'
+                self.assertEqual(steps.shader_preparation.device(dest, 'nx2navi')[4], {carried})
+                prepared, size, storage = step.cached_preparation(dest)
+                self.assertEqual(storage, dest / 'cache')
+                record = dict(xlate_sha256=steps.file_sha256(ctx.layout.xlate), prepared=prepared, driver_bytes=size)
+                self.assertTrue(step.current(ctx, record))
+                for change in ('device A', 'shader-driver-cache-ready 1', 'shader-translations-ready 1'):
+                    result.stdout = ready.replace(change, 'changed')
+                    self.assertFalse(step.current(ctx, record))
+                result.stdout = ready.replace('16384', '36')
+                self.assertFalse(step.current(ctx, record))
+                result.stdout = ready.replace('16384', '32768')
+                self.assertTrue(step.current(ctx, record))
+                (dest / 'vertex-programs.bin').write_bytes(b'different')
+                self.assertFalse(step.current(ctx, record))
 
 
 class IniTest(unittest.TestCase):

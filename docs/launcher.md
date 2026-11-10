@@ -95,14 +95,11 @@ A path the Windows ANSI code page cannot hold breaks the MSYS2 tools, so the too
      (it reads UCRT64's headers; `make_game.py` `fast_clang` checks that both report the same version and target).
    - The lifted code is compiled for the processor's own level, x86-64-v3 (AVX2, FMA) or v2 (`cpu_level`): the game
      runs on the PC that builds it, and a generic build would do every fused multiply-add of the game in software.
-3. **Prepare the Shaders**: make_game.py translates every shader of the game, in its default bind state,
-   into the game's shader cache and builds its stage library or compute pipeline into the driver's own cache
-   (`tools/prepare_shaders.py`), so play stops for them far less often. Variants met in play with another bind state are
-   still translated then, full pipelines are still linked in play (quickly, from the cached parts), and the driver's
-   cache is kept per executable and is lost when the driver clears it. Its bar
-   follows the game's own counts, printed every 2 s: the translation fills the first half, the build into the
-   driver's cache the second. An update every 10 s keeps the step's text current while nothing is printed, and after
-   3 minutes without a count moving it says so, and that the step is still running.
+3. **Prepare the Shaders** translates the game's shader variants, builds driver stage libraries and compute
+   pipelines, and prepares graphics pipelines from recorded draw states and shader pairs identified in game
+   archives. Unseen states can still need compilation during play. The worker setting controls how many
+   preparation workers can run at once. The cache pack shares byte-identical payloads and can compress the
+   rebuild inputs. Compiled shaders remain directly readable during play.
 4. **Draw the Button Prompts**, only when the version holds button art (`app/<version>/prompt-art`, a release made
    with `--prompt-art`; `build.has_prompt_art`): make_game.py's last step runs `tools/pad_prompts.py` on that art
    and writes the Xbox, PlayStation and keyboard and mouse prompts into `romfs-patches-*` beside the game (about
@@ -200,9 +197,10 @@ The stub swaps `python.next` in while no Python runs, then starts the new versio
      0.5.0 and earlier); Rebuild the Game compiles it for this processor's (`--retune`).
 6. **Swap In the New Build**: lld links `ocarina.exe.new`, which replaces `ocarina.exe` only once it is complete. A
    failed rebuild leaves the old build playable; Rebuild the Game tries again.
-7. **Prepare the Shaders** is skipped once shaders were prepared before (`shader-prepared.bin`): the game keeps using
-   them and translates them again with the new translator in the background (`NX2NAVI_SHADER_CARRY`). With
-   `shader_carry = 0`, or nothing prepared yet, the step prepares them all as at the install.
+7. **Prepare the Shaders** checks the previous preparation, the shader inventory and the driver cache before
+   reusing work. Changes to the GPU or driver can require rebuilding pipelines from saved shaders. With
+   shader carry enabled, compatible previous translations can serve during an update while the game refreshes
+   them in the background.
 8. **Draw the Button Prompts**, with button art in the new version: only when the art, the prompt tools or the key
    bindings changed, or a prompt folder is missing (a first version with art draws them all).
 9. Every version but the current and the previous one is deleted, except a staged release newer than the current

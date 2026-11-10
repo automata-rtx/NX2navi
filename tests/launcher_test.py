@@ -314,6 +314,28 @@ class RebuildArgsTest(Tmp):
 
 
 class SettingsTest(Tmp):
+    def test_shader_worker_arrows(self):
+        try:
+            from launcher.ui.app import App
+        except ImportError:
+            self.skipTest('needs the launcher UI dependencies')
+        app = App.__new__(App)
+        app.settings = settings.Settings(self.layout.settings)
+        app.job = None
+        app.settings['shader_workers'] = 12
+        with mock.patch('launcher.ui.app.os.process_cpu_count', return_value=16, create=True):
+            row = app.shader_workers_row()
+            self.assertEqual(row.get(), '12')
+            for _ in range(4):
+                row.left()
+            self.assertEqual(row.get(), '8')
+            self.assertEqual(settings.Settings(self.layout.settings)['shader_workers'], 8)
+            for _ in range(9):
+                row.left()
+            self.assertEqual(row.get(), 'Auto')
+            row.right()
+            self.assertEqual(row.get(), '1')
+
     def test_roundtrip_and_reset(self):
         s = settings.Settings(self.layout.settings)
         self.assertTrue(s['auto_check'])
@@ -1358,6 +1380,7 @@ class MakeGameTest(Tmp):
             setattr(self.mg, name, value)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
+            self.mg.refresh_translator(self.out)
             self.mg.step_shaders(self.out)
         for name in (self.mg.XLATE_NAME, 'nx2navi_xlate.id'):
             self.assertEqual((self.out / name).read_bytes(), b'current translator')
@@ -1376,52 +1399,66 @@ class MakeGameTest(Tmp):
         self.assertTrue(any(d.startswith('Built 10 of 100') and 'still running' in d for d in details))
         self.assertEqual([e['fraction'] for e in events if e['detail'] == 'Translated 50 of 100 shaders'][0], 0.25)
 
-    def test_shaders_step_packs_the_cache(self):
-        """After the preparation the shaders step folds the loose files of the shader cache into shader-cache.pack
-        (tools/pack_shader_cache.py), as the installer did; a kit without the tool leaves the cache as it is."""
-        kit = self.tmp / 'kit'
-        (kit / 'tools').mkdir(parents=True)
-        (kit / 'tools' / 'prepare_shaders.py').write_text('print("prepare-shaders: progress build 1 1", flush=True)\n')
-        cache = self.out / 'shader-cache'
-        (cache / 'in').mkdir(parents=True)
-        (cache / ('ab' * 32 + '.spv')).write_bytes(b'\x03\x02\x23\x07' * 8)
-        (cache / 'in' / ('cd' * 32 + '.in')).write_bytes(b'TKSI' * 4)
-        self.addCleanup(setattr, self.mg, 'KIT', self.mg.KIT)
-        self.mg.KIT = kit
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.mg.step_shaders(self.out)
-        self.assertFalse((cache / 'shader-cache.pack').exists())   # no tool in the kit
-        shutil.copy(ROOT / 'tools' / 'pack_shader_cache.py', kit / 'tools')
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            self.mg.step_shaders(self.out)
-        self.assertTrue((cache / 'shader-cache.pack').is_file())
-        self.assertEqual(sorted(p.name for p in cache.iterdir()), ['shader-cache.pack'])
-        self.assertIn('shader cache packed', buf.getvalue())
+    def test_shader_receipt_migration_carry_and_repair(self):
+        out = self.out
+        storage = out / 'custom-cache'
+        storage.mkdir(parents=True)
+        (out / 'romfs').mkdir()
+        (out / 'romfs' / 'index.json').write_text('game')
+        translator = 'ab' * 32
+        device = f'10de:1234:11 {translator} 1 32 0 {"12" * 16}|settings'
+        (storage / 'identities.txt').write_text(translator)
+        (storage / ('ab' * 32 + '.spv')).write_bytes(b'shader')
+        inventory = [('shader-prepared.bin', b'NX2NSPRP', 36), ('mesh-programs.bin', b'NX2NMSID', 96),
+                     ('vertex-programs.bin', b'NX2NVSID', 96)]
 
-    def test_carried_update_packs_many_loose_shaders(self):
-        """An update that carries the shaders over packs the cache once it holds PACK_LOOSE_MIN loose translations,
-        and leaves fewer loose."""
-        kit = self.tmp / 'kit'
-        (kit / 'tools').mkdir(parents=True)
-        shutil.copy(ROOT / 'tools' / 'pack_shader_cache.py', kit / 'tools')
-        cache = self.out / 'shader-cache'
-        cache.mkdir(parents=True)
-        for i in range(3):
-            (cache / (f'{i:02x}' * 32 + '.spv')).write_bytes(b'\x03\x02\x23\x07' * 8)
-        for name, value in (('KIT', kit), ('PACK_LOOSE_MIN', 4), ('shader_carry', lambda out: True)):
-            self.addCleanup(setattr, self.mg, name, getattr(self.mg, name))
-            setattr(self.mg, name, value)
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.mg.step_shaders(self.out, update=True)
-        self.assertFalse((cache / 'shader-cache.pack').exists())   # 3 loose, under the minimum
-        (cache / ('03' * 32 + '.spv')).write_bytes(b'\x03\x02\x23\x07' * 8)
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            self.mg.step_shaders(self.out, update=True)
-        self.assertEqual(sorted(p.name for p in cache.iterdir()), ['shader-cache.pack'])
-        self.assertIn('stay in use', buf.getvalue())
-        self.assertIn('shader cache packed', buf.getvalue())
+        def prepare(_out):
+            for name, magic, stride in inventory:
+                (out / name).write_bytes(struct.pack('<8sII', magic, 1, stride) + bytes(stride))
+
+        def build():
+            with contextlib.redirect_stdout(io.StringIO()):
+                return self.mg.update_shader_preparation(out)
+
+        prepare(out)   # no broad receipt: a narrow installation must run once
+        with mock.patch.object(self.mg, 'refresh_translator'), mock.patch.object(self.mg, 'step_shaders',
+                side_effect=prepare) as full, mock.patch.object(self.mg.shader_preparation, 'device',
+                return_value=(device, storage, 100, True, set())) as probe:
+            self.assertFalse(build())
+            self.assertTrue((storage / 'shader-cache.pack').is_file())
+            self.assertTrue(build())
+            full.assert_called_once()
+            new = device.replace(translator, 'cd' * 32)
+            probe.return_value = (new, storage, 105, True, {translator})
+            self.assertTrue(build())   # intact carried translations, identical options, UUID and driver
+            with mock.patch.object(self.mg, 'PACK_LOOSE_MIN', 1):
+                (storage / ('cd' * 32 + '.spv')).write_bytes(b'other')
+                with mock.patch.object(self.mg.shader_pack, 'pack', side_effect=OSError('busy')):
+                    self.assertFalse(build())
+                self.assertTrue(json.loads((out / 'shader-preparation.json').read_text())['pack_pending'])
+                self.assertFalse(build())
+            full.assert_called_once()
+            probe.return_value = (new, storage, 105, True, set())   # native carry disabled or identity unavailable
+            self.assertFalse(build())
+            self.assertEqual(full.call_count, 2)
+            probe.side_effect = [(new, storage, 20, True, set()), (new, storage, 91, True, set())]
+            with mock.patch.object(self.mg.subprocess, 'run', return_value=mock.Mock(returncode=0)) as warm:
+                self.assertFalse(build())
+                self.assertEqual(warm.call_args.args[0][-1], '--warm-shaders')
+            probe.side_effect = None
+            self.assertEqual(json.loads((out / 'shader-preparation.json').read_text())['driver_bytes'], 91)
+            probe.return_value = (new.replace('1234:11', '1234:22'), storage, 105, True, set())
+            with mock.patch.object(self.mg.subprocess, 'run', return_value=mock.Mock(returncode=1)) as warm:
+                self.assertFalse(build())
+                self.assertEqual(warm.call_args.args[0][-1], '--warm-shaders')
+                self.assertEqual(full.call_count, 3)
+            (out / 'vertex-programs.bin').unlink()
+            self.assertFalse(build())
+            self.assertEqual(full.call_count, 4)
+            probe.return_value = (new, storage, 100, False, set())
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                build()
+            self.assertFalse((out / 'shader-preparation.json').exists())
 
     def test_romfs_failure_stops_the_build(self):
         ran, lifting, failed = [], threading.Event(), threading.Event()
@@ -1444,10 +1481,9 @@ class MakeGameTest(Tmp):
         steps = json.loads((self.out / 'build-cache' / 'state.json').read_text())['steps']
         self.assertNotIn('romfs', steps)
 
-    def test_shaders_key_names_the_translator_the_build_uses(self):
-        """A source checkout has its translator in build/xlate/ (tools/build_xlate.py), not in the kit's bin/: the
-        shaders key follows its identity, so a rebuilt translator prepares the shaders again. A kit's bin/ comes first
-        when both exist, and a kit with no translator is refused with the way to build one."""
+    def test_translator_refresh_uses_the_active_source(self):
+        """The release translator takes precedence over a developer build with a different identity."""
+        self.out.mkdir()
         from unittest import mock
         kit = self.tmp / 'kit'
         (kit / 'tools').mkdir(parents=True)
@@ -1458,7 +1494,8 @@ class MakeGameTest(Tmp):
         (xlate / 'nx2navi_xlate.id').write_text('xlate 1\n')
 
         def key():
-            return self.mg.step_key('shaders', 'game', self.out)
+            self.mg.refresh_translator(self.out)
+            return (self.out / 'nx2navi_xlate.id').read_text()
         with mock.patch.object(self.mg, 'KIT', kit):
             first = key()
             (xlate / 'nx2navi_xlate.id').write_text('xlate 2\n')
@@ -1499,6 +1536,14 @@ class MakeGameTest(Tmp):
                 ran.append(name)
             return step
 
+        def shaders(out):
+            receipt = out / 'test-receipt'
+            if receipt.exists():
+                return True
+            ran.append('shaders')
+            receipt.touch()
+            return False
+
         def build():
             """One build; (the other steps that ran, the prompts step's events, the prompt tool's runs so far)."""
             ran.clear()
@@ -1519,7 +1564,7 @@ class MakeGameTest(Tmp):
         sys.path.insert(0, str(self.layout.pydeps))   # the fake zbic
         self.addCleanup(sys.path.remove, str(self.layout.pydeps))
         with mock.patch.multiple(self.mg, KIT=kit, PROMPT_PACKAGES={}, EVENTS=False, step_romfs=fake('romfs'),
-                                 step_lift=fake('lift'), step_compile=fake('compile'), step_scan=fake('scan'), step_shaders=fake('shaders')):
+                                 step_lift=fake('lift'), step_compile=fake('compile'), step_scan=fake('scan'), update_shader_preparation=shaders):
             others, ev, runs = build()
             self.assertEqual((others, runs), (['compile', 'lift', 'romfs', 'scan', 'shaders'], 1))
             self.assertEqual(states(ev), ['start', 'done'])
@@ -1540,12 +1585,12 @@ class MakeGameTest(Tmp):
             self.assertEqual(build()[2], 3)
             (art / 'T_X_B_White.png').write_bytes(b'picture two')
             self.assertEqual(build()[2], 4)
-            # the lift running again makes the compile and the shaders run, not the prompts
+            # Relifting recompiles the game while both prepared shaders and prompts remain reusable.
             st = json.loads((self.out / 'build-cache' / 'state.json').read_text())
             del st['steps']['lift']
             (self.out / 'build-cache' / 'state.json').write_text(json.dumps(st))
             others, ev, runs = build()
-            self.assertEqual((others, states(ev), runs), (['compile', 'lift', 'shaders'], ['skip'], 4))
+            self.assertEqual((others, states(ev), runs), (['compile', 'lift'], ['skip'], 4))
             # a kit without art: skipped, the folders an earlier build drew stay
             shutil.rmtree(kit / 'prompt-art')
             self.assertEqual(build(), ([], [{'ev': 'step', 'step': 'prompts', 'state': 'skip'}], 4))
@@ -1721,19 +1766,6 @@ class MakeGameTest(Tmp):
         self.assertEqual(self.mg.lifted_level(obj, 1, update=True), 1)    # never above this processor's
         self.assertEqual(self.mg.lifted_level(obj, 3, update=False), 3)
 
-    def test_updates_skip_shader_preparation(self):
-        """An update leaves the shaders to the game (shader_carry) only when they were prepared and the cache names the
-        translator they were made with: without that the game has nothing to carry them over by."""
-        out = self.tmp / 'game'
-        (out / 'shader-cache').mkdir(parents=True)
-        self.assertFalse(self.mg.shader_carry(out))   # nothing prepared yet: the update prepares
-        (out / 'shader-prepared.bin').write_bytes(b'x')
-        self.assertFalse(self.mg.shader_carry(out))   # prepared, but the cache names no translator
-        (out / 'shader-cache' / 'identities.txt').write_text('# translators\n' + 'ab' * 32 + '\n')
-        self.assertTrue(self.mg.shader_carry(out))
-        (out / 'nx2navi.ini').write_text('[performance]\nNX2NAVI_SHADER_CARRY = "0"\n')
-        self.assertFalse(self.mg.shader_carry(out))
-
     def test_cache_from_before_carrying_names_its_translator(self):
         """Before a new translator goes beside the game, a shader cache with no identities.txt gets one naming the
         translator still there, in the form runtime/gfx_shader.c reads (ids_parse): '#' lines, then 64 hex digits."""
@@ -1749,10 +1781,10 @@ class MakeGameTest(Tmp):
         lines = ids.read_bytes().decode('ascii').split('\n')
         self.assertTrue(lines[0].startswith('#'))
         self.assertEqual(lines[1], old.lower())
-        self.assertEqual(self.mg.cache_identities(out), [old.lower()])
+        self.assertEqual(ids.read_text().splitlines()[1:], [old.lower()])
         (out / 'nx2navi_xlate.id').write_text('cd' * 32)   # a file the game keeps is never written over
         self.mg.note_cache_translator(out)
-        self.assertEqual(self.mg.cache_identities(out), [old.lower()])
+        self.assertEqual(ids.read_text().splitlines()[1:], [old.lower()])
         ids.unlink()
         (out / 'nx2navi_xlate.id').write_text('not an identity')
         self.mg.note_cache_translator(out)
@@ -1910,6 +1942,29 @@ class JobTest(Tmp):
         toolchain.ensure_zbic = lambda *a, **k: None
         self.addCleanup(lambda: setattr(toolchain, 'load_lock', saved[0]) or
                         setattr(toolchain, 'is_current', saved[1]) or setattr(toolchain, 'ensure_zbic', saved[2]))
+
+    def test_live_shader_worker_limit(self):
+        ctx = self.make_ctx('ok')
+        ctx.settings['shader_workers'] = 12
+        job = jobs.InstallJob(ctx, self.tmp / 'g.nup', self.tmp / 'game')
+        ctx.layout.make_game.write_text(
+            'import mmap, os, time\n'
+            'with open(os.environ["NX2NAVI_SHADER_WORKER_FILE"], "rb") as f, '
+            'mmap.mmap(f.fileno(), 1, access=mmap.ACCESS_READ) as control:\n'
+            '    assert control[0] == 12\n'
+            '    for n in (3, 0):\n'
+            '        print("set", n, flush=True)\n'
+            '        deadline = time.monotonic() + 3\n'
+            '        while control[0] != n and time.monotonic() < deadline: time.sleep(.01)\n'
+            '        assert control[0] == n\n')
+
+        def log(line):
+            if line.startswith('set '):
+                job.set_shader_workers(int(line.split()[1]))
+
+        with mock.patch.object(job, 'log', log):
+            job.make_game([], {})
+        self.assertIsNone(job._shader_control)
 
     def test_install_job(self):
         self.patch_tools()

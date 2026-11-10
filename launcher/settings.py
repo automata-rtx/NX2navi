@@ -12,6 +12,7 @@ DEFAULTS = {
     'channel': 'stable',          # 'stable' or 'preview' (GitHub pre-releases)
     'hide_while_playing': True,   # hide the window while the game runs, show it again when it exits
     'keep_cache': True,           # keep build-cache/ (the lift and objects) so an update recompiles only changes
+    'shader_workers': 0,          # 0 selects the automatic limit for each preparation phase
     'desktop_shortcut': True,
     'feed_repo': '',              # owner/name overriding feed.json, for testing a fork's releases
     'github_token': '',           # only for a private release repository; stored as plain text
@@ -40,6 +41,8 @@ class Settings(dict):
                 shutil.copyfile(self.path, self.path.with_name(self.path.name + '.bad'))
             except OSError:
                 pass
+
+        self['shader_workers'] = max(0, min(64, self['shader_workers']))
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)

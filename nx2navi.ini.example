@@ -96,7 +96,7 @@
 # 1: the log says how many pipelines came from pipeline-cache.bin; 2 also logs every compute pipeline built. 0: off.
 # pipe_feedback = 1
 # pipeline-cache.bin larger than this (MB) starts empty and is rewritten (0: no limit).
-# pipeline_cache_max_mb = 512
+# pipeline_cache_max_mb = 0
 # 1: where the driver has VK_KHR_pipeline_binary, compiled pipelines are kept in pipeline-binaries.bin under the
 # runtime's own keys, so a renamed or updated exe starts without compiling them again (pipeline-cache.bin is then
 # not used). Default 0 (pipeline-cache.bin only) while it is being tested.

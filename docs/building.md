@@ -125,6 +125,11 @@ of them.
    .venv-py314\Scripts\python tools\prepare_shaders.py build\<ver> --version <ver>
    ```
 
+   Preparation includes saved draw states and graphics combinations recovered from game archives. To rebuild each
+   group separately, use `--warm-recorded-pipelines` or `--warm-archive-pipelines`. `--shader-cache-id` reports the active device,
+   translator and cache readiness. To export a packed shader cache for a build that reads only raw rebuild inputs,
+   close the game and run `python tools/pack_shader_cache.py <shader-cache> --raw-inputs` with Python 3.14.
+
    Without this step the first launch compiles shaders and pipelines during play and stutters until the caches fill.
    The AMD driver keeps its pipeline cache per exe path and holds a limited amount: preparing another build folder can
    evict this one's. `nx2navi.exe --warm-shaders` rebuilds it from the shader cache.

@@ -619,6 +619,7 @@ class App:
                         'open. A new version downloads in the background and installs when you are not playing; '
                         'Settings can make it wait until you choose Updates.'),
             self.channel_row(),
+            self.shader_workers_row(),
             Row('divider'),
             Row('action', 'Begin Installation', on=self.begin_install, desc=begin_desc, enabled=True),
         ]
@@ -660,6 +661,24 @@ class App:
         return Row('toggle', 'Discord Status', on=on, get=get,
                    desc=('Show "Playing NX2navi" with your play time in your Discord status while the game runs. '
                          'The game\'s menu switches it too (Game tab).',))
+
+    def shader_workers_row(self):
+        maximum = min(64, (getattr(os, 'process_cpu_count', os.cpu_count)() or 1))
+
+        def value():
+            return min(maximum, self.settings['shader_workers'])
+
+        def adjust(delta):
+            limit = max(0, min(maximum, value() + delta))
+            self.settings['shader_workers'] = limit
+            if self.job is not None:
+                self.job.set_shader_workers(limit)
+            self.settings.save()
+
+        return Row('enum', 'Max Shader Workers', get=lambda: str(value()) if value() else 'Auto',
+                   left=lambda: adjust(-1), right=lambda: adjust(1),
+                   desc=('Limits shader translation and driver compilation during installation. Lowering it lets '
+                         'active shaders finish. Auto uses the default for each phase.',))
 
     def choose_dump(self):
         start = str(Path(self.settings.get('dump')).parent) if self.settings.get('dump') else str(Path.home())
@@ -1005,6 +1024,7 @@ class App:
                         'Keep the translated code and compiled files (about 5 GB) in the game folder, so an update '
                         'compiles only what changed. Off: they are deleted after each build.'),
             self.channel_row(),
+            self.shader_workers_row(),
             *([self.discord_row(gd)] if gd and Path(gd).is_dir() else []),
             Row('divider'),
             Row('value', 'Game Folder', gd or 'Not chosen', on=lambda: gd and self.open(gd),
@@ -1072,12 +1092,15 @@ class App:
             if st.id in ('romfs', 'verify') and st is not j.steps[-1]:
                 rows.append(Row('divider'))
         if j.result is None:
+            if j.step('shaders'):
+                rows.append(self.shader_workers_row())
             label = {'install': 'Cancel Installation', 'update': 'Cancel Update'}.get(j.kind, 'Cancel')
             rows.append(Row('action', label, on=self.cancel_job, height=44))
         elif j.result == 'failed':
             rows.append(Row('pair', actions=[('Try Again', self.retry_job), ('Copy Report', self.copy_report)]))
         for r in rows:
-            r.desc = self.job_desc
+            if r.desc is None:
+                r.desc = self.job_desc
         return rows
 
     def job_focus(self):
@@ -1228,8 +1251,10 @@ class App:
                     if self.job.result is not None:
                         self.job_finished()
                     else:
+                        adjusting = self.focused() and self.focused().kind == 'enum'
                         self.rows = self.rows_job()
-                        self.focus = self.job_focus()
+                        if not adjusting:
+                            self.focus = self.job_focus()
                         self.render()
                 elif int(time.time()) != self.last_second and self.job.result is None:
                     self.render()

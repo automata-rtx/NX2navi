@@ -41,6 +41,7 @@ from .runner import InstallError, Step
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'tools'))
 import extract  # noqa: E402
 import ncz  # noqa: E402
+import shader_preparation  # noqa: E402
 import shader_list  # noqa: E402
 from extract_exefs import (common_tickets, container_entries, load_keys, nca_ctr_key, nca_inventory,  # noqa: E402
                            program_nca)
@@ -1015,11 +1016,22 @@ ASPECT_SIZES = ('2560x1080', '3440x1440', '3840x1600', '5120x2160', '3840x1080',
 class Prepare(Step):
     id = 'prepare'
 
+    def cached_preparation(self, dest):
+        try:
+            device, storage, size, ready, _ = shader_preparation.device(dest, 'nx2navi' + EXE)
+        except (ValueError, OSError):
+            return None
+        manifests = shader_preparation.manifests(dest)
+        if not ready or not size or not manifests:
+            return None
+        return fingerprint(device, str(storage.resolve()), json.dumps(manifests, sort_keys=True)), size, storage
+
     def key(self, ctx):
         layout = ctx.layout
         xlate_id = layout.xlate.with_suffix('.id')
-        tools = [layout.tools / n for n in ('prepare_shaders.py', 'shader_census.py', 'make_romfs_patches.py',
-                                            'pack_shader_cache.py', 'ultrawide_layout.py', 'button_icons.py')]
+        tools = [layout.tools / n for n in ('prepare_shaders.py', 'shader_census.py', 'shader_passes.py', 'zstd_compat.py',
+                                            'make_romfs_patches.py', 'pack_shader_cache.py', 'ultrawide_layout.py',
+                                            'button_icons.py')]
         # not the compile key: a rebuild for the mods' code cheats keeps the prepared shaders
         return fingerprint('prepare-2', ctx.keys['extract'], runtime_key(ctx), layout.xlate, xlate_id,
                            shader_list_text(layout), *tools)
@@ -1027,16 +1039,15 @@ class Prepare(Step):
     def current(self, ctx, record):
         dest = ctx.dest
         xlate = dest / ctx.layout.xlate.name
-        return ((dest / 'shader-prepared.bin').is_file() and (dest / 'romfs-patches' / 'manifest.tsv').is_file()
-                and xlate.is_file() and file_sha256(xlate) == record.get('xlate_sha256'))
+        if (not (dest / 'romfs-patches' / 'manifest.tsv').is_file() or not xlate.is_file()
+                or file_sha256(xlate) != record.get('xlate_sha256') or type(record.get('driver_bytes')) is not int):
+            return False
+        cached = self.cached_preparation(dest)
+        return bool(cached and cached[0] == record.get('prepared') and 0 < record['driver_bytes'] <= cached[1])
 
     def run(self, ctx):
         layout, rep, dest = ctx.layout, ctx.reporter, ctx.dest
         xlate = dest / layout.xlate.name
-        if xlate.is_file() and file_sha256(xlate) != file_sha256(layout.xlate):
-            # Another translator: its cache keys differ, so the old translations would only take space.
-            for name in ('shader-cache', 'shader-prepared.bin'):
-                remove(dest / name)
         # nx2navi.exe starts nx2navi_xlate.exe as a child while it prepares shaders; a preparation that was stopped from
         # outside leaves that child holding this file, and Windows then refuses to replace it (issue #174).
         try:
@@ -1115,12 +1126,14 @@ class Prepare(Step):
         if skipped[0]:
             rep.warning('warn.shaders_skipped', count=skipped[0], log=str(log))
 
-        # One shader-cache.pack instead of four files per shader (~117,000): nx2navi.exe reads the pack first.
+        prepared = self.cached_preparation(dest)
+        if not prepared:
+            raise InstallError('prepare.shaders_failed', code=1, log=str(log))
         rep.progress('prepare', 'pack', force=True)
-        code, log = run_tool(ctx, 'prepare', layout.tools / 'pack_shader_cache.py', [dest / 'shader-cache'])
+        code, log = run_tool(ctx, 'prepare', layout.tools / 'pack_shader_cache.py', [prepared[2]])
         if code:
             raise InstallError('prepare.pack_failed', code=code, log=str(log))
-        return {'xlate_sha256': file_sha256(xlate)}
+        return {'xlate_sha256': file_sha256(xlate), 'prepared': prepared[0], 'driver_bytes': prepared[1]}
 
 
 # ---- 7. NVIDIA DLSS

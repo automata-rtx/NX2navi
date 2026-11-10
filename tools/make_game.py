@@ -15,10 +15,9 @@ Steps, each skipped when a run before finished it for the same inputs (state in 
   4. lift     recomp/gen.py with recomp/patches-v111.txt -> <out>/build-cache/lift, plus the two SDK bring-up fixes
   5. compile  the lifted C and runtime/ with MSYS2's clang, linked into <out>/ocarina.exe; the MSYS2 DLLs it loads,
               the shader translator and romfs-index.bin beside it
-  6. shaders  every shader in the game files (tools/prepare_shaders.py, default bind state) translated, and each one's
-              GPU driver build done once into the driver's own cache, so play stops for them far less often
-              (`ocarina.exe --prepare-shaders`); variants met in play with another bind state are still translated
-              then, and the driver cache is per executable and is lost when the driver clears it
+  6. shaders  translate the archive's shader variants and build the corresponding driver pipelines, including
+              archived render passes and recorded combinations. A later build checks the shader inventory and driver
+              cache before reusing them. New combinations encountered during play can still need compilation.
   7. prompts  only with button art in the kit (<kit>/prompt-art, tools/make_launcher.py and make_kit.py
               --prompt-art): tools/pad_prompts.py draws the Xbox, PlayStation and keyboard and mouse button prompts
               from it into <out>/romfs-patches-* (the Controls menu's Button prompts loads them), the keys as the
@@ -75,10 +74,13 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 KIT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(KIT / 'tools'))
 import nup  # noqa: E402
+import pack_shader_cache as shader_pack  # noqa: E402
+import shader_preparation  # noqa: E402
 import prompt_art  # noqa: E402
 
 TITLE_ID = 0x0400486024DEC000
@@ -1325,20 +1327,11 @@ SHADER_IDS = 'identities.txt'
 HEX64 = re.compile(r'[0-9a-fA-F]{64}')
 
 
-def cache_identities(out):
-    """The translator identities the game's shader cache lists (SHADER_IDS), lower case; [] when it has none."""
-    try:
-        text = (out / 'shader-cache' / SHADER_IDS).read_text(encoding='ascii', errors='replace')
-    except OSError:
-        return []
-    return [line.strip().lower() for line in text.splitlines() if HEX64.fullmatch(line.strip())]
-
-
 def note_cache_translator(out):
     """Before a new translator goes beside the game: a shader cache that has no SHADER_IDS yet (made before the game
     carried translations over) gets one naming the translator that made it, the one still beside the game. The game
     then carries those translations over at this update too (runtime/gfx_shader.c ids_load), and the update need not
-    prepare them all again (shader_carry). Nothing when there is no cache, the file is there, or the old id is no
+    prepare them all again. Nothing when there is no cache, the file is there, or the old id is no
     identity."""
     cache, ids = out / 'shader-cache', out / 'shader-cache' / SHADER_IDS
     if not cache.is_dir() or ids.exists():
@@ -1355,43 +1348,15 @@ def note_cache_translator(out):
     os.replace(tmp, ids)
 
 
-def shader_carry(out):
-    """Whether the game carries the shaders prepared before an update over (runtime/gfx_shader.c, NX2NAVI_SHADER_CARRY,
-    on unless the environment or nx2navi.ini sets it to 0) and there are some: shader-prepared.bin is written by a
-    finished preparation, and the cache must name the translator its translations are of (SHADER_IDS,
-    note_cache_translator), else the game has nothing to carry them over by."""
-    if os.environ.get('NX2NAVI_SHADER_CARRY', '').strip() == '0':
-        return False
-    try:
-        for line in (out / 'nx2navi.ini').read_text(encoding='utf-8-sig', errors='replace').splitlines():
-            k, eq, v = line.strip().partition('=')
-            if eq and k.strip().upper().removeprefix('NX2NAVI_') == 'SHADER_CARRY' and v.strip().strip('"') == '0':
-                return False
-    except OSError:
-        pass
-    return (out / 'shader-prepared.bin').is_file() and bool(cache_identities(out))
+def refresh_translator(out):
+    directory = xlate_source()
+    note_cache_translator(out)
+    for name in (XLATE_NAME, 'nx2navi_xlate.id'):
+        copy_if_changed(directory / name, out / name)
 
 
-def step_shaders(out, update=False):
-    """Every shader of the game files into the game's shader cache and the driver's own cache, before the first start.
-    Its output is read as it comes: the counts nx2navi.exe prints become progress events, the other lines go on to
-    the log, and while nothing moves an event every few seconds keeps saying the step is running and for how long.
-    update: after a kit update the shaders prepared before stay in use and the game translates them again in the
-    background (shader_carry), so the update does not wait the minutes a full preparation takes."""
-    # The game translates with the copy beside it. The compile step refreshes that copy, but a kit that changes only
-    # the translator runs this step again alone (step_key), which would then prepare with the old one. Only a kit that
-    # has one: the compile step, which always runs first, stops a build without it.
-    for d in (KIT / 'bin', KIT / 'build' / 'xlate'):
-        if (d / XLATE_NAME).is_file():
-            note_cache_translator(out)
-            for name in (XLATE_NAME, 'nx2navi_xlate.id'):
-                copy_if_changed(d / name, out / name)
-            break
-    if update and shader_carry(out):
-        say('  the shaders prepared before this update stay in use; the game translates them again in the background')
-        if loose_shaders(out) >= PACK_LOOSE_MIN:
-            pack_shader_cache(out)
-        return
+def step_shaders(out):
+    """Prepare the game archive and driver pipelines, forwarding live progress to the launcher."""
     cmd = [sys.executable, '-u', str(KIT / 'tools' / 'prepare_shaders.py'), str(out), '--romfs', str(out / 'romfs'),
            '--exefs', str(out / 'exefs'), '--no-list', '--exe', EXE_NAME]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8',
@@ -1438,9 +1403,8 @@ def step_shaders(out, update=False):
     if rc:
         fail('preparing the shaders failed (the lines above say why); the game still runs, compiling shaders as it '
              'meets them. Run the build again to retry this step')
-    for seed in ('seed-programs.bin', 'seed-answers.bin'):   # translated now: the shader cache holds them
+    for seed in ('seed-programs.bin', 'seed-answers.bin', 'seed-mesh.bin', 'seed-vertex.bin', 'seed-passes.bin'):   # translated now: the shader cache holds them
         (out / seed).unlink(missing_ok=True)
-    pack_shader_cache(out)
 
 
 # An update that carries the shaders over packs the cache when it has this many loose translations: the game writes
@@ -1449,33 +1413,104 @@ def step_shaders(out, update=False):
 PACK_LOOSE_MIN = 1000
 
 
-def loose_shaders(out):
+def loose_shaders(storage):
     """The loose translations (<key>.spv) in the game's shader cache."""
     try:
-        with os.scandir(out / 'shader-cache') as it:
+        with os.scandir(storage) as it:
             return sum(1 for e in it if e.name.endswith('.spv'))
     except OSError:
         return 0
 
 
-def pack_shader_cache(out):
-    """The prepared shader cache folded into shader-cache/shader-cache.pack (tools/pack_shader_cache.py): the
-    preparation leaves four files per shader, about 175,000 for the whole game, which the game looks up one by one at
-    every start (gfx_shader.c gfx_shader_prewarm, the use masks read after it) and which are slow to scan, copy and
-    back up. The game reads the pack first and the loose files after it, so a cache left unpacked still works: a
-    failure here is said and the build goes on."""
-    tool = KIT / 'tools' / 'pack_shader_cache.py'
-    if not tool.is_file() or not (out / 'shader-cache').is_dir():
-        return
-    t0 = time.monotonic()
-    r = subprocess.run([sys.executable, '-u', str(tool), str(out / 'shader-cache')], stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')
-    for line in r.stdout.splitlines():
-        say('  ' + line)
-    if r.returncode:
-        say(f'  packing the shader cache failed (code {r.returncode}); the game reads the loose files instead')
+SHADER_INPUTS = ('tools/prepare_shaders.py', 'tools/shader_census.py', 'tools/shader_passes.py', 'tools/zstd_compat.py',
+                 'runtime/gfx_shader.c', 'runtime/gfx_shader_guess.c', 'runtime/gfx.h', 'runtime/vk_pipeline.c',
+                 'runtime/vk_caps.c', 'runtime/vk_device.c', 'runtime/vk_formats.c', 'runtime/vk.h',
+                 'runtime/vk_gpa.c', 'runtime/vk_gpa.h', 'runtime/nvn_hmap.h', 'runtime/nvn_obj.h', 'runtime/tex.h')
+
+
+class ShaderDevice(NamedTuple):
+    translator: str
+    host: tuple
+    driver: tuple
+
+
+def shader_device_parts(device):
+    parts = device.split(' ', 5)
+    if len(parts) != 6 or not HEX64.fullmatch(parts[1]):
+        return None
+    gpu = parts[0].split(':')
+    uuid, sep, options = parts[5].partition('|')
+    if (len(gpu) != 3 or any(not re.fullmatch(r'[0-9a-f]+', field) for field in gpu)
+            or not sep or not re.fullmatch(r'[0-9a-f]{32}', uuid)):
+        return None
+    return ShaderDevice(parts[1], (*gpu[:2], *parts[2:5], options), (gpu[2], uuid))
+
+
+def update_shader_preparation(out):
+    refresh_translator(out)
+    device, storage, size, ready, carried_ids = shader_preparation.device(out, EXE_NAME)
+    inputs = [tree_digest(KIT, SHADER_INPUTS), exefs_digest(out), sha256_file(out / 'romfs' / 'index.json'),
+              str(storage.resolve())]
+    recipe = sha256_bytes(json.dumps(inputs).encode())
+    receipt = out / 'shader-preparation.json'
+    try:
+        saved = json.loads(receipt.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    old_device = saved.get('device')
+    old = shader_device_parts(old_device) if isinstance(old_device, str) else None
+    current = shader_device_parts(device)
+    manifests = shader_preparation.manifests(out)
+    compatible = bool(manifests and ready and saved.get('recipe') == recipe and saved.get('manifests') == manifests)
+    same = device == old_device
+    # The renderer checks that every carried shader is reachable under its current carry policy.
+    carry = bool(compatible and old and current and old.translator != current.translator
+                 and old.translator in carried_ids and old.host == current.host and old.driver == current.driver)
+    minimum = saved.get('driver_bytes')
+    reuse = compatible and (same or carry) and type(minimum) is int and 0 < minimum <= size
+    if reuse:
+        size = minimum    # gameplay can grow the file; packing does not establish a new minimum
+        if carry:
+            say('  using the shaders prepared before the translator update while the game refreshes them')
     else:
-        say(f'  shader cache packed in {time.monotonic() - t0:.0f} s')
+        emit('step', step='shaders', state='start')
+        receipt.unlink(missing_ok=True)
+        # A change to the driver or its pipeline-cache UUID leaves the archive inventory reusable.
+        if compatible and (same or (old and current and old.translator == current.translator and old.host == current.host)):
+            say('  rebuilding driver pipelines from the prepared archive')
+            if subprocess.run([str(out / EXE_NAME), '--warm-shaders'], cwd=out).returncode:
+                step_shaders(out)    # includes recovery from interrupted driver compilation
+        else:
+            step_shaders(out)
+        after_device, after_storage, size, ready, _ = shader_preparation.device(out, EXE_NAME)
+        manifests = shader_preparation.manifests(out)
+        if (after_device, after_storage) != (device, storage) or not ready or not manifests or not size:
+            fail('shader preparation did not produce a complete shader inventory and driver cache')
+
+    pending = False
+    try:
+        if (reuse and not saved.get('pack_pending') and shader_pack.shared_pack(storage / shader_pack.PACK)
+                and loose_shaders(storage) < PACK_LOOSE_MIN):
+            return True
+        if reuse:
+            emit('step', step='shaders', state='start')
+        shader_pack.pack(storage)
+        say('  shader cache packed')
+    except (OSError, ValueError) as exc:
+        pending = True
+        say(f'  shader cache packing will be retried at the next build: {exc}')
+    result = dict(recipe=recipe, device=old_device if carry and reuse else device, manifests=manifests,
+                  driver_bytes=size, pack_pending=pending)
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=out, delete=False) as f:
+        temporary = Path(f.name)
+    try:
+        temporary.write_text(json.dumps(result), encoding='utf-8')
+        os.replace(temporary, receipt)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return False
 
 
 def prompt_art_dir():
@@ -1644,14 +1679,9 @@ def step_key(step, identity, out=None):
     lift = f'lift|{exefs_digest(out)}|{lift_digest()}'
     if step == 'lift':
         return lift
-    compile_key = (f'compile|{lift}|{tree_digest(KIT / "runtime", ("**/*",))}|{sha256_file(Path(__file__))}|{kit_version()}'
+    assert step == 'compile'
+    return (f'compile|{lift}|{tree_digest(KIT / "runtime", ("**/*",))}|{sha256_file(Path(__file__))}|{kit_version()}'
                    f'|cpu {cpu_tag()}')
-    if step == 'compile':
-        return compile_key
-    # shaders: the built game and the translator that prepared them, the one xlate_source finds (the kit's bin/, or a
-    # source checkout's build/xlate/)
-    return (f'shaders-1|{compile_key}|{sha256_file(KIT / "tools" / "prepare_shaders.py")}'
-            f'|{sha256_file(xlate_source() / "nx2navi_xlate.id")}')
 
 
 def main():
@@ -1728,7 +1758,7 @@ def main():
     runs = {'exefs': lambda: step_exefs(src, out), 'romfs': lambda: step_romfs(src, out, min(a.jobs, 8)),
             'lift': lambda: step_lift(out, cache),
             'compile': lambda: step_compile(out, cache, msys, a.jobs, romfs_job, a.rebuild and not a.retune),
-            'shaders': lambda: step_shaders(out, a.rebuild), 'prompts': lambda: step_prompts(out),
+            'prompts': lambda: step_prompts(out),
             'scan': lambda: step_scan(out)}
     state_lock = threading.Lock()   # the RomFS step records itself from its own thread
 
@@ -1756,7 +1786,16 @@ def main():
 
     try:
         for name in STEPS:
-            if name == 'prompts' and not prompt_art_dir():
+            if name == 'shaders':
+                if romfs_job:
+                    romfs_job.join()
+                started = time.monotonic()
+                skipped = update_shader_preparation(out)
+                with state_lock:
+                    state['steps'][name] = 'shader-preparation.json'
+                save()
+                emit('step', step=name, state='skip' if skipped else 'done', seconds=round(time.monotonic() - started, 1))
+            elif name == 'prompts' and not prompt_art_dir():
                 say('prompts: none to draw, the kit has no button art')
                 emit('step', step=name, state='skip')
             elif state['steps'].get(name) == step_key(name, src.identity, out):
