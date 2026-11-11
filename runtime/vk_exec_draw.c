@@ -2963,6 +2963,15 @@ static int bind_skip_on(void) {
     return RS.on;
 }
 
+static int pool_bind_bookkeeping_off(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("NX2NAVI_POOL_BIND_BOOKKEEPING_SKIP");
+        on = !e || strcmp(e, "0");
+    }
+    return on;
+}
+
 static void rs_add(RsRange *r, uint32_t *n, const VkExec *ex, const void *at, size_t len) {
     uint32_t off = (uint32_t)((const uint8_t *)at - (const uint8_t *)ex);
     if (*n && r[*n - 1].off + r[*n - 1].len == off) r[*n - 1].len += (uint32_t)len;
@@ -3238,6 +3247,13 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
     bind_stats(info);
     int gfx = info->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS;
     int skip = gfx ? bind_skip_on() : 0, same = 0, was_valid = B.res_valid;
+    // A pool build always marks RS volatile below, so it can never supply a reusable whole-build result.
+    // Do not compare or collect that result's inputs and census. The real descriptor build and pool refresh
+    // still run, and invalidate the previous result even when the next non-pool draw matches its old inputs.
+    if (info->pool && pool_bind_bookkeeping_off()) {
+        skip = 0;
+        B.res_valid = 0;
+    }
     if (skip) {
         uint64_t sig_t0 = bt_now();
         same = bind_sig(ex, info);
