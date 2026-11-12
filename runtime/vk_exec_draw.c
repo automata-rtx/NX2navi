@@ -543,8 +543,10 @@ VkImageAspectFlags vk_exec_view_aspect(const VkTexImage *img, const view_t *v, i
 // Image views of registered textures, kept for their image's lifetime: made per command buffer they were created again
 // every frame (vkCreateImageView took about 8% of the fight replay on the 7900X). Used under the texture lock, as
 // vk_exec_image_gone is (destroy_tex), which hands the views of a destroyed image to the deferred release with it.
-typedef struct ViewNode { struct ViewNode *next; ViewKey k; VkImageView view; } ViewNode;
-static nvn_hmap view_of;                 // ViewKey -> VkImageView
+typedef struct ViewNode { struct ViewNode *next; ViewKey k; VkImageView view; uint64_t tag; } ViewNode;
+static uint64_t next_view_tag = 64;   // 1..64 name the persistent sampled stand-ins
+_Static_assert(DV_COUNT <= 64, "sampled stand-in identities must not overlap image views");
+static nvn_hmap view_of;                 // ViewKey -> ViewNode
 static nvn_hmap views_by_image;          // VkImage -> its first ViewNode
 
 // Integer formats a texture view may give an image (nvnTextureViewSetFormat): the Vulkan format and the translator's
@@ -639,7 +641,8 @@ static VkFormat storage_view_format(const VkTexImage *img, const view_t *v, int 
 
 // An image view of a registered texture for a shader resource of type `rtype` (GfxShaderRes.type); VK_NULL_HANDLE when
 // the image cannot serve it (the caller binds a stand-in). Texture lock held.
-static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, int hv, uint16_t rtype, int storage) {
+static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, int hv, uint16_t rtype, int storage, uint64_t *tag) {
+    if (tag) *tag = 0;
     VkImageViewType vt = res_view_type(rtype);
     int ms = (rtype & 0x200) != 0;
     if ((img->samples > 1) != ms || (storage && ms)) return VK_NULL_HANDLE;
@@ -704,8 +707,11 @@ static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, 
     VkFormat vf = storage ? storage_view_format(img, v, hv) : img->format;
     ViewKey k = {img->image, vf, vt, aspect, l0, nl, y0, ny, swz};
     if (!view_of.klen) nvn_hm_init(&view_of, sizeof(ViewKey)), nvn_hm_init(&views_by_image, sizeof(VkImage));
-    VkImageView found = (VkImageView)nvn_hm_get(&view_of, &k);
-    if (found) return found;
+    ViewNode *found = nvn_hm_get(&view_of, &k);
+    if (found) {
+        if (tag) *tag = found->tag;
+        return found->view;
+    }
     VkImageViewCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img->image, .viewType = vt,
                                 .format = vf,
                                 .components = {swz_of(sw[0]), swz_of(sw[1]), swz_of(sw[2]), swz_of(sw[3])},
@@ -717,9 +723,11 @@ static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, 
     if (vkCreateImageView(vk_ctx()->device, &ci, NULL, &view) != VK_SUCCESS) return VK_NULL_HANDLE;
     ViewNode *n = malloc(sizeof *n);
     if (!n) rt_fatal("vk: out of memory");
-    *n = (ViewNode){nvn_hm_get(&views_by_image, &img->image), k, view};
+    *n = (ViewNode){nvn_hm_get(&views_by_image, &img->image), k, view, ++next_view_tag};
+    if (!n->tag) rt_fatal("vk: image view identity exhausted");
     nvn_hm_put(&views_by_image, &img->image, n);
-    nvn_hm_put(&view_of, &k, (void *)view);
+    nvn_hm_put(&view_of, &k, n);
+    if (tag) *tag = n->tag;
     return view;
 }
 
@@ -736,7 +744,8 @@ VkImageView vk_exec_target_view(const VkTexImage *img, VkFormat format, VkImageV
     // past the submission being recorded (vk_defer_image), so a view for this use is made, and goes the same way. Cached,
     // it outlived the image: Vulkan hands the handle to a later image, which then got the view of the dead image's memory
     // and the GPU faulted reading it at the start of a pass ("read invalid", a 128x128 scene capture, #177).
-    VkImageView view = img->gone ? VK_NULL_HANDLE : (VkImageView)nvn_hm_get(&view_of, &k);
+    ViewNode *found = img->gone ? NULL : nvn_hm_get(&view_of, &k);
+    VkImageView view = found ? found->view : VK_NULL_HANDLE;
     if (!view) {
         VkImageViewCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img->image,
                                     .viewType = type, .format = format, .subresourceRange = {aspect, level, 1, base, layers}};
@@ -752,9 +761,10 @@ VkImageView vk_exec_target_view(const VkTexImage *img, VkFormat format, VkImageV
         }
         ViewNode *n = malloc(sizeof *n);
         if (!n) rt_fatal("vk: out of memory");
-        *n = (ViewNode){nvn_hm_get(&views_by_image, &img->image), k, view};
+        *n = (ViewNode){nvn_hm_get(&views_by_image, &img->image), k, view, ++next_view_tag};
+        if (!n->tag) rt_fatal("vk: image view identity exhausted");
         nvn_hm_put(&views_by_image, &img->image, n);
-        nvn_hm_put(&view_of, &k, (void *)view);
+        nvn_hm_put(&view_of, &k, n);
     }
     vk_texture_unlock();
     return view;
@@ -1653,7 +1663,7 @@ static void feedback_written(VkExec *ex, const VkPipeState *s, uint32_t sampled)
 }
 
 static int tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage, int separate,
-                         VkDescriptorImageInfo *out, VkImage *image);
+                         VkDescriptorImageInfo *out, VkImage *image, uint64_t *tag);
 
 // Sampled-texture descriptors per (handle, resource type, separate), kept while nothing they derive from changed: the
 // slot's resolution and texture entry (slot_still) and the samplers (vk_sampler_gen); the layout is set again on every
@@ -1678,7 +1688,7 @@ static void tex_info_lookup(VkExec *ex, const GfxShaderRes *r, uint64_t h, int s
                             VkDescriptorImageInfo *out) {
     int td_on = td_mode();
     VkImage image;
-    if (!h || storage || !td_on) return (void)tex_info_full(ex, r, h, storage, separate, out, &image);
+    if (!h || storage || !td_on) return (void)tex_info_full(ex, r, h, storage, separate, out, &image, NULL);
     uint32_t gen = vk_texture_slots_gen(), ep = vk_texture_epoch(), sg = vk_sampler_gen();   // before any lookup
     typeof(TD[0]) *m = &TD[(h * 0x9E3779B97F4A7C15ull ^ (uint64_t)r->type << 7 ^ (uint64_t)separate) >> 51];
     if (m->valid && m->h == h && m->type == r->type && m->separate == separate && m->sgen == sg &&
@@ -1692,7 +1702,7 @@ static void tex_info_lookup(VkExec *ex, const GfxShaderRes *r, uint64_t h, int s
                                                                           : VK_IMAGE_LAYOUT_GENERAL;
         if (td_on == 2) {
             VkDescriptorImageInfo full;
-            tex_info_full(ex, r, h, storage, separate, &full, &image);
+            tex_info_full(ex, r, h, storage, separate, &full, &image, NULL);
             if (full.sampler != out->sampler || full.imageView != out->imageView || full.imageLayout != out->imageLayout)
                 rt_fatal("vk_exec: texture descriptor memo of handle %#llx type %#x differs from a lookup",
                          (unsigned long long)h, r->type);
@@ -1700,7 +1710,7 @@ static void tex_info_lookup(VkExec *ex, const GfxShaderRes *r, uint64_t h, int s
         return;
     }
     uint64_t tok = token_of(h);   // before the lookup
-    int reduced = tex_info_full(ex, r, h, storage, separate, out, &image);
+    int reduced = tex_info_full(ex, r, h, storage, separate, out, &image, NULL);
     // a lookup that made the texture whole again changed the slot's resolution after the stamps above were read: the
     // entry never matches, and the next binding fills it
     *m = (typeof(*m)){.h = h, .tok = tok, .gen = gen, .epoch = ep, .sgen = sg, .type = r->type,
@@ -1709,9 +1719,10 @@ static void tex_info_lookup(VkExec *ex, const GfxShaderRes *r, uint64_t h, int s
 
 // Returns whether the image bound was made without its top mip levels (texture detail, VkTexImage.skip).
 static int tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage, int separate,
-                         VkDescriptorImageInfo *out, VkImage *image) {
+                         VkDescriptorImageInfo *out, VkImage *image, uint64_t *tag) {
     int ms = (r->type & 0x200) != 0, reduced = 0;
     *image = VK_NULL_HANDLE;
+    if (tag) *tag = 0;
     VkImageView view = VK_NULL_HANDLE;
     VkSampler samp = VK_NULL_HANDLE;
     VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1723,7 +1734,7 @@ static int tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int stor
         // texture where the game put it (gfx_shader.c reflect_exact): one made without its top levels is made again.
         if (img && img->skip && r->exact) img = vk_texture_exact_by_id_locked((int)(h & 0xfffff), &v, &hv);
         reduced = img && img->skip;
-        if (img) view = get_view(ex, img, &v, hv, r->type, storage), *image = img->image;
+        if (img) view = get_view(ex, img, &v, hv, r->type, storage, tag), *image = img->image;
         if (img && storage) vk_texture_storage_bound_locked(img);
         if (img && !storage && ex->nfbl && in_fbl(ex, img->image)) layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         if (!storage && !separate) {
@@ -1740,6 +1751,7 @@ static int tex_info_full(VkExec *ex, const GfxShaderRes *r, uint64_t h, int stor
     if (!view) {
         int di = dummy_index(res_view_type(r->type), ms);
         view = storage ? storage_dummy(di, r->format) : Z.img[di].view;
+        if (tag && !storage) *tag = (uint64_t)di + 1;
     }
     if (!samp) samp = r->type & 0x400 ? Z.samp_shadow : Z.samp;
     *out = (VkDescriptorImageInfo){separate || storage ? VK_NULL_HANDLE : samp, view, layout};
@@ -1817,7 +1829,10 @@ static struct {
     uint64_t *tok;                     // per texture slot: vk_texture_slot_token it was filled under (0: stand-ins)
     VkImageView *view;                 // [kind * VK_POOL_TEX + id]: what the entry holds
     VkSampler *samp;                   // [id]
-    uint64_t writes;
+    uint64_t writes, avoided;
+    // A set can already hold the wanted value despite intermediate changes recorded while another set was current.
+    uint64_t *value_tag, *set_tag;   // desired identities and the identities written into each rotating set
+    int write_reuse;
     // pool marks (vk_exec_pool_marks): the device buffer the marked shaders write, read-back copies in a ring
     VkBuffer marks;
     VmaAllocation marks_alloc;
@@ -1879,6 +1894,12 @@ static VkDescriptorSetLayout pool_layout_make(void) {
     if (!PL.nsets) rt_fatal("vk: the texture pool set failed");
     if (marks) pool_marks_make();
     PL.set = PL.sets[0];
+    const char *reuse = cfg_get("NX2NAVI_POOL_WRITE_REUSE");
+    PL.write_reuse = !reuse || strcmp(reuse, "0");
+    size_t entries = (size_t)VK_POOL_KINDS * VK_POOL_TEX + VK_POOL_SAMP;
+    PL.value_tag = calloc(entries, sizeof *PL.value_tag);
+    if (PL.write_reuse) PL.set_tag = calloc(entries * PL.nsets, sizeof *PL.set_tag);
+    if (!PL.value_tag || (PL.write_reuse && !PL.set_tag)) rt_fatal("vk: pool descriptor identities");
     PL.log = malloc(sizeof *PL.log * POOL_LOG);
     PL.last = calloc((size_t)VK_POOL_KINDS * VK_POOL_TEX + VK_POOL_SAMP, sizeof *PL.last);
     if (!PL.log || !PL.last) rt_fatal("vk: out of memory");
@@ -2068,7 +2089,22 @@ static void pool_flush(void) {
     pool_nw = 0;
 }
 
+// Each sampled view gets a monotonically increasing identity at creation. Comparing Vulkan handles alone is
+// insufficient: a destroyed view's handle can name a new object while a rotating set still holds the old descriptor.
 static void pool_write_to(VkDescriptorSet set, uint32_t binding, uint32_t id, VkImageView view, VkSampler samp) {
+    if (PL.write_reuse) {
+        size_t entries = (size_t)VK_POOL_KINDS * VK_POOL_TEX + VK_POOL_SAMP;
+        size_t e = (size_t)binding * VK_POOL_TEX + id;
+        int slot = PL.cur;
+        if (PL.sets[slot] != set) {
+            for (slot = 0; slot < PL.nsets && PL.sets[slot] != set; slot++) {}
+            if (slot == PL.nsets) rt_fatal("vk: unknown texture pool set");
+        }
+        uint64_t tag = PL.value_tag[e], *written = &PL.set_tag[slot * entries + e];
+        if (tag && *written == tag) { PL.avoided++; return; }
+        // Pending writes are kept in order and flushed before the set is consumed, so they count here too.
+        *written = tag;
+    }
     if (pool_nw == POOL_WBATCH) pool_flush();
     pool_ii[pool_nw] = (VkDescriptorImageInfo){samp, view, VK_IMAGE_LAYOUT_GENERAL};
     pool_w[pool_nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
@@ -2081,6 +2117,8 @@ static void pool_write_to(VkDescriptorSet set, uint32_t binding, uint32_t id, Vk
 // An entry whose wanted value PL.view / PL.samp already hold: into the current set, and into the log for the others
 // (the first fill goes into every set).
 static void pool_write(uint32_t binding, uint32_t id, VkImageView view, VkSampler samp) {
+    // Samplers are interned until shutdown, so their handles already identify their whole lifetime.
+    if (binding == VK_POOL_KINDS) PL.value_tag[(size_t)binding * VK_POOL_TEX + id] = (uint64_t)(uintptr_t)samp;
     if (PL.all) {
         for (int i = 0; i < PL.nsets; i++) pool_write_to(PL.sets[i], binding, id, view, samp);
         return;
@@ -2089,6 +2127,14 @@ static void pool_write(uint32_t binding, uint32_t id, VkImageView view, VkSample
     uint32_t e = binding * VK_POOL_TEX + id;
     PL.last[e] = PL.logn;
     PL.log[PL.logn++ % POOL_LOG] = e;
+}
+
+static void pool_set_view(uint32_t binding, uint32_t id, VkImageView view, uint64_t tag) {
+    size_t e = (size_t)binding * VK_POOL_TEX + id;
+    if (tag && PL.view[e] == view && PL.value_tag[e] == tag) return;
+    PL.view[e] = view;
+    PL.value_tag[e] = tag;
+    pool_write(binding, id, view, VK_NULL_HANDLE);
 }
 
 // Writes entry e (binding * VK_POOL_TEX + id) of set as PL.view / PL.samp hold it now.
@@ -2151,6 +2197,9 @@ static void pool_catch_up(uint64_t from, uint64_t to) {
     }
     pool_flush();
     PL.switches++;
+    if (PL.switches % 3600 == 0)
+        rt_log("vk: texture pool descriptor writes: %llu issued, %llu unchanged writes avoided",
+               (unsigned long long)PL.writes, (unsigned long long)PL.avoided);
     if (PL.switches % 3600 == 0) {   // diagnosis: what invalidates the slots (vk_texture.c vk_texture_bucket_stats)
         char bs[768];
         vk_texture_bucket_stats(bs, sizeof bs);
@@ -2244,7 +2293,7 @@ static int pool_on(void) {
 // address generation of its storage, ~1,300 slots in Kokiri Forest, and every slot resolves as before (18,500 of 18,800
 // refills a submission shared a lookup, each comparing up to 16 views a quarter megabyte apart: 1.9 ms).
 #define POOL_MEMO 4096
-static struct { uint64_t kh; uint32_t agen, egen, mask, stamp, got, ent; VkImageView view[VK_POOL_KINDS]; } pool_memo[POOL_MEMO];
+static struct { uint64_t kh; uint32_t agen, egen, mask, stamp, got, ent; VkImageView view[VK_POOL_KINDS]; uint64_t tag[VK_POOL_KINDS]; } pool_memo[POOL_MEMO];
 static uint32_t pool_stamp;   // the last stamp given out
 static uint64_t pool_memo_hits, pool_memo_same;
 
@@ -2307,8 +2356,7 @@ static int pool_fill(VkExec *ex, uint32_t id, uint32_t mask, uint64_t tok) {
         }
         for (int k = 0; k < VK_POOL_KINDS; k++) {
             if (!(mask >> k & 1)) continue;
-            VkImageView *e = &PL.view[(size_t)k * VK_POOL_TEX + id];
-            if (*e != m->view[k]) *e = m->view[k], pool_write((uint32_t)k, id, m->view[k], VK_NULL_HANDLE);
+            pool_set_view((uint32_t)k, id, m->view[k], m->tag[k]);
         }
         ps->fmask = ps->stamp == m->stamp ? ps->fmask | mask : mask;
         ps->stamp = m->stamp;
@@ -2320,9 +2368,9 @@ static int pool_fill(VkExec *ex, uint32_t id, uint32_t mask, uint64_t tok) {
         r.type = pool_kind_type(k);
         VkDescriptorImageInfo ii;
         VkImage img;
-        tex_info_full(ex, &r, tok ? id | 1ull << 63 : 0, 0, 1, &ii, &img);
-        VkImageView *e = &PL.view[(size_t)k * VK_POOL_TEX + id];
-        if (*e != ii.imageView) *e = ii.imageView, pool_write((uint32_t)k, id, ii.imageView, VK_NULL_HANDLE);
+        uint64_t tag;
+        tex_info_full(ex, &r, tok ? id | 1ull << 63 : 0, 0, 1, &ii, &img, &tag);
+        pool_set_view((uint32_t)k, id, ii.imageView, tag);
     }
     int ok = !vk_texture_create_deferred_locked();
     uint32_t ent = 0;
@@ -2338,7 +2386,8 @@ static int pool_fill(VkExec *ex, uint32_t id, uint32_t mask, uint64_t tok) {
         for (int k = 0; k < VK_POOL_KINDS; k++)
             if (mask >> k & 1) {
                 VkImageView v = PL.view[(size_t)k * VK_POOL_TEX + id];
-                if (m->view[k] != v) m->view[k] = v, changed = 1;
+                uint64_t tag = PL.value_tag[(size_t)k * VK_POOL_TEX + id];
+                if (m->view[k] != v || m->tag[k] != tag) m->view[k] = v, m->tag[k] = tag, changed = 1;
             }
         if (m->kh != kh || m->agen != ag || m->egen != eg) m->kh = kh, m->agen = ag, m->egen = eg, m->mask = 0;
         m->mask |= mask;
@@ -5779,7 +5828,7 @@ static void untranslated_dispatch_fallback(VkExec *ex) {
         dst->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && knob_tm_dispatch() != 2) {
         view_t nv;
         memset(&nv, 0, sizeof nv);
-        dst_view = get_view(ex, dst, &nv, 0, 3, 1);   // 3: the translator's Texture2D
+        dst_view = get_view(ex, dst, &nv, 0, 3, 1, NULL);   // 3: the translator's Texture2D
     }
     uint32_t sw = src ? src->width : 0, sh = src ? src->height : 0, dw = dst ? dst->width : 0, dh = dst ? dst->height : 0;
     VkFormat df = dst ? dst->format : VK_FORMAT_UNDEFINED;
