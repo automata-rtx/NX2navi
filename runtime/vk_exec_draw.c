@@ -1143,6 +1143,15 @@ static void nvn2_cs_tables(const uint8_t *ctl, uint32_t *ubos, uint32_t *ssbos);
 static uint32_t nvn2_cs_tables_at(const uint8_t *ctl);
 static uint32_t cs_push_bytes;   // the size of the last PushComputeConstants (OP_PUSH_CC), replay thread
 
+static int c0_graphics_inputs_only(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("NX2NAVI_C0_GRAPHICS_INPUTS_ONLY");
+        on = !e || strcmp(e, "0");
+    }
+    return on;
+}
+
 static VkDescriptorBufferInfo c0_info(VkExec *ex, int st) {
     int k = st == NVN_STAGE_VS ? 0 : st == NVN_STAGE_FS ? 1 : 2;
     // vk_c0_fill reads the storage slots, and the uniform slots and dispatch size for compute or the base instance for
@@ -1152,20 +1161,27 @@ static VkDescriptorBufferInfo c0_info(VkExec *ex, int st) {
     if (k < 2 && B.c0_valid[k] && B.c0_in[k].binst == c0_binst &&
         !memcmp(B.c0_in[k].ssbo, ex->ssbo[st], sizeof B.c0_in[k].ssbo))
         return (VkDescriptorBufferInfo){B.c0_buf[k], B.c0_off[k], VK_C0_BYTES};
-    typeof(B.c0_in[0]) in;
-    memset(&in, 0, sizeof in);
-    memcpy(in.ssbo, ex->ssbo[st], sizeof in.ssbo);
-    if (st == NVN_STAGE_CS) memcpy(in.ubo, ex->ubo[st], sizeof in.ubo), memcpy(in.dim, c0_dim, sizeof in.dim);
-    else in.binst = c0_binst;
     // NVN2 compute: the bank holds the push constants from byte 0x10 (then the program's handle table, which the
     // host does not read: textures and images are bound by slot).
     const uint8_t *pctl, *pcode;
     uint32_t plen;
     int nvn2_push = st == NVN_STAGE_CS && ex->prog && find_stage(ex->prog, st, &pctl, &pcode, &plen) && ctl_nvn2(pctl);
-    if (nvn2_push) memcpy(in.push, ex->cs_push, sizeof in.push);
-    if (B.c0_valid[k] && !memcmp(&in, &B.c0_in[k], sizeof in))
-        return (VkDescriptorBufferInfo){B.c0_buf[k], B.c0_off[k], VK_C0_BYTES};
-    B.c0_in[k] = in;
+    if (k < 2 && c0_graphics_inputs_only()) {
+        // The early comparison already established that this graphics bank needs a rebuild. Its unused compute
+        // fields never participate in that comparison: do not clear, compare and copy them on a changed draw.
+        memcpy(B.c0_in[k].ssbo, ex->ssbo[st], sizeof B.c0_in[k].ssbo);
+        B.c0_in[k].binst = c0_binst;
+    } else {
+        typeof(B.c0_in[0]) in;
+        memset(&in, 0, sizeof in);
+        memcpy(in.ssbo, ex->ssbo[st], sizeof in.ssbo);
+        if (st == NVN_STAGE_CS) memcpy(in.ubo, ex->ubo[st], sizeof in.ubo), memcpy(in.dim, c0_dim, sizeof in.dim);
+        else in.binst = c0_binst;
+        if (nvn2_push) memcpy(in.push, ex->cs_push, sizeof in.push);
+        if (B.c0_valid[k] && !memcmp(&in, &B.c0_in[k], sizeof in))
+            return (VkDescriptorBufferInfo){B.c0_buf[k], B.c0_off[k], VK_C0_BYTES};
+        B.c0_in[k] = in;
+    }
     uint8_t tmp[VK_C0_BYTES];
     vk_c0_fill(tmp, st, ex->ssbo[st], ex->ubo[st], c0_dim, c0_binst);
     if (nvn2_push) {
