@@ -758,6 +758,7 @@ const GfxBackend gfx_vulkan_backend = {
     .guest_written = vk_be_guest_written,
     .guest_read = vk_be_guest_read,
     .cpu_synced = vk_be_cpu_synced,
+    .buffer_registered = vk_link_pose_register_buffer,
 };
 
 void vk_backend_shutdown(void) {
