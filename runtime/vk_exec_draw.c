@@ -3497,6 +3497,7 @@ typedef struct {
     int32_t base_vertex;
     uint64_t cam;                // the draw's camera block, this frame's
     int pose_index;              // catalog index + 1 for a frame-generation pose
+    int pose_view;               // the exact view whose previous pose this draw used
 } MoDraw;
 typedef struct { VkBuffer b[17]; VkDeviceSize o[17], sz[17], str[17]; } MoVb;
 static struct {
@@ -4018,6 +4019,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     VkDescriptorBufferInfo cam = {0}, prevb[17] = {0};
     uint32_t have = 0, changed = 0;
     const ActorPose *previous_pose = NULL;
+    ActorPose *pose_view = NULL;
     float jit[2];
     if (pose) {
         const uint32_t required = (1u << 3) | (1u << 4) | (1u << 6);
@@ -4025,7 +4027,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
         const GfxShaderRes *resources;
         if (gfx_shader_resources(vs, GFX_RES_SSBO, &resources) || gfx_shader_resources(vs, GFX_RES_TEX, &resources) ||
             gfx_shader_resources(vs, GFX_RES_IMG, &resources)) return;
-        previous_pose = pose_previous(pose, ex, d, frame, banks);
+        previous_pose = pose_previous(pose, ex, d, frame, banks, &pose_view);
         if (!previous_pose) return;
         jit[0] = B.jitter_x;
         jit[1] = B.jitter_y;
@@ -4148,6 +4150,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     q->base_vertex = d->base_vertex, q->base_instance = (uint32_t)d->base_instance;
     q->cam = ex->ubo[NVN_STAGE_VS][pose ? 0 : 1].addr;
     q->pose_index = pose ? (int)(pose - pose_ranges) + 1 : 0;
+    q->pose_view = pose ? (int)(pose_view - pose->history[frame & 1].view) : 0;
     MQ.n++;
     MO.draws++;
     for (int i = 0; i < 16; i++)   // the frame's draws per position banks and changed banks (vk_mvobj_frame_masks)
@@ -4235,7 +4238,7 @@ int vk_mvobj_execute(VkExec *ex, uint64_t cam, VkImageView mv, VkImageView depth
     int kept = 0;
     for (int i = 0; i < MQ.n; i++)
         if (MQ.d[i].cam == cam && (!MQ.d[i].pose_index ||
-            pose_ranges[MQ.d[i].pose_index - 1].history[frame & 1].selected)) {
+            pose_ranges[MQ.d[i].pose_index - 1].history[frame & 1].view[MQ.d[i].pose_view].selected)) {
             if (MQ.d[i].pose_index) ++pose_written[pose_ranges[MQ.d[i].pose_index - 1].actor];
             MQ.d[kept++] = MQ.d[i];
         }

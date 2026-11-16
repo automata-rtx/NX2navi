@@ -293,6 +293,8 @@ uint64_t vk_usnap_gen(void);                      // changes whenever a binding 
 // [addr, addr+n) into dst: 1 from this submission's copy, 2 from guest memory where the copy lacks it but the bytes are
 // ones the CPU writes (an imported pool) and no GPU write in flight touches them, 0 neither (dst untouched).
 int vk_usnap_read(uint64_t addr, uint64_t n, void *dst);
+// The readable source vk_usnap_read would copy. Only live guest memory participates in CPU write tracking.
+const uint8_t *vk_usnap_read_source(uint64_t addr, uint64_t n, int *live);
 // Why vk_usnap_find finds nothing for [addr, addr+n) in this submission (diagnostics).
 enum { VK_USNAP_FOUND, VK_USNAP_NO_SNAPSHOT, VK_USNAP_DROPPED, VK_USNAP_IN_FLIGHT, VK_USNAP_NOT_CPU, VK_USNAP_NOT_BOUND };
 int vk_usnap_why(uint64_t addr, uint64_t n);
@@ -341,6 +343,7 @@ int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out);   // 1 when al
 // Changes whenever vk_mem_resolve plus VK_MEM_USE may give another span for an address: a pool added, finalized or
 // mapped, a mirror created, refused or forgotten, a submission started.
 uint64_t vk_mem_gen(void);
+uint64_t vk_mem_import_identity(uint64_t addr, uint64_t size);   // registration owning the range, zero without an import
 // Page write generations over guest memory (mem_written_pages plus vk_guest_written). Returns 1 when a page of the
 // range was written after generation `since`, 0 when not, -1 when the range is not write-watched (treat as written);
 // *now is the generation to pass next time.

@@ -349,12 +349,21 @@ static int cpu_written(uint64_t addr, uint64_t n) {   // the same test vk_usnap_
            (sp.cls == VK_MCLS_HOST_CACHED || sp.cls == VK_MCLS_HOST_UNC);
 }
 
-int vk_usnap_read(uint64_t addr, uint64_t n, void *dst) {
+const uint8_t *vk_usnap_read_source(uint64_t addr, uint64_t n, int *live) {
     const uint8_t *s = vk_usnap_bytes(addr, n);
-    if (s) return memcpy(dst, s, n), 1;
-    if (!n || !cpu_written(addr, n) || wr_overlaps(addr, addr + n)) return 0;
-    memcpy(dst, (const void *)(uintptr_t)addr, n);
-    return 2;
+    *live = 0;
+    if (s) return s;
+    if (!n || !cpu_written(addr, n) || wr_overlaps(addr, addr + n)) return NULL;
+    *live = 1;
+    return (const uint8_t *)(uintptr_t)addr;
+}
+
+int vk_usnap_read(uint64_t addr, uint64_t n, void *dst) {
+    int live;
+    const uint8_t *src = vk_usnap_read_source(addr, n, &live);
+    if (!src) return 0;
+    memcpy(dst, src, n);
+    return live ? 2 : 1;
 }
 
 int vk_usnap_why(uint64_t addr, uint64_t n) {

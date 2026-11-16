@@ -12,7 +12,8 @@ import zstd_compat as zstd
 from shader_census import sarc
 
 
-MODELS = ('Player_Child.Player_Child', 'Player_Adult.Player_Adult', 'Npc_Navi.Npc_Navi', 'Npc_Navi.Dm_Npc_Navi')
+MODELS = ('Player_Child.Player_Child', 'Player_Adult.Player_Adult', 'Npc_Navi.Npc_Navi', 'Npc_Navi.Dm_Npc_Navi',
+          'Weapon_Shield_Deku.Weapon_Shield_Deku')
 OUTPUT = Path(__file__).resolve().parents[1] / 'build/fg-motion-check/pose-catalog.txt'
 
 
@@ -71,7 +72,7 @@ def main():
              for (count, width, base, h), actor in sorted(records.items()) if actor and width in (2, 4)]
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     temp = OUTPUT.with_suffix('.tmp')
-    temp.write_text('NX2NAVI pose catalog 1\n' + ''.join(lines), encoding='ascii')
+    temp.write_text('NX2NAVI pose catalog 2\n' + ''.join(lines), encoding='ascii')
     temp.replace(OUTPUT)
     print(f'{len(lines)} unique index ranges in {OUTPUT}')
 
