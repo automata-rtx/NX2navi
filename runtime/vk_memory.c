@@ -888,12 +888,48 @@ static uint32_t *slot_in(uint32_t **tab, uint64_t page_addr, int create) {
 
 static uint32_t *gen_slot(uint64_t page_addr, int create) { return slot_in(gen_chunk, page_addr, create); }
 
+static uint64_t dependency_serial = 1;
+static uint64_t dependency_region_serial[RT_ADDRESS_LIMIT >> REG_SHIFT];
+static int dependency_watch, dependency_reset;
+
+void vk_mem_dependency_watch(void) { __atomic_store_n(&dependency_watch, 1, __ATOMIC_RELEASE); }
+uint64_t vk_mem_dependency_serial(void) {
+    return __atomic_load_n(&dependency_reset, __ATOMIC_ACQUIRE) ? 0 :
+           __atomic_load_n(&dependency_serial, __ATOMIC_ACQUIRE);
+}
+static void dependency_changed(uint32_t region) {   // gen_lock held exclusively by every publisher
+    uint64_t next = __atomic_load_n(&dependency_serial, __ATOMIC_RELAXED) + 1;
+    if (!next)
+        __atomic_store_n(&dependency_reset, 1, __ATOMIC_RELEASE);
+    // Publish the affected region before the global watermark. A captured watermark under gen_lock includes every
+    // earlier regional publication. Zero in the regional table means no observation since the watcher was enabled.
+    __atomic_store_n(&dependency_region_serial[region], next, __ATOMIC_RELEASE);
+    __atomic_store_n(&dependency_serial, next, __ATOMIC_RELEASE);
+}
+
+int vk_mem_dependency_range_unchanged(uint64_t addr, uint64_t size, uint64_t observed) {
+    if (!observed || !size || addr >= RT_ADDRESS_LIMIT || size > RT_ADDRESS_LIMIT - addr ||
+        !vk_mem_dependency_serial()) return 0;
+    uint64_t first = addr >> REG_SHIFT, last = (addr + size - 1) >> REG_SHIFT;
+    for (uint64_t r = first; r <= last; r++)
+        if (__atomic_load_n(&dependency_region_serial[r], __ATOMIC_ACQUIRE) > observed) return 0;
+    // The caller already established tracked snapshots in this submission. This check only preserves that proof
+    // across observations elsewhere; it never establishes freshness or tracking by itself.
+    return vk_mem_dependency_serial() != 0;
+}
+
 // gen_lock held exclusively; g is the newest generation handed out. back: a mirror's write-back, which leaves the
 // CPU-side tables alone.
 static void stamp_page_as(uint64_t a, uint32_t g, int back) {
     uint32_t *s = gen_slot(a, 1);
     if (!s) return;
     *s = g;
+    if (reg_max[a >> REG_SHIFT] != g && __atomic_load_n(&dependency_watch, __ATOMIC_RELAXED)) {
+        // The reference uses 32-bit ordered generations. A wrap/reset invalidates this experiment permanently for
+        // the process; it must not turn a previously clean certificate into evidence across that discontinuity.
+        if (g < reg_max[a >> REG_SHIFT]) __atomic_store_n(&dependency_reset, 1, __ATOMIC_RELEASE);
+        dependency_changed((uint32_t)(a >> REG_SHIFT));
+    }
     reg_max[a >> REG_SHIFT] = g;
     reg_last[a >> REG_SHIFT] = ww_ep;
     if (back) return;
@@ -949,6 +985,12 @@ static uint32_t snap_at[SNAP_REGIONS];      // epoch of the region's last snapsh
 static uint8_t snap_untracked[SNAP_REGIONS];
 static uint64_t n_snap_checks, n_snap_calls, n_snap_untracked;
 
+int vk_mem_dependency_region_locked(uint32_t region, uint32_t epoch, uint32_t *version) {
+    if (region >= SNAP_REGIONS) { *version = 0; return 0; }
+    *version = reg_max[region];
+    return epoch && snap_at[region] == epoch && !snap_untracked[region];
+}
+
 // gen_lock held exclusively. Queries the regions r0..r1 that were not snapped in epoch, one query per run of them;
 // returns the number of queries.
 static uint64_t snap_regions(uint64_t r0, uint64_t r1, uint32_t epoch) {
@@ -957,6 +999,8 @@ static uint64_t snap_regions(uint64_t r0, uint64_t r1, uint32_t epoch) {
     for (uint64_t r = r0; r <= r1;) {
         if (snap_at[r] == epoch) { r++; continue; }
         if (mem_frozen(r << SNAP_SHIFT)) {   // nothing in it changed since its freeze
+            if (snap_untracked[r] && __atomic_load_n(&dependency_watch, __ATOMIC_RELAXED))
+                dependency_changed((uint32_t)r);
             snap_at[r] = epoch, snap_untracked[r] = 0;
             r++;
             continue;
@@ -974,6 +1018,8 @@ static uint64_t snap_regions(uint64_t r0, uint64_t r1, uint32_t epoch) {
         }
         calls++;
         for (uint64_t j = r; j <= k; j++) {
+            if (snap_untracked[j] != (uint8_t)!tracked && __atomic_load_n(&dependency_watch, __ATOMIC_RELAXED))
+                dependency_changed((uint32_t)j);
             snap_at[j] = epoch, snap_untracked[j] = (uint8_t)!tracked;
             if (tracked && freeze_idle && ww_ep - reg_last[j] >= (uint32_t)freeze_idle &&
                 ww_ep - reg_tried[j] >= (uint32_t)freeze_idle) {

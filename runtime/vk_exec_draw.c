@@ -28,6 +28,8 @@
 #define NX2NAVI_TONEMAP_STANDIN 1   // vk_tonemap.c, see untranslated_dispatch_fallback
 #endif
 #include "vk_exec.h"
+#include "vk_bind_recipe.h"
+#include "resource_prep.h"
 #include "vk_gpa.h"
 #include "mesh_fb.h"
 #include "vk_mesh_fb.h"
@@ -116,6 +118,18 @@ typedef struct {
 } ViewKey;
 _Static_assert(sizeof(ViewKey) == 40, "ViewKey is hashed as bytes: no padding");
 typedef struct { uint64_t addr, size; int back; } Range;   // back: written into a VRAM mirror (vk_mem_mirrored)
+
+// Published packets are immutable. Their host arena lasts until the submission completes, after both recorder
+// consumption and GPU use. Changing draws allocate new bytes instead of mutating an earlier recorder argument.
+typedef struct { uint32_t bytes, reserved; VkDescSlot data[]; } DescriptorPacket;
+#define PACKET_BLOCK_BYTES (64u << 10)
+#define PACKET_ARENA_LIMIT (8u << 20)
+typedef struct PacketBlock {
+    struct PacketBlock *next;
+    uint32_t used, reserved;
+    uint8_t data[PACKET_BLOCK_BYTES];
+} PacketBlock;
+_Static_assert(offsetof(PacketBlock, data) % _Alignof(DescriptorPacket) == 0, "packet arena alignment");
 typedef struct {
     Chunk *chunks;
     int nchunks, cchunks;
@@ -123,6 +137,8 @@ typedef struct {
     int npools, cpools;
     Range *written;
     int nwritten, cwritten;
+    PacketBlock *packets;
+    uint32_t packet_bytes;
 } CbRes;
 
 // Descriptor pools and full-size transient chunks go back to these lists when their command buffer completes, instead
@@ -134,6 +150,17 @@ static PlatMutex spare_lock = PLAT_MUTEX_INIT;
 static VkDescriptorPool spare_pool[SPARE_POOLS];
 static Chunk spare_chunk[SPARE_CHUNKS];
 static int nspare_pool, nspare_chunk;
+#define SPARE_PACKET_BLOCKS 16
+static PacketBlock *spare_packets;
+static uint32_t nspare_packets;
+
+typedef struct {
+    VkPipelineLayout layout;
+    VkDescriptorSet bound[2], last[2];
+    VkDescriptorSetLayout last_layout[2];
+    int pushed[2];
+    const DescriptorPacket *push_packet[2], *last_packet[2];
+} DescriptorState;
 
 // State of the command buffer being recorded that the Vulkan command buffer itself holds (DrawCtx.B).
 typedef struct {
@@ -158,15 +185,11 @@ typedef struct {
     VkDeviceSize c0_off[3];
     int c0_valid[3];
     struct { p_bind_buf ssbo[16], ubo[16]; uint32_t dim[3], binst; uint8_t push[1024]; } c0_in[3];   // what vk_c0_fill read for c0[k]
-    VkPipelineLayout ds_layout;          // graphics layout the sets below were last pushed or bound with
-    VkDescriptorSet ds_bound[2];         // allocated set bound per set number (0: none or pushed since)
-    VkDescriptorSet ds_last[2];          // last allocated and written set per set number, contents in DS
-    VkDescriptorSetLayout ds_last_layout[2];
-    int ds_pushed[2];                    // set number holds the push of DS.psig under ds_layout
+    DescriptorState descriptors[2];     // graphics and compute have independent Vulkan binding state
     int res_valid;                       // the graphics sets bound hold what the inputs in RS give (bind_resources)
 } CbState;
 
-// Contents of B.ds_last (DrawCtx.DS): the set's packed descriptors (VkDescSlot), which with its layout determine every
+// Contents of B.descriptors[].last (DrawCtx.DS): the set's packed descriptors (VkDescSlot), which with its layout determine every
 // write. A draw whose allocated set would hold the same reuses the set instead of allocating and writing one (a per-draw
 // cost). psig: the same for the last push per set number; a push equal to it under the same layout is not recorded
 // again (the descriptors stay bound across pipeline binds of that layout).
@@ -257,6 +280,67 @@ typedef struct {
     VkDescriptorImageInfo out;
 } TexMemo;
 
+// Mutable resolution scratch and immutable packets in update-template order. Resource results can cross command
+// buffers only within one submission and capture, never recording contexts; leases still validate every reused range.
+#define PREP_N 16
+#define PREP_WAYS 4
+#define PREP_BYTES_LIMIT (2u << 20)
+_Static_assert(PREP_N * 2 <= 32 && PREP_N % PREP_WAYS == 0, "prepared set masks must fit their resident table");
+_Static_assert(VK_BR_MAX_BINDINGS <= 128, "prepared skipped-operation bitmap must cover every recipe");
+typedef struct {
+    uint64_t input[2], mem_gen, snap_gen, prog_serial;
+    const prog_t *prog;
+    VkUsnapLease lease;
+    PbCount count;
+    PbCount previous_count;             // census before this resolve's first refresh; used only for proof renewal
+    TexMemo texture;
+    uint8_t valid, previous_snapshot;
+} PreparedSlot;
+typedef struct {
+    uint64_t mem, snapshot, program_serial;
+    const prog_t *program;
+    const dpool_t *texture_pool, *sampler_pool;
+    uint32_t textures, texture_epoch, samplers;
+    int nfbl;
+    VkImage feedback[9];
+} PreparedStamp;
+typedef struct {
+    VkUsnapProof proof;
+    PreparedStamp stamp;
+    RsCount counts[VK_MCLS_N * VK_MUSE_N];
+    uint32_t ncounts, flags;
+    uint8_t sealed;
+} PreparedGroup;
+typedef struct {
+    const DescriptorPacket *packet;
+    VkDescriptorSet allocated;
+    PreparedGroup group[VK_BR_GROUPS];   // a changed object buffer need not invalidate unchanged sampled textures
+} PreparedSet;
+typedef struct {
+    const VkBindRecipe *recipe;
+    VkCommandBuffer cb;
+    uint64_t fence, incarnation, capture;
+    uint32_t capacity, changed_sets, index;
+    uint64_t touched;
+    uint32_t snapshot_count[VK_BR_MAX_BINDINGS];
+    uint64_t refreshed[(VK_BR_MAX_DESC + 63) / 64];
+    uint32_t renewable;                 // old aggregate passed its guard before any resolver ran
+    PreparedSlot *slot;
+    VkDescSlot *desc;
+    PreparedSet set[2];
+} PreparedBindings;
+typedef struct {
+    const VkPipeInfo *info;
+    int stage;
+    uint32_t pad;
+} RecipeKey;
+static nvn_hmap binding_recipes;
+typedef struct {
+    uint64_t builds, descriptors, reused, snapshot_reused, resolved, ordered, checked, aggregate_skipped, proof_descriptors;
+    uint64_t renewals, renewed_descriptors;
+} PreparedStats;
+static PreparedStats prepared_totals;   // atomic coarse transfers; descriptor loops touch only their owned context
+
 // What the draws, binds and dispatches keep from one call to the next while they record a command buffer: the state
 // the command buffer holds (B), the signatures that let a draw skip its descriptor build or push (DS, RS, PB), the
 // previous draw's shaders and pipeline (SM, PM), the shader lookup's caches (AC, stagem, slotm) and the submission's
@@ -267,7 +351,7 @@ typedef struct DrawCtx {
     CbRes *res;                          // transient resources of the submission being recorded (cb_res)
     uint64_t res_fence;                  // the submission they belong to
     CbState B;
-    DsSig DS;
+    DsSig DS[2];
     RsState RS;
     const VkPipeInfo *rs_last;           // rs_list's last lookup
     const RsList *rs_last_l;
@@ -299,9 +383,55 @@ typedef struct DrawCtx {
     VkWriteDescriptorSet bind_w[MAX_BINDINGS];   // bind_resources: write structs, packed descriptors, texel views
     VkDescSlot bind_d[MAX_DESC];
     VkBufferView bind_bv[MAX_DESC];
+    uint64_t prep_incarnation;
+    PreparedBindings prep[PREP_N];
+    uint32_t prep_ubo[8][18], prep_ssbo[8][16], prep_tex[8][128], prep_img[8][32];
+    uint32_t prep_dirty[VK_BR_GROUPS], prep_bytes;
+    uint64_t prep_clock, prep_alloc_failed_fence;
+    int prep_alloc_failed;
+    PreparedStats prep_stats;
+    PreparedBindings *prepared_last;    // most recent prepared packet; cleared when its entry is evicted or state copied
+    RecipeKey recipe_last;
+    const VkBindRecipe *recipe_last_p;
+    VkUsnapLease *prep_capture;          // ubo_info publishes the proof only when it used a submit snapshot
 } DrawCtx;
 static DrawCtx dc_main = {.bind_gen = 1};
 static _Thread_local DrawCtx *dc = &dc_main;
+
+static void prepared_stats_flush(DrawCtx *cx) {
+#define FLUSH(member) \
+    if (cx->prep_stats.member) __atomic_fetch_add(&prepared_totals.member, cx->prep_stats.member, __ATOMIC_RELAXED)
+    FLUSH(builds); FLUSH(descriptors); FLUSH(reused); FLUSH(snapshot_reused);
+    FLUSH(resolved); FLUSH(ordered); FLUSH(checked); FLUSH(aggregate_skipped); FLUSH(proof_descriptors);
+    FLUSH(renewals); FLUSH(renewed_descriptors);
+#undef FLUSH
+    memset(&cx->prep_stats, 0, sizeof cx->prep_stats);
+}
+
+void vk_exec_draw_prepared_stats_flush(VkExec *ex) {
+    prepared_stats_flush(ex->dc ? ex->dc : dc);
+}
+
+// Only the replay thread collects/logs frame totals. Workers never write fields that it reads or resets; a worker
+// flush spanning a collection can distribute related counts across adjacent windows without losing any total.
+void vk_exec_draw_prepared_stats_collect(void) {
+    prepared_stats_flush(dc);
+#define COLLECT(member) vk_exec_frame.prep_##member += __atomic_exchange_n(&prepared_totals.member, 0, __ATOMIC_RELAXED)
+    COLLECT(builds); COLLECT(descriptors); COLLECT(reused); COLLECT(snapshot_reused);
+    COLLECT(resolved); COLLECT(ordered); COLLECT(checked); COLLECT(aggregate_skipped); COLLECT(proof_descriptors);
+    COLLECT(renewals); COLLECT(renewed_descriptors);
+#undef COLLECT
+}
+
+// A copied replay state did not execute this context's binding notifications. Keep immutable recipes resident,
+// but force every set to inspect the newly adopted inputs before using any resolved descriptor again.
+void vk_exec_draw_state_adopted(VkExec *ex) {
+    DrawCtx *cx = ex->dc ? ex->dc : dc;
+    for (unsigned g = 0; g < VK_BR_GROUPS; g++) cx->prep_dirty[g] = UINT32_MAX;
+    cx->prepared_last = NULL;
+    cx->B.res_valid = 0;
+    prepared_stats_flush(cx);
+}
 
 void *vk_exec_draw_ctx_new(void) {
     DrawCtx *c = calloc(1, sizeof *c);
@@ -339,10 +469,31 @@ static void cb_done(void *arg) {   // completion thread
         plat_mutex_unlock(&spare_lock);
         if (!kept) vmaDestroyBuffer(c->vma, r->chunks[i].buf, r->chunks[i].alloc);
     }
+    PacketBlock *packet = r->packets;
+    while (packet) {
+        PacketBlock *next = packet->next;
+        plat_mutex_lock(&spare_lock);
+        int kept = nspare_packets < SPARE_PACKET_BLOCKS;
+        if (kept) packet->next = spare_packets, spare_packets = packet, nspare_packets++;
+        plat_mutex_unlock(&spare_lock);
+        if (!kept) free(packet);
+        packet = next;
+    }
     free(r->written), free(r->pools), free(r->chunks), free(r);
 }
 
-void vk_exec_draw_new_cb(void) { memset(&dc->B, 0, sizeof dc->B); }
+void vk_exec_draw_new_cb(void) {
+    prepared_stats_flush(dc);
+    memset(&dc->B, 0, sizeof dc->B);
+    dc->prep_incarnation++;
+}
+
+// Backend helper dispatches record their own layouts and descriptors outside bind_resources. The next game dispatch
+// must restore both its pipeline and its bindings; its submission-owned prepared packets themselves remain usable.
+static void compute_bindings_disturbed(DrawCtx *cx) {
+    cx->B.pipe[1] = VK_NULL_HANDLE;
+    memset(&cx->B.descriptors[1], 0, sizeof cx->B.descriptors[1]);
+}
 
 void vk_exec_draw_shaders(const GfxShader **vs, const GfxShader **fs) {
     DrawCtx *const cx = dc;
@@ -367,8 +518,33 @@ static CbRes *cb_res(VkExec *ex) {
     if (!r) rt_fatal("vk: out of memory");
     d->res = r, d->res_fence = ex->fence;
     memset(&d->B, 0, sizeof d->B);
+    d->prep_incarnation++;
     vk_completion_add(ex->fence, cb_done, r);
     return r;
+}
+
+static const DescriptorPacket *descriptor_packet(VkExec *ex, const VkDescSlot *data, uint32_t bytes) {
+    CbRes *r = cb_res(ex);
+    uint32_t size = (uint32_t)((sizeof(DescriptorPacket) + bytes + 7u) & ~7u);
+    if (size > PACKET_BLOCK_BYTES) return NULL;
+    PacketBlock *b = r->packets;
+    if (!b || size > PACKET_BLOCK_BYTES - b->used) {
+        // The original copied path remains available when an unusually long submission exhausts the host arena.
+        if (r->packet_bytes >= PACKET_ARENA_LIMIT) return NULL;
+        plat_mutex_lock(&spare_lock);
+        b = spare_packets;
+        if (b) spare_packets = b->next, nspare_packets--;
+        plat_mutex_unlock(&spare_lock);
+        if (!b) b = malloc(sizeof *b);
+        if (!b) return NULL;
+        b->used = 0, b->next = r->packets, r->packets = b;
+        r->packet_bytes += PACKET_BLOCK_BYTES;
+    }
+    DescriptorPacket *p = (DescriptorPacket *)&b->data[b->used];
+    b->used += size;
+    p->bytes = bytes, p->reserved = 0;
+    if (bytes) memcpy(p->data, data, bytes);
+    return p;
 }
 
 static uint8_t *scratch(VkExec *ex, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
@@ -597,10 +773,29 @@ void vk_exec_draw_shutdown(void) {
     }
     memset(SD, 0, sizeof SD);
     nvn_hm_clear(&rs_lists, free);
+    nvn_hm_clear(&binding_recipes, free);
+    dc_main.recipe_last_p = NULL;
+    memset(&dc_main.recipe_last, 0, sizeof dc_main.recipe_last);
+    for (int i = 0; i < PREP_N; i++) {
+        free(dc_main.prep[i].slot), free(dc_main.prep[i].desc);
+        memset(&dc_main.prep[i], 0, sizeof dc_main.prep[i]);
+    }
+    memset(dc_main.prep_ubo, 0, sizeof dc_main.prep_ubo);
+    memset(dc_main.prep_ssbo, 0, sizeof dc_main.prep_ssbo);
+    memset(dc_main.prep_tex, 0, sizeof dc_main.prep_tex);
+    memset(dc_main.prep_img, 0, sizeof dc_main.prep_img);
+    dc_main.prep_bytes = dc_main.prep_alloc_failed = 0;
+    memset(dc_main.prep_dirty, 0, sizeof dc_main.prep_dirty);
+    dc_main.prepared_last = NULL;
     dc_main.rs_last = NULL, dc_main.rs_last_l = NULL;   // the replay's context: no other records now
     for (int i = 0; i < nspare_pool; i++) vkDestroyDescriptorPool(c->device, spare_pool[i], NULL);
     for (int i = 0; i < nspare_chunk; i++) vmaDestroyBuffer(c->vma, spare_chunk[i].buf, spare_chunk[i].alloc);
     nspare_pool = nspare_chunk = 0;
+    while (spare_packets) {
+        PacketBlock *next = spare_packets->next;
+        free(spare_packets), spare_packets = next;
+    }
+    nspare_packets = 0;
     vk_usnap_shutdown();
     vkDestroyBufferView(c->device, Z.zview, NULL);
     vmaDestroyBuffer(c->vma, Z.zbuf, Z.zalloc);
@@ -1359,7 +1554,10 @@ static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
         }
     } else if (slot >= 3 && slot - 3 < 18) {
         const p_bind_buf *b = &ex->ubo[st][slot - 3];
-        if (b->size && vk_usnap_find(b->addr, b->size < max ? b->size : max, align, &bi)) {   // as of the submit call
+        int snapped = b->size && (cx->prep_capture
+            ? vk_usnap_find_lease(b->addr, b->size < max ? b->size : max, align, &bi, cx->prep_capture)
+            : vk_usnap_find(b->addr, b->size < max ? b->size : max, align, &bi));
+        if (snapped) {   // as of the submit call
             count_use(ex->dc, VK_MCLS_SCRATCH, VK_MUSE_UBO, bi.range);
             return bi;
         }
@@ -1834,29 +2032,40 @@ static void tex_info_lookup(VkExec *ex, const GfxShaderRes *r, uint64_t h, int s
     typeof(TD[0]) *m = &TD[(h * 0x9E3779B97F4A7C15ull ^ (uint64_t)r->type << 7 ^ (uint64_t)separate) >> 51];
     if (m->valid && m->h == h && m->type == r->type && m->separate == separate && m->sgen == sg &&
         !(m->reduced && r->exact) && slot_still(&m->gen, m->tok, h, gen)) {
+        int incomplete = vk_texture_deferred();
         if (m->epoch != ep) {   // the slot's first binding in this submission: only its storage check is due
             vk_texture_by_id_locked((int)(h & 0xfffff), NULL, NULL);
-            m->epoch = ep;
+            incomplete = vk_texture_deferred();
+            if (incomplete) m->valid = 0;
+            else {
+                // The storage check can take back or replace the entry. Its old descriptor is reusable only if
+                // that check preserved the slot token; an incomplete check must be retried in stream order.
+                if (!slot_still(&m->gen, m->tok, h, vk_texture_slots_gen())) goto resolve;
+                m->epoch = ep;
+            }
         }
         *out = m->out;
         out->imageLayout = m->image && ex->nfbl && in_fbl(ex, m->image) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
                                                                           : VK_IMAGE_LAYOUT_GENERAL;
         if (img_out) *img_out = m->image;
-        if (td_on == 2) {
+        if (td_on == 2 && !incomplete) {
             VkDescriptorImageInfo full;
             tex_info_full(ex, r, h, storage, separate, &full, &image);
-            if (full.sampler != out->sampler || full.imageView != out->imageView || full.imageLayout != out->imageLayout)
+            if (vk_texture_deferred()) m->valid = 0;
+            else if (full.sampler != out->sampler || full.imageView != out->imageView || full.imageLayout != out->imageLayout)
                 rt_fatal("vk_exec: texture descriptor memo of handle %#llx type %#x differs from a lookup",
                          (unsigned long long)h, r->type);
         }
         return;
     }
+resolve:;
     uint64_t tok = token_of(h);   // before the lookup
     int reduced = tex_info_full(ex, r, h, storage, separate, out, &image);
     // a lookup that made the texture whole again changed the slot's resolution after the stamps above were read: the
     // entry never matches, and the next binding fills it
     *m = (typeof(*m)){.h = h, .tok = tok, .gen = gen, .epoch = ep, .sgen = sg, .type = r->type,
-                      .separate = (uint8_t)separate, .valid = 1, .reduced = (uint8_t)reduced, .image = image, .out = *out};
+                      .separate = (uint8_t)separate, .valid = (uint8_t)!vk_texture_deferred(),
+                      .reduced = (uint8_t)reduced, .image = image, .out = *out};
     if (img_out) *img_out = image;
 }
 
@@ -3403,6 +3612,12 @@ static void pb_keep(DrawCtx *cx, uint32_t j, const VkDescSlot *o) {
     cx->pb_e->cnt[j] = cx->pb_cnt_cur;
 }
 
+#include "vk_bind_prepared.h"
+
+static int descriptor_packet_equal(const DescriptorPacket *p, const VkDescSlot *data, uint32_t bytes) {
+    return p && p->bytes == bytes && (!bytes || !memcmp(p->data, data, bytes));
+}
+
 // Writes allocated set s from its packed descriptors d: through the layout's update template, or with the write
 // structs w[i0..i1) when it has none.
 static void write_set(const VkPipeInfo *info, uint32_t s, VkDescriptorSet set, const VkDescSlot *d, VkWriteDescriptorSet *w,
@@ -3417,9 +3632,9 @@ static void write_set(const VkPipeInfo *info, uint32_t s, VkDescriptorSet set, c
 }
 
 // Writes the pipeline's sets from the bound state: set 0, and set 1 with independent layouts. Each is pushed into the
-// command buffer, or allocated, written and bound; a graphics set whose contents equal the last one allocated for that
-// set number in this command buffer is reused, and bound again only when another layout or a push came between. A
-// graphics push equal to the last one at its set number, with no other layout or bind between, is not recorded.
+// command buffer, or allocated, written and bound. Prepared packets can retain allocated sets through interleaved
+// pipelines and command buffers in one submission. Graphics and compute track bound sets independently; unchanged
+// pushes and set binds are omitted only while their pipeline layout and bind-point state remain valid.
 // The descriptors go into one packed array d, a VkDescSlot per descriptor in binding order, which a set's update
 // template reads directly (VkPipeInfo.tpl); write structs are filled only when a set has no template.
 static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
@@ -3429,13 +3644,22 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
     VkBufferView *bv = cx->bind_bv;
     if (info->n_bindings > MAX_BINDINGS) rt_fatal("vk: %u descriptor bindings exceed the replay's %d", info->n_bindings, MAX_BINDINGS);
     bind_stats(info);
+    int prep_mode = resource_prep_mode();
+    // Establish the completion owner before resolving or inspecting pointers retained from a previous submission.
+    if (prep_mode) cb_res(ex);
     int gfx = info->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS;
-    int skip = gfx ? bind_skip_on() : 0, same = 0, was_valid = cx->B.res_valid;
+    const VkBindRecipe *recipe = prep_mode ? binding_recipe(ex, info) : NULL;
+    PreparedBindings *prepared = recipe ? prepared_instance(ex, recipe) : NULL;
+    if (recipe && !prepared) recipe = NULL;
+    DescriptorState *state = &cx->B.descriptors[!gfx];
+    DsSig *sig = &cx->DS[!gfx];
+    int skip = gfx && !recipe ? bind_skip_on() : 0, same = 0, was_valid = cx->B.res_valid;
+    if (recipe) cx->B.res_valid = 0, cx->RS.rec = 0;
     if (skip) {
         uint64_t sig_t0 = bt_now();
         same = bind_sig(ex, info);
         vk_exec_frame.bind_sig_ns += (uint64_t)(bt_now() - sig_t0);
-        if (same && was_valid && skip == 1) {
+        if (same && was_valid && skip == 1 && prep_mode != 2) {
             for (int i = 0; i < cx->RS.ncnt; i++) vk_mem_count(cx->RS.cnt[i].cls, cx->RS.cnt[i].use, cx->RS.cnt[i].bytes);
             BS.bind_skip++;
             ex->recorded++;
@@ -3446,7 +3670,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
         cx->RS.rec = 1, cx->RS.ncnt = 0, cx->RS.cnt_over = 0, cx->RS.volatile_ = 0, cx->RS.cmds = 0;
     }
     cx->pb_e = NULL;
-    if (gfx && !cx->mo_ovr_on && pb_on()) {
+    if (!recipe && gfx && !cx->mo_ovr_on && pb_on()) {
         uint64_t g[PB_G];
         pb_globals(ex, g);
         cx->pb_e = pb_entry(cx, info, g);
@@ -3454,14 +3678,21 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
     uint32_t n_sets = info->n_sets ? info->n_sets : 1;
     uint32_t lo[2] = {0, 0}, hi[2] = {0, 0}, d0[2] = {0, 0};   // bindings [lo, hi) and first descriptor per set
     int need_w = 0;                                             // a set without a template: fill the write structs
-    for (uint32_t s = 0, i0 = 0; s < n_sets; s++) {
+    if (recipe) {
+        n_sets = recipe->n_sets, need_w = recipe->need_w;
+        for (uint32_t s = 0; s < n_sets; s++) {
+            lo[s] = recipe->sets[s].lo, hi[s] = recipe->sets[s].hi, d0[s] = recipe->sets[s].first;
+        }
+        d = recipe->n_desc ? prepared->desc : cx->bind_d;
+        prepared_resolve(ex, prepared, prep_mode == 2);
+    } else for (uint32_t s = 0, i0 = 0; s < n_sets; s++) {
         uint32_t i1 = i0;
         while (i1 < info->n_bindings && (n_sets == 1 || info->bindings[i1].set == s)) i1++;
         lo[s] = i0, hi[s] = i1, i0 = i1;
         if (i1 > lo[s] && !info->tpl[s]) need_w = 1;
     }
-    uint32_t nd = 0;
-    for (uint32_t i = 0; i < info->n_bindings; i++) {
+    uint32_t nd = recipe ? recipe->n_desc : 0;
+    for (uint32_t i = 0; !recipe && i < info->n_bindings; i++) {
         const VkPipeBinding *b = &info->bindings[i];
         const GfxShaderRes *r = b->res;
         uint32_t cnt = b->count ? b->count : 1;
@@ -3563,6 +3794,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
         nd += cnt;
     }
     cx->pb_e = NULL;
+    cx->prepared_last = prepared;
     uint64_t push_t0 = bt_now();
     // An empty set 1 (a fragment stage without resources: depth and shadow draws) starts past the last binding, which
     // the loop never reaches: d0[1] stayed 0 and set 0 was pushed with 0 bytes, so the driver read stale descriptors
@@ -3573,59 +3805,84 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
     // layout lacks (false VUID-vkCmdDrawIndexed-None-08114, then an access violation inside the layer). A bind at set 1
     // disturbs set 0 by its canonical id, which drops the layer's push set: the push after it gets a new one.
     int set1_first = 0;
-    if (gfx && info->layout != cx->B.ds_layout) {   // another layout: sets bound before may be disturbed
-        cx->B.ds_layout = info->layout;
-        cx->B.ds_bound[0] = cx->B.ds_bound[1] = VK_NULL_HANDLE;
-        cx->B.ds_pushed[0] = cx->B.ds_pushed[1] = 0;
-        set1_first = n_sets == 2 && vk_ctx()->validation;
+    if (info->layout != state->layout) {
+        state->layout = info->layout;
+        state->bound[0] = state->bound[1] = VK_NULL_HANDLE;
+        state->pushed[0] = state->pushed[1] = 0;
+        set1_first = gfx && n_sets == 2 && vk_ctx()->validation;
     }
     for (uint32_t k = 0; k < n_sets; k++) {
         uint32_t s = set1_first ? 1 - k : k, i0 = lo[s], i1 = hi[s];
         const VkDescSlot *ds = &d[d0[s]];
         uint32_t dbytes = (uint32_t)(((s + 1 < n_sets ? d0[s + 1] : nd) - d0[s]) * sizeof *d);
-        if (s && i1 == i0) {               // no fragment stage: set 1 is empty and unused
-            if (set1_first) {              // bound only to drop the layer's push set (comment above)
+        if (s && i1 == i0) {
+            if (set1_first) {
                 VkDescriptorSet set = alloc_set(ex, info->set_layout1);
                 vkCmdBindDescriptorSets(ex->cb, info->bind_point, info->layout, 1, 1, &set, 0, NULL);
-                cx->B.ds_bound[1] = set, cx->B.ds_pushed[1] = 0;
+                state->bound[1] = set, state->pushed[1] = 0;
                 cx->RS.cmds++;
             }
             continue;
         }
+        const DescriptorPacket *packet = NULL;
+        if (prepared) {
+            packet = prepared->set[s].packet;
+            if (!packet) {
+                // Switching recipes need not duplicate identical immutable bytes. Vulkan set reuse below also
+                // checks the set layout; push suppression requires the complete pipeline layout to stay bound.
+                if (descriptor_packet_equal(state->push_packet[s], ds, dbytes)) packet = state->push_packet[s];
+                else if (descriptor_packet_equal(state->last_packet[s], ds, dbytes)) packet = state->last_packet[s];
+                else packet = descriptor_packet(ex, ds, dbytes);
+                prepared->set[s].packet = packet;
+            }
+            if (prep_mode == 2 && packet && !descriptor_packet_equal(packet, ds, dbytes))
+                rt_fatal("vk_exec: immutable descriptor packet differs from resolved set %u", s);
+        }
         if (s ? info->push1 : info->push) {
-            uint32_t n = gfx && push_skip_on() ? dbytes : 0;
-            if (n && cx->B.ds_pushed[s] && cx->DS.pn[s] == n && !memcmp(cx->DS.psig[s], ds, n)) {
+            uint32_t n = (gfx || prepared) && push_skip_on() ? dbytes : 0;
+            int equal = state->push_packet[s]
+                ? (packet == state->push_packet[s] || descriptor_packet_equal(state->push_packet[s], ds, n))
+                : sig->pn[s] == n && !memcmp(sig->psig[s], ds, n);
+            if (n && state->pushed[s] && equal) {
                 BS.push_skip++;
                 continue;
             }
-            if (info->tpl[s]) rec_push_tpl(vk_pipeline_push_tpl_fn(), ex->cb, info->tpl[s], info->layout, s, ds, dbytes);
-            else rec_push(vk_pipeline_push_fn(), ex->cb, info->bind_point, info->layout, s, i1 - i0, w + i0);
+            if (info->tpl[s]) {
+                if (packet) rec_push_tpl_retained(vk_pipeline_push_tpl_fn(), ex->cb, info->tpl[s], info->layout,
+                                                   s, packet->data, packet->bytes);
+                else rec_push_tpl(vk_pipeline_push_tpl_fn(), ex->cb, info->tpl[s], info->layout, s, ds, dbytes);
+            } else rec_push(vk_pipeline_push_fn(), ex->cb, info->bind_point, info->layout, s, i1 - i0, w + i0);
             BS.push++;
             cx->RS.cmds++;
-            if (gfx) {
-                cx->B.ds_bound[s] = VK_NULL_HANDLE, cx->B.ds_pushed[s] = n != 0;
-                if (n) cx->DS.pn[s] = n, memcpy(cx->DS.psig[s], ds, n);
+            state->bound[s] = VK_NULL_HANDLE, state->pushed[s] = n != 0;
+            state->push_packet[s] = n ? packet : NULL;
+            if (n) {
+                sig->pn[s] = n;
+                if (!packet) memcpy(sig->psig[s], ds, n);
             }
-        } else if (!gfx || s > 1) {
-            VkDescriptorSet set = alloc_set(ex, s ? info->set_layout1 : info->set_layout);
-            write_set(info, s, set, ds, w, i0, i1);
-            vkCmdBindDescriptorSets(ex->cb, info->bind_point, info->layout, s, 1, &set, 0, NULL);
         } else {
             VkDescriptorSetLayout sl = s ? info->set_layout1 : info->set_layout;
-            VkDescriptorSet set = cx->B.ds_last[s];
-            if (!set || cx->B.ds_last_layout[s] != sl || cx->DS.n[s] != dbytes || memcmp(cx->DS.sig[s], ds, dbytes)) {
+            VkDescriptorSet set = packet ? prepared->set[s].allocated : VK_NULL_HANDLE;
+            int reuse = gfx || prepared;
+            if (!set && reuse && state->last[s] && state->last_layout[s] == sl) {
+                int equal = state->last_packet[s]
+                    ? (packet == state->last_packet[s] || descriptor_packet_equal(state->last_packet[s], ds, dbytes))
+                    : sig->n[s] == dbytes && !memcmp(sig->sig[s], ds, dbytes);
+                if (equal) set = state->last[s];
+            }
+            if (!set) {
                 set = alloc_set(ex, sl);
                 write_set(info, s, set, ds, w, i0, i1);
-                cx->B.ds_last[s] = set, cx->B.ds_last_layout[s] = sl, cx->DS.n[s] = dbytes;
-                memcpy(cx->DS.sig[s], ds, dbytes);
                 BS.set_new++;
                 cx->RS.cmds++;
-            } else {
-                BS.set_reuse++;
-            }
-            if (cx->B.ds_bound[s] != set) {
+            } else BS.set_reuse++;
+            if (packet) prepared->set[s].allocated = set;
+            state->last[s] = set, state->last_layout[s] = sl, state->last_packet[s] = packet;
+            sig->n[s] = dbytes;
+            if (!packet) memcpy(sig->sig[s], ds, dbytes);
+            if (!reuse || state->bound[s] != set) {
                 vkCmdBindDescriptorSets(ex->cb, info->bind_point, info->layout, s, 1, &set, 0, NULL);
-                cx->B.ds_bound[s] = set, cx->B.ds_pushed[s] = 0;
+                state->bound[s] = set, state->pushed[s] = 0;
                 cx->RS.cmds++;
             }
         }
@@ -3641,7 +3898,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
         // the build unrepeatable; allocated sets are always bound to the one written last.
         int valid = !cx->RS.volatile_ && !cx->RS.cnt_over && cx->RS.hn;
         for (uint32_t s = 0; s < n_sets; s++)
-            if (hi[s] > lo[s] && (s ? info->push1 : info->push) && !cx->B.ds_pushed[s]) valid = 0;
+            if (hi[s] > lo[s] && (s ? info->push1 : info->push) && !state->pushed[s]) valid = 0;
         if (skip == 2) {   // with the pipeline info equal (bind_sig), the packed descriptors determine every write
             uint32_t n = (uint32_t)(nd * sizeof *d);
             int wr = n != cx->RS.ckn || memcmp(cx->RS.ck, d, n);
@@ -5539,7 +5796,7 @@ static void mfb_draw(VkExec *ex, uint32_t count, const VkMemSpan *ind) {
         if (!mfb_dispatch(ex, c->cs_task, NVN_STAGE_TASK, rec, at)) { draw_skipped(ex, 1, SK_PIPE_FAILED); return; }
         vk_exec_barrier(ex);
         vk_meshfb_scan(ex->cb, at, c->ti.payload_bytes / 4, c->ti.threads, slot_words, verts);
-        cx->B.pipe[1] = VK_NULL_HANDLE;   // the scan bound its own
+        compute_bindings_disturbed(cx);   // the scan bound its own
         ex->recorded += 4;
         vk_exec_barrier(ex);
     }
@@ -6105,7 +6362,7 @@ static int aa_dispatch(VkExec *ex, int x, int y, int z) {
         vk_exec_barrier_dispatch(ex);   // ends the pass; the composite's writes are visible
         ok = vk_aa_record(ex->cb, mode, sv, dv, w, hh);
         if (ok) {
-            ex->dc->B.pipe[1] = VK_NULL_HANDLE;   // the replay must bind its compute pipeline again
+            compute_bindings_disturbed(ex->dc);
             ex->recorded++;
             vk_exec_barrier(ex);
         }
@@ -6240,7 +6497,7 @@ static void untranslated_dispatch_fallback(VkExec *ex) {
     // push did not go through the recorder (vk_rec.h rec_push; PORT-HANDOFF 7.12 item 11), which it now does.
     VkImage tm = e5 && dst_view ? vk_tonemap_record(ex->cb, e5, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, dw, dh) : VK_NULL_HANDLE;
     if (tm) {   // the tonemapped picture, already at the target's size, then the same blit as below
-        ex->dc->B.pipe[1] = VK_NULL_HANDLE;   // the replay must bind its compute pipeline again
+        compute_bindings_disturbed(ex->dc);
         si = tm, sw = dw, sh = dh;
         bl.srcOffsets[1] = (VkOffset3D){(int32_t)sw, (int32_t)sh, 1};
     }
@@ -6425,111 +6682,162 @@ static void op_update_ub(VkExec *ex, const p_update_ub *u) {
 
 // ---- bind ops
 
-static void bind_handles(uint64_t *dst, int cap, const p_bind_handles *b) {
-    if (b->stage < 0 || b->stage >= 8 || b->first < 0 || b->n < 0 || b->n > 32 || b->first + b->n > cap) {
+static uint32_t bind_handles(uint64_t *dst, int cap, const p_bind_handles *b, const uint32_t *watch) {
+    if (b->stage < 0 || b->stage >= 8 || b->first < 0 || b->first > cap || b->n < 0 || b->n > 32 || b->n > cap - b->first) {
         warn_once(W_BIND, "a bind of %d handles at %d of stage %d is out of range: ignored", b->n, b->first, b->stage);
-        return;
+        return 0;
     }
-    memcpy(&dst[b->first], b->h, sizeof(uint64_t) * (size_t)b->n);
+    uint32_t dirty = 0;
+    for (int k = 0; k < b->n; k++) {
+        int slot = b->first + k;
+        if (dst[slot] == b->h[k]) continue;
+        dst[slot] = b->h[k];
+        if (watch) dirty |= watch[slot];
+    }
+    return dirty;
+}
+
+static void op_bind_program(VkExec *ex, const void *payload) {
+    DrawCtx *const cx = ex->dc;
+    (void)cx;
+    const p_bind_program *b = payload;
+    ex->prog = b->prog, ex->prog_stages = b->stages;
+    cx->bind_gen++;
+}
+
+static void op_bind_state(VkExec *ex, const void *payload) {
+    DrawCtx *const cx = ex->dc;
+    (void)cx;
+    const p_bind_state *b = payload;
+    blend_st bs;
+    switch (b->kind) {
+    case 0:
+        memcpy(&bs, b->bytes, sizeof bs);
+        if (bs.target < 8) ex->pipe.blend[bs.target] = bs;
+        break;
+    case 1: memcpy(&ex->pipe.color, b->bytes, sizeof ex->pipe.color); break;
+    case 2: memcpy(&ex->pipe.chmask, b->bytes, sizeof ex->pipe.chmask); break;
+    case 3: memcpy(&ex->pipe.ms, b->bytes, sizeof ex->pipe.ms); break;
+    case 4: memcpy(&ex->pipe.poly, b->bytes, sizeof ex->pipe.poly); break;
+    case 5: memcpy(&ex->pipe.ds, b->bytes, sizeof ex->pipe.ds); break;
+    case 6: memcpy(&ex->point_size, b->bytes, sizeof ex->point_size); break;
+    }
+}
+
+static void op_bind_vattr(VkExec *ex, const void *payload) {
+    DrawCtx *const cx = ex->dc;
+    (void)cx;
+    const p_bind_vattr *b = payload;
+    if (b->first < 0 || b->n < 0 || b->first + b->n > 16) return;
+    memset(ex->pipe.vattr, 0, sizeof ex->pipe.vattr);   // the new list replaces the old one
+    memcpy(&ex->pipe.vattr[b->first], b->st, sizeof(uint32_t) * (size_t)b->n);
+}
+
+static void op_bind_vstream(VkExec *ex, const void *payload) {
+    DrawCtx *const cx = ex->dc;
+    (void)cx;
+    const p_bind_vstream *b = payload;
+    if (b->first < 0 || b->n < 0 || b->first + b->n > 16) return;
+    memset(ex->pipe.vstream, 0, sizeof ex->pipe.vstream);
+    memcpy(&ex->pipe.vstream[b->first], b->st, sizeof(vs_st) * (size_t)b->n);
+}
+
+static void op_bind_vbuf(VkExec *ex, const void *payload) {
+    DrawCtx *const cx = ex->dc;
+    (void)cx;
+    const p_bind_vbuf *b = payload;
+    if (b->first < 0 || b->n < 0 || b->first + b->n > 16) return;
+    memcpy(&ex->vbuf[b->first], b->r, sizeof(NVNbufferRange) * (size_t)b->n);
+}
+
+static void op_bind_ubo(VkExec *ex, const void *payload) {
+    DrawCtx *const cx = ex->dc;
+    (void)cx;
+    const p_bind_buf *b = payload;
+    if (b->stage >= 0 && b->stage < 8 && b->index >= 0 && b->index < 18) {
+        p_bind_buf *old = &ex->ubo[b->stage][b->index];
+        if (old->addr != b->addr || old->size != b->size)
+            cx->prep_dirty[VK_BR_GROUP_BUFFER] |= cx->prep_ubo[b->stage][b->index];
+        *old = *b;
+    }
+    else if (b->index >= 18 && b->index < 64) {   // NVN2 has more banks than Maxwell's 18: say which, once each
+        static uint64_t seen;
+        if (!(__atomic_fetch_or(&seen, 1ull << b->index, __ATOMIC_RELAXED) >> b->index & 1))
+            rt_log("vk: uniform buffer bind to index %d (bank %d), stage %d, %llu bytes: beyond Maxwell's banks, dropped",
+                   b->index, b->index + 3, b->stage, (unsigned long long)b->size);
+    }
+    cx->bind_gen++;
+}
+
+static void op_bind_ssbo(VkExec *ex, const void *payload) {
+    DrawCtx *const cx = ex->dc;
+    (void)cx;
+    const p_bind_buf *b = payload;
+    if (b->stage >= 0 && b->stage < 8 && b->index >= 0 && b->index < 16) {
+        p_bind_buf *old = &ex->ssbo[b->stage][b->index];
+        if (old->addr != b->addr || old->size != b->size)
+            cx->prep_dirty[VK_BR_GROUP_BUFFER] |= cx->prep_ssbo[b->stage][b->index];
+        *old = *b;
+    }
+    if (b->stage >= NVN_STAGE_TASK && b->stage <= NVN_STAGE_MESH && b->index >= 0 && b->index < 16) {   // once per slot
+        static uint32_t seen;
+        uint32_t bit = 1u << (16 * (b->stage - NVN_STAGE_TASK) + b->index);
+        if (!(__atomic_fetch_or(&seen, bit, __ATOMIC_RELAXED) & bit))
+            rt_log("vk: storage buffer bind, stage %d slot %d: %#llx, %llu bytes", b->stage, b->index,
+                   (unsigned long long)b->addr, (unsigned long long)b->size);
+    }
+    cx->bind_gen++;
+}
+
+static void op_bind_tex(VkExec *ex, const void *payload) {
+    DrawCtx *const cx = ex->dc;
+    (void)cx;
+    const p_bind_handles *b = payload;
+    cx->prep_dirty[VK_BR_GROUP_TEXTURE] |= bind_handles(b->stage >= 0 && b->stage < 8 ? ex->tex[b->stage] : NULL, 128, b,
+                                  b->stage >= 0 && b->stage < 8 ? cx->prep_tex[b->stage] : NULL);
+    ex->tex_serial++;
+    cx->bind_gen++;
+}
+
+static void op_bind_samp(VkExec *ex, const void *payload) {
+    DrawCtx *const cx = ex->dc;
+    (void)cx;
+    const p_bind_handles *b = payload;
+    bind_handles(b->stage >= 0 && b->stage < 8 ? ex->samp[b->stage] : NULL, 128, b, NULL);
+}
+
+static void op_bind_img(VkExec *ex, const void *payload) {
+    DrawCtx *const cx = ex->dc;
+    (void)cx;
+    const p_bind_handles *b = payload;
+    cx->prep_dirty[VK_BR_GROUP_BUFFER] |= bind_handles(b->stage >= 0 && b->stage < 8 ? ex->img[b->stage] : NULL, 32, b,
+                                  b->stage >= 0 && b->stage < 8 ? cx->prep_img[b->stage] : NULL);
+    ex->tex_serial++;   // the shader memo's handle check (feedback_scan reads only textures: a rescan at most)
+    cx->bind_gen++;
+}
+
+static void op_push_cc(VkExec *ex, const void *payload) {
+    DrawCtx *const cx = ex->dc;
+    (void)cx;
+    const p_push_cc *p = payload;
+    if (p->offset + (uint64_t)p->size <= sizeof ex->cs_push) memcpy(ex->cs_push + p->offset, p->data, p->size);
+    cx->bind_gen++;   // storage buffers may come from these words (push_ptr)
 }
 
 static void op_draw_impl(VkExec *ex, uint32_t op, const void *payload) {
-    DrawCtx *const cx = ex->dc;
     switch (op) {
-    case OP_BIND_PROGRAM: {
-        const p_bind_program *b = payload;
-        ex->prog = b->prog, ex->prog_stages = b->stages;
-        cx->bind_gen++;
-        break;
-    }
-    case OP_BIND_STATE: {
-        const p_bind_state *b = payload;
-        blend_st bs;
-        switch (b->kind) {
-        case 0:
-            memcpy(&bs, b->bytes, sizeof bs);
-            if (bs.target < 8) ex->pipe.blend[bs.target] = bs;
-            break;
-        case 1: memcpy(&ex->pipe.color, b->bytes, sizeof ex->pipe.color); break;
-        case 2: memcpy(&ex->pipe.chmask, b->bytes, sizeof ex->pipe.chmask); break;
-        case 3: memcpy(&ex->pipe.ms, b->bytes, sizeof ex->pipe.ms); break;
-        case 4: memcpy(&ex->pipe.poly, b->bytes, sizeof ex->pipe.poly); break;
-        case 5: memcpy(&ex->pipe.ds, b->bytes, sizeof ex->pipe.ds); break;
-        case 6: memcpy(&ex->point_size, b->bytes, sizeof ex->point_size); break;
-        }
-        break;
-    }
-    case OP_BIND_VATTR: {
-        const p_bind_vattr *b = payload;
-        if (b->first < 0 || b->n < 0 || b->first + b->n > 16) break;
-        memset(ex->pipe.vattr, 0, sizeof ex->pipe.vattr);   // the new list replaces the old one
-        memcpy(&ex->pipe.vattr[b->first], b->st, sizeof(uint32_t) * (size_t)b->n);
-        break;
-    }
-    case OP_BIND_VSTREAM: {
-        const p_bind_vstream *b = payload;
-        if (b->first < 0 || b->n < 0 || b->first + b->n > 16) break;
-        memset(ex->pipe.vstream, 0, sizeof ex->pipe.vstream);
-        memcpy(&ex->pipe.vstream[b->first], b->st, sizeof(vs_st) * (size_t)b->n);
-        break;
-    }
-    case OP_BIND_VBUF: {
-        const p_bind_vbuf *b = payload;
-        if (b->first < 0 || b->n < 0 || b->first + b->n > 16) break;
-        memcpy(&ex->vbuf[b->first], b->r, sizeof(NVNbufferRange) * (size_t)b->n);
-        break;
-    }
-    case OP_BIND_UBO: {
-        const p_bind_buf *b = payload;
-        if (b->stage >= 0 && b->stage < 8 && b->index >= 0 && b->index < 18) ex->ubo[b->stage][b->index] = *b;
-        else if (b->index >= 18 && b->index < 64) {   // NVN2 has more banks than Maxwell's 18: say which, once each
-            static uint64_t seen;
-            if (!(__atomic_fetch_or(&seen, 1ull << b->index, __ATOMIC_RELAXED) >> b->index & 1))
-                rt_log("vk: uniform buffer bind to index %d (bank %d), stage %d, %llu bytes: beyond Maxwell's banks, dropped",
-                       b->index, b->index + 3, b->stage, (unsigned long long)b->size);
-        }
-        cx->bind_gen++;
-        break;
-    }
-    case OP_BIND_SSBO: {
-        const p_bind_buf *b = payload;
-        if (b->stage >= 0 && b->stage < 8 && b->index >= 0 && b->index < 16) ex->ssbo[b->stage][b->index] = *b;
-        if (b->stage >= NVN_STAGE_TASK && b->stage <= NVN_STAGE_MESH && b->index >= 0 && b->index < 16) {   // once per slot
-            static uint32_t seen;
-            uint32_t bit = 1u << (16 * (b->stage - NVN_STAGE_TASK) + b->index);
-            if (!(__atomic_fetch_or(&seen, bit, __ATOMIC_RELAXED) & bit))
-                rt_log("vk: storage buffer bind, stage %d slot %d: %#llx, %llu bytes", b->stage, b->index,
-                       (unsigned long long)b->addr, (unsigned long long)b->size);
-        }
-        cx->bind_gen++;
-        break;
-    }
-    case OP_BIND_TEX: {
-        const p_bind_handles *b = payload;
-        bind_handles(b->stage >= 0 && b->stage < 8 ? ex->tex[b->stage] : NULL, 128, b);
-        ex->tex_serial++;
-        cx->bind_gen++;
-        break;
-    }
-    case OP_BIND_SAMP: {
-        const p_bind_handles *b = payload;
-        bind_handles(b->stage >= 0 && b->stage < 8 ? ex->samp[b->stage] : NULL, 128, b);
-        break;
-    }
-    case OP_BIND_IMG: {
-        const p_bind_handles *b = payload;
-        bind_handles(b->stage >= 0 && b->stage < 8 ? ex->img[b->stage] : NULL, 32, b);
-        ex->tex_serial++;   // the shader memo's handle check (feedback_scan reads only textures: a rescan at most)
-        cx->bind_gen++;
-        break;
-    }
+    case OP_BIND_PROGRAM: op_bind_program(ex, payload); break;
+    case OP_BIND_STATE: op_bind_state(ex, payload); break;
+    case OP_BIND_VATTR: op_bind_vattr(ex, payload); break;
+    case OP_BIND_VSTREAM: op_bind_vstream(ex, payload); break;
+    case OP_BIND_VBUF: op_bind_vbuf(ex, payload); break;
+    case OP_BIND_UBO: op_bind_ubo(ex, payload); break;
+    case OP_BIND_SSBO: op_bind_ssbo(ex, payload); break;
+    case OP_BIND_TEX: op_bind_tex(ex, payload); break;
+    case OP_BIND_SAMP: op_bind_samp(ex, payload); break;
+    case OP_BIND_IMG: op_bind_img(ex, payload); break;
     case OP_UPDATE_UB: op_update_ub(ex, payload); break;
-    case OP_PUSH_CC: {
-        const p_push_cc *p = payload;
-        if (p->offset + (uint64_t)p->size <= sizeof ex->cs_push) memcpy(ex->cs_push + p->offset, p->data, p->size);
-        cx->bind_gen++;   // storage buffers may come from these words (push_ptr)
-        break;
-    }
+    case OP_PUSH_CC: op_push_cc(ex, payload); break;
     case OP_DRAW: op_draw(ex, payload); break;
     case OP_DRAW_MESH: vk_exec_frame.draws_seen++; op_draw_mesh(ex, payload); break;
     case OP_DRAW_MESH_IND: vk_exec_frame.draws_seen++; op_draw_mesh_ind(ex, payload); break;
@@ -6538,6 +6846,73 @@ static void op_draw_impl(VkExec *ex, uint32_t op, const void *payload) {
     case OP_DRAW_IDX_IND: op_draw_idx_ind(ex, payload); break;
     case OP_DISPATCH_IND: op_dispatch_ind(ex, payload); break;
     default: rt_fatal("vk: op %s is not a draw op", nvn_op_name(op));
+    }
+}
+
+
+#include "vk_exec_state.h"
+
+static int replay_op_timing(void) {
+    static int on = -1;
+    if (on < 0) on = cfg_bool("NX2NAVI_REPLAY_TIME");
+    return on;
+}
+
+// The execution plan selects the operation handler once. Compiled state blocks use precomputed writes; individual
+// handlers retain their ordinary validation. Publication and optional per-operation timing boundaries are unchanged.
+#define EXEC_HANDLER(name, body, opcode, drawing) \
+    static void prepared_##name(VkExec *ex, const void *payload) { \
+        if (!ex->dc) ex->dc = dc; \
+        int batch = (drawing) && resource_prep_mode() ? rec_batch_begin(ex->cb) : 0; \
+        int timed = replay_op_timing(); \
+        uint64_t t0 = timed ? plat_now_ns() : 0; \
+        body; \
+        if (batch) rec_batch_end(batch); \
+        if (timed) perf_replay_op_at((drawing) ? PERF_RP_DRAW : PERF_RP_BIND, opcode, plat_now_ns() - t0); \
+    }
+EXEC_HANDLER(op_bind_program, op_bind_program(ex, payload), OP_BIND_PROGRAM, 0)
+EXEC_HANDLER(op_bind_state, op_bind_state(ex, payload), OP_BIND_STATE, 0)
+EXEC_HANDLER(op_bind_vattr, op_bind_vattr(ex, payload), OP_BIND_VATTR, 0)
+EXEC_HANDLER(op_bind_vstream, op_bind_vstream(ex, payload), OP_BIND_VSTREAM, 0)
+EXEC_HANDLER(op_bind_vbuf, op_bind_vbuf(ex, payload), OP_BIND_VBUF, 0)
+EXEC_HANDLER(op_bind_ubo, op_bind_ubo(ex, payload), OP_BIND_UBO, 0)
+EXEC_HANDLER(op_bind_ssbo, op_bind_ssbo(ex, payload), OP_BIND_SSBO, 0)
+EXEC_HANDLER(op_bind_tex, op_bind_tex(ex, payload), OP_BIND_TEX, 0)
+EXEC_HANDLER(op_bind_samp, op_bind_samp(ex, payload), OP_BIND_SAMP, 0)
+EXEC_HANDLER(op_bind_img, op_bind_img(ex, payload), OP_BIND_IMG, 0)
+EXEC_HANDLER(op_push_cc, op_push_cc(ex, payload), OP_PUSH_CC, 0)
+EXEC_HANDLER(op_draw, op_draw(ex, payload), OP_DRAW, 1)
+EXEC_HANDLER(op_draw_idx, op_draw_idx(ex, payload), OP_DRAW_IDX, 1)
+EXEC_HANDLER(op_draw_idx_ind, op_draw_idx_ind(ex, payload), OP_DRAW_IDX_IND, 1)
+EXEC_HANDLER(op_draw_mesh, (vk_exec_frame.draws_seen++, op_draw_mesh(ex, payload)), OP_DRAW_MESH, 1)
+EXEC_HANDLER(op_draw_mesh_ind, (vk_exec_frame.draws_seen++, op_draw_mesh_ind(ex, payload)), OP_DRAW_MESH_IND, 1)
+EXEC_HANDLER(op_dispatch, op_dispatch(ex, payload), OP_DISPATCH, 1)
+EXEC_HANDLER(op_dispatch_ind, op_dispatch_ind(ex, payload), OP_DISPATCH_IND, 1)
+EXEC_HANDLER(op_update_ub, op_update_ub(ex, payload), OP_UPDATE_UB, 1)
+#undef EXEC_HANDLER
+
+NvnExecFn vk_exec_draw_prepared_handler(uint32_t opcode) {
+    switch (opcode) {
+    case OP_BIND_PROGRAM: return prepared_op_bind_program;
+    case OP_BIND_STATE: return prepared_op_bind_state;
+    case OP_BIND_VATTR: return prepared_op_bind_vattr;
+    case OP_BIND_VSTREAM: return prepared_op_bind_vstream;
+    case OP_BIND_VBUF: return prepared_op_bind_vbuf;
+    case OP_BIND_UBO: return prepared_op_bind_ubo;
+    case OP_BIND_SSBO: return prepared_op_bind_ssbo;
+    case OP_BIND_TEX: return prepared_op_bind_tex;
+    case OP_BIND_SAMP: return prepared_op_bind_samp;
+    case OP_BIND_IMG: return prepared_op_bind_img;
+    case OP_PUSH_CC: return prepared_op_push_cc;
+    case OP_DRAW: return prepared_op_draw;
+    case OP_DRAW_IDX: return prepared_op_draw_idx;
+    case OP_DRAW_IDX_IND: return prepared_op_draw_idx_ind;
+    case OP_DRAW_MESH: return prepared_op_draw_mesh;
+    case OP_DRAW_MESH_IND: return prepared_op_draw_mesh_ind;
+    case OP_DISPATCH: return prepared_op_dispatch;
+    case OP_DISPATCH_IND: return prepared_op_dispatch_ind;
+    case OP_UPDATE_UB: return prepared_op_update_ub;
+    default: return NULL;
     }
 }
 
@@ -6563,10 +6938,12 @@ void vk_exec_op_draw(VkExec *ex, uint32_t op, const void *payload) {
     if (!ex->dc) ex->dc = dc;
     static int on = -1;
     if (on < 0) on = cfg_bool("NX2NAVI_REPLAY_TIME");
-    if (!on) { op_draw_impl(ex, op, payload); return; }
-    uint64_t t0 = plat_now_ns();
+    int drawing = op_is_draw(op);
+    int batch = drawing && resource_prep_mode() ? rec_batch_begin(ex->cb) : 0;
+    uint64_t t0 = on ? plat_now_ns() : 0;
     op_draw_impl(ex, op, payload);
-    perf_replay_op_at(op_is_draw(op) ? PERF_RP_DRAW : PERF_RP_BIND, op, plat_now_ns() - t0);
+    if (batch) rec_batch_end(batch);    // implementation early returns rejoin here; pure state ops have no scope
+    if (on) perf_replay_op_at(drawing ? PERF_RP_DRAW : PERF_RP_BIND, op, plat_now_ns() - t0);
 }
 
 // NX2NAVI_TRACE=perf "mem: sizes" (perf.c): the image view cache (under the texture lock), the spare descriptor pools

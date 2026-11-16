@@ -23,6 +23,7 @@
 #include "nvn_tex.h"
 #include "platform/platform.h"
 #include "prof.h"
+#include "resource_prep.h"
 #include "tex.h"
 #include "vk.h"
 #include "vk_exec.h"
@@ -55,6 +56,7 @@ typedef struct Group Group;
 typedef struct {
     VkExec ex;                          // the state at its first op, then the state it records with
     const op_hdr *h;                    // its first op
+    NvnRecordPlan plan;                 // immutable executable metadata under the command copy's replay lifetime
     uint32_t nops;                      // the ops it records (JUMPs not counted)
     uint32_t cond0, ncond;              // its render conditions' decisions in its group's cond
     uint64_t oq;                        // the occlusion counting at its first op (vk_exec_xfer_chunk_state)
@@ -196,8 +198,23 @@ uint64_t vk_exec_submit_seq;
 void vk_exec_frame_log(const tex_t *p, uint64_t frame) {
     vk_exec_cond_frame_end(frame);   // a frame boundary in replay order (present_image runs on the replay thread)
     runs_frame(frame);
-    if (!(rt_trace & RT_TRACE_GFX)) return;
+    vk_exec_draw_prepared_stats_collect();
     VkExecFrame *f = &vk_exec_frame;
+    if (f->prep_builds && ((rt_trace & RT_TRACE_GFX) || ((rt_trace & RT_TRACE_PERF) && frame % 60 == 0))) {
+        rt_log("resource prep: frame %llu: builds %llu descriptors %llu aggregate-skipped %llu reused %llu snapshot-reused %llu "
+               "resolved %llu ordered %llu checked %llu proof-descriptors %llu renewals %llu renewed-descriptors %llu",
+               (unsigned long long)frame, (unsigned long long)f->prep_builds,
+               (unsigned long long)f->prep_descriptors, (unsigned long long)f->prep_aggregate_skipped,
+               (unsigned long long)f->prep_reused,
+               (unsigned long long)f->prep_snapshot_reused, (unsigned long long)f->prep_resolved,
+               (unsigned long long)f->prep_ordered, (unsigned long long)f->prep_checked,
+               (unsigned long long)f->prep_proof_descriptors, (unsigned long long)f->prep_renewals,
+               (unsigned long long)f->prep_renewed_descriptors);
+        f->prep_builds = f->prep_descriptors = f->prep_aggregate_skipped = f->prep_reused = f->prep_snapshot_reused =
+            f->prep_resolved = f->prep_ordered = f->prep_checked = f->prep_proof_descriptors =
+            f->prep_renewals = f->prep_renewed_descriptors = 0;
+    }
+    if (!(rt_trace & RT_TRACE_GFX)) return;
     uint64_t ew, eu, el, ed;
     vk_exec_event_stats(&ew, &eu, &el, &ed);
     int hit = 0;
@@ -1196,7 +1213,7 @@ int vk_exec_held(void) { return evo_pending; }
 #define ST_LO offsetof(VkExec, rt)
 #define ST_HI offsetof(VkExec, views)
 
-static const op_hdr *walk(VkExec *ex, const op_hdr *h, int depth);
+static const op_hdr *walk(VkExec *ex, const op_hdr *h, int depth, uint64_t owner);
 
 // ---- event order trace (NX2NAVI_EVO_TRACE=1, diagnostics)
 // The order in which a frame's submissions, waits, signals and held parts were replayed, as a string of tokens:
@@ -1336,6 +1353,7 @@ static void st_swap(VkExec *ex, uint8_t *buf) {
     memcpy(tmp, (uint8_t *)ex + ST_LO, sizeof tmp);
     memcpy((uint8_t *)ex + ST_LO, buf, sizeof tmp);
     memcpy(buf, tmp, sizeof tmp);
+    vk_exec_draw_state_adopted(ex);
     ex->rt_resolved = 0;
     ex->dirty = VK_EXEC_DIRTY_ALL;
     ex->tex_serial++;
@@ -1442,7 +1460,7 @@ static int cont_walk(VkExec *ex, Cont *c) {
     for (; c->i < c->n; c->i++) {
         const op_hdr *from = c->at ? nvn_op_next(c->at) : nvn_op_first(c->h[c->i]);
         c->at = NULL;
-        const op_hdr *stop = walk(ex, from, 0);
+        const op_hdr *stop = walk(ex, from, 0, c->h[c->i]);
         if (stop) {
             c->at = stop;
             c->since = vk_exec_submit_seq;
@@ -1497,6 +1515,7 @@ static void evo_resume(VkExec *ex) {
             vk_exec_pass_end(ex);
             vk_exec_barrier(ex);
             memcpy((uint8_t *)ex + ST_LO, mine, ST_HI - ST_LO);   // the running stream's state back
+            vk_exec_draw_state_adopted(ex);
             ex->rt_resolved = 0;
             ex->dirty = VK_EXEC_DIRTY_ALL;
             ex->tex_serial++;
@@ -1687,9 +1706,8 @@ int vk_exec_mesh_run(const void *cur, const void **out, int max) {
 }
 
 // One op of the stream other than those that steer the walk (END, JUMP, CALL and WAIT_EVENT: walk).
-static void op_one(VkExec *ex, const op_hdr *h) {
-    const void *a = nvn_op_payload(h);
-    switch (h->op) {
+static inline void op_payload(VkExec *ex, uint32_t op, const void *a) {
+    switch (op) {
     case OP_BEGIN: break;
     case OP_SET_RT: set_rt(ex, a); break;
     case OP_CLEAR_COLOR: clear_color(ex, a); break;
@@ -1740,24 +1758,85 @@ static void op_one(VkExec *ex, const op_hdr *h) {
     case OP_SET_SAMP_POOL: ex->samp_pool = ((const p_set_pool *)a)->pool; break;
     case OP_BARRIER: barrier_to_why(ex, NULL, NULL, 0, BR_GAME); break;
     case OP_DRAW: case OP_DRAW_IDX: case OP_DISPATCH: case OP_UPDATE_UB: case OP_DRAW_IDX_IND: case OP_DISPATCH_IND:
-        if (h->op == OP_DRAW || h->op == OP_DRAW_IDX || h->op == OP_DRAW_IDX_IND) vk_exec_frame.draws_seen++, split_draws++;
-        if (h->op == OP_DISPATCH || h->op == OP_DISPATCH_IND) vk_exec_frame.dispatches++, split_draws++;
+        if (op == OP_DRAW || op == OP_DRAW_IDX || op == OP_DRAW_IDX_IND) vk_exec_frame.draws_seen++, split_draws++;
+        if (op == OP_DISPATCH || op == OP_DISPATCH_IND) vk_exec_frame.dispatches++, split_draws++;
         // fall through
     case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF:
     case OP_BIND_UBO: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_PUSH_CC:
     case OP_DRAW_MESH: case OP_DRAW_MESH_IND:
-        vk_exec_op_draw(ex, h->op, a);
+        vk_exec_op_draw(ex, op, a);
         break;
     case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_CLEAR_TEX:
-        if (h->op != OP_CLEAR_TEX) vk_exec_frame.copies++;
-        if (vk_dump_armed) vk_dump_copy(ex, h->op, a);
+        if (op != OP_CLEAR_TEX) vk_exec_frame.copies++;
+        if (vk_dump_armed) vk_dump_copy(ex, op, a);
         // fall through
     case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_RESET_COUNTER: case OP_RENDER_ENABLE: case OP_RENDER_COND:
     case OP_CLEAR_BUF:
-        vk_exec_op_xfer(ex, h->op, a);
+        vk_exec_op_xfer(ex, op, a);
         break;
-    default: rt_fatal("vk: op %s has no replay handler", nvn_op_name(h->op));
+    default: rt_fatal("vk: op %s has no replay handler", nvn_op_name(op));
     }
+}
+
+static void op_one(VkExec *ex, const op_hdr *h) { op_payload(ex, h->op, nvn_op_payload(h)); }
+
+// These functions are selected once while the immutable execution plan is built. The draw consumer supplies its
+// own typed entry points; other ordered effects retain their authoritative implementation with a fixed operation.
+#define EXEC_FIXED_OPS(X) \
+    X(OP_BEGIN) X(OP_SET_RT) X(OP_CLEAR_COLOR) X(OP_CLEAR_DS) X(OP_VIEWPORTS) X(OP_SCISSOR) \
+    X(OP_DEPTH_RANGE) X(OP_STENCIL) X(OP_POLY_OFFSET) X(OP_BLEND_COLOR) X(OP_DEPTH_CLAMP) \
+    X(OP_RASTER_DISCARD) X(OP_PRIM_RESTART) X(OP_COPY_STRIDE) X(OP_SET_TEX_POOL) X(OP_SET_SAMP_POOL) \
+    X(OP_BARRIER) X(OP_COPY_B2B) X(OP_COPY_B2T) X(OP_COPY_T2B) X(OP_COPY_T2T) X(OP_CLEAR_TEX) \
+    X(OP_SIGNAL_EVENT) X(OP_REPORT_COUNTER) X(OP_RESET_COUNTER) X(OP_RENDER_ENABLE) X(OP_RENDER_COND) X(OP_CLEAR_BUF)
+#define EXEC_FIXED_DEFINE(op) static void exec_##op(VkExec *ex, const void *a) { op_payload(ex, op, a); }
+EXEC_FIXED_OPS(EXEC_FIXED_DEFINE)
+#undef EXEC_FIXED_DEFINE
+
+NvnExecFn gfx_exec_prepared_handler(uint32_t opcode) {
+    NvnExecFn draw = vk_exec_draw_prepared_handler(opcode);
+    if (draw) return draw;
+    switch (opcode) {
+#define EXEC_FIXED_CASE(op) case op: return exec_##op;
+        EXEC_FIXED_OPS(EXEC_FIXED_CASE)
+#undef EXEC_FIXED_CASE
+    default: return NULL;
+    }
+}
+#undef EXEC_FIXED_OPS
+
+static int exec_plan_enabled(void) {
+    // Per-operation diagnostics need the uncoalesced instruction sequence. Normal/checking execution consumes the
+    // same prepared representation; its state oracle must never repeat draws or resource side effects.
+    return resource_prep_mode() && !vk_dump_armed && RR.on <= 0 && !cfg_bool("NX2NAVI_REPLAY_TIME");
+}
+
+enum { EXEC_MAIN, EXEC_WORKER, EXEC_FRONT, EXEC_PATHS };
+typedef struct { uint64_t blocks, state_ops, direct, reference, front_draws; unsigned path; } ExecPlanStats;
+static ExecPlanStats exec_totals[EXEC_PATHS];
+static void exec_stats_publish(ExecPlanStats *s) {
+    ExecPlanStats *d = &exec_totals[s->path];
+#define EXEC_PUBLISH(field) if (s->field) __atomic_add_fetch(&d->field, s->field, __ATOMIC_RELAXED)
+    EXEC_PUBLISH(blocks); EXEC_PUBLISH(state_ops); EXEC_PUBLISH(direct); EXEC_PUBLISH(reference); EXEC_PUBLISH(front_draws);
+#undef EXEC_PUBLISH
+}
+static void exec_stats_step(ExecPlanStats *s, const NvnExecStep *step) {
+    if (!step || (step->opcode != NVN_EXEC_STATE && !step->run)) s->reference++;
+    else if (step->opcode == NVN_EXEC_STATE) s->blocks++, s->state_ops += step->ops;
+    else s->direct++;
+}
+
+static void exec_step_run(VkExec *ex, const NvnRecordPlan *plan, const NvnExecStep *step) {
+    if (step->opcode == NVN_EXEC_STATE) {
+        vk_exec_draw_state_apply(ex, plan->commands, plan->state_data + step->state_offset);
+        return;
+    }
+    const op_hdr *h = (const op_hdr *)(plan->commands + step->begin);
+    if (!step->run) { op_one(ex, h); return; }
+    // The direct draw entry points preserve their draw-context and publication logic. These two counters belong
+    // to the outer executor; mesh counters remain in the draw consumer, as in the reference path.
+    if (step->flags & NVN_EXEC_DRAW) vk_exec_frame.draws_seen++, split_draws++;
+    if (step->flags & NVN_EXEC_DISPATCH) vk_exec_frame.dispatches++, split_draws++;
+    step->run(ex, nvn_op_payload(h));
 }
 
 // ---- replay workers (NX2NAVI_REPLAY_WORKERS, default 3; 0: the replay records every op on the submitting thread)
@@ -1824,17 +1903,7 @@ static void op_one(VkExec *ex, const op_hdr *h) {
 
 // The ops a run may hold; JUMP is followed.
 static int run_op(uint32_t op) {
-    switch (op) {
-    case OP_BEGIN: case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_STENCIL: case OP_POLY_OFFSET:
-    case OP_BLEND_COLOR: case OP_DEPTH_CLAMP: case OP_RASTER_DISCARD: case OP_PRIM_RESTART: case OP_COPY_STRIDE:
-    case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR:
-    case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_UBO: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_SAMP:
-    case OP_BIND_IMG: case OP_PUSH_CC: case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_IDX_IND: case OP_DRAW_MESH:
-    case OP_DRAW_MESH_IND: case OP_REPORT_COUNTER: case OP_RESET_COUNTER: case OP_RENDER_ENABLE: case OP_RENDER_COND:
-    case OP_UPDATE_UB: case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS:
-        return 1;
-    default: return 0;
-    }
+    return nvn_record_op_class(op) != NVN_PLAN_SERIAL;
 }
 
 typedef struct {
@@ -1855,6 +1924,7 @@ static struct {
     RwWorker *w[RW_MAX];
     const op_hdr *skip_to[CALL_DEPTH + 1];   // per call depth: the walk read ahead to this op, a group too small
     uint64_t groups, group_draws, chunks, serial_draws, wait_ns;   // since the last perf line
+    uint64_t planned_groups, planned_draws, plan_fallbacks, front_planned_draws;
     uint64_t end_draws[5];              // draws of groups by what ended them (group_peek's GE_*), since the last perf line
     uint64_t small_end[5];              // ... of those too small to split
     uint64_t run_end[OP_COUNT_];        // draws of groups that an op outside groups ended, by that op
@@ -2107,11 +2177,56 @@ static uint32_t group_peek(const VkExec *ex, const op_hdr *h, const op_hdr **end
     return draws;
 }
 
-static Chunk *chunk_open(Group *g, const VkExec *ex, const op_hdr *h, int idx) {
+// Ordinary state/draw stretches have already been counted when the immutable command copy was made. Only the
+// boundaries whose meaning depends on current replay state are inspected here. An interior resume or the read limit
+// landing inside a span uses the original walker; no approximate group length changes scheduling or ordering.
+static int group_peek_plan(const VkExec *ex, const NvnRecordPlan *plan, const op_hdr *h,
+                           const op_hdr **end, int *why, uint32_t *end_op, uint32_t *draws) {
+    if (!plan || !plan->nspans) return 0;
+    uintptr_t base = (uintptr_t)plan->commands, at = (uintptr_t)h;
+    if (at < base || at - base >= plan->bytes) return 0;
+    size_t offset = (size_t)(at - base), lo = 0, hi = plan->nspans;
+    while (lo < hi) {
+        size_t m = lo + (hi - lo) / 2;
+        if (plan->spans[m].begin < offset) lo = m + 1;
+        else hi = m;
+    }
+    if (lo == plan->nspans || plan->spans[lo].begin != offset) return 0;
+    uint32_t ops = 0;
+    *draws = 0, *end_op = 0, *why = GE_LIMIT;
+    int begun = 0, mesh_serial = vk_ctx()->mesh_fallback || vk_gpu_passes_capturing();
+    const p_set_rt *rt = &ex->rt;
+    for (size_t i = lo; i < plan->nspans; i++) {
+        const NvnRecordSpan *s = &plan->spans[i];
+        h = (const op_hdr *)(plan->commands + s->begin);
+        if (ops == GROUP_PEEK) { *end = h; return 1; }
+        if (s->kind == NVN_PLAN_SERIAL) {
+            *why = GE_RUN, *end_op = h->op, *end = h;
+            return 1;
+        }
+        if (s->kind == NVN_PLAN_UPDATE) { *why = GE_UB, *end = h; return 1; }
+        if (s->kind == NVN_PLAN_MESH && mesh_serial) { *why = GE_MESH, *end = h; return 1; }
+        if (s->kind == NVN_PLAN_TARGET) {
+            const p_set_rt *next = nvn_op_payload(h);
+            if (memcmp(rt, next, sizeof *rt)) {
+                if (begun) { *why = GE_TARGET, *end = h; return 1; }
+                rt = next;
+            }
+        }
+        if (s->ops > GROUP_PEEK - ops) return 0;
+        ops += s->ops;
+        *draws += s->draws;
+        if (s->draws || s->kind == NVN_PLAN_CLEAR) begun = 1;
+    }
+    return 0;   // a valid recording has an explicit END boundary; unknown metadata keeps the original path
+}
+
+static Chunk *chunk_open(Group *g, const VkExec *ex, const op_hdr *h, int idx, const NvnRecordPlan *plan) {
     Chunk *c = &g->c[idx];
     memcpy(&c->ex, ex, sizeof *ex);
     c->h = h, c->nops = 0, c->cond0 = g->ncond, c->ncond = 0, c->idx = idx, c->g = g, c->oq = vk_exec_xfer_chunk_state();
     c->nslots = 0, c->brk = 0;
+    c->plan = plan ? *plan : (NvnRecordPlan){0};
     return c;
 }
 
@@ -2152,6 +2267,7 @@ static void chunk_record(Chunk *c, int pool) {
     if (pool < RW.n) ex->dc = RW.w[pool]->dc;
     else if (help) ex->dc = RW.help_dc, vk_exec_draw_ctx_use(RW.help_dc);
     x_cur = ex, rw_chunk = c, rw_ordered = !c->idx && groups_before_done(g);
+    vk_exec_draw_state_adopted(ex);
     vk_exec_xfer_worker(1, g->cond + c->cond0, c->ncond, c->oq, c->slot0, c->nslots, c->idx, (int)(g - GQ));
     ex->cb = vk_sync_worker_begin(pool);
     // the replay's command buffer before the group ended behind a full barrier, with every image in GENERAL
@@ -2160,23 +2276,32 @@ static void chunk_record(Chunk *c, int pool) {
     ex->views = NULL, ex->nviews = ex->cap_views = 0;
     vk_exec_draw_new_cb();
     const op_hdr *o = c->h;
+    size_t exec_cursor = SIZE_MAX;
+    int executable = exec_plan_enabled();
+    ExecPlanStats stats __attribute__((cleanup(exec_stats_publish))) = {.path = EXEC_WORKER};
     for (uint32_t k = 0; k < c->nops;) {
         if (o->op == OP_JUMP) {
             o = (const op_hdr *)(uintptr_t)((const p_jump *)nvn_op_payload(o))->target;
             continue;
         }
-        if (!op_linear(o->op)) c->brk++;
+        const NvnExecStep *step = executable ? nvn_record_exec_slice(&c->plan, o, NULL, c->nops - k, &exec_cursor) : NULL;
+        if (step ? !(step->flags & NVN_EXEC_LINEAR) : !op_linear(o->op)) c->brk++;
         rw_op = o;
-        op_one(ex, o);
+        if (step) exec_step_run(ex, &c->plan, step);
+        else op_one(ex, o);
+        if (c->plan.nexec) exec_stats_step(&stats, step);
         if (vk_texture_deferred_take()) {   // a lookup would have made or taken back a texture entry: in turn, again
             vk_exec_pass_end(ex);
             ex->rt_resolved = 0, ex->dirty = VK_EXEC_DIRTY_ALL;
             vk_exec_draw_new_cb();
             vk_exec_turn();
             __atomic_add_fetch(&RW.redos, 1, __ATOMIC_RELAXED);
-            op_one(ex, o);
+            if (step) exec_step_run(ex, &c->plan, step);
+            else op_one(ex, o);
+            if (c->plan.nexec) exec_stats_step(&stats, step);
         }
-        k++, o = nvn_op_next(o);
+        if (step) k += step->ops, o = (const op_hdr *)(c->plan.commands + step->end);
+        else k++, o = nvn_op_next(o);
     }
     if (!c->idx) __atomic_store_n(&g->hooks, 1, __ATOMIC_RELEASE);   // a chunk 0 that began no pass
     vk_exec_barrier(ex);   // the next command buffer starts after it, every image back in GENERAL
@@ -2186,8 +2311,10 @@ static void chunk_record(Chunk *c, int pool) {
     ex->views = NULL;
     c->cb = ex->cb, c->recorded = ex->recorded;
     vk_exec_xfer_worker(0, NULL, 0, 0, 0, 0, 0, 0);
+    vk_exec_draw_prepared_stats_flush(ex);
     x_cur = was, rw_chunk = NULL;
     if (help) vk_exec_draw_ctx_use(NULL);
+    if (was) vk_exec_draw_state_adopted(was);   // helping may have used the original stream's DrawCtx
     __atomic_add_fetch(&RW.chunk_ns, kern_now_ns() - t0, __ATOMIC_RELAXED);
     gfx_tl_note('d', 0, (uint64_t)c->idx, 0);
     __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
@@ -2281,11 +2408,23 @@ static void op_again(VkExec *ex, const op_hdr *h) {
 // The submitting thread, at op h of the walk: when a group large enough to split starts here, it is recorded by the
 // workers and this thread, and the walk goes on with the op that ended it, which is returned; otherwise h (the walk
 // replays the group itself, without reading ahead again before its end).
-static const op_hdr *group_start(VkExec *ex, const op_hdr *h, int depth) {
+static const op_hdr *group_start(VkExec *ex, const op_hdr *h, int depth, const NvnRecordPlan *plan) {
     const op_hdr *end;
     int why;
     uint32_t end_op;
-    uint32_t draws = group_peek(ex, h, &end, &why, &end_op);
+    uint32_t draws;
+    int planned = group_peek_plan(ex, plan, h, &end, &why, &end_op, &draws);
+    if (!planned) {
+        if (plan) RW.plan_fallbacks++;
+        draws = group_peek(ex, h, &end, &why, &end_op);
+    } else if (resource_prep_mode() == 2) {
+        const op_hdr *ref_end;
+        int ref_why;
+        uint32_t ref_op, ref_draws = group_peek(ex, h, &ref_end, &ref_why, &ref_op);
+        if (draws != ref_draws || end != ref_end || why != ref_why || end_op != ref_op)
+            rt_fatal("vk: prepared command group differs from reference walk");
+    }
+    if (planned) RW.planned_groups++, RW.planned_draws += draws;
     if (why == GE_RUN && end_op < OP_COUNT_) RW.run_end[end_op] += draws;
     if (end == h) return h;   // an op the submitting thread replays itself
     RW.end_draws[why] += draws;
@@ -2312,14 +2451,62 @@ static const op_hdr *group_start(VkExec *ex, const op_hdr *h, int depth) {
     int nc = 1, cut = 0;
     g->ncond = 0;
     vk_exec_xfer_group((int)(g - GQ));
-    Chunk *c = chunk_open(g, ex, h, 0);
+    Chunk *c = chunk_open(g, ex, h, 0, plan);
+    size_t front_cursor = SIZE_MAX;
+    size_t exec_cursor = SIZE_MAX;
+    size_t summary_cursor = SIZE_MAX;
+    int executable = exec_plan_enabled();
+    ExecPlanStats stats __attribute__((cleanup(exec_stats_publish))) = {.path = EXEC_FRONT};
     for (const op_hdr *o = h; o != end;) {
         const void *a = nvn_op_payload(o);
         if (o->op == OP_JUMP) {
             o = (const op_hdr *)(uintptr_t)((const p_jump *)a)->target;
             continue;
         }
-        if (cut) c = chunk_open(g, ex, o, nc++), cd = 0, cut = 0;
+        if (cut) c = chunk_open(g, ex, o, nc++, plan), cd = 0, cut = 0;
+        const NvnFrontStep *summary = executable ?
+            nvn_record_front_slice(plan, o, end, nc >= n ? UINT32_MAX : per - cd, &summary_cursor) : NULL;
+        if (summary) {
+            // The front pass needs only final state at the next chunk/ordered boundary. It never emits these draws,
+            // so intermediate assignments superseded inside this summary need not be applied to its queue state.
+            vk_exec_draw_state_apply(ex, plan->commands, plan->state_data + summary->state_offset);
+            if (vk_exec_xfer_counting() && !ex->render_disabled) c->nslots += summary->draws;
+            c->nops += summary->ops, cd += summary->draws;
+            stats.blocks++, stats.state_ops += summary->ops - summary->draws, stats.front_draws += summary->draws;
+            if (cd == per && nc < n) cut = 1;
+            o = (const op_hdr *)(plan->commands + summary->end);
+            continue;
+        }
+        const NvnExecStep *step = executable ? nvn_record_exec_slice(plan, o, end, UINT32_MAX, &exec_cursor) : NULL;
+        if (step && step->opcode == NVN_EXEC_STATE) {
+            exec_step_run(ex, plan, step);
+            exec_stats_step(&stats, step);
+            c->nops += step->ops;
+            o = (const op_hdr *)(plan->commands + step->end);
+            continue;
+        }
+        if (o->op == OP_DRAW || o->op == OP_DRAW_IDX || o->op == OP_DRAW_IDX_IND) {
+            uint32_t stride = 0, count = nvn_record_draw_run(plan, o, end, &front_cursor, &stride);
+            if (count) {
+                // No bind, query state, render condition or ordered operation lies inside this span. Only the front
+                // pass is compressed: each chunk retains the original first record and exact operation count.
+                if (nc < n && count > per - cd) count = per - cd;
+                const op_hdr *next = (const op_hdr *)((const uint8_t *)o + (size_t)count * stride);
+                if (resource_prep_mode() == 2) {
+                    const op_hdr *ref = o;
+                    for (uint32_t k = 0; k < count; k++, ref = nvn_op_next(ref))
+                        if ((ref->op != OP_DRAW && ref->op != OP_DRAW_IDX && ref->op != OP_DRAW_IDX_IND) ||
+                            ref->size != stride) rt_fatal("vk: prepared front-pass draw run differs from records");
+                    if (ref != next) rt_fatal("vk: prepared front-pass draw run end differs from records");
+                }
+                if (vk_exec_xfer_counting() && !ex->render_disabled) c->nslots += count;
+                c->nops += count, cd += count;
+                RW.front_planned_draws += count;
+                if (cd == per && nc < n) cut = 1;
+                o = next;
+                continue;
+            }
+        }
         switch (o->op) {
         case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_IDX_IND: case OP_DRAW_MESH: case OP_DRAW_MESH_IND:
             if (vk_exec_xfer_counting() && !ex->render_disabled) c->nslots++;   // at most one query each
@@ -2338,7 +2525,11 @@ static const op_hdr *group_start(VkExec *ex, const op_hdr *h, int depth) {
             }
             break;
         }
-        default: op_one(ex, o); break;   // state, binds, render targets
+        default:
+            if (step && step->opcode != NVN_EXEC_STATE) exec_step_run(ex, plan, step);
+            else op_one(ex, o);
+            if (plan && plan->nexec) exec_stats_step(&stats, step && step->opcode != NVN_EXEC_STATE ? step : NULL);
+            break;   // state, binds, render targets
         }
         c->nops++;
         o = nvn_op_next(o);
@@ -2382,15 +2573,22 @@ static const op_hdr *group_start(VkExec *ex, const op_hdr *h, int depth) {
     return end;
 }
 
-static const op_hdr *walk(VkExec *ex, const op_hdr *h, int depth) {
+static const op_hdr *walk(VkExec *ex, const op_hdr *h, int depth, uint64_t owner) {
+    NvnRecordPlan plan;
+    int prepared = nvn_record_plan(owner, &plan);
+    int executable = prepared && exec_plan_enabled();
+    size_t exec_cursor = SIZE_MAX;
+    ExecPlanStats stats __attribute__((cleanup(exec_stats_publish))) = {.path = EXEC_MAIN};
     RW.skip_to[depth] = NULL;
     for (;;) {
-        if (h->size < sizeof *h || (h->size & 7) || h->op >= OP_COUNT_)
+        const NvnExecStep *step = executable ? nvn_record_exec_at(&plan, h, &exec_cursor) : NULL;
+        if (!step && (h->size < sizeof *h || (h->size & 7) || h->op >= OP_COUNT_))
             rt_fatal("vk: corrupt command record at %p: op %u size %u", (const void *)h, h->op, h->size);
         if (RW.skip_to[depth] == h) RW.skip_to[depth] = NULL;   // the small group read ahead is behind
         if (Q.drained < Q.out && Q.drained < __atomic_load_n(&Q.done, __ATOMIC_ACQUIRE)) groups_put_done(ex);
-        if (RW.n > 0 && !RW.skip_to[depth] && !evo_in && h->op != OP_JUMP && run_op(h->op)) {
-            const op_hdr *stop = group_start(ex, h, depth);
+        if (RW.n > 0 && !RW.skip_to[depth] && !evo_in && h->op != OP_JUMP &&
+            (step ? (step->flags & NVN_EXEC_RUN) : run_op(h->op))) {
+            const op_hdr *stop = group_start(ex, h, depth, prepared ? &plan : NULL);
             if (stop != h) {
                 if (split_draws && split_wanted()) maybe_split(ex);
                 h = stop;
@@ -2398,15 +2596,17 @@ static const op_hdr *walk(VkExec *ex, const op_hdr *h, int depth) {
             }
         }
         const void *a = nvn_op_payload(h);
+        if (step && step->opcode == NVN_EXEC_STATE && RW.skip_to[depth])
+            step = nvn_record_exec_slice(&plan, h, RW.skip_to[depth], UINT32_MAX, &exec_cursor);
         AH.at[depth] = h, AH.depth = depth;   // where vk_exec_ahead reads on from
         if (RR.on > 0) runs_op(h->op);
-        if (!op_linear(h->op)) vk_exec_brk++;
+        if (step ? !(step->flags & NVN_EXEC_LINEAR) : !op_linear(h->op)) vk_exec_brk++;
         switch (h->op) {
         case OP_END: return NULL;
         case OP_JUMP: h = (const op_hdr *)(uintptr_t)((const p_jump *)a)->target; continue;
         case OP_CALL:
             if (depth >= CALL_DEPTH) rt_fatal("vk: command buffer calls nested deeper than %d", CALL_DEPTH);
-            walk(ex, nvn_op_first(((const p_jump *)a)->target), depth + 1);
+            walk(ex, nvn_op_first(((const p_jump *)a)->target), depth + 1, ((const p_jump *)a)->target);
             break;
         case OP_WAIT_EVENT: {
             int met = vk_exec_wait_event(a);
@@ -2422,15 +2622,18 @@ static const op_hdr *walk(VkExec *ex, const op_hdr *h, int depth) {
                 if (Q.drained < Q.out && !pipe_op(h->op)) RW.pd_op[h->op]++, group_drain(ex, PW_OP);
                 int k = ser_kind(h->op);
                 uint64_t t = kern_now_ns();
-                op_one(ex, h);
+                if (step) exec_step_run(ex, &plan, step);
+                else op_one(ex, h);
                 if (vk_texture_deferred_take()) op_again(ex, h);
-                RW.ser_n[k]++, RW.ser_ns[k] += kern_now_ns() - t;
-            } else op_one(ex, h);
+                RW.ser_n[k] += step ? step->ops : 1, RW.ser_ns[k] += kern_now_ns() - t;
+            } else if (step) exec_step_run(ex, &plan, step);
+            else op_one(ex, h);
+            if (plan.nexec) exec_stats_step(&stats, step);
             break;
         }
         if (vk_exec_signalled && depth == 0 && !evo_in) evo_resume(ex);   // their ops go through this walk's checks
         if (split_draws && split_wanted()) maybe_split(ex);
-        h = nvn_op_next(h);
+        h = step ? (const op_hdr *)(plan.commands + step->end) : nvn_op_next(h);
     }
 }
 
@@ -2548,7 +2751,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
         AH.handles = handles, AH.n = n, AH.live = 1;
         for (int i = 0; i < n; i++) {
             AH.i = i;
-            const op_hdr *stop = walk(ex, nvn_op_first(handles[i]), 0);
+            const op_hdr *stop = walk(ex, nvn_op_first(handles[i]), 0, handles[i]);
             if (!stop) continue;
             cont_push(slot, cont_new(handles, n, i, stop));   // the rest of this submission waits for its signal
             evo_held++;
@@ -2561,6 +2764,7 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     group_drain(ex, PW_END);
     vk_exec_pass_end(ex);
     if (RR.on > 0) runs_break(RB_SUBMIT);
+    vk_exec_draw_prepared_stats_flush(ex);
     x_cur = NULL;
     vk_exec_event_sync(0);
     if (ex->recorded) vk_exec_barrier(ex), vk_exec_pool_marks(ex);   // later submissions see this one's writes
@@ -2597,6 +2801,20 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
         char cbs[1600];
         vk_sync_cb_stats(cbs, sizeof cbs);
         rt_log("perf: completion thread since the last line, by callback (distance from vk_completion_add):%s", cbs);
+        for (unsigned i = 0; i < EXEC_PATHS; i++) {
+            static const char *const names[] = {"main", "workers", "front"};
+            ExecPlanStats *s = &exec_totals[i];
+            uint64_t blocks = __atomic_exchange_n(&s->blocks, 0, __ATOMIC_RELAXED);
+            uint64_t state_ops = __atomic_exchange_n(&s->state_ops, 0, __ATOMIC_RELAXED);
+            uint64_t direct = __atomic_exchange_n(&s->direct, 0, __ATOMIC_RELAXED);
+            uint64_t reference = __atomic_exchange_n(&s->reference, 0, __ATOMIC_RELAXED);
+            uint64_t front_draws = __atomic_exchange_n(&s->front_draws, 0, __ATOMIC_RELAXED);
+            if (blocks || direct || reference)
+                rt_log("execution plans: %s: %llu state blocks cover %llu original operations; %llu typed operations; "
+                       "%llu reference operations; %llu draws covered by front summaries", names[i],
+                       (unsigned long long)blocks, (unsigned long long)state_ops, (unsigned long long)direct,
+                       (unsigned long long)reference, (unsigned long long)front_draws);
+        }
         if (RW.n > 0) {
             uint64_t turns = __atomic_exchange_n(&RW.turns, 0, __ATOMIC_RELAXED);
             uint64_t turn_ns = __atomic_exchange_n(&RW.turn_ns, 0, __ATOMIC_RELAXED);
@@ -2607,6 +2825,13 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
                    RW.groups ? (double)RW.chunks / (double)RW.groups : 0.0,
                    RW.groups ? (double)RW.wait_ns / 1e6 / (double)RW.groups : 0.0, (double)RW.serial_draws / (double)n_subs,
                    (double)turns / (double)n_subs, (double)turn_ns / 1e6 / (double)n_subs, (double)redos / (double)n_subs);
+            if (RW.planned_groups || RW.plan_fallbacks)
+                rt_log("perf: command plans: per submission %.1f group searches covering %.0f draws, %.1f fallback walks",
+                       (double)RW.planned_groups / (double)n_subs, (double)RW.planned_draws / (double)n_subs,
+                       (double)RW.plan_fallbacks / (double)n_subs);
+            if (RW.front_planned_draws)
+                rt_log("perf: command front pass: %.0f draws per submission consumed through structural runs",
+                       (double)RW.front_planned_draws / (double)n_subs);
             char e[512];
             int o = 0;
             for (int k = 0; k < GE_N; k++)
@@ -2672,6 +2897,8 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
             }
         }
         RW.groups = RW.group_draws = RW.chunks = RW.serial_draws = RW.wait_ns = 0;
+        RW.planned_groups = RW.planned_draws = RW.plan_fallbacks = 0;
+        RW.front_planned_draws = 0;
         evo_held = evo_resumed = evo_forced = evo_switches = 0;
         n_subs = n_parts = n_idle_parts = n_pass_splits = 0;
     }

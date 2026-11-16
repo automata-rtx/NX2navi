@@ -1,8 +1,8 @@
 // The recorder thread: see vk_rec.h. One producer (the submitting thread, between rec_begin and rec_end) and one
 // consumer (the recorder) share a ring of 64-bit words. A packet is a header word (op, length in words) and the
-// call's arguments; its pointers point into the packet itself, so the recorder passes the payload to the driver as
-// it is. A packet never wraps: one that does not fit before the end is preceded by a pad. The producer publishes head
-// after each packet; the recorder makes the calls and advances tail, which the producer waits on when the ring is
+// call's arguments; pointers name inline data or explicitly retained immutable submission data. A packet never wraps:
+// one that does not fit before the end is preceded by a pad. The producer publishes head after a completed packet or
+// bounded operation batch; the recorder advances tail, which the producer waits on when the ring is
 // full and in rec_drain. While a part is recorded the recorder spins on head; idle, it sleeps on an event, and a sleep
 // that ends with nothing new goes on without spinning first. The producer wakes a sleeping recorder once: it takes the
 // sleeping flag back itself, so the packets it makes while the recorder is still waking cost no further system call.
@@ -25,6 +25,11 @@ static _Alignas(64) volatile uint64_t tail;   // words consumed by the recorder
 static volatile int32_t sleeping;         // the recorder waits for wake_ev
 static PlatEvent wake_ev;              // auto-reset
 static _Alignas(64) uint64_t put_h;    // producer: words written (published up to head)
+static uint64_t published_h;          // producer's copy of head, avoiding a consumer-shared read on each packet
+static uint32_t unpublished_packets;
+static _Thread_local uint32_t batch_depth;
+#define BATCH_WORDS 512u              // publish at 4 KiB or 32 packets, or when the outer operation ends
+#define BATCH_PACKETS 32u
 static uint64_t tail_seen;             // producer: tail as it last read it (wait_space); tail only grows
 static VkCommandBuffer rec_cb;         // the part being recorded (set while the recorder is idle)
 static int rec_live;                   // producer: rec_begin started the recorder for rec_cb
@@ -36,7 +41,10 @@ static volatile uint64_t part_h0;      // put_h at rec_begin: where the packets 
 static volatile uint64_t part_fence;   // the value of the part being recorded (rec_begin)
 
 // Producer statistics, logged by rec_stats_log.
-static struct { uint64_t packets, words, drains, fallbacks, drain_ns, full_waits, parts, parts_on; } RS_;
+static struct {
+    uint64_t packets, words, drains, fallbacks, drain_ns, full_waits, parts, parts_on;
+    uint64_t retained_pushes, retained_bytes, publication_deferrals, publications;
+} RS_;
 static volatile uint64_t full_ns_all, drain_ns_all;   // since the start, for rec_wait_totals (never reset)
 
 enum {
@@ -106,13 +114,21 @@ static void wake(void) {
     wake_if_sleeping();
 }
 
+static void publish_now(void) {
+    if (published_h == put_h) return;
+    published_h = put_h, unpublished_packets = 0;
+    RS_.publications++;
+    __atomic_store_n(&head, put_h, __ATOMIC_RELEASE);
+    wake_if_sleeping();
+}
+
 static void wait_space(uint64_t need) {
     if (put_h + need - tail_seen <= RING_WORDS) return;   // room even by the older tail
     tail_seen = __atomic_load_n(&tail, __ATOMIC_ACQUIRE);
     if (put_h + need - tail_seen <= RING_WORDS) return;
     RS_.full_waits++;
     uint64_t t0 = now_ns();
-    __atomic_store_n(&head, put_h, __ATOMIC_RELEASE);
+    publish_now();
     wake();
     while (put_h + need - (tail_seen = __atomic_load_n(&tail, __ATOMIC_ACQUIRE)) > RING_WORDS) _mm_pause();
     full_ns_all += now_ns() - t0;
@@ -139,14 +155,29 @@ static void *put(uint32_t op, size_t bytes) {
 }
 
 static void pub(void) {
-    __atomic_store_n(&head, put_h, __ATOMIC_RELEASE);
-    wake_if_sleeping();
+    unpublished_packets++;
+    if (!batch_depth || unpublished_packets >= BATCH_PACKETS || put_h - published_h >= BATCH_WORDS) publish_now();
+    else RS_.publication_deferrals++;
+}
+
+int rec_batch_begin(VkCommandBuffer cb) {
+    // Worker command buffers execute their Vulkan calls directly. Checking keeps per-packet publication so its
+    // existing ring scanner does not conceal handles held in an unpublished batch.
+    if (!rec_live || cb != rec_cb || rec_chk) return 0;
+    batch_depth++;
+    return 1;
+}
+
+void rec_batch_end(int entered) {
+    if (!entered) return;
+    if (!batch_depth) rt_fatal("vk_rec: unbalanced operation batch");
+    if (!--batch_depth) publish_now();
 }
 
 void rec_drain(void) {
     if (!rec_thread || __atomic_load_n(&tail, __ATOMIC_ACQUIRE) == put_h) return;
     uint64_t t0 = now_ns();
-    __atomic_store_n(&head, put_h, __ATOMIC_RELEASE);
+    publish_now();
     wake();
     for (int i = 0; __atomic_load_n(&tail, __ATOMIC_ACQUIRE) != put_h; i++)
         if (i < 20000) _mm_pause();
@@ -158,6 +189,7 @@ void rec_drain(void) {
 void rec_wait_totals(uint64_t *full_ns, uint64_t *drain_ns) { *full_ns = full_ns_all, *drain_ns = drain_ns_all; }
 
 void rec_begin(VkCommandBuffer cb, uint64_t fence) {
+    publish_now();                     // part switches cannot strand completed packets behind a batch
     static int mode = -1;
     if (mode < 0) {
         // Default off on AMD GPUs. With the recorder those drivers lost the device or hung the GPU at startup on
@@ -240,6 +272,9 @@ void rec_stats_log(void) {
            (unsigned long long)RS_.parts_on, (unsigned long long)RS_.parts, (unsigned long long)RS_.packets,
            RS_.words * 8 / 1048576.0, (unsigned long long)RS_.drains, (unsigned long long)RS_.fallbacks,
            RS_.drain_ns / 1e6, (unsigned long long)RS_.full_waits);
+    rt_log("vk_rec: coverage: retained pushes %llu bytes %llu publication deferrals %llu publications %llu",
+           (unsigned long long)RS_.retained_pushes, (unsigned long long)RS_.retained_bytes,
+           (unsigned long long)RS_.publication_deferrals, (unsigned long long)RS_.publications);
     memset(&RS_, 0, sizeof RS_);
 }
 
@@ -582,6 +617,18 @@ void rec_push_tpl(PFN_vkCmdPushDescriptorSetWithTemplateKHR fn, VkCommandBuffer 
     uint8_t *at = (uint8_t *)(a + 1);
     *a = (A_PushTpl){fn, tpl, layout, set, NULL};
     a->data = tail_copy(&at, data, bytes);
+    pub();
+}
+
+void rec_push_tpl_retained(PFN_vkCmdPushDescriptorSetWithTemplateKHR fn, VkCommandBuffer cb,
+                           VkDescriptorUpdateTemplate tpl, VkPipelineLayout layout, uint32_t set,
+                           const void *data, uint32_t bytes) {
+    if (!OWNED(cb)) { fn(cb, tpl, layout, set, data); return; }
+    // Keep diagnostic visibility: the lifetime checker scans inline words, not arbitrary external pointers.
+    if (rec_chk) { rec_push_tpl(fn, cb, tpl, layout, set, data, bytes); return; }
+    A_PushTpl *a = put(R_PushTpl, sizeof *a);
+    *a = (A_PushTpl){fn, tpl, layout, set, data};
+    RS_.retained_pushes++, RS_.retained_bytes += bytes;
     pub();
 }
 

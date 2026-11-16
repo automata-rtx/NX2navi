@@ -180,6 +180,16 @@ uint32_t vk_exec_xfer_slots(uint32_t n);
 // vk_exec_draw.c: forget what the command buffer being recorded has bound (pipeline, sets, dynamic state, vertex
 // buffers): the replay continues in a new one (vk_sync_split).
 void vk_exec_draw_new_cb(void);
+// A copied queue/chunk state becomes the inputs of a recording context. Invalidate its input certificates without
+// discarding immutable recipes or extending the lifetime of submission-owned descriptors.
+void vk_exec_draw_state_adopted(VkExec *ex);
+// Immutable state blocks hold only assignments into queue state and source offsets into this command copy.
+void vk_exec_draw_state_apply(VkExec *ex, const uint8_t *commands, const void *prepared);
+NvnExecFn vk_exec_draw_prepared_handler(uint32_t opcode);
+// Workers publish context-local preparation counters at chunk completion. The replay thread alone collects them
+// into VkExecFrame, so logging/reset never races a worker updating those frame fields.
+void vk_exec_draw_prepared_stats_flush(VkExec *ex);
+void vk_exec_draw_prepared_stats_collect(void);
 // vk_exec_draw.c, before a part of submission fence goes to the queue (vk_exec.c maybe_split): 1 when it may go. The
 // texture pool set it binds is then sealed and the next draw that needs the pools takes another; 0 when every other set
 // is bound by this submission's earlier parts, and the replay keeps recording into the same part.
@@ -231,6 +241,9 @@ typedef struct {
     uint64_t bind_sig_ns;                // of bind_ns, the per-draw binding signature
     uint64_t bind_push_ns;               // of bind_ns, the set packing, pushes and binds after the binding loop
     uint64_t bind_reused, bind_resolved; // descriptors taken from the per-binding reuse (PB) and resolved again
+    uint64_t prep_builds, prep_descriptors, prep_aggregate_skipped, prep_reused, prep_snapshot_reused;
+    uint64_t prep_resolved, prep_ordered, prep_checked, prep_proof_descriptors;
+    uint64_t prep_renewals, prep_renewed_descriptors;
     uint64_t dyn_calls, dyn_left;        // dynamic state calls recorded, and left out as unchanged (B.dyn)
 } VkExecFrame;
 extern VkExecFrame vk_exec_frame;
