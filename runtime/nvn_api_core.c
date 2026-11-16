@@ -618,6 +618,9 @@ NVN_API(nvnQueueFinish) {
 #define LOD_RING 64
 _Thread_local uintptr_t gfx_submit_queue;
 int nvn_submits_in_frame;   // nvnQueueSubmitCommands calls since the last nvnQueuePresentTexture (NX2NAVI_SUBMIT_FINISH)
+static _Thread_local int submit_wait_index = -1;
+// Internal diagnostic context for vk_sync.c; its weak fallback keeps standalone back-end probes independent.
+int nvn_submit_wait_probe_index(void) { return submit_wait_index; }
 static uint64_t lod_entered, lod_issued, lod_fence[LOD_RING];
 
 // void nvnQueueSubmitCommands(NVNqueue *q, int n, const NVNcommandHandle *handles): replayed on this thread with its
@@ -712,7 +715,12 @@ NVN_API(nvnQueueSubmitCommands) {
     // several guest threads submit at once (the pause menu's first frame on): a plain ++ lost counts, and with one the
     // frame's first submission went without its wait, or a later one waited
     int idx = __atomic_fetch_add(&nvn_submits_in_frame, 1, __ATOMIC_RELAXED);
-    if (finish_mask && f && (finish_mask == -1 || (idx < 63 && (finish_mask >> idx & 1)))) gfx_backend()->exec_wait(f, UINT64_MAX);
+    if (finish_mask && f && (finish_mask == -1 || (idx < 63 && (finish_mask >> idx & 1)))) {
+        int prev_index = submit_wait_index;
+        submit_wait_index = idx;
+        gfx_backend()->exec_wait(f, UINT64_MAX);
+        submit_wait_index = prev_index;
+    }
     nvn_call_note(0, (uintptr_t)q, 0);
 }
 

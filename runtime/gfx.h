@@ -129,6 +129,9 @@ typedef struct {
     uint8_t exact;              // TEX: the module fetches its texels by position or uses its size or level count, so it
                                 // needs every level of the texture as the game made it (gfx_shader.c reflect_exact)
 } GfxShaderRes;
+// An owned module with the source interface except the explicitly replaced uniform bindings. No disk-cache identity.
+const GfxShader *gfx_shader_own_without_ubos(const GfxShader *source, const uint32_t *spirv, uint64_t words,
+                                           const GfxShaderRes *removed, int count);
 typedef struct { uint8_t type, comps, packed; } GfxShaderIo;   // GFX_TYPE_*, components, 1 with a Component decoration
 int gfx_shader_stage(const GfxShader *s);                   // GFX_STAGE_VS, GFX_STAGE_FS or GFX_STAGE_CS
 int gfx_shader_resources(const GfxShader *s, int kind, const GfxShaderRes **res);   // count of GFX_RES_* kind; array in *res

@@ -1385,6 +1385,21 @@ static uint64_t n_pool_checks, n_pool_skips;
 static uint64_t n_pool_miss[5], n_presnap_q;
 static void make_fresh_snap(Tex *e);
 
+// Opt-in early rejection of released CPU entries. Check mode keeps the original queries and verifies each queued
+// rejection in the second pass. A skipped snapshot-range call is not necessarily a saved OS query: live entries may
+// need the same region. Neither mode removes entries or advances the freshness stamps they need when taken back.
+static int pool_live_scan(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = cfg_get("NX2NAVI_POOL_LIVE_SCAN");
+        mode = !e || !*e || !strcmp(e, "0") ? 0 : !strcmp(e, "check") ? 2 : 1;
+    }
+    return mode;
+}
+static struct {
+    uint64_t scans, entries, released, skipped, skipped_snap_calls, queries, released_queries, verified, ns;
+} pool_live;
+
 static void pool_unlist(Tex *e) {
     if (!e->pidx) return;
     int i = e->pidx - 1;
@@ -1496,28 +1511,52 @@ static int pool_by_list;
 
 int vk_texture_pool_fresh_locked(void) {
     int nq = 0, ps = pool_presnap();
+    int live = pool_live_scan(), skipped = 0;
+    uint64_t t0 = live ? kern_now_ns() : 0;
+    if (live) pool_live.scans++, pool_live.entries += (uint64_t)npent;
     pool_by_list = 1;
     if (ps) vk_mem_gen_lock();
     else vk_mem_gen_lock_shared();
     for (int i = 0; i < npent; i++) {
         const PEnt *p = &pent[i];
+        int released = live && p->e->released && !p->e->pub.gpu_owned;
+        if (released) {
+            pool_live.released++;
+            if (live == 1) {
+                skipped++;
+                pool_live.skipped_snap_calls += (uint64_t)(ps && p->ok);
+                continue;
+            }
+        }
         if (p->ok) {
-            if (ps) n_presnap_q += vk_mem_snap_range_locked(p->addr, p->size, submit_epoch);
+            if (ps) {
+                uint64_t q = vk_mem_snap_range_locked(p->addr, p->size, submit_epoch);
+                n_presnap_q += q;
+                if (live) pool_live.queries += q, pool_live.released_queries += released ? q : 0;
+            }
             int why = vk_mem_unchanged_why_locked(p->addr, p->size, p->since, submit_epoch);
             if (!why) continue;
             n_pool_miss[why]++;
         } else {
             n_pool_miss[0]++;
         }
-        pq[nq++] = i;
+        // A negative index keeps check mode's queue and traversal order identical, while remembering the released
+        // entries that the original region check sent to its second pass. A clean entry was already skipped there.
+        pq[nq++] = live == 2 && released ? -i - 1 : i;
     }
     if (ps) vk_mem_gen_unlock();
     else vk_mem_gen_unlock_shared();
-    n_pool_skips += (uint64_t)(npent - nq);
+    n_pool_skips += (uint64_t)(npent - nq - skipped);
     for (int k = nq; k-- > 0;) {   // from the end: an entry leaving swaps the last one into its place
-        int i = pq[k];
+        int check_released = pq[k] < 0;
+        int i = check_released ? -pq[k] - 1 : pq[k];
         PEnt *p = &pent[i];
         Tex *e = p->e;
+        if (check_released) {
+            if (!e->released || e->pub.gpu_owned)
+                rt_fatal("vk: pool live scan: a released entry changed before its freshness rejection");
+            pool_live.verified++;
+        }
         if (e->pub.gpu_owned) {
             pool_unlist(e);
             continue;
@@ -1531,6 +1570,7 @@ int vk_texture_pool_fresh_locked(void) {
         p->since = e->wgen, p->ok = e->uploaded;
     }
     pool_touch();
+    if (live) pool_live.skipped += (uint64_t)skipped, pool_live.ns += kern_now_ns() - t0;
     return npent;
 }
 
@@ -3825,6 +3865,18 @@ void vk_texture_bucket_stats(char *out, size_t n) {
     if (used < n)
         snprintf(out + used, n - used, "; pool slots hold %d entries, %d of them GPU-owned (stamped in each submission "
                  "checked by list)", held, gown);
+    if (pool_live.scans) {
+        rt_log("vk: pool live scan: frame %llu mode=%s scans=%llu listed=%llu released=%llu bypassed=%llu "
+               "snapshot_range_calls_skipped=%llu snapshot_queries=%llu released_snapshot_queries=%llu "
+               "second_pass_verified=%llu freshness_ms=%.3f",
+               (unsigned long long)frames_now(), pool_live_scan() == 2 ? "check" : "on",
+               (unsigned long long)pool_live.scans, (unsigned long long)pool_live.entries,
+               (unsigned long long)pool_live.released, (unsigned long long)pool_live.skipped,
+               (unsigned long long)pool_live.skipped_snap_calls, (unsigned long long)pool_live.queries,
+               (unsigned long long)pool_live.released_queries, (unsigned long long)pool_live.verified,
+               pool_live.ns / 1e6);
+        memset(&pool_live, 0, sizeof pool_live);
+    }
     n_bumps = n_undone = n_pool_checks = n_pool_skips = n_presnap_q = 0;
     memset(n_pool_miss, 0, sizeof n_pool_miss);
     memset(n_site, 0, sizeof n_site);

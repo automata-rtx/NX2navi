@@ -826,6 +826,47 @@ const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const cha
     return s;
 }
 
+const GfxShader *gfx_shader_own_without_ubos(const GfxShader *source, const uint32_t *spirv, uint64_t words,
+                                           const GfxShaderRes *removed, int count) {
+    if (!source || !spirv || count < 0 || (count && !removed) || words < 5 || spirv[0] != 0x07230203 ||
+        !spirv_complete(spirv, words) || words > (SIZE_MAX - 32) / 4) return NULL;
+    // The source's module and reflected metadata already include host fixes. Calling reflect again would apply
+    // transformations such as gradient transposition twice. Copy that immutable interface and replace only the code.
+    GfxShader *s = malloc(sizeof *s);
+    uint8_t *identity = malloc((size_t)words * 4 + 32);
+    if (!s || !identity) rt_fatal("gfx_shader: out of memory (owned variant)");
+    *s = *source;
+    s->next = NULL;
+    memset(s->iid, 0, sizeof s->iid);
+    s->carried = s->fresh = 0;
+    s->spirv = malloc((size_t)words * 4);
+    s->reflection = strdup(source->reflection);
+    if (!s->spirv || !s->reflection) rt_fatal("gfx_shader: out of memory (owned variant data)");
+    memcpy(s->spirv, spirv, (size_t)words * 4);
+    s->words = words;
+    memcpy(identity, spirv, (size_t)words * 4);
+    memcpy(identity + (size_t)words * 4, source->key, 32);
+    rt_sha256(identity, (size_t)words * 4 + 32, s->key);
+    free(identity);
+    for (int k = 0; k < GFX_RES_KINDS; k++) {
+        s->res[k] = NULL;
+        if (!s->nres[k]) continue;
+        s->res[k] = malloc((size_t)s->nres[k] * sizeof *s->res[k]);
+        if (!s->res[k]) rt_fatal("gfx_shader: out of memory (owned variant reflection)");
+        memcpy(s->res[k], source->res[k], (size_t)s->nres[k] * sizeof *s->res[k]);
+    }
+    int keep = 0;
+    for (int i = 0; i < s->nres[GFX_RES_UBO]; i++) {
+        GfxShaderRes r = s->res[GFX_RES_UBO][i];
+        int drop = 0;
+        for (int j = 0; j < count; j++)
+            if (r.set == removed[j].set && r.binding == removed[j].binding) { drop = 1; break; }
+        if (!drop) s->res[GFX_RES_UBO][keep++] = r;
+    }
+    s->nres[GFX_RES_UBO] = keep;
+    return s;
+}
+
 // The pack, then the loose files (a newer translation of a key the pack holds a bad copy of); NULL when neither has a
 // valid pair (the caller translates again and writes loose files).
 static GfxShader *disk_load(const uint8_t key[32], const uint8_t *iid) {

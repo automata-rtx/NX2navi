@@ -7,7 +7,7 @@
 // Create*Binding); binding 0 is its support buffer (ResourceManager: SupportBuffer.Binding, a std140 uniform
 // buffer every shader declares). The numbering is per shader, so the vertex and fragment stages of one program collide.
 // The scheme here:
-//   - one descriptor set, set 0, per pipeline; no push constants (the translator's SPIR-V uses none);
+//   - one descriptor set, set 0, per pipeline; only registered draw-record variants use push constants;
 //   - binding 0: the support buffer, one uniform buffer shared by all stages of the pipeline;
 //   - vertex stage: its own bindings 1..n unchanged; fragment stage: its bindings b >= 1 move to b + n (the SPIR-V
 //     Binding decorations are rewritten when the module is created); compute: its own bindings;
@@ -51,6 +51,7 @@
 #include "tex.h"
 #include "vk_build_gate.h"
 #include "vk_cache_file.h"
+#include "vk_exec.h"
 #include "vk_save_retry.h"
 #include "vk_warm_hint.h"
 
@@ -129,6 +130,7 @@ typedef struct Layout {
     uint32_t n0;                       // independent layouts: b[0..n0) are set 0, the rest set 1
     VkPipelineLayout half[2];          // GPL libraries: {set 0, null}, {null, set 1} (made on first use)
     VkDescriptorUpdateTemplate tpl[2]; // per set (make_tpl); VK_NULL_HANDLE: written with write structs
+    uint8_t draw_record;               // both graphics stages have a fixed 8-byte push-constant range
     VkDescriptorSetLayoutBinding b[];
 } Layout;
 
@@ -2272,11 +2274,62 @@ static VkShaderModule make_module(const uint32_t *w, uint64_t words, int early_o
 
 // ---- descriptor layouts
 
+// Registered variants and their gfx_shader_own objects live for the process. Publish immutable entries so pipeline
+// lookups need no lock; registration must precede the variant's first pipeline lookup. A new shader pointer keeps
+// the ordinary pipeline identity distinct, and the flag also separates an unchanged partner's stage library.
+typedef struct DrawRecordShader {
+    struct DrawRecordShader *next;
+    const GfxShader *shader;
+} DrawRecordShader;
+#define DRAW_RECORD_SHADER_BUCKETS 2048u
+static DrawRecordShader *draw_record_shaders[DRAW_RECORD_SHADER_BUCKETS];
+static PlatMutex draw_record_lock = PLAT_MUTEX_INIT;
+
+static uint32_t draw_record_shader_bucket(const GfxShader *shader) {
+    uint64_t p = (uint64_t)(uintptr_t)shader >> 4;
+    return (uint32_t)((p * 0x9e3779b97f4a7c15ull) >> 53);
+}
+
+static int draw_record_registered(const GfxShader *shader) {
+    if (!shader) return 0;
+    uint32_t b = draw_record_shader_bucket(shader);
+    for (const DrawRecordShader *p = __atomic_load_n(&draw_record_shaders[b], __ATOMIC_ACQUIRE); p; p = p->next)
+        if (p->shader == shader) return 1;
+    return 0;
+}
+
+int vk_pipeline_draw_record_register(const GfxShader *shader) {
+    if (!shader) return 0;
+    int stage = gfx_shader_stage(shader);
+    static const uint8_t none[32];
+    if ((stage != GFX_STAGE_VS && stage != GFX_STAGE_FS) || memcmp(gfx_shader_input_id(shader), none, sizeof none)) return 0;
+    plat_mutex_lock(&draw_record_lock);
+    if (draw_record_registered(shader)) {
+        plat_mutex_unlock(&draw_record_lock);
+        return 1;
+    }
+    DrawRecordShader *p = malloc(sizeof *p);
+    if (p) {
+        DrawRecordShader **head = &draw_record_shaders[draw_record_shader_bucket(shader)];
+        p->shader = shader;
+        p->next = __atomic_load_n(head, __ATOMIC_RELAXED);
+        __atomic_store_n(head, p, __ATOMIC_RELEASE);
+    }
+    plat_mutex_unlock(&draw_record_lock);
+    return p != NULL;
+}
+
+// Full and half layouts use identical ranges, including an unchanged partner stage. This lets graphics pipeline
+// libraries link with the same push-constant interface whichever stage uses a draw record.
+static const VkPushConstantRange draw_record_ranges[2] = {
+    {VK_SHADER_STAGE_VERTEX_BIT, 0, 8}, {VK_SHADER_STAGE_FRAGMENT_BIT, 8, 8}};
+
 typedef struct {
     uint32_t n;
     VkDescriptorSetLayoutBinding b[MAX_BINDINGS];
     VkPipeBinding pb[MAX_BINDINGS];
     int pool;                          // a stage indexes the texture or sampler pool (set 2, not in b / pb)
+    uint8_t draw_record;
 } Bindings;
 
 static VkDescriptorType descriptor_type(int kind, const GfxShaderRes *r) {
@@ -2337,6 +2390,7 @@ static uint32_t binding_span(const GfxShader *s) {
 // Adds a stage's resources with bindings b >= 1 moved by off; binding 0 (support buffer) is shared.
 static int add_stage(Bindings *B, const GfxShader *s, uint32_t off) {
     int stage = gfx_shader_stage(s);
+    B->draw_record |= (uint8_t)draw_record_registered(s);
     VkShaderStageFlags bit = stage_bit(stage);
     if (!B->n) {
         B->b[0] = (VkDescriptorSetLayoutBinding){0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 0, NULL};
@@ -2451,14 +2505,16 @@ static int64_t bindings_sort(Bindings *B, uint64_t *h) {
 
 static Layout *layout_get(Bindings *B) {
     uint64_t h = FNV0;
+    if (B->draw_record) h = fnv(h, "draw-record-v1", 14);
     int64_t total = bindings_sort(B, &h);
     if (total < 0) return NULL;
     Layout **head = &layouts[h % LAYOUT_BUCKETS];
     for (Layout *l = *head; l; l = l->next)
-        if (l->hash == h && l->n == B->n && !memcmp(l->b, B->b, B->n * sizeof *B->b)) return l;
+        if (l->hash == h && l->n == B->n && l->draw_record == B->draw_record &&
+            !memcmp(l->b, B->b, B->n * sizeof *B->b)) return l;
     Layout *l = calloc(1, sizeof *l + B->n * sizeof *B->b);
     if (!l) return NULL;
-    l->hash = h, l->n = B->n;
+    l->hash = h, l->n = B->n, l->draw_record = B->draw_record;
     memcpy(l->b, B->b, B->n * sizeof *B->b);
     l->push = total <= (int64_t)P.max_push;
     VkDescriptorSetLayoutCreateInfo si = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -2470,7 +2526,8 @@ static Layout *layout_get(Bindings *B) {
     }
     VkDescriptorSetLayout sets3[3] = {l->set, vk_empty_set_layout(), vk_pool_set_layout()};   // set 2: the pools
     VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 3,
-                                     .pSetLayouts = sets3};
+                                     .pSetLayouts = sets3, .pushConstantRangeCount = l->draw_record ? 2 : 0,
+                                     .pPushConstantRanges = l->draw_record ? draw_record_ranges : NULL};
     if (vkCreatePipelineLayout(P.device, &pi, NULL, &l->layout) != VK_SUCCESS) {
         vkDestroyDescriptorSetLayout(P.device, l->set, NULL);
         free(l);
@@ -2491,6 +2548,8 @@ static Layout *layout_get(Bindings *B) {
 // command buffer's pools. On success *B holds both lists, set 0 first, VkPipeBinding.set filled in. Caller holds P.lock.
 static Layout *layout_pair(Bindings *B, Bindings *F) {
     uint64_t h = fnv(FNV0, "indep", 5);
+    B->draw_record |= F->draw_record;
+    if (B->draw_record) h = fnv(h, "draw-record-v1", 14);
     int64_t tv = bindings_sort(B, &h);
     h = fnv(h, "|", 1);
     int64_t tf = bindings_sort(F, &h);
@@ -2502,10 +2561,11 @@ static Layout *layout_pair(Bindings *B, Bindings *F) {
     B->n = n;
     Layout **head = &layouts[h % LAYOUT_BUCKETS];
     for (Layout *l = *head; l; l = l->next)
-        if (l->hash == h && l->set1 && l->n == n && l->n0 == n0 && !memcmp(l->b, B->b, n * sizeof *B->b)) return l;
+        if (l->hash == h && l->set1 && l->n == n && l->n0 == n0 && l->draw_record == B->draw_record &&
+            !memcmp(l->b, B->b, n * sizeof *B->b)) return l;
     Layout *l = calloc(1, sizeof *l + n * sizeof *B->b);
     if (!l) return NULL;
-    l->hash = h, l->n = n, l->n0 = n0;
+    l->hash = h, l->n = n, l->n0 = n0, l->draw_record = B->draw_record;
     memcpy(l->b, B->b, n * sizeof *B->b);
     l->push = P.push_stage == GFX_STAGE_VS && tv <= (int64_t)P.max_push;
     l->push1 = P.push_stage == GFX_STAGE_FS && F->n && tf <= (int64_t)P.max_push;
@@ -2527,7 +2587,8 @@ static Layout *layout_pair(Bindings *B, Bindings *F) {
     VkDescriptorSetLayout sets[3] = {l->set, l->set1, vk_pool_set_layout()};
     VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                                      .flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT, .setLayoutCount = 3,
-                                     .pSetLayouts = sets};
+                                     .pSetLayouts = sets, .pushConstantRangeCount = l->draw_record ? 2 : 0,
+                                     .pPushConstantRanges = l->draw_record ? draw_record_ranges : NULL};
     if (vkCreatePipelineLayout(P.device, &pi, NULL, &l->layout) != VK_SUCCESS) {
         vkDestroyDescriptorSetLayout(P.device, l->set, NULL);
         vkDestroyDescriptorSetLayout(P.device, l->set1, NULL);
@@ -2631,7 +2692,7 @@ typedef struct {                       // normalized: zero where the state is dy
     uint8_t attr_bind[32];
     uint8_t rate[17];                  // per binding: 0 unused, 1 vertex, 2 instance
     uint8_t indep;                     // P.indep when built: the probe draws through both layouts
-    uint8_t pad2[2];
+    uint8_t draw_record, pad2;
 } GKey;
 
 static int blendable(VkFormat f) {
@@ -2676,6 +2737,51 @@ static struct {
     double hit_ms[FB_KINDS], miss_ms[FB_KINDS];
 } FB = {.lock = PLAT_MUTEX_INIT};
 
+// Benchmark-only draw-record preparation: 1 before the guest, 2 after the complete boot gate. The feedback counters
+// distinguish cache evidence from elapsed build time; a driver which supplies no valid feedback stays unknown.
+static int32_t draw_record_warm_phase;
+static int draw_record_cache_only;   // immutable after the opt-in boot starts
+static uint64_t draw_record_late_misses;
+typedef struct {
+    uint64_t calls, success, binary, valid, hit;
+    double wall_ms, driver_ms;
+} DrawRecordFeedback;
+static DrawRecordFeedback draw_record_feedback[2];   // protected by FB.lock
+
+static void draw_record_cache_note(int phase, int success, const VkPipelineCreationFeedback *fb, double wall_ms) {
+    int valid = P.feedback && (fb->flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT);
+    plat_mutex_lock(&FB.lock);
+    unsigned i = phase == 2;
+    draw_record_feedback[i].calls++;
+    draw_record_feedback[i].success += success;
+    draw_record_feedback[i].binary += success && pb_last;
+    draw_record_feedback[i].valid += success && valid;
+    draw_record_feedback[i].hit += success && valid &&
+        (fb->flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
+    draw_record_feedback[i].wall_ms += wall_ms;
+    if (success && valid) draw_record_feedback[i].driver_ms += (double)fb->duration / 1e6;
+    plat_mutex_unlock(&FB.lock);
+}
+
+static void draw_record_cache_log(const char *when) {
+    if (!__atomic_load_n(&draw_record_warm_phase, __ATOMIC_ACQUIRE)) return;
+    DrawRecordFeedback snapshot[2];
+    plat_mutex_lock(&FB.lock);
+    memcpy(snapshot, draw_record_feedback, sizeof snapshot);
+    plat_mutex_unlock(&FB.lock);
+    for (unsigned i = 0; i < 2; i++)
+        rt_log("vk_pipeline: draw-record cache %s %s: creates=%llu success=%llu binary_hits=%llu feedback_valid=%llu "
+               "application_hits=%llu feedback_misses=%llu feedback_unknown=%llu wall_ms=%.3f driver_ms=%.3f "
+               "late_key_misses=%llu cache_only=%d", i ? "guest" : "boot", when,
+               (unsigned long long)snapshot[i].calls, (unsigned long long)snapshot[i].success,
+               (unsigned long long)snapshot[i].binary, (unsigned long long)snapshot[i].valid,
+               (unsigned long long)snapshot[i].hit,
+               (unsigned long long)(snapshot[i].valid - snapshot[i].hit),
+               (unsigned long long)(snapshot[i].success - snapshot[i].valid),
+               snapshot[i].wall_ms, snapshot[i].driver_ms,
+               (unsigned long long)__atomic_load_n(&draw_record_late_misses, __ATOMIC_RELAXED), draw_record_cache_only);
+}
+
 // Chains fb into a create info's pNext (next: its current pNext). Returns what the create info's pNext becomes.
 static const void *fb_chain(VkPipelineCreationFeedbackCreateInfo *ci, VkPipelineCreationFeedback *fb, const void *next) {
     if (!P.feedback) return next;
@@ -2699,6 +2805,7 @@ static void fb_note(int kind, const VkPipelineCreationFeedback *fb) {
 // One line: per kind, builds that came from pipeline-cache.bin of all builds so far, with the average time of each.
 static void fb_log(const char *when) {
     pb_log(when);
+    draw_record_cache_log(when);
     if (!P.feedback || !P.cache) return;
     static const char *const kn[FB_KINDS] = {"pipelines", "libraries", "compute"};
     char line[512];
@@ -2751,6 +2858,7 @@ static void gkey_fill(const VkPipeState *s, GKey *k) {
     memset(k, 0, sizeof *k);
     k->vs = s->vs, k->fs = s->fs, k->ts = s->ts;
     k->indep = (uint8_t)P.indep;
+    k->draw_record = draw_record_registered(s->vs) || draw_record_registered(s->fs);
     k->n_color = (uint8_t)target_count(s);
     for (int i = 0; i < k->n_color; i++) k->color[i] = target_format(s->color_fmt[i], NULL, NULL);
     int d, st;
@@ -2959,14 +3067,24 @@ static VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Lay
     if (k->fbl & 1) pi.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     if (k->fbl & 2) pi.flags |= VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     VkPipelineCreationFeedbackCreateInfo fci;
-    VkPipelineCreationFeedback fb;
+    VkPipelineCreationFeedback fb = {0};
     pi.pNext = fb_chain(&fci, &fb, pi.pNext);
     uint64_t p0 = perf_begin();
+    int record_phase = k->draw_record ? __atomic_load_n(&draw_record_warm_phase, __ATOMIC_ACQUIRE) : 0;
+    // The benchmark's second boot verifies the compiled derivatives are reusable. A cache miss remains a failed
+    // prebuild; it must never turn into a compilation or an original-shader fallback during the measured run.
+    if (record_phase == 1 && draw_record_cache_only)
+        pi.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
     crash_note("a graphics pipeline", s->vs, s->fs, s->ts);
+    uint64_t record_t0 = record_phase ? plat_now_ns() : 0;
     VkResult r = pipe_create(0, &pi, &pipe);
+    if (record_phase) draw_record_cache_note(record_phase, r == VK_SUCCESS, &fb,
+                                              (plat_now_ns() - record_t0) / 1e6);
     plat_crash_context(NULL);
     perf_end(PERF_PIPE, p0);   // counts on the render thread only, so background builds stay out of it
     if (r != VK_SUCCESS) {
+        if (record_phase == 1 && draw_record_cache_only && r == VK_PIPELINE_COMPILE_REQUIRED)
+            rt_log("vk_pipeline: draw-record cache-only verification FAILED: graphics compilation required");
         rt_log("vk_pipeline: vkCreateGraphicsPipelines failed (%d)", (int)r);
         pipe = VK_NULL_HANDLE;
     } else {
@@ -3017,8 +3135,8 @@ typedef struct Lib { struct Lib *next; uint64_t hash; VkPipeline pipe; uint32_t 
 static Lib *libs[LIB_BUCKETS];
 
 typedef struct { uint32_t kind, topo_class, attr_fmt[32], attr_off[32]; uint8_t attr_bind[32], rate[17], pad[3]; } ViKey;
-typedef struct { uint32_t kind, missing; const GfxShader *vs; uint8_t clamp, poly_mode, minus_w, pad; GfxShaderIo fin[32]; } PrKey;
-typedef struct { uint32_t kind; uint8_t dsb, samples, a2c, pad; const GfxShader *fs; } FsKey;
+typedef struct { uint32_t kind, missing; const GfxShader *vs; uint8_t clamp, poly_mode, minus_w, draw_record; GfxShaderIo fin[32]; } PrKey;
+typedef struct { uint32_t kind; uint8_t dsb, samples, a2c, draw_record; const GfxShader *fs; } FsKey;
 typedef struct { uint32_t kind; uint8_t n_color, samples, a2c, logic_op, blend_en, fbl, pad[2]; uint32_t color[8], depth, stencil, wmask;
                  uint8_t blend[8][6]; } FoKey;   // fbl: GKey.fbl, the feedback loop flags of the library (gpl_feedback)
 
@@ -3030,7 +3148,8 @@ static VkPipelineLayout half_layout(Layout *l, int h) {
     VkDescriptorSetLayout sets[3] = {h ? VK_NULL_HANDLE : l->set, h ? l->set1 : VK_NULL_HANDLE, vk_pool_set_layout()};
     VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                                      .flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT, .setLayoutCount = 3,
-                                     .pSetLayouts = sets};
+                                     .pSetLayouts = sets, .pushConstantRangeCount = l->draw_record ? 2 : 0,
+                                     .pPushConstantRanges = l->draw_record ? draw_record_ranges : NULL};
     if (vkCreatePipelineLayout(P.device, &pi, NULL, &l->half[h]) != VK_SUCCESS) l->half[h] = VK_NULL_HANDLE;
     return l->half[h];
 }
@@ -3310,11 +3429,13 @@ static void lib_keys(const VkPipeState *s, const GKey *k, ViKey *v, PrKey *pk, F
     memset(pk, 0, sizeof *pk);
     GfxShaderIo fin[32];
     pk->kind = LIB_PR, pk->vs = s->vs, pk->clamp = k->clamp, pk->poly_mode = k->poly_mode, pk->minus_w = k->minus_w;
+    pk->draw_record = k->draw_record;
     pk->missing = vs_union_missing(s, fin);
     for (int i = 0; i < 32; i++)
         if (pk->missing >> i & 1) pk->fin[i] = fin[i];
     memset(fk, 0, sizeof *fk);
     fk->kind = LIB_FS, fk->fs = s->fs, fk->dsb = k->dsb, fk->samples = k->samples, fk->a2c = k->a2c;
+    fk->draw_record = k->draw_record;
     memset(ok, 0, sizeof *ok);
     ok->kind = LIB_FO, ok->n_color = k->n_color, ok->samples = k->samples, ok->a2c = k->a2c, ok->logic_op = k->logic_op;
     ok->blend_en = k->blend_en, ok->fbl = k->fbl, ok->depth = k->depth, ok->stencil = k->stencil, ok->wmask = k->wmask;
@@ -3466,6 +3587,7 @@ static struct {
     // prebuild progress (under P.lock)
     int loading;                       // the prewarm still queues records
     int warm;                          // vk_pipeline_prewarm owns the file (prebuild_start leaves it)
+    int draw_record_boot;              // benchmark boot builders alone consume the low queue (under P.lock)
     uint32_t left;                     // prebuild jobs queued or running
     uint32_t built, failed, promoted;
     uint32_t gate_ended;               // boot builders the memory gate ended (warm_builder)
@@ -3917,7 +4039,8 @@ static void pipe_worker(void *arg) {
     for (;;) {
         // With 3 or more workers one never takes low-queue work, so a waiting draw's library starts at once
         // (not with NX2NAVI_PIPE_WAIT=draw).
-        while (!U.head && !A.head && !(A.low && (A.threads < 3 || !U.on || A.low_running < A.threads - 1))) {
+        while (!U.head && !A.head && !(A.low && !K.draw_record_boot &&
+                                      (A.threads < 3 || !U.on || A.low_running < A.threads - 1))) {
             U.idle++;
             plat_cond_wait(&work_cv, &P.lock);
             U.idle--;
@@ -4115,6 +4238,12 @@ static void job_wanted(Job *j, uint32_t wait_ms) {
 // entered too. *queued: 1 when a job owns it. Caller holds P.lock.
 static Pipe *pipe_miss(const VkPipeState *s, const GKey *k, uint64_t h, int mode, int *queued) {
     *queued = 0;
+    if (k->draw_record && __atomic_load_n(&draw_record_warm_phase, __ATOMIC_ACQUIRE) == 2) {
+        uint64_t misses = __atomic_add_fetch(&draw_record_late_misses, 1, __ATOMIC_RELAXED);
+        rt_log("vk_pipeline: draw-record prewarm coverage miss: frame=%llu key=%016llx total=%llu",
+               (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED),
+               (unsigned long long)h, (unsigned long long)misses);
+    }
     const char *why = NULL;
     Bindings B = {0};
     Layout *l = NULL;
@@ -4490,6 +4619,7 @@ void vk_pipeline_prewarm_progress(VkPrewarmProgress *p) {
 }
 
 static void prewarm_run(void);
+static void benchmark_prebuild_wait(void);
 
 // The boot's share of the pipeline prebuild with the graphics pipeline library. The boot builds the recorded
 // pipelines in record order, so those met first in play (the title screen, the first places) come first, for at most
@@ -4503,11 +4633,63 @@ static void prewarm_run(void);
 
 void vk_pipeline_prewarm(void) {
     prewarm_run();
+    benchmark_prebuild_wait();
+    if (__atomic_load_n(&draw_record_warm_phase, __ATOMIC_RELAXED)) {
+        draw_record_cache_log("after the complete boot gate");
+        __atomic_store_n(&draw_record_warm_phase, 2, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&pw_phase, 3, __ATOMIC_RELEASE);
+}
+
+// The same ordinary state a draw uses, with only its eligible shader pointers replaced. Runtime snapshot/range
+// checks can retain either original stage, so all nonempty subsets are needed even when both variants exist.
+static unsigned prewarm_draw_record_states(const VkPipeState *s, VkPipeState out[3]) {
+    if (s->ts || is_mesh(s)) return 0;
+    const GfxShader *vs = NULL, *fs = NULL;
+    vk_exec_draw_record_prewarm_variants(s->vs, s->fs, &vs, &fs);
+    unsigned n = 0;
+    if (vs) { out[n] = *s; out[n++].vs = vs; }
+    if (fs) { out[n] = *s; out[n++].fs = fs; }
+    if (vs && fs) { out[n] = *s; out[n].vs = vs; out[n++].fs = fs; }
+    return n;
+}
+
+static int prewarm_record_state(const KeyRec *r, const uint8_t (*ids)[32], const GfxShader **sh, size_t n,
+                                VkPipeState *s) {
+    const uint8_t (*v)[32] = bsearch(r->vs, ids, n, 32, id_cmp);
+    const uint8_t (*f)[32] = r->has_fs ? bsearch(r->fs, ids, n, 32, id_cmp) : NULL;
+    const uint8_t (*t)[32] = r->has_ts ? bsearch(r->ts, ids, n, 32, id_cmp) : NULL;
+    *s = r->s;
+    s->vs = v ? sh[v - ids] : NULL, s->fs = f ? sh[f - ids] : NULL, s->ts = t ? sh[t - ids] : NULL;
+    return s->vs && (!r->has_fs || s->fs) && (!r->has_ts || s->ts);
+}
+
+static void draw_record_prewarm_failed(const char *why) {
+    rt_log("vk_pipeline: draw-record prewarm FAILED: %s; guest not started", why);
+    vk_pipeline_prewarm_marker_clear();
+    plat_exit(2);
 }
 
 static void prewarm_run(void) {
     const char *gpu = rt_config()->gpu;
+    const char *record_env = cfg_get("NX2NAVI_DRAW_RECORD_PREWARM");
+    int record_warm = record_env && !strcmp(record_env, "1");
+    double record_deadline = 0;
+    if (record_warm) {
+        const char *mode = cfg_get("NX2NAVI_DRAW_RECORD"), *wait = cfg_get("NX2NAVI_BENCH_PREBUILD_WAIT_MS");
+        const char *cached = cfg_get("NX2NAVI_DRAW_RECORD_CACHE_ONLY");
+        draw_record_cache_only = cached && !strcmp(cached, "1");
+        char *end = NULL;
+        uint64_t cap = wait && *wait ? strtoull(wait, &end, 10) : 0;
+        if (!mode || (strcmp(mode, "reference") && strcmp(mode, "check") && strcmp(mode, "1")))
+            draw_record_prewarm_failed("requires NX2NAVI_DRAW_RECORD=reference, check or 1");
+        if (!cap || !end || *end || cap > 1800000)
+            draw_record_prewarm_failed("requires NX2NAVI_BENCH_PREBUILD_WAIT_MS=1..1800000");
+        if (!A.on || (gpu && !strcmp(gpu, "null")) || !cfg_bool("NX2NAVI_PIPE_PREBUILD"))
+            draw_record_prewarm_failed("requires the Vulkan pipeline prebuild");
+        record_deadline = now_ms() + (double)cap;
+        __atomic_store_n(&draw_record_warm_phase, 1, __ATOMIC_RELEASE);
+    }
     uint32_t pr_hist[16] = {0}, fs_hist[4] = {0};   // library state of the recorded pipelines (lb_start)
     if (!A.on || (gpu && !strcmp(gpu, "null"))) return;
     if (!cfg_bool("NX2NAVI_PIPE_PREBUILD")) {   // prebuild_start logs the off case
@@ -4517,16 +4699,21 @@ static void prewarm_run(void) {
     double t0 = now_ms();
     K.warm = 1;
     if (!ensure_init() || !K.file_n) {
+        if (record_warm) draw_record_prewarm_failed("no recorded pipeline keys or Vulkan device");
         rt_log("vk_pipeline: prewarm: no pipeline keys (%s)", K.path[0] ? K.path : "<none>");
         if (P.ready) lb_start(pr_hist, fs_hist);
         return;
     }
+    if (record_warm && draw_record_cache_only && !P.cache_control)
+        draw_record_prewarm_failed("cache-only verification requires pipelineCreationCacheControl");
     const KeyRec *r = (const KeyRec *)K.file;
     size_t n = K.file_n, m = 0;
     uint8_t (*ids)[32] = malloc(3 * n * 32);
     const GfxShader **sh = calloc(3 * n, sizeof *sh);
-    if (!ids || !sh) {
+    Pipe **record_pipes = record_warm ? calloc(3 * n, sizeof *record_pipes) : NULL;
+    if (!ids || !sh || (record_warm && !record_pipes)) {
         free(ids), free(sh);
+        if (record_warm) draw_record_prewarm_failed("allocation failed");
         return;
     }
     for (size_t i = 0; i < n; i++) {
@@ -4543,6 +4730,7 @@ static void prewarm_run(void) {
     int procs = pe && *pe ? atoi(pe) : cpus / 2 > 16 ? 16 : cpus / 2;
     __atomic_store_n(&pw_phase, 1, __ATOMIC_RELEASE);
     gfx_shader_prewarm((const uint8_t(*)[32])ids, u, sh, cpus, procs < 1 ? 1 : procs);
+    if (record_warm) vk_exec_draw_record_prewarm();
     double t1 = now_ms();
     size_t carried = 0, fresh = 0;   // the recorded pipelines' shaders by where their translation came from
     for (size_t i = 0; i < u; i++)
@@ -4552,18 +4740,24 @@ static void prewarm_run(void) {
     if (P.indep) {   // vertex output unions first: workers may take a job before the queue is complete
         uint64_t pair = 0, uni = 0, pairs = 0;
         for (size_t i = 0; i < n; i++) {
-            const uint8_t (*v)[32] = bsearch(r[i].vs, ids, u, 32, id_cmp);
-            const uint8_t (*f)[32] = r[i].has_fs ? bsearch(r[i].fs, ids, u, 32, id_cmp) : NULL;
-            if (!v || !f || !sh[v - ids] || !sh[f - ids] || gfx_shader_stage(sh[v - ids]) != GFX_STAGE_VS) continue;
+            VkPipeState s;
+            if (!prewarm_record_state(&r[i], (const uint8_t(*)[32])ids, sh, u, &s) || !s.fs ||
+                gfx_shader_stage(s.vs) != GFX_STAGE_VS) continue;
             GfxShaderIo io[32];
-            vs_outs(sh[v - ids], sh[f - ids], io);
-            pair += (uint64_t)__builtin_popcount(gfx_shader_inputs(sh[f - ids], NULL)), pairs++;
+            vs_outs(s.vs, s.fs, io);
+            pair += (uint64_t)__builtin_popcount(gfx_shader_inputs(s.fs, NULL)), pairs++;
+            if (record_warm) {
+                VkPipeState variants[3];
+                unsigned count = prewarm_draw_record_states(&s, variants);
+                for (unsigned j = 0; j < count; j++) vs_outs(variants[j].vs, variants[j].fs, io);
+            }
         }
         for (uint32_t j = 0; j < VS_OUTS_CAP; j++) uni += VO.vs[j] ? (uint64_t)__builtin_popcount(VO.mask[j]) : 0;
         rt_log("vk_pipeline: vertex output unions: %u vertex shaders, %.2f locations each; %llu pairs read %.2f each",
                VO.n, VO.n ? (double)uni / VO.n : 0.0, (unsigned long long)pairs, pairs ? (double)pair / pairs : 0.0);
     }
     if (pm_skipped()) {   // the boot's pipeline builds killed an earlier start on this GPU and driver
+        if (record_warm) draw_record_prewarm_failed("recorded pipeline prewarm is disabled by its crash marker");
         plat_mutex_lock(&P.lock);
         free(K.file);
         K.file = NULL;
@@ -4574,20 +4768,19 @@ static void prewarm_run(void) {
     }
     pm_set();
     uint32_t queued = 0, dropped = 0, known = 0;
+    uint32_t record_queued = 0, record_known = 0, record_subsets[3] = {0};
+    uint32_t original_invalid = 0;
+    size_t record_count = 0;
     plat_mutex_lock(&P.lock);
+    K.draw_record_boot = record_warm;
     K.t0 = t1;
     K.loading = 1;
     for (size_t i = 0; i < n; i++) {
-        const uint8_t (*v)[32] = bsearch(r[i].vs, ids, u, 32, id_cmp);
-        const uint8_t (*f)[32] = r[i].has_fs ? bsearch(r[i].fs, ids, u, 32, id_cmp) : NULL;
-        const uint8_t (*t)[32] = r[i].has_ts ? bsearch(r[i].ts, ids, u, 32, id_cmp) : NULL;
-        const GfxShader *vs = v ? sh[v - ids] : NULL, *fs = f ? sh[f - ids] : NULL, *ts = t ? sh[t - ids] : NULL;
-        if (!vs || (r[i].has_fs && !fs) || (r[i].has_ts && !ts)) {
+        VkPipeState s;
+        if (!prewarm_record_state(&r[i], (const uint8_t(*)[32])ids, sh, u, &s)) {
             dropped++;
             continue;
         }
-        VkPipeState s = r[i].s;
-        s.vs = vs, s.fs = fs, s.ts = ts;
         GKey k;
         gkey_fill(&s, &k);
         if (!is_mesh(&s)) {   // the stage libraries lb_start prebuilds are for vertex pipelines
@@ -4596,9 +4789,26 @@ static void prewarm_run(void) {
         }
         uint64_t h = key_hash(&k, sizeof k);
         int q = 0;
-        if (pipe_find(&k, sizeof k, h)) known++;
-        else pipe_miss(&s, &k, h, 2, &q), queued += (uint32_t)q;
+        Pipe *p = pipe_find(&k, sizeof k, h);
+        if (p) known++;
+        else p = pipe_miss(&s, &k, h, 2, &q), queued += (uint32_t)q;
+        if (record_warm) {
+            original_invalid += !p || (!p->building && !p->info.pipeline);
+            VkPipeState variants[3];
+            unsigned count = prewarm_draw_record_states(&s, variants);
+            for (unsigned j = 0; j < count; j++) {
+                unsigned subset = (variants[j].vs != s.vs) | (variants[j].fs != s.fs) << 1;
+                record_subsets[subset - 1]++;
+                gkey_fill(&variants[j], &k);
+                h = key_hash(&k, sizeof k);
+                p = pipe_find(&k, sizeof k, h);
+                if (p) record_known++;
+                else p = pipe_miss(&variants[j], &k, h, 2, &q), record_queued += (uint32_t)q;
+                record_pipes[record_count++] = p;
+            }
+        }
     }
+    queued += record_queued;
     K.loading = 0;
     plat_mutex_unlock(&P.lock);
     free(ids), free(sh);
@@ -4607,15 +4817,17 @@ static void prewarm_run(void) {
     __atomic_store_n(&pw_pipe_total, (int64_t)queued, __ATOMIC_RELAXED);
     __atomic_store_n(&pw_phase, 2, __ATOMIC_RELEASE);
     const char *full = cfg_get("NX2NAVI_PREWARM_FULL");
-    K.until = P.gpl && !(full && !strcmp(full, "1")) ? now_ms() + PREWARM_PIPE_MS : 0;   // before the builders start
+    K.until = record_warm ? record_deadline : P.gpl && !(full && !strcmp(full, "1")) ? now_ms() + PREWARM_PIPE_MS : 0;
     PlatThread *t[64];
     int nt = 0;
-    for (int i = 0; i < cpus && i < 64 && queued; i++)
+    int builders = record_warm && cpus > 2 ? 2 : cpus;
+    for (int i = 0; i < builders && i < 64 && queued; i++)
         if ((t[nt] = plat_thread_new(warm_builder, NULL, "pipe prewarm"))) nt++;
     if (!nt) warm_builder(NULL);
     double logged = now_ms();
     for (int i = 0; i < nt; i++)
         while (!plat_thread_join_ns(t[i], 100000000u)) {   // every 100 ms the numbers, every 2 s a log line
+            if (record_warm && now_ms() >= record_deadline) draw_record_prewarm_failed("recorded pipeline timeout");
             uint32_t fin = __atomic_load_n(&K.built, __ATOMIC_RELAXED) + __atomic_load_n(&K.failed, __ATOMIC_RELAXED);
             __atomic_store_n(&pw_pipe_done, (int64_t)fin, __ATOMIC_RELAXED);
             if (now_ms() - logged < 2000) continue;
@@ -4626,6 +4838,28 @@ static void prewarm_run(void) {
     plat_mutex_lock(&P.lock);
     uint32_t later = 0;
     for (Job *j = A.low; j; j = j->next) later += j->prebuild;
+    if (record_warm) {
+        size_t ready = 0, pending = 0, failed = 0;
+        for (size_t i = 0; i < record_count; i++) {
+            Pipe *p = record_pipes[i];
+            if (p && p->building) pending++;
+            else if (p && p->info.pipeline) ready++;
+            else failed++;
+        }
+        int incomplete = !record_count || pending || failed || dropped || original_invalid || K.left || K.failed;
+        rt_log("vk_pipeline: draw-record prewarm %s: requests=%zu vs_only=%u fs_only=%u both=%u queued=%u "
+               "already_present=%u ready_requests=%zu pending_requests=%zu failed_requests=%zu original_invalid=%u "
+               "dropped=%u jobs_left=%u jobs_failed=%u builders=%d cache_only=%d", incomplete ? "FAILED" : "COMPLETE",
+               record_count, record_subsets[0], record_subsets[1], record_subsets[2], record_queued, record_known,
+               ready, pending, failed, original_invalid, dropped, K.left, K.failed, nt ? nt : 1, draw_record_cache_only);
+        free(record_pipes);
+        if (incomplete) {
+            plat_mutex_unlock(&P.lock);
+            draw_record_prewarm_failed("recorded original or derivative pipelines incomplete");
+        }
+        K.draw_record_boot = 0;
+        plat_cond_broadcast(&work_cv);
+    }
     if (!later)   // all built: wait for those a pool worker took
         while (K.left) plat_cond_wait(&done_cv, &P.lock);
     else          // the boot's time is up: the pool builds the rest while the game runs
@@ -5850,9 +6084,11 @@ static void lb_library(const GfxShader *sh, int vertex, int keep) {
     GKey k;
     memset(&k, 0, sizeof k);
     k.clamp = LB.clamp, k.poly_mode = LB.poly, k.minus_w = LB.minus_w, k.samples = LB.samples;
+    k.draw_record = (uint8_t)draw_record_registered(sh);
     PrKey pk;
     FsKey fk;
     memset(&pk, 0, sizeof pk), memset(&fk, 0, sizeof fk);
+    pk.draw_record = fk.draw_record = k.draw_record;
     const void *key;
     uint32_t size;
     if (vertex) {
@@ -6242,6 +6478,7 @@ static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
     // explicit thread setting retains its requested concurrency throughout. A cold driver can spend far longer on
     // a request than the idle-priority shader loader; fewer concurrent builds also reduce driver contention.
     int t = te && *te ? atoi(te) : (cpus < 4 ? 1 : 2);   // idle priority; a cold driver takes ~2 s per large compute shader
+    if (__atomic_load_n(&draw_record_warm_phase, __ATOMIC_ACQUIRE) == 1 && t > 2) t = 2;
     LB.tail_one = !(te && *te);
     t = t < 1 ? 1 : t > LB_MAX_THREADS ? LB_MAX_THREADS : t;
     if ((size_t)t > n) t = (int)n;
@@ -6265,6 +6502,70 @@ static void lb_start(const uint32_t pr_hist[16], const uint32_t fs_hist[4]) {
     if (LB.tail_one && started > 1)
         rt_log("vk_pipeline: stage library prebuild: after the %zu recent compute pipelines, one worker continues the "
                "remaining list; NX2NAVI_LIB_PREBUILD_THREADS overrides this background limit", LB.n_keep);
+}
+
+// Benchmark-only: finish this process's boot prebuild before its guest and world clock start. Joining the workers
+// also covers the last worker's reporting and background-queue handoff, after LB.running has already reached zero.
+// boot.c boot_wait keeps this opt-in wait on the boot screen and applies the same cap to the complete boot wait.
+// The benchmark disables the separate library warm and large-compute background builder; neither is joined here.
+static void benchmark_prebuild_wait(void) {
+    const char *v = cfg_get("NX2NAVI_BENCH_PREBUILD_WAIT_MS");
+    if (!v || !*v) return;
+    char *end;
+    uint64_t cap = strtoull(v, &end, 10);
+    if (*end || cap > 1800000) {
+        rt_log("vk_pipeline: benchmark prebuild gate FAILED: NX2NAVI_BENCH_PREBUILD_WAIT_MS must be 0..1800000");
+        plat_exit(2);
+    }
+    if (!cap) return;
+    double t0 = now_ms(), logged = t0;
+    const char *failed = NULL;
+    uint64_t done = 0;
+    rt_log("vk_pipeline: benchmark prebuild gate: waiting for %zu variants, timeout %llu ms", LB.n,
+           (unsigned long long)cap);
+    __atomic_store_n(&pw_pipe_total, (int64_t)LB.n, __ATOMIC_RELAXED);
+    __atomic_store_n(&pw_phase, 2, __ATOMIC_RELEASE);
+    for (int i = 0; i < LB.threads && !failed; i++) {
+        if (!LB.th[i]) continue;
+        for (;;) {
+            int joined = plat_thread_join_ns(LB.th[i], 50000000ull);
+            if (joined) LB.th[i] = NULL;
+            plat_mutex_lock_shared(&LB.stat);
+            done = LB.done;
+            plat_mutex_unlock_shared(&LB.stat);
+            __atomic_store_n(&pw_pipe_done, (int64_t)done, __ATOMIC_RELAXED);
+            double elapsed = now_ms() - t0;
+            if (__atomic_load_n(&LB.short_mem, __ATOMIC_ACQUIRE)) failed = "insufficient commit headroom";
+            else if (elapsed >= (double)cap) failed = "timeout";
+            if (failed || joined) break;
+            if (now_ms() - logged >= 2000) {
+                logged = now_ms();
+                rt_log("vk_pipeline: benchmark prebuild gate: %llu of %zu variants, %.0f ms",
+                       (unsigned long long)done, LB.n, elapsed);
+            }
+        }
+    }
+    if (!failed) {
+        LB.threads = 0;   // every handle was joined; shutdown must not join one again
+        done = LB.done;
+        plat_mutex_lock(&P.lock);
+        int recorded_incomplete = K.left != 0 || K.failed != 0;
+        plat_mutex_unlock(&P.lock);
+        if (!P.ready || recorded_incomplete) failed = "recorded pipeline prewarm incomplete";
+        else if (LB.stop || LB.short_mem || done != LB.n) failed = "stage library prebuild incomplete";
+        else if (LB.fail[0] || LB.fail[1] || LB.fail[2] || LB.noshader || LB.skipped)
+            failed = "stage library prebuild failed or skipped a shader";
+        else if (LB.deferred || BG.n) failed = "compute builds remain deferred or queued";
+    }
+    if (failed) {
+        rt_log("vk_pipeline: benchmark prebuild gate FAILED: %s; %llu of %zu variants, %.0f ms; guest not started",
+               failed, (unsigned long long)done, LB.n, now_ms() - t0);
+        plat_exit(2);
+    }
+    __atomic_store_n(&pw_pipe_done, (int64_t)done, __ATOMIC_RELAXED);
+    rt_log("vk_pipeline: benchmark prebuild gate COMPLETE: %llu of %zu variants, %.0f ms; %llu unused large "
+           "compute variants intentionally unbuilt; guest may start", (unsigned long long)done, LB.n,
+           now_ms() - t0, (unsigned long long)LB.big_unused);
 }
 
 static void lb_stop(void) {

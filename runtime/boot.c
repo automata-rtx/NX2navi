@@ -370,6 +370,10 @@ static void prewarm_main(void *arg) {
 #define BOOT_SCREEN_MS 1000
 #define BOOT_STALL_MS 60000
 static void boot_wait(PlatThread *warm, uint64_t cap_ms) {
+    // Measured runs must not silently start gameplay with preparation still running. This opt-in timeout fails the
+    // run instead of detaching the worker; normal launches keep their existing background continuation policy.
+    const char *bench = cfg_get("NX2NAVI_BENCH_PREBUILD_WAIT_MS");
+    uint64_t bench_ms = bench && *bench ? strtoull(bench, NULL, 10) : 0;
     uint64_t t0 = plat_now_ms(), moved = t0, shown = 0;
     VkPrewarmProgress p, last = {.phase = -1};
     int screen = 0;
@@ -377,7 +381,13 @@ static void boot_wait(PlatThread *warm, uint64_t cap_ms) {
         uint64_t now = plat_now_ms();
         vk_pipeline_prewarm_progress(&p);
         if (p.phase != last.phase || p.sh_done != last.sh_done || p.pipe_done != last.pipe_done) last = p, moved = now;
-        if ((cap_ms && now - t0 >= cap_ms) || now - moved >= BOOT_STALL_MS) {
+        if (bench_ms && now - t0 >= bench_ms) {
+            rt_log("boot: benchmark preparation timeout after %llu ms; gameplay was not started",
+                   (unsigned long long)(now - t0));
+            vk_pipeline_prewarm_marker_clear();
+            plat_exit(2);
+        }
+        if (!bench_ms && ((cap_ms && now - t0 >= cap_ms) || now - moved >= BOOT_STALL_MS)) {
             plat_thread_detach(warm);
             vk_pipeline_prewarm_marker_clear();
             rt_log("boot: the prewarm goes on in the background after %llu ms (%s)", (unsigned long long)(now - t0),

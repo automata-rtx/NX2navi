@@ -150,6 +150,17 @@ void vk_exec_probe_inline(VkCommandBuffer cb, uint64_t fence);
 // vk_exec_draw.c: forget what the command buffer being recorded has bound (pipeline, sets, dynamic state, vertex
 // buffers): the replay continues in a new one (vk_sync_split).
 void vk_exec_draw_new_cb(void);
+// Boot thread only, after graphics/host shader initialization and before guest execution. Explicit
+// NX2NAVI_DRAW_RECORD_PREWARM=1 prepares selected cached shader variants in reference/check/optimized modes;
+// it never translates absent inputs. Complete this before querying variants or starting variant pipeline jobs.
+void vk_exec_draw_record_prewarm(void);
+// Return an already-prepared, read-only graphics variant, or NULL. No draw-dependent resource resolution or plan
+// creation. Call only on the boot thread after prewarm; the replay may add other source-pointer plans during play.
+const GfxShader *vk_exec_draw_record_variant(const GfxShader *source);
+// Applies the replay's whole-draw write exclusion to an original VS/FS pair before returning either variant.
+// Both output pointers are required; NULL results mean keep that original stage. Mesh and compute are excluded.
+void vk_exec_draw_record_prewarm_variants(const GfxShader *vs, const GfxShader *fs,
+                                         const GfxShader **variant_vs, const GfxShader **variant_fs);
 // vk_exec_draw.c, before a part of submission fence goes to the queue (vk_exec.c maybe_split): 1 when it may go. The
 // texture pool set it binds is then sealed and the next draw that needs the pools takes another; 0 when every other set
 // is bound by this submission's earlier parts, and the replay keeps recording into the same part.

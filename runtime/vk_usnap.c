@@ -22,9 +22,11 @@
 #include <string.h>
 
 #include "host.h"
+#include "cfg.h"
 #include "nvn_api.h"
 #include "vk.h"
 #include "vk_dlaa.h"
+#include "vk_gpa.h"
 #include "platform/platform.h"
 
 #define ALIGN 256u
@@ -41,6 +43,7 @@ typedef struct Arena {
                      // map is often device memory through the BAR, written fast but read back at about a microsecond a
                      // cache line. Without DLSS nothing reads them back, and the bytes go into map in one copy.
     uint64_t size;
+    uint64_t address; // device address of buf, cached at creation; 0 when disabled or unavailable
 } Arena;
 
 typedef struct { uint64_t lo, hi; } Rng;
@@ -88,7 +91,12 @@ static void *grow(void *p, int *cap, size_t elem) {
 }
 
 static Arena *arena_get(uint64_t need) {
+    static int record_address = -1;
     plat_mutex_lock(&free_lock);
+    if (record_address < 0) {
+        const char *e = cfg_get("NX2NAVI_DRAW_RECORD");
+        record_address = e && *e && strcmp(e, "0");
+    }
     Arena **pp = &free_arenas, *a = NULL;
     for (; *pp; pp = &(*pp)->next)
         if ((*pp)->size >= need) {
@@ -103,6 +111,7 @@ static Arena *arena_get(uint64_t need) {
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = a->size,
                              // transfer source: DLAA copies the camera block out (vk_dlaa.c mv_pass)
                              .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+    if (record_address && vk_ctx()->has_buffer_device_address) bi.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     // Device-local through the BAR when the device has it (the GPU reads constants on every draw), else host memory.
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                                   .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
@@ -116,6 +125,7 @@ static Arena *arena_get(uint64_t need) {
         return NULL;
     }
     a->map = info.pMappedData;
+    if (bi.usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) a->address = vk_gpa_device_address(a->buf);
     rt_log("vk_usnap: new arena of %.1f MiB", a->size / 1048576.0);
     return a;
 }
@@ -428,6 +438,19 @@ int vk_usnap_find(uint64_t addr, uint64_t n, uint64_t align, VkDescriptorBufferI
     *out = (VkDescriptorBufferInfo){U.arena->buf, off, n};
     U.hits++;
     hint = i;
+    return 1;
+}
+
+// The device address of an already resolved span of the active snapshot. This only identifies its backing: callers
+// still obtain the span through vk_usnap_find and respect vk_usnap_gen when keeping it. The arena and its address
+// stay alive through the submission's fence, exactly as for uniform descriptors; no additional copy is needed.
+int vk_usnap_device_span(const VkDescriptorBufferInfo *span, uint64_t *address) {
+    if (address) *address = 0;
+    if (!span || !address || !U.on || !U.arena || !U.arena->address || span->buffer != U.arena->buf || !span->range ||
+        span->range == VK_WHOLE_SIZE || span->offset > U.arena->size || span->range > U.arena->size - span->offset ||
+        U.arena->address > UINT64_MAX - span->offset)
+        return 0;
+    *address = U.arena->address + span->offset;
     return 1;
 }
 

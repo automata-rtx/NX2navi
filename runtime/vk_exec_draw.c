@@ -33,6 +33,9 @@
 #include "vk_mesh_fb.h"
 #include "platform/platform.h"
 #include "vk_dlaa.h"
+#include "vk_draw_record.h"
+#include "vk_draw_census.h"
+#include "vk_bind_plan.h"
 
 #define MAX_BINDINGS 128
 #define MAX_DESC 1024
@@ -107,7 +110,17 @@ static void *grow(void *p, int *cap, size_t elem) {
 
 // ---- resources of one command buffer, freed by its completion callback
 
-typedef struct { VkBuffer buf; VmaAllocation alloc; uint8_t *map; uint64_t size, used; } Chunk;
+typedef struct { VkBuffer buf; VmaAllocation alloc; uint8_t *map; uint64_t size, used, address; } Chunk;
+
+static int draw_record_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *v = cfg_get("NX2NAVI_DRAW_RECORD");
+        mode = !v || !*v || !strcmp(v, "0") ? 0 : !strcmp(v, "census") ? 1 :
+               !strcmp(v, "reference") ? 2 : !strcmp(v, "check") ? 3 : !strcmp(v, "1") ? 4 : 0;
+    }
+    return mode;
+}
 typedef struct {
     VkImage image;
     VkFormat format;
@@ -143,6 +156,9 @@ static struct {
     VkPipeline pipe[2];                  // bound per bind point: 0 graphics, 1 compute
     VkPipeState st;                      // the state vk_pipeline_set_dynamic last recorded
     int st_valid;
+    const GfxShader *source_vs, *source_fs; // original resource metadata, before a draw-record variant removes UBOs
+    uint32_t draw_record_stages;          // bit 0 vertex, bit 1 fragment: records selected for the next issued draw
+    uint32_t draw_record_ubos;           // replaced UBO descriptors of the last successfully prepared draw
     VkDynShadow dyn;                     // the dynamic state values the command buffer holds (prepare_draw_ex)
     VkBuffer vb[17];                     // vertex buffers last bound
     VkDeviceSize vo[17], vsz[17], vstr[17];
@@ -204,6 +220,12 @@ static struct {
     uint8_t ck[DS_SIG_BYTES];
 } RS = {-1};
 
+// NX2NAVI_BIND_DIAG=1 observes descriptor cache decisions without changing them. A copied guest range is one reason
+// equal descriptor bytes alone do not establish that the ordinary sets of a pool draw can skip their preparation.
+enum { BD_WRITE = 1, BD_PTR = 2, BD_TABLE = 4, BD_COPY = 8, BD_MOTION = 16 };
+static int bind_diag_on = -1, bind_diag_build;
+static uint32_t bind_diag_risks;
+
 // The bound-slot bytes of VkExec a pipeline's descriptors read, as ranges merged where they touch, built once per
 // pipeline info: c0's storage table, the uniform and storage ranges of the bound slots and the texture and image
 // handles. sup and c0: the support inputs and the base instance count too. p: storage buffers whose address the shader
@@ -216,6 +238,56 @@ typedef struct { uint32_t n, bytes; uint8_t sup, c0, ok, np; RsPtr p[RS_PTRS]; R
 static nvn_hmap rs_lists;                // VkPipeInfo pointer -> RsList, until shutdown
 static const VkPipeInfo *rs_last;        // the last lookup
 static const RsList *rs_last_l;
+
+typedef struct { VkBindPlan *plan; } BindPlanCache;
+static nvn_hmap bind_plans;
+static const VkPipeInfo *bind_plan_last;
+static const VkBindPlan *bind_plan_last_value;
+static struct {
+    uint64_t frame, calls, ns, eligible, fallback, entries, keys, checked, uniform_builds;
+} BP;
+
+static int bind_plan_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *s = cfg_get("NX2NAVI_BIND_PLAN");
+        mode = !s ? 0 : !strcmp(s, "reference") ? 1 : !strcmp(s, "1") ? 2 : !strcmp(s, "check") ? 3 : 0;
+    }
+    return mode;
+}
+
+static void bind_plan_free(void *v) {
+    BindPlanCache *c = v;
+    vk_bind_plan_destroy(c->plan);
+    free(c);
+}
+
+static const VkBindPlan *bind_plan_get(const VkPipeInfo *info) {
+    if (bind_plan_last == info) return bind_plan_last_value;
+    if (!bind_plans.klen) nvn_hm_init(&bind_plans, sizeof info);
+    BindPlanCache *c = nvn_hm_get(&bind_plans, &info);
+    if (!c) {
+        c = calloc(1, sizeof *c);
+        if (!c) rt_fatal("vk: out of memory (binding execution plan)");
+        c->plan = vk_bind_plan_create(info);
+        nvn_hm_put(&bind_plans, &info, c);
+    }
+    bind_plan_last = info;
+    return bind_plan_last_value = c->plan;
+}
+
+static void bind_plan_report(void) {
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (f - BP.frame < 600) return;
+    rt_log("bind-plan: frames %llu-%llu: mode %d, %llu timed graphics binds, %.3f ms total, "
+           "%llu eligible builds, %llu fallback builds, %llu planned bindings, %llu planned keys, %llu key checks, "
+           "%llu direct uniform builds",
+           (unsigned long long)BP.frame, (unsigned long long)f, bind_plan_mode(), (unsigned long long)BP.calls,
+           (double)BP.ns / 1e6, (unsigned long long)BP.eligible, (unsigned long long)BP.fallback,
+           (unsigned long long)BP.entries, (unsigned long long)BP.keys, (unsigned long long)BP.checked,
+           (unsigned long long)BP.uniform_builds);
+    memset(&BP, 0, sizeof BP), BP.frame = f;
+}
 
 static uint32_t c0_dim[3], c0_binst;     // the dispatch size and base instance of the draw or dispatch being bound
 static uint64_t bind_gen = 1;            // bumped by every bind op that writes ex->prog, ubo, ssbo, tex or img
@@ -247,8 +319,8 @@ static void cb_done(void *arg) {   // completion thread
 void vk_exec_draw_new_cb(void) { memset(&B, 0, sizeof B); }
 
 void vk_exec_draw_shaders(const GfxShader **vs, const GfxShader **fs) {
-    *vs = B.st_valid ? B.st.vs : NULL;
-    *fs = B.st_valid ? B.st.fs : NULL;
+    *vs = B.st_valid ? B.source_vs : NULL;
+    *fs = B.st_valid ? B.source_fs : NULL;
 }
 
 // Marks a dispatch about to be recorded (vk.h vk_pass_mark_begin); the caller ends it after the dispatch.
@@ -297,6 +369,7 @@ static uint8_t *scratch(VkExec *ex, uint64_t size, VkBuffer *buf, VkDeviceSize *
                                  .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        if (draw_record_mode() && vk_ctx()->has_buffer_device_address) bi.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         // HOST_COHERENT: the CPU fills these chunks and never flushes them. Intel's integrated GPUs (ANV, Meteor Lake)
         // offer host-cached memory only without coherence, which VMA picks for random host access: the GPU then read
         // what an earlier submission left in the chunk (an UpdateUniformBuffer payload of another draw: a lighting
@@ -308,6 +381,7 @@ static uint8_t *scratch(VkExec *ex, uint64_t size, VkBuffer *buf, VkDeviceSize *
         VkResult res = vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &c->buf, &c->alloc, &info);
         if (res != VK_SUCCESS) rt_fatal("vk: transient buffer of %llu bytes failed (%d)", (unsigned long long)n, (int)res);
         c->map = info.pMappedData, c->size = n, c->used = 0;
+        c->address = bi.usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT ? vk_gpa_device_address(c->buf) : 0;
         r->nchunks++;
     }
     *buf = c->buf;
@@ -471,6 +545,8 @@ void vk_exec_draw_shutdown(void) {
     memset(SD, 0, sizeof SD);
     nvn_hm_clear(&rs_lists, free);
     rs_last = NULL, rs_last_l = NULL;
+    nvn_hm_clear(&bind_plans, bind_plan_free);
+    bind_plan_last = NULL, bind_plan_last_value = NULL;
     for (int i = 0; i < nspare_pool; i++) vkDestroyDescriptorPool(c->device, spare_pool[i], NULL);
     for (int i = 0; i < nspare_chunk; i++) vmaDestroyBuffer(c->vma, spare_chunk[i].buf, spare_chunk[i].alloc);
     nspare_pool = nspare_chunk = 0;
@@ -1082,6 +1158,7 @@ static int bind_range(VkExec *ex, uint64_t addr, uint64_t size, uint64_t align, 
     VkDeviceSize o;
     RS.volatile_ = 1;
     pb_spoiled = 1;
+    if (bind_diag_on > 0 && bind_diag_build) bind_diag_risks |= BD_COPY;
     memcpy(scratch(ex, n, &b, &o), (const void *)(uintptr_t)addr, n);
     vk_mem_count(sp.cls, VK_MUSE_CPU_READ, n);
     vk_mem_count(VK_MCLS_SCRATCH, use, n);
@@ -1249,6 +1326,331 @@ static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
         if (bind_range(ex, b->addr, b->size, align, max, VK_MUSE_UBO, 0, &bi)) return bi;
     }
     return zero_info(max);
+}
+
+// Selected shader input families use process-local uniform-load variants. Every converted bank must come from
+// the current uniform snapshot; an unsupported draw keeps the original shader and its ordinary descriptors.
+typedef struct DrawRecordPlan {
+    struct DrawRecordPlan *next, *hash_next;
+    const GfxShader *source, *variant;
+    uint32_t n, stage;
+    GfxShaderRes bank[VK_DRAW_RECORD_MAX_BINDINGS];
+    VkDrawRecordBinding selected[VK_DRAW_RECORD_MAX_BINDINGS];
+    uint64_t fence, generation, address;
+    uint64_t attempts, conversions, fallbacks, reuse, issued, issued_rows;
+    VkCommandBuffer cb;
+    p_bind_buf inputs[VK_DRAW_RECORD_MAX_BINDINGS];
+} DrawRecordPlan;
+static DrawRecordPlan *draw_record_plans;
+static DrawRecordPlan *draw_record_plan_buckets[1024];
+typedef struct DrawRecordMatch {
+    struct DrawRecordMatch *next;
+    const GfxShader *shader;
+    int selected;
+} DrawRecordMatch;
+static DrawRecordMatch *draw_record_matches[1024];
+static struct {
+    int ready, count;
+    uint8_t ids[VK_DRAW_RECORD_MAX_TARGETS][32];
+} draw_record_targets;
+static struct {
+    int state;                         // 0 not requested, 1 boot preparation, 2 preparation completed
+    uint64_t plans, late_plans, late_ready;
+} draw_record_warm;
+static struct {
+    uint64_t frame, tried, converted, fallback, reused, made, rows, checked;
+    uint64_t prepare_calls, prepare_ns, write_rejected, prepared, prepared_ubos, issued, issued_ubos;
+} DR;
+
+// Record resolution precedes ordinary descriptor resolution. A writable resource can drop an overlapping snapshot
+// while those descriptors are built, so this prototype leaves the whole draw ordinary when either stage can write.
+static int draw_record_writes(const GfxShader *shader) {
+    if (!shader) return 0;
+    const GfxShaderRes *r;
+    if (gfx_shader_resources(shader, GFX_RES_IMG, &r)) return 1;
+    int n = gfx_shader_resources(shader, GFX_RES_SSBO, &r);
+    for (int i = 0; i < n; i++)
+        if (r[i].flags & 1) return 1;
+    return 0;
+}
+
+static void draw_record_targets_init(void) {
+    if (!draw_record_targets.ready) {
+        draw_record_targets.ready = 1;
+        const char *text = cfg_get("NX2NAVI_DRAW_RECORD_TARGET");
+        char *file_text = NULL;
+        // The existing inline selection takes precedence. Larger scene lists can use a file without entering the
+        // Windows command line; only the final CR/LF is ignored, and the same strict CSV parser checks its contents.
+        if (!text || !*text) {
+            const char *path = cfg_get("NX2NAVI_DRAW_RECORD_TARGET_FILE");
+            if (path && *path) {
+                PlatFile *file = plat_file_open(path);
+                PlatFileId id;
+                if (file && plat_file_id(file, &id) && id.size && id.size <= VK_DRAW_RECORD_MAX_TARGETS * 65u + 2u) {
+                    file_text = malloc((size_t)id.size + 1);
+                    if (file_text && plat_file_pread(file, file_text, (uint32_t)id.size, 0) == (int64_t)id.size &&
+                        !memchr(file_text, 0, (size_t)id.size)) {
+                        size_t n = (size_t)id.size;
+                        while (n && (file_text[n - 1] == '\r' || file_text[n - 1] == '\n')) n--;
+                        file_text[n] = 0;
+                        text = file_text;
+                    } else text = NULL;
+                } else text = NULL;
+                if (file) plat_file_close(file);
+                if (!text) rt_log("draw-record: target file unreadable, oversized or contains NUL bytes: %s", path);
+            }
+        }
+        draw_record_targets.count = vk_draw_record_targets_parse(text, draw_record_targets.ids);
+        free(file_text);
+        rt_log("draw-record: %d distinct input families selected%s", draw_record_targets.count,
+               draw_record_targets.count ? "" : "; invalid/empty selection, original shaders retained");
+    }
+}
+
+static int draw_record_target(const GfxShader *shader) {
+    draw_record_targets_init();
+    if (!draw_record_targets.count || !shader) return 0;
+    uint32_t at = (uint32_t)(((uintptr_t)shader >> 4) * 0x9e3779b97f4a7c15ull >> 54);
+    for (DrawRecordMatch *m = draw_record_matches[at]; m; m = m->next)
+        if (m->shader == shader) return m->selected;
+    int selected = 0;
+    for (int i = 0; i < draw_record_targets.count; i++)
+        if (!memcmp(draw_record_targets.ids[i], gfx_shader_input_id(shader), sizeof draw_record_targets.ids[i])) {
+            selected = 1; break;
+        }
+    DrawRecordMatch *m = malloc(sizeof *m);
+    if (m) {
+        *m = (DrawRecordMatch){draw_record_matches[at], shader, selected};
+        draw_record_matches[at] = m;
+    }
+    return selected;
+}
+
+static DrawRecordPlan *draw_record_plan_find(const GfxShader *source) {
+    if (!source) return NULL;
+    uint32_t at = (uint32_t)(((uintptr_t)source >> 4) * 0x9e3779b97f4a7c15ull >> 54);
+    for (DrawRecordPlan *p = draw_record_plan_buckets[at]; p; p = p->hash_next) if (p->source == source) return p;
+    return NULL;
+}
+
+static DrawRecordPlan *draw_record_plan(const GfxShader *source) {
+    DrawRecordPlan *p = draw_record_plan_find(source);
+    if (p) return p;
+    uint32_t at = (uint32_t)(((uintptr_t)source >> 4) * 0x9e3779b97f4a7c15ull >> 54);
+    p = calloc(1, sizeof *p);
+    if (!p) rt_fatal("draw-record: out of memory");
+    draw_record_warm.plans++;
+    if (draw_record_warm.state == 2) draw_record_warm.late_plans++;
+    p->source = source, p->next = draw_record_plans, draw_record_plans = p;
+    p->hash_next = draw_record_plan_buckets[at], draw_record_plan_buckets[at] = p;
+    p->stage = gfx_shader_stage(source) == GFX_STAGE_FS ? NVN_STAGE_FS : NVN_STAGE_VS;
+    if (draw_record_warm.state == 2) {
+        char id[65];
+        static const char hex[] = "0123456789abcdef";
+        const uint8_t *iid = gfx_shader_input_id(source);
+        for (int i = 0; i < 32; i++) id[2*i] = hex[iid[i] >> 4], id[2*i+1] = hex[iid[i] & 15];
+        id[64] = 0;
+        // Log the cold path immediately: a short measured route may end before the next 600-frame summary.
+        rt_log("draw-record prewarm: late_plan=%llu frame=%llu iid=%s stage=%s; preparation after boot",
+               (unsigned long long)draw_record_warm.late_plans,
+               (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), id,
+               p->stage == NVN_STAGE_VS ? "VS" : "FS");
+    }
+    uint64_t words;
+    const uint32_t *w = gfx_shader_spirv(source, &words);
+    VkDrawRecordAnalysis a;
+    char err[192];
+    if (!vk_draw_record_analyze(w, words, &a, err, sizeof err)) {
+        rt_log("draw-record: target module left unchanged: %s", err);
+        return p;
+    }
+    p->stage = a.stage == 0 ? NVN_STAGE_VS : NVN_STAGE_FS;
+    const GfxShaderRes *res;
+    int n = gfx_shader_resources(source, GFX_RES_UBO, &res);
+    for (int i = 0; i < n; i++) {
+        if (res[i].slot < 3 || res[i].slot >= 21 || res[i].count > 1 || res[i].set) continue;
+        for (uint32_t j = 0; j < a.n_bindings && p->n < VK_DRAW_RECORD_MAX_BINDINGS; j++) {
+            const VkDrawRecordBinding *b = &a.bindings[j];
+            if (b->reason || b->set != res[i].set || b->binding != res[i].binding) continue;
+            p->bank[p->n] = res[i];
+            p->selected[p->n] = *b;
+            p->selected[p->n].row = p->n;
+            p->n++;
+        }
+    }
+    if (!p->n) { rt_log("draw-record: target has no supported snapshot uniform banks"); return p; }
+    uint64_t nw;
+    uint32_t *out = vk_draw_record_transform(w, words, p->selected, p->n, p->stage == NVN_STAGE_VS ? 0 : 8,
+                                            &nw, err, sizeof err);
+    if (!out) { rt_log("draw-record: target transform refused: %s", err); return p; }
+    p->variant = gfx_shader_own_without_ubos(source, out, nw, p->bank, (int)p->n);
+    free(out);
+    if (p->variant && !vk_pipeline_draw_record_register(p->variant)) p->variant = NULL;
+    if (p->variant && draw_record_warm.state == 2) draw_record_warm.late_ready++;
+    if (draw_record_warm.state != 1 || !p->variant)
+        rt_log("draw-record: %s target %s with %u converted uniform banks", p->stage ? "fragment" : "vertex",
+               p->variant ? "prepared" : "unavailable", p->n);
+    return p;
+}
+
+// Called on the boot thread before guest execution and before pipeline prewarm asks for variants. load_input's
+// xlate=0 takes canonical cache-owned shaders, including their host fixes, without invoking the translator. Those
+// pointers are the same keys normal draws use; neither sources nor owned variants are released during the process.
+void vk_exec_draw_record_prewarm(void) {
+    if (draw_record_warm.state || draw_record_mode() < 2) return;
+    const char *enabled = cfg_get("NX2NAVI_DRAW_RECORD_PREWARM");
+    if (!enabled || strcmp(enabled, "1")) return;
+    if (!vk_ctx()->has_buffer_device_address) {
+        rt_log("draw-record prewarm: skipped; buffer device addresses unavailable");
+        return;
+    }
+    draw_record_targets_init();
+    draw_record_warm.state = 1;
+    uint64_t t0 = plat_now_ns(), before = draw_record_warm.plans;
+    uint32_t loaded = 0, matched = 0, prepared = 0, filtered = 0, unavailable = 0, missing = 0, mismatched = 0;
+    for (int i = 0; i < draw_record_targets.count; i++) {
+        const GfxShader *source = gfx_shader_load_input(draw_record_targets.ids[i], 0);
+        if (!source) { missing++; continue; }
+        loaded++;
+        if (memcmp(gfx_shader_input_id(source), draw_record_targets.ids[i], 32)) { mismatched++; continue; }
+        matched++;
+        int stage = gfx_shader_stage(source);
+        if ((stage != GFX_STAGE_VS && stage != GFX_STAGE_FS) || draw_record_writes(source) || !draw_record_target(source)) {
+            filtered++;
+            continue;
+        }
+        DrawRecordPlan *p = draw_record_plan(source);
+        if (p->variant) prepared++;
+        else unavailable++;
+    }
+    draw_record_warm.state = 2;
+    rt_log("draw-record prewarm: selected=%d loaded=%u matched=%u prepared=%u filtered=%u unavailable=%u missing=%u mismatched=%u "
+           "new_plans=%llu time_ms=%.3f; cache-only input reads, no retranslation",
+           draw_record_targets.count, loaded, matched, prepared, filtered, unavailable, missing, mismatched,
+           (unsigned long long)(draw_record_warm.plans - before), (plat_now_ns() - t0) / 1e6);
+}
+
+// Boot-thread lookup only: no plan creation, target matching, mutable draw data or snapshot resolution. A source
+// pointer loaded later (for example another translator's variant of the same input) is still prepared lazily by
+// draw_record_prepare, and its new plan appears in the post-prewarm counters.
+const GfxShader *vk_exec_draw_record_variant(const GfxShader *source) {
+    if (draw_record_warm.state != 2 || !source) return NULL;
+    DrawRecordPlan *p = draw_record_plan_find(source);
+    if (!p || !p->variant) return NULL;
+    int stage = gfx_shader_stage(source);
+    if ((stage != GFX_STAGE_VS && stage != GFX_STAGE_FS) || draw_record_writes(source)) return NULL;
+    return p->variant;
+}
+
+void vk_exec_draw_record_prewarm_variants(const GfxShader *vs, const GfxShader *fs,
+                                         const GfxShader **variant_vs, const GfxShader **variant_fs) {
+    *variant_vs = *variant_fs = NULL;
+    if (draw_record_warm.state != 2 || !vs || gfx_shader_stage(vs) != GFX_STAGE_VS ||
+        (fs && gfx_shader_stage(fs) != GFX_STAGE_FS) || draw_record_writes(vs) || draw_record_writes(fs)) return;
+    *variant_vs = vk_exec_draw_record_variant(vs);
+    *variant_fs = vk_exec_draw_record_variant(fs);
+}
+
+static void draw_record_report(void) {
+    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (f - DR.frame < 600) return;
+    rt_log("draw-record: frames %llu-%llu: %llu targeted stages, %llu selected variant stages, %llu fallback stages, %llu reused records, "
+           "%llu new records, %llu uniform rows, %llu descriptor equivalence checks",
+           (unsigned long long)DR.frame, (unsigned long long)f, (unsigned long long)DR.tried,
+           (unsigned long long)DR.converted, (unsigned long long)DR.fallback, (unsigned long long)DR.reused,
+           (unsigned long long)DR.made, (unsigned long long)DR.rows, (unsigned long long)DR.checked);
+    rt_log("draw-record: preparation %.3f ms across %llu draw attempts (includes eligibility, plan creation and checks; outside bind_ns); "
+           "%llu target draws rejected for writes; %llu prepared variant draws replacing %llu UBO descriptors; "
+           "%llu recorded variant draw commands replacing %llu UBO descriptors",
+           (double)DR.prepare_ns / 1e6, (unsigned long long)DR.prepare_calls, (unsigned long long)DR.write_rejected,
+           (unsigned long long)DR.prepared, (unsigned long long)DR.prepared_ubos,
+           (unsigned long long)DR.issued, (unsigned long long)DR.issued_ubos);
+    if (draw_record_warm.state == 2)
+        rt_log("draw-record prewarm: cumulative post-prewarm plans=%llu prepared=%llu",
+               (unsigned long long)draw_record_warm.late_plans, (unsigned long long)draw_record_warm.late_ready);
+    for (DrawRecordPlan *p = draw_record_plans; p; p = p->next) {
+        if (!p->attempts) continue;
+        char id[65];
+        static const char hex[] = "0123456789abcdef";
+        const uint8_t *iid = gfx_shader_input_id(p->source);
+        for (int k = 0; k < 32; k++) id[2*k] = hex[iid[k] >> 4], id[2*k+1] = hex[iid[k] & 15];
+        id[64] = 0;
+        rt_log("draw-record family: iid=%s stage=%s banks=%u attempts=%llu selected_stages=%llu fallback=%llu reused=%llu "
+               "issued_stage_commands=%llu issued_ubo_slots=%llu",
+               id, p->stage == NVN_STAGE_VS ? "VS" : "FS", p->n, (unsigned long long)p->attempts,
+               (unsigned long long)p->conversions, (unsigned long long)p->fallbacks, (unsigned long long)p->reuse,
+               (unsigned long long)p->issued, (unsigned long long)p->issued_rows);
+        p->attempts = p->conversions = p->fallbacks = p->reuse = p->issued = p->issued_rows = 0;
+    }
+    memset(&DR, 0, sizeof DR), DR.frame = f;
+}
+
+static const GfxShader *draw_record_prepare(VkExec *ex, const GfxShader *source, uint64_t *record, uint32_t *ubos) {
+    *record = 0, *ubos = 0;
+    if (draw_record_mode() < 2 || !draw_record_target(source)) return source;
+    DR.tried++;
+    if (!vk_ctx()->has_buffer_device_address || mo_ovr_on) { DR.fallback++; return source; }
+    DrawRecordPlan *p = draw_record_plan(source);
+    p->attempts++;
+    if (!p->variant) { DR.fallback++, p->fallbacks++; return source; }
+    if (draw_record_mode() == 2) return source;
+    uint64_t gen = vk_usnap_gen();
+    int same = p->address && p->fence == ex->fence && p->cb == ex->cb && p->generation == gen;
+    for (uint32_t i = 0; same && i < p->n; i++) {
+        const p_bind_buf *b = &ex->ubo[p->stage][p->bank[i].slot - 3];
+        same = b->addr == p->inputs[i].addr && b->size == p->inputs[i].size;
+    }
+    if (same && draw_record_mode() != 3) {
+        DR.reused++, DR.converted++, *record = p->address, *ubos = p->n;
+        p->reuse++, p->conversions++;
+        return p->variant;
+    }
+    if (!__atomic_load_n(&LIM.ubo_max, __ATOMIC_ACQUIRE)) limits_init();
+    VkDrawRecordRow rows[VK_DRAW_RECORD_MAX_BINDINGS];
+    p_bind_buf inputs[VK_DRAW_RECORD_MAX_BINDINGS];
+    for (uint32_t i = 0; i < p->n; i++) {
+        inputs[i] = ex->ubo[p->stage][p->bank[i].slot - 3];
+        uint64_t range = inputs[i].size < LIM.ubo_max ? inputs[i].size : LIM.ubo_max;
+        VkDescriptorBufferInfo span;
+        uint64_t address;
+        if (!range || range > UINT32_MAX || !vk_usnap_find(inputs[i].addr, range, LIM.ubo_align, &span) ||
+            !vk_usnap_device_span(&span, &address) || (address & 3) || p->selected[i].max_byte_end > span.range) {
+            DR.fallback++, p->fallbacks++; return source;
+        }
+        if (draw_record_mode() == 3) {
+            VkDescriptorBufferInfo old = ubo_info(ex, (int)p->stage, p->bank[i].slot);
+            if (old.buffer != span.buffer || old.offset != span.offset || old.range != span.range)
+                rt_fatal("draw-record: original uniform descriptor differs from its record source");
+            DR.checked++;
+        }
+        rows[i] = (VkDrawRecordRow){address, (uint32_t)span.range, 0};
+    }
+    VkBuffer buffer;
+    VkDeviceSize offset;
+    uint64_t bytes = sizeof(VkDrawRecordHeader) + p->n * sizeof *rows;
+    uint8_t *dst = scratch(ex, bytes, &buffer, &offset);
+    CbRes *r = cb_res(ex);
+    Chunk *chunk = &r->chunks[r->nchunks - 1];
+    if (!chunk->address || chunk->buf != buffer) { DR.fallback++, p->fallbacks++; return source; }
+    uint64_t address = chunk->address + offset;
+    VkDrawRecordHeader header = {address + 8, 0};
+    memcpy(dst, &header, sizeof header);
+    memcpy(dst + sizeof header, rows, p->n * sizeof *rows);
+    memcpy(p->inputs, inputs, p->n * sizeof *inputs);
+    p->fence = ex->fence, p->cb = ex->cb, p->generation = gen, p->address = address;
+    DR.made++, DR.converted++, DR.rows += p->n;
+    p->conversions++;
+    *record = address, *ubos = p->n;
+    return p->variant;
+}
+
+// Count after recording the draw command: an indexed draw can still fail its index-buffer checks after preparation.
+static void draw_record_issued(void) {
+    if (B.draw_record_ubos) DR.issued++, DR.issued_ubos += B.draw_record_ubos;
+    for (unsigned i = 0; i < 2; i++) if (B.draw_record_stages >> i & 1) {
+        DrawRecordPlan *p = draw_record_plan(i ? B.source_fs : B.source_vs);
+        p->issued++, p->issued_rows += p->n;
+    }
 }
 
 // The NVN slot of a storage binding. The translator numbers a shader's storage buffers in the order it meets them
@@ -3184,6 +3586,118 @@ static int pb_key_ok;
 static PbCount pb_cnt_cur;
 static int pb_mode = -1;
 
+// Diagnostic counts overlap across invalidation causes: one change may move several global fields. "Equal" means
+// the recomputed packed descriptor matched, not that its resolution's freshness and write-back effects were optional.
+enum { BD_UBO, BD_SSBO, BD_TEX, BD_OTHER, BD_KINDS };
+enum { BD_CB, BD_PROG, BD_SERIAL, BD_SLOTS, BD_EPOCH, BD_SAMPLER, BD_FEEDBACK, BD_MEMORY, BD_DLAA, BD_FIELDS };
+static struct {
+    uint64_t frame;
+    struct {
+        uint64_t builds, cold, conflict, global;
+        uint64_t take[BD_KINDS], hit[BD_KINDS], unsupported[BD_KINDS], key[BD_KINDS], lost[BD_KINDS], first[BD_KINDS];
+        uint64_t invalid[BD_FIELDS][BD_KINDS], equal[BD_FIELDS][BD_KINDS];
+        uint64_t pool, same[2], tested[2], all_same, no_cmd, simple_same, risks[5];
+        uint64_t pool_current, pool_changed;
+    } a;
+    struct { uint16_t lost[PB_DESC]; uint8_t known[PB_DESC], kind[PB_DESC]; } e[PB_N];
+    int kind;
+} BD;
+
+static int bind_diag_kind(const VkPipeBinding *b) {
+    return b->kind == GFX_RES_UBO ? BD_UBO : b->kind == GFX_RES_SSBO ? BD_SSBO : b->kind == GFX_RES_TEX ? BD_TEX : BD_OTHER;
+}
+
+static uint16_t bind_diag_diff(const uint64_t a[PB_G], const uint64_t b[PB_G]) {
+    return (uint16_t)((a[0] != b[0]) << BD_CB | (a[1] != b[1]) << BD_PROG | (a[2] != b[2]) << BD_SERIAL |
+                     (a[3] >> 32 != b[3] >> 32) << BD_SLOTS | ((uint32_t)a[3] != (uint32_t)b[3]) << BD_EPOCH |
+                     (a[4] >> 32 != b[4] >> 32) << BD_SAMPLER |
+                     ((uint32_t)a[4] != (uint32_t)b[4] || memcmp(a + 8, b + 8, 9 * sizeof *a)) << BD_FEEDBACK |
+                     (a[5] != b[5]) << BD_MEMORY | (a[6] != b[6] || a[7] != b[7]) << BD_DLAA);
+}
+
+static void bind_diag_frame(void) {
+    if (bind_diag_on < 0) {
+        const char *e = cfg_get("NX2NAVI_BIND_DIAG");
+        bind_diag_on = e && !strcmp(e, "1");
+        if (bind_diag_on) {
+            BD.frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+            rt_log("vk_exec: descriptor diagnostics on (NX2NAVI_BIND_DIAG); output equality is not skip eligibility");
+        }
+    }
+    if (!bind_diag_on) return;
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (frame - BD.frame < 240) return;
+    rt_log("vk_exec: bind diag frames %llu-%llu: %llu PB builds, %llu empty slots, %llu pipeline conflicts, %llu global "
+           "invalidations; pool draws %llu, ordinary set 0 equal %llu/%llu, set 1 %llu/%llu, all tested equal %llu, no "
+           "ordinary descriptor commands %llu, all equal without write/pointer/table/copy/motion %llu; risks "
+           "%llu/%llu/%llu/%llu/%llu; pool contents current before sync %llu, globals changed by sync %llu",
+           (unsigned long long)BD.frame, (unsigned long long)frame, (unsigned long long)BD.a.builds,
+           (unsigned long long)BD.a.cold, (unsigned long long)BD.a.conflict, (unsigned long long)BD.a.global,
+           (unsigned long long)BD.a.pool, (unsigned long long)BD.a.same[0], (unsigned long long)BD.a.tested[0],
+           (unsigned long long)BD.a.same[1], (unsigned long long)BD.a.tested[1], (unsigned long long)BD.a.all_same,
+           (unsigned long long)BD.a.no_cmd, (unsigned long long)BD.a.simple_same,
+           (unsigned long long)BD.a.risks[0], (unsigned long long)BD.a.risks[1], (unsigned long long)BD.a.risks[2],
+           (unsigned long long)BD.a.risks[3], (unsigned long long)BD.a.risks[4],
+           (unsigned long long)BD.a.pool_current, (unsigned long long)BD.a.pool_changed);
+    static const char *const kinds[BD_KINDS] = {"ubo", "ssbo", "tex", "other"};
+    for (int k = 0; k < BD_KINDS; k++)
+        if (BD.a.take[k])
+            rt_log("vk_exec: bind diag %s: %llu attempts, %llu hit-eligible, %llu unsupported, %llu own-key misses, "
+                   "%llu invalidated misses, %llu first results", kinds[k], (unsigned long long)BD.a.take[k],
+                   (unsigned long long)BD.a.hit[k], (unsigned long long)BD.a.unsupported[k],
+                   (unsigned long long)BD.a.key[k], (unsigned long long)BD.a.lost[k], (unsigned long long)BD.a.first[k]);
+    static const char *const fields[BD_FIELDS] = {"cb", "program", "serial", "slots", "epoch", "sampler", "feedback", "memory+snapshot", "dlaa"};
+    for (int f = 0; f < BD_FIELDS; f++) {
+        uint64_t *v = BD.a.invalid[f], *q = BD.a.equal[f];
+        if (!(v[0] | v[1] | v[2] | v[3] | q[0] | q[1] | q[2] | q[3])) continue;
+        rt_log("vk_exec: bind diag cause %s (ubo/ssbo/tex/other): invalidated %llu/%llu/%llu/%llu; recomputed equal "
+               "%llu/%llu/%llu/%llu", fields[f], (unsigned long long)v[0], (unsigned long long)v[1],
+               (unsigned long long)v[2], (unsigned long long)v[3], (unsigned long long)q[0],
+               (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3]);
+    }
+    memset(&BD.a, 0, sizeof BD.a);
+    BD.frame = frame;
+}
+
+static void bind_diag_entry(PbEntry *e, const VkPipeInfo *info, const uint64_t g[PB_G]) {
+    typeof(BD.e[0]) *d = &BD.e[e - PB];
+    BD.a.builds++;
+    if (e->info != info) {
+        if (e->info) BD.a.conflict++;
+        else BD.a.cold++;
+        memset(d, 0, sizeof *d);
+        return;
+    }
+    uint16_t diff = bind_diag_diff(e->g, g);
+    if (!diff) return;
+    BD.a.global++;
+    for (int j = 0; j < PB_DESC; j++) {
+        if (!d->known[j]) continue;
+        d->lost[j] |= diff;
+        for (int f = 0; e->ok[j] && f < BD_FIELDS; f++)
+            if (diff >> f & 1) BD.a.invalid[f][d->kind[j]]++;
+    }
+}
+
+static void bind_diag_take(uint32_t j) {
+    const typeof(BD.e[0]) *d = &BD.e[pb_e - PB];
+    int k = BD.kind;
+    int key = !memcmp(pb_e->in[j], pb_key_cur, sizeof pb_key_cur);
+    if (pb_e->ok[j] && key) BD.a.hit[k]++;
+    else if (d->known[j] && !key) BD.a.key[k]++;
+    else if (d->known[j] && d->lost[j]) BD.a.lost[k]++;
+    else BD.a.first[k]++;
+}
+
+static void bind_diag_keep(uint32_t j, const VkDescSlot *o) {
+    typeof(BD.e[0]) *d = &BD.e[pb_e - PB];
+    if (pb_key_ok && !pb_spoiled && d->known[j] && d->lost[j] &&
+        !memcmp(pb_e->in[j], pb_key_cur, sizeof pb_key_cur) && !memcmp(&pb_e->d[j], o, sizeof *o))
+        for (int f = 0; f < BD_FIELDS; f++)
+            if (d->lost[j] >> f & 1) BD.a.equal[f][BD.kind]++;
+    d->known[j] = (uint8_t)(pb_key_ok && !pb_spoiled), d->kind[j] = (uint8_t)BD.kind, d->lost[j] = 0;
+}
+
 static int pb_on(void) {
     if (pb_mode < 0) {
         const char *e = cfg_value("NX2NAVI_BIND_REUSE");
@@ -3212,6 +3726,7 @@ static void pb_globals(const VkExec *ex, uint64_t g[PB_G]) {
 static PbEntry *pb_entry(const VkPipeInfo *info, const uint64_t g[PB_G]) {
     uintptr_t p = (uintptr_t)info;
     PbEntry *e = &PB[(p >> 6 ^ p >> 13) % PB_N];
+    if (bind_diag_on > 0) bind_diag_entry(e, info, g);
     if (e->info != info || memcmp(e->g, g, sizeof e->g)) {
         e->info = info;
         memcpy(e->g, g, sizeof e->g);
@@ -3251,10 +3766,86 @@ static int pb_key(const VkExec *ex, const VkPipeBinding *b, uint32_t k, uint64_t
 
 // Before descriptor j (descriptor k of binding b) resolves: 1 when its kept result serves, *o filled and its census
 // counted again. 0: resolve it, then pb_keep.
-static int pb_take(const VkExec *ex, const VkPipeBinding *b, uint32_t j, uint32_t k, VkDescSlot *o) {
+// A plan stores only immutable interpretation. The live values and the existing global invalidation rules still
+// determine reuse. Unsupported resource forms use the ordinary key builder and resolver unchanged.
+static int pb_plan_key(const VkExec *ex, const VkBindPlanEntry *p, uint32_t k, uint64_t key[4]) {
+    const VkPipeBinding *b = p->binding;
+    const GfxShaderRes *r = b->res;
+    key[0] = key[1] = 0, key[2] = (uintptr_t)r, key[3] = (uint64_t)(uint32_t)b->kind << 32 | k;
+    if (p->resolve_class == VK_BP_USER_UBO) {
+        const p_bind_buf *v = (const p_bind_buf *)((const uint8_t *)ex + p->source_offset + k * p->source_stride);
+        key[0] = v->addr, key[1] = v->size;
+        return 1;
+    }
+    if (p->resolve_class == VK_BP_C1 || p->resolve_class == VK_BP_ZERO_UBO) return 1;
+    if (p->resolve_class == VK_BP_TEXTURE) {
+        if (p->source_offset != VK_BP_NO_SOURCE)
+            memcpy(&key[0], (const uint8_t *)ex + p->source_offset + k * p->source_stride, sizeof key[0]);
+        key[1] = (uint64_t)r->separate;
+        return 1;
+    }
+    return pb_key(ex, b, k, key);
+}
+
+static void bind_plan_check_layout(const VkPipeInfo *info, const VkBindPlan *plan) {
+    uint32_t ns = info->n_sets ? info->n_sets : 1, nd = 0, i0 = 0;
+    int need_w = 0;
+    if (ns != plan->n_sets || info->n_bindings != plan->n_bindings)
+        rt_fatal("vk: binding execution plan layout changed");
+    for (uint32_t s = 0; s < ns; s++) {
+        uint32_t first = nd, i1 = i0;
+        while (i1 < info->n_bindings && (ns == 1 || info->bindings[i1].set == s)) i1++;
+        for (uint32_t i = i0; i < i1; i++) {
+            const VkPipeBinding *b = &info->bindings[i];
+            const VkBindPlanEntry *p = &plan->entries[i];
+            uint32_t count = b->count ? b->count : 1;
+            if (p->binding != b || p->count != count || p->first_descriptor != nd || p->nvn_stage != nvn_stage_of(b->stage))
+                rt_fatal("vk: binding execution plan differs at binding %u", i);
+            if (b->res && p->slot != b->res->slot) rt_fatal("vk: binding execution plan slot differs at binding %u", i);
+            if (b->kind == VK_PIPE_SUPPORT && p->resolve_class != VK_BP_SUPPORT)
+                rt_fatal("vk: binding execution plan support class differs");
+            if (b->kind == GFX_RES_UBO && b->res->slot >= 3 && b->res->slot < 21 && p->resolve_class != VK_BP_USER_UBO)
+                rt_fatal("vk: binding execution plan user uniform class differs");
+            if (plan->simple_uniforms && (count != 1 || (b->kind != VK_PIPE_SUPPORT &&
+                (b->kind != GFX_RES_UBO || b->res->slot < 3 || b->res->slot >= 21))))
+                rt_fatal("vk: binding execution plan uniform classification differs");
+            nd += count;
+        }
+        const VkBindPlanSet *p = &plan->sets[s];
+        if (p->binding_first != i0 || p->binding_end != i1 || p->descriptor_first != first ||
+            p->descriptor_count != nd - first || p->bytes != (nd - first) * sizeof(VkDescSlot))
+            rt_fatal("vk: binding execution plan set %u differs", s);
+        if (i1 > i0 && !info->tpl[s]) need_w = 1;
+        i0 = i1;
+    }
+    if (plan->n_desc != nd || plan->need_w != need_w) rt_fatal("vk: binding execution plan size differs");
+}
+
+static int pb_take(const VkExec *ex, const VkPipeBinding *b, const VkBindPlanEntry *plan,
+                   uint32_t j, uint32_t k, VkDescSlot *o) {
     pb_key_ok = 0;
-    if (!pb_e || j >= PB_DESC || !pb_key(ex, b, k, pb_key_cur)) return 0;
+    if (bind_diag_on > 0) BD.kind = bind_diag_kind(b), BD.a.take[BD.kind]++;
+    int key_ok = 0;
+    if (pb_e && j < PB_DESC) {
+        if (plan) {
+            key_ok = pb_plan_key(ex, plan, k, pb_key_cur);
+            BP.keys++;
+            if (bind_plan_mode() == 3) {
+                uint64_t original[4];
+                int old_ok = pb_key(ex, b, k, original);
+                if (old_ok != key_ok || (key_ok && memcmp(original, pb_key_cur, sizeof original)))
+                    rt_fatal("vk: binding execution plan key differs at descriptor %u", j);
+                BP.checked++;
+            }
+        } else key_ok = pb_key(ex, b, k, pb_key_cur);
+    }
+    if (!key_ok) {
+        // Includes compute, motion overrides and PB disabled, as well as resource kinds the cache cannot keep.
+        if (bind_diag_on > 0) BD.a.unsupported[BD.kind]++;
+        return 0;
+    }
     pb_key_ok = 1;
+    if (bind_diag_on > 0) bind_diag_take(j);
     if (pb_mode != 2 && pb_e->ok[j] && !memcmp(pb_e->in[j], pb_key_cur, sizeof pb_key_cur)) {
         const PbCount *c = &pb_e->cnt[j];
         *o = pb_e->d[j];
@@ -3271,6 +3862,7 @@ static int pb_take(const VkExec *ex, const VkPipeBinding *b, uint32_t j, uint32_
 static void pb_keep(uint32_t j, const VkDescSlot *o) {
     pb_cap = NULL;
     if (!pb_e || j >= PB_DESC) return;
+    if (bind_diag_on > 0) bind_diag_keep(j, o);
     vk_exec_frame.bind_resolved++;
     if (!pb_key_ok) {
         pb_e->ok[j] = 0;
@@ -3299,6 +3891,43 @@ static void write_set(const VkPipeInfo *info, uint32_t s, VkDescriptorSet set, c
     vkUpdateDescriptorSets(vk_ctx()->device, i1 - i0, w + i0, 0, NULL);
 }
 
+static VkDescriptorBufferInfo support_info(VkExec *ex) {
+    float in[3];
+    support_in(ex, in);
+    if (!B.sup_valid || memcmp(in, B.sup_in, sizeof in)) {
+        uint8_t tmp[SUPPORT_BYTES];
+        support_fill(tmp, in[0], in[1], in[2]);
+        memcpy(B.sup_in, in, sizeof in);
+        if (!B.sup_valid || memcmp(tmp, B.support, SUPPORT_BYTES)) {
+            VkBuffer sb;
+            VkDeviceSize so;
+            memcpy(scratch(ex, SUPPORT_BYTES, &sb, &so), tmp, SUPPORT_BYTES);
+            memcpy(B.support, tmp, SUPPORT_BYTES);
+            B.sup_buf = sb, B.sup_off = so, B.sup_valid = 1;
+        }
+    }
+    return (VkDescriptorBufferInfo){B.sup_buf, B.sup_off, SUPPORT_BYTES};
+}
+
+// A plan of scalar user uniforms and support blocks needs no reflection dispatch, array walk or stage/slot
+// decoding. Keep the same descriptor-cache keys and resolver so snapshots, overrides and census side effects match.
+static void bind_uniform_plan(VkExec *ex, const VkBindPlan *plan, VkDescSlot *d) {
+    BP.uniform_builds++;
+    for (uint32_t i = 0; i < plan->n_bindings; i++) {
+        const VkBindPlanEntry *p = &plan->entries[i];
+        VkDescSlot *o = &d[p->first_descriptor];
+        if (p->resolve_class == VK_BP_SUPPORT) o->buffer = support_info(ex);
+        else {
+            uint64_t bt = bt_now();
+            if (!pb_take(ex, p->binding, p, p->first_descriptor, 0, o)) {
+                o->buffer = ubo_info(ex, p->nvn_stage, p->slot);
+                pb_keep(p->first_descriptor, o);
+            }
+            vk_exec_frame.bind_buf_ns += (uint64_t)(bt_now() - bt);
+        }
+    }
+}
+
 // Writes the pipeline's sets from the bound state: set 0, and set 1 with independent layouts. Each is pushed into the
 // command buffer, or allocated, written and bound; a graphics set whose contents equal the last one allocated for that
 // set number in this command buffer is reused, and bound again only when another layout or a push came between. A
@@ -3311,7 +3940,11 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
     static VkBufferView bv[MAX_DESC];
     if (info->n_bindings > MAX_BINDINGS) rt_fatal("vk: %u descriptor bindings exceed the replay's %d", info->n_bindings, MAX_BINDINGS);
     bind_stats(info);
+    if (bind_diag_on) bind_diag_frame();
     int gfx = info->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS;
+    int diag_pool = bind_diag_on > 0 && gfx && info->pool;
+    int diag_same = 1, diag_tested = 0, diag_cmds = 0;
+    if (bind_diag_on > 0) bind_diag_build = diag_pool, bind_diag_risks = mo_ovr_on ? BD_MOTION : 0;
     int skip = gfx ? bind_skip_on() : 0, same = 0, was_valid = B.res_valid;
     // A pool build always marks RS volatile below, so it can never supply a reusable whole-build result.
     // Do not compare or collect that result's inputs and census. The real descriptor build and pool refresh
@@ -3340,44 +3973,59 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
         pb_globals(ex, g);
         pb_e = pb_entry(info, g);
     }
+    const VkBindPlan *plan = NULL;
+    int plan_mode = gfx ? bind_plan_mode() : 0;
+    if (plan_mode) {
+        plan = bind_plan_get(info);
+        if (plan) BP.eligible++; else BP.fallback++;
+        if (plan_mode == 1) plan = NULL;   // the same instrumentation with the original executor
+        if (plan) BP.entries += plan->n_bindings;
+        if (plan && plan_mode == 3) bind_plan_check_layout(info, plan);
+    }
     uint32_t n_sets = info->n_sets ? info->n_sets : 1;
     uint32_t lo[2] = {0, 0}, hi[2] = {0, 0}, d0[2] = {0, 0};   // bindings [lo, hi) and first descriptor per set
     int need_w = 0;                                             // a set without a template: fill the write structs
-    for (uint32_t s = 0, i0 = 0; s < n_sets; s++) {
+    if (plan) {
+        n_sets = plan->n_sets, need_w = plan->need_w;
+        for (uint32_t s = 0; s < n_sets; s++) {
+            lo[s] = plan->sets[s].binding_first, hi[s] = plan->sets[s].binding_end;
+            d0[s] = plan->sets[s].descriptor_first;
+        }
+    } else for (uint32_t s = 0, i0 = 0; s < n_sets; s++) {
         uint32_t i1 = i0;
         while (i1 < info->n_bindings && (n_sets == 1 || info->bindings[i1].set == s)) i1++;
         lo[s] = i0, hi[s] = i1, i0 = i1;
         if (i1 > lo[s] && !info->tpl[s]) need_w = 1;
     }
     uint32_t nd = 0;
-    for (uint32_t i = 0; i < info->n_bindings; i++) {
+    int direct_uniforms = plan && plan->simple_uniforms && !need_w && !diag_pool;
+    if (direct_uniforms) {
+        bind_uniform_plan(ex, plan, d);
+        nd = plan->n_desc;
+    }
+    for (uint32_t i = 0; !direct_uniforms && i < info->n_bindings; i++) {
         const VkPipeBinding *b = &info->bindings[i];
+        const VkBindPlanEntry *pe = plan ? &plan->entries[i] : NULL;
         const GfxShaderRes *r = b->res;
-        uint32_t cnt = b->count ? b->count : 1;
-        if (nd + cnt > MAX_DESC) rt_fatal("vk: %u descriptors exceed the replay's %d", nd + cnt, MAX_DESC);
-        if (n_sets == 2 && i == lo[1]) d0[1] = nd;
+        uint32_t cnt = pe ? pe->count : b->count ? b->count : 1;
+        if (pe) nd = pe->first_descriptor;
+        else {
+            if (nd + cnt > MAX_DESC) rt_fatal("vk: %u descriptors exceed the replay's %d", nd + cnt, MAX_DESC);
+            if (n_sets == 2 && i == lo[1]) d0[1] = nd;
+        }
         VkDescSlot *o = &d[nd];
-        int st = nvn_stage_of(b->stage), kind = 0;   // kind: 0 buffer, 1 image, 2 texel buffer view
+        int st = pe ? pe->nvn_stage : nvn_stage_of(b->stage), kind = 0;
+        if (diag_pool) {
+            if (b->kind == GFX_RES_IMG || (b->kind == GFX_RES_SSBO && (r->flags & 1))) bind_diag_risks |= BD_WRITE;
+            if (b->kind == GFX_RES_SSBO && (r->ptr || ubo_ptr_res(r))) bind_diag_risks |= BD_PTR;
+            if (b->kind == GFX_RES_SSBO && r->cbuf_slot >= VK_GPA_CB_SLOT) bind_diag_risks |= BD_TABLE;
+        }
         if (b->kind == VK_PIPE_SUPPORT) {
-            float in[3];
-            support_in(ex, in);
-            if (!B.sup_valid || memcmp(in, B.sup_in, sizeof in)) {   // support_fill reads only these
-                uint8_t tmp[SUPPORT_BYTES];
-                support_fill(tmp, in[0], in[1], in[2]);
-                memcpy(B.sup_in, in, sizeof in);
-                if (!B.sup_valid || memcmp(tmp, B.support, SUPPORT_BYTES)) {   // a new buffer only when the contents changed
-                    VkBuffer sb;
-                    VkDeviceSize so;
-                    memcpy(scratch(ex, SUPPORT_BYTES, &sb, &so), tmp, SUPPORT_BYTES);
-                    memcpy(B.support, tmp, SUPPORT_BYTES);
-                    B.sup_buf = sb, B.sup_off = so, B.sup_valid = 1;
-                }
-            }
-            o->buffer = (VkDescriptorBufferInfo){B.sup_buf, B.sup_off, SUPPORT_BYTES};
+            o->buffer = support_info(ex);
         } else if (b->kind == GFX_RES_UBO) {
             uint64_t bt = bt_now();
             for (uint32_t k = 0; k < cnt; k++) {
-                if (pb_take(ex, b, nd + k, k, &o[k])) continue;
+                if (pb_take(ex, b, pe, nd + k, k, &o[k])) continue;
                 o[k].buffer = ubo_info(ex, st, r->slot + (int)k);
                 pb_keep(nd + k, &o[k]);
             }
@@ -3385,7 +4033,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
         } else if (b->kind == GFX_RES_SSBO) {
             uint64_t bt = bt_now();
             for (uint32_t k = 0; k < cnt; k++) {
-                if (pb_take(ex, b, nd + k, k, &o[k])) continue;
+                if (pb_take(ex, b, pe, nd + k, k, &o[k])) continue;
                 o[k].buffer = ssbo_info(ex, st, r, r->flags & 1);
                 pb_keep(nd + k, &o[k]);
             }
@@ -3403,7 +4051,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
                 kind = 1;
                 int locked = 0;   // tex_info looks up with the texture lock held; kept descriptors (pb_take) need none
                 for (uint32_t k = 0; k < cnt; k++) {
-                    if (pb_take(ex, b, nd + k, k, &o[k])) continue;
+                    if (pb_take(ex, b, pe, nd + k, k, &o[k])) continue;
                     if (!locked) vk_texture_lock(), locked = 1;
                     int slot = r->slot + (int)k;
                     uint64_t h = 0;
@@ -3456,15 +4104,19 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
                 vkCmdBindDescriptorSets(ex->cb, info->bind_point, info->layout, 1, 1, &set, 0, NULL);
                 B.ds_bound[1] = set, B.ds_pushed[1] = 0;
                 RS.cmds++;
+                if (diag_pool) diag_cmds++;
             }
             continue;
         }
         if (s ? info->push1 : info->push) {
             uint32_t n = gfx && push_skip_on() ? dbytes : 0;
+            if (diag_pool) BD.a.tested[s]++, diag_tested++;
             if (n && B.ds_pushed[s] && DS.pn[s] == n && !memcmp(DS.psig[s], ds, n)) {
                 BS.push_skip++;
+                if (diag_pool) BD.a.same[s]++;
                 continue;
             }
+            if (diag_pool) diag_same = 0, diag_cmds++;
             if (info->tpl[s]) rec_push_tpl(vk_pipeline_push_tpl_fn(), ex->cb, info->tpl[s], info->layout, s, ds, dbytes);
             else rec_push(vk_pipeline_push_fn(), ex->cb, info->bind_point, info->layout, s, i1 - i0, w + i0);
             BS.push++;
@@ -3480,7 +4132,9 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
         } else {
             VkDescriptorSetLayout sl = s ? info->set_layout1 : info->set_layout;
             VkDescriptorSet set = B.ds_last[s];
+            if (diag_pool) BD.a.tested[s]++, diag_tested++;
             if (!set || B.ds_last_layout[s] != sl || DS.n[s] != dbytes || memcmp(DS.sig[s], ds, dbytes)) {
+                if (diag_pool) diag_same = 0, diag_cmds++;
                 set = alloc_set(ex, sl);
                 write_set(info, s, set, ds, w, i0, i1);
                 B.ds_last[s] = set, B.ds_last_layout[s] = sl, DS.n[s] = dbytes;
@@ -3489,19 +4143,42 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
                 RS.cmds++;
             } else {
                 BS.set_reuse++;
+                if (diag_pool) BD.a.same[s]++;
             }
             if (B.ds_bound[s] != set) {
+                if (diag_pool) diag_cmds++;
                 vkCmdBindDescriptorSets(ex->cb, info->bind_point, info->layout, s, 1, &set, 0, NULL);
                 B.ds_bound[s] = set, B.ds_pushed[s] = 0;
                 RS.cmds++;
             }
         }
     }
+    if (diag_pool) {
+        // Use the existing ordinary-set comparisons, with their layout and command-buffer validity rules. No new
+        // signature or retained descriptors: this observes reuse under today's cache domain and is not a skip rule.
+        BD.a.pool++;
+        if (diag_tested && diag_same) {
+            BD.a.all_same++;
+            if (!bind_diag_risks) BD.a.simple_same++;
+        }
+        if (!diag_cmds) BD.a.no_cmd++;
+        for (int i = 0; i < 5; i++) BD.a.risks[i] += bind_diag_risks >> i & 1;
+    }
     if (info->pool) {   // set 2: the texture and sampler pools
+        uint64_t diag_before[PB_G];
+        // Current contents do not mean this submission owns a usable set: taking a ring set and catching it up may
+        // still be required. These observations leave pool_sync and its descriptor-set lifetime rules intact.
+        if (diag_pool) pb_globals(ex, diag_before), BD.a.pool_current += (uint64_t)pool_current();
         pool_sync(ex);
+        if (diag_pool) {
+            uint64_t after[PB_G];
+            pb_globals(ex, after);
+            BD.a.pool_changed += bind_diag_diff(diag_before, after) != 0;
+        }
         vkCmdBindDescriptorSets(ex->cb, info->bind_point, info->layout, 2, 1, &PL.set, 0, NULL);
         RS.volatile_ = 1;   // the pools may change under an equal draw: build the next one again
     }
+    if (bind_diag_on > 0) bind_diag_build = 0;
     if (skip) {
         RS.rec = 0;
         // An equal next draw records nothing when every push set holds its push (NX2NAVI_PUSH_SKIP on) and nothing made
@@ -4087,6 +4764,21 @@ static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int
     uint32_t fbl = feedback_prepare(ex, fs);
     VkPipeState s = ex->pipe;
     s.vs = vs, s.fs = fs, s.ts = ts;
+    if (draw_record_mode()) draw_record_report();
+    if (bind_plan_mode()) bind_plan_report();
+    VkDrawRecordPush draw_record = {0};
+    uint32_t draw_record_ubos[2] = {0};
+    if (!mesh && !fb && draw_record_mode() >= 2 && !mo_ovr_on) {
+        uint64_t t0 = kern_now_ns();
+        int target_vs = draw_record_target(vs), target_fs = draw_record_target(fs);
+        if ((target_vs || target_fs) && (draw_record_writes(vs) || draw_record_writes(fs))) {
+            DR.write_rejected++, DR.tried += target_vs + target_fs, DR.fallback += target_vs + target_fs;
+        } else {
+            s.vs = draw_record_prepare(ex, vs, &draw_record.vertex, &draw_record_ubos[0]);
+            s.fs = draw_record_prepare(ex, fs, &draw_record.fragment, &draw_record_ubos[1]);
+        }
+        DR.prepare_ns += kern_now_ns() - t0, DR.prepare_calls++;
+    }
     if (mesh) foliage_shadow_cull(ex, &s);
     if (fb) memset(s.vattr, 0, sizeof s.vattr), memset(s.vstream, 0, sizeof s.vstream);   // whatever the last vertex draw left
     s.feedback = (uint8_t)((fbl & 0xff ? 1 : 0) | (fbl & 0x100 ? 2 : 0));
@@ -4198,6 +4890,9 @@ static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int
     if (pending) return draw_skipped(ex, mesh, SK_PIPE_PENDING);   // a background worker is building it: skipped until it is ready
     if (!p || !info) return draw_skipped(ex, mesh, SK_PIPE_FAILED);
     if (info->pool && !pool_on()) return draw_skipped(ex, mesh, SK_POOL_OFF);
+    if (draw_record_mode()) {
+        vk_draw_census_note(vs, fs, mesh);
+    }
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     if (!B.st_valid || memcmp(&B.st, &s, sizeof s)) {
         // Only the dynamic states whose values changed (vk_pipeline_set_dynamic_delta); NX2NAVI_DYN_DELTA=0 records
@@ -4214,6 +4909,7 @@ static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int
         B.st = s, B.st_valid = 1;
         if (ex->mark && vk_exec_frame.draws == ex->mark_draws0) ex->mark->first[0] = vs, ex->mark->first[1] = fs;
     }
+    B.source_vs = vs, B.source_fs = fs;
     if (!mesh) {
         vk_dlaa_draw(ex);
         vk_mvsurvey_draw(ex);
@@ -4223,10 +4919,16 @@ static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int
     repeat_stats(ex, info);
     {   // the replay's binding path is the CPU cost the frame profile needs to separate from recording
         uint64_t bt = bt_now();
+        uint64_t pt = bind_plan_mode() ? kern_now_ns() : 0;
         bind_resources(ex, info);
+        if (bind_plan_mode()) BP.ns += kern_now_ns() - pt, BP.calls++;
         vk_exec_frame.bind_ns += (uint64_t)(bt_now() - bt);
         vk_exec_frame.bind_calls++;
     }
+    if (draw_record.vertex)
+        vkCmdPushConstants(ex->cb, info->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 8, &draw_record.vertex);
+    if (draw_record.fragment)
+        vkCmdPushConstants(ex->cb, info->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 8, 8, &draw_record.fragment);
     if (fbl & ex->fb_dirty) feedback_barrier(ex);
     feedback_written(ex, &s, fbl);
     if (!mesh) bind_vertex_buffers(ex);
@@ -4234,6 +4936,9 @@ static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int
     if (!mesh) scene_grade_draw(ex, fs);
     if (vk_hdr_track) vk_hdr_draw(ex, info);
     vk_exec_oq_draw(ex);
+    B.draw_record_ubos = draw_record_ubos[0] + draw_record_ubos[1];
+    B.draw_record_stages = (draw_record.vertex ? 1u : 0u) | (draw_record.fragment ? 2u : 0u);
+    if (B.draw_record_ubos) DR.prepared++, DR.prepared_ubos += B.draw_record_ubos;
     DRS.issued[mesh]++;
     draw_stats_tick();
     return 1;
@@ -4650,7 +5355,7 @@ static void mvobj_banks(VkExec *ex) {
     static struct { const GfxShader *vs; int bank; uint64_t frame; float w[64]; int n; } tab[4096];
     static int logged;
     const GfxShaderRes *ur;
-    int nu = gfx_shader_resources(B.st.vs, GFX_RES_UBO, &ur);
+    int nu = gfx_shader_resources(B.source_vs, GFX_RES_UBO, &ur);
     for (int i = 0; i < nu; i++) {
         int bank = ur[i].slot;
         if (bank < 3 || bank == 4 || bank == 5 || bank == 7 || bank > 16) continue;
@@ -4658,16 +5363,16 @@ static void mvobj_banks(VkExec *ex) {
         uint32_t n = u->size < 256 ? (uint32_t)u->size / 4 : 64;
         const float *now = n ? (const float *)vk_usnap_bytes(u->addr, n * 4) : NULL;
         if (!now) continue;
-        uint32_t k = (uint32_t)(((uintptr_t)B.st.vs ^ (uint64_t)bank * 0x9E3779B97F4A7C15ull) * 0xff51afd7ed558ccdull >> 52);
+        uint32_t k = (uint32_t)(((uintptr_t)B.source_vs ^ (uint64_t)bank * 0x9E3779B97F4A7C15ull) * 0xff51afd7ed558ccdull >> 52);
         if (frame == 2999) {
-            tab[k].vs = B.st.vs, tab[k].bank = bank, tab[k].frame = frame, tab[k].n = (int)n;
+            tab[k].vs = B.source_vs, tab[k].bank = bank, tab[k].frame = frame, tab[k].n = (int)n;
             memcpy(tab[k].w, now, n * 4);
-        } else if (tab[k].vs == B.st.vs && tab[k].bank == bank && tab[k].frame == 2999 && logged < 80) {
+        } else if (tab[k].vs == B.source_vs && tab[k].bank == bank && tab[k].frame == 2999 && logged < 80) {
             char line[700];
             int o = 0, nd = 0;
             for (int j = 0; j < tab[k].n && j < (int)n && o < 600; j++)
                 if (memcmp(&tab[k].w[j], &now[j], 4)) nd++, o += snprintf(line + o, sizeof line - o, " [%d] %g>%g", j, tab[k].w[j], now[j]);
-            if (nd) logged++, rt_log("mvbanks: vs %p c%d size %#llx: %d words%s", (const void *)B.st.vs, bank,
+            if (nd) logged++, rt_log("mvbanks: vs %p c%d size %#llx: %d words%s", (const void *)B.source_vs, bank,
                                      (unsigned long long)u->size, nd, line);
             tab[k].frame = 0;
         }
@@ -4769,7 +5474,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     if (!B.st.ds.dt || !B.st.ds.dw) return;
     // a vertex shader that reads a user bank besides the camera's (c4) may move on its own
     const GfxShaderRes *ur;
-    int nu = gfx_shader_resources(B.st.vs, GFX_RES_UBO, &ur), reads = 0;
+    int nu = gfx_shader_resources(B.source_vs, GFX_RES_UBO, &ur), reads = 0;
     for (int i = 0; i < nu; i++) reads |= ur[i].slot >= 3 && ur[i].slot <= 16 && ur[i].slot != 4;
     if (!reads) return;
     MO.cand++;
@@ -4781,8 +5486,8 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     // the variant: the translation of the same code and answers, kept per shader once found; it names the banks the
     // position depends on (0: none, the shader is skipped from then on)
     static struct { const GfxShader *of, *vs; uint32_t banks; } vmemo[1024];
-    uint32_t vi = (uint32_t)((uintptr_t)B.st.vs * 0x9E3779B97F4A7C15ull >> 54);
-    if (vmemo[vi].of != B.st.vs) {
+    uint32_t vi = (uint32_t)((uintptr_t)B.source_vs * 0x9E3779B97F4A7C15ull >> 54);
+    if (vmemo[vi].of != B.source_vs) {
         int has, pending = 0;
         sf_mvprev = 1;
         const GfxShader *v = shader_for(ex, NVN_STAGE_VS, &has, &pending, 0);
@@ -4792,9 +5497,9 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
             return;
         }
         GfxShaderIo io[32];
-        uint32_t extra = gfx_shader_outputs(v, io) & ~gfx_shader_outputs(B.st.vs, io);
+        uint32_t extra = gfx_shader_outputs(v, io) & ~gfx_shader_outputs(B.source_vs, io);
         uint32_t banks = extra ? gfx_shader_mvprev_banks(v) & 0x1fff8u : 0;
-        vmemo[vi].of = B.st.vs, vmemo[vi].vs = v, vmemo[vi].banks = banks;
+        vmemo[vi].of = B.source_vs, vmemo[vi].vs = v, vmemo[vi].banks = banks;
         vk_mvprev_want((banks & ~(1u << 4)) >> 3);   // binding index = bank - 3
     }
     const GfxShader *vs = vmemo[vi].vs;
@@ -4835,7 +5540,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
         exact = e && *e ? strtol(e, NULL, 16) : -1;
     }
     if (exact >= 0 && banks != (uint32_t)exact) return;
-    mo_mask_note(banks, B.st.vs);
+    mo_mask_note(banks, B.source_vs);
     // last frame's camera and blocks; held still when none of the position's blocks changed (most of the scenery)
     VkDescriptorBufferInfo cam, prevb[17];
     float jit[2];
@@ -4874,7 +5579,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     }
     if (t0) MO.ns_part[1] += kern_now_ns() - tp, MO.n_part[1]++, tp = kern_now_ns();
     GfxShaderIo io[32];
-    uint32_t extra = gfx_shader_outputs(vs, io) & ~gfx_shader_outputs(B.st.vs, io);
+    uint32_t extra = gfx_shader_outputs(vs, io) & ~gfx_shader_outputs(B.source_vs, io);
     const GfxShaderRes *r;
     if (gfx_shader_resources(vs, GFX_RES_IMG, &r)) {
         MO.storage++;
@@ -5600,6 +6305,7 @@ static void op_draw(VkExec *ex, const p_draw *d) {
     } else {
         vkCmdDraw(ex->cb, n, inst, first, (uint32_t)d->base_instance);
     }
+    draw_record_issued();
     ex->recorded++;
 }
 
@@ -5655,6 +6361,7 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
     }
     vkCmdDrawIndexed(ex->cb, (uint32_t)d->count, d->instances > 0 ? (uint32_t)d->instances : 1, 0, d->base_vertex,
                      (uint32_t)d->base_instance);
+    draw_record_issued();
     ex->recorded++;
     if (d->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE) mvobj_draw(ex, d, sp.buffer, sp.offset);
 }
@@ -5677,6 +6384,7 @@ static void op_draw_idx_ind(VkExec *ex, const p_draw_idx_ind *d) {
     VK_MEM_USE(ib);
     vkCmdBindIndexBuffer(ex->cb, ib.buffer, ib.offset, d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexedIndirect(ex->cb, ip.buffer, ip.offset, 1, sizeof(VkDrawIndexedIndirectCommand));
+    draw_record_issued();
     ex->recorded += 2;
     vk_mem_count(ip.cls, VK_MUSE_IND, sizeof(VkDrawIndexedIndirectCommand));
     VK_MEM_BOUND(ip);

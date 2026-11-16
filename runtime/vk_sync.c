@@ -51,7 +51,87 @@ static int qhead, qn, qcap;
 static Pending *rqueue;
 static int rqhead, rqn, rqcap;
 static PlatMutex res_lock = PLAT_MUTEX_INIT;   // the runner; taken before st_lock
-static void results_run(uint64_t upto);
+
+// NX2NAVI_SYNC_PROBE=1: attribution only. Existing timestamps, waits and completion order stay unchanged. No extra
+// GPU queries are recorded: calibrated gap attribution uses the timestamps already requested by perf/the overlay.
+// The front end supplies the exact post-submit wait index; standalone back-end probes have no such context.
+WEAK int nvn_submit_wait_probe_index(void) { return -1; }
+static int sync_probe;
+enum { WP_CALLS, WP_EXEC, WP_FENCE, WP_READY, WP_FAILED, WP_TOTAL, WP_FLUSH, WP_TIMELINE, WP_RES_LOCK, WP_ST_LOCK,
+       WP_CALLBACK, WP_CALLBACKS, WP_PRIOR, WP_PRIOR_NS, WP_COND, WP_N };
+typedef struct { int index; uint64_t v[WP_N]; } WaitProbe;
+typedef struct { int n; uint32_t pair[4]; uint64_t enqueue, queue_ns, held_at; } SubmitProbe;
+typedef struct {
+    uint64_t calls, submits, pairs, enqueue_ns, queue_ns, held_ns, driver_ns, max_enqueue_ns, max_driver_ns;
+    uint64_t timed, unpaired, calibrated, gaps, gap_ns, old_late_ns, physical_late_ns;
+    uint64_t wait[2][WP_N];   // first submission of a frame, then later submissions selected by SUBMIT_FINISH
+} SyncProbe;
+static SyncProbe SP;
+static PlatMutex probe_lock = PLAT_MUTEX_INIT;   // never held while waiting for any other lock or calling Vulkan
+static uint64_t probe_log_at;
+static void probe_handoff(const SubmitProbe *p, int n, uint64_t start, uint64_t end);
+static void probe_stamp(const SubmitProbe *p, int n, uint64_t at);
+static void results_run(uint64_t upto, WaitProbe *probe);
+
+static WaitProbe *probe_wait_begin(WaitProbe *p) {
+    if (!sync_probe) return NULL;
+    int index = nvn_submit_wait_probe_index();
+    if (index < 0) return NULL;
+    memset(p, 0, sizeof *p);
+    p->index = index;
+    p->v[WP_CALLS] = 1;
+    p->v[WP_TOTAL] = plat_now_ns();
+    return p;
+}
+
+static void probe_wait_end(WaitProbe *p, int ok) {
+    if (!p) return;
+    p->v[WP_TOTAL] = plat_now_ns() - p->v[WP_TOTAL];
+    p->v[WP_FAILED] = !ok;
+    plat_mutex_lock(&probe_lock);
+    for (int i = 0; i < WP_N; i++) SP.wait[p->index != 0][i] += p->v[i];
+    plat_mutex_unlock(&probe_lock);
+}
+
+// Two-second windows, logged outside the queue, submission and result locks. Producers add complete observations;
+// a wait or driver call spanning a window belongs to the window in which it finished. Time is wall time, not CPU use.
+static void probe_log(void) {
+    if (!sync_probe) return;
+    plat_mutex_lock(&probe_lock);
+    uint64_t now = plat_now_ns();
+    if (!probe_log_at) probe_log_at = now;
+    if (now - probe_log_at < 2000000000ull) { plat_mutex_unlock(&probe_lock); return; }
+    uint64_t elapsed = now - probe_log_at;
+    probe_log_at = now;
+    SyncProbe s = SP;
+    memset(&SP, 0, sizeof SP);
+    plat_mutex_unlock(&probe_lock);
+    double sub = s.submits ? (double)s.submits : 1.0, call = s.calls ? (double)s.calls : 1.0;
+    rt_log("sync-probe: frame %llu, %.3f s: handoff %llu submits/%llu calls, %llu timed pairs; mean per submit us enqueue-to-call "
+           "%.1f (queue lock %.1f, held %.1f), max %.1f; driver call mean/max us %.1f/%.1f",
+           (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), elapsed / 1e9,
+           (unsigned long long)s.submits, (unsigned long long)s.calls, (unsigned long long)s.pairs,
+           s.enqueue_ns / sub / 1e3, s.queue_ns / sub / 1e3, s.held_ns / sub / 1e3, s.max_enqueue_ns / 1e3,
+           s.driver_ns / call / 1e3, s.max_driver_ns / 1e3);
+    rt_log("sync-probe: timed pairs %llu, without handoff %llu, calibrated %llu; %llu timed gaps total %.3f ms, "
+           "before enqueue %.3f ms, before physical call %.3f ms (call-start bound; untimed GPU work included)",
+           (unsigned long long)s.timed, (unsigned long long)s.unpaired, (unsigned long long)s.calibrated,
+           (unsigned long long)s.gaps, s.gap_ns / 1e6, s.old_late_ns / 1e6, s.physical_late_ns / 1e6);
+    for (int k = 0; k < 2; k++) {
+        const uint64_t *w = s.wait[k];
+        if (!w[WP_CALLS]) continue;
+        double n = (double)w[WP_CALLS];
+        rt_log("sync-probe: %s-submit waits %llu (exec %llu, fence %llu, already done %llu, failed %llu); mean us "
+               "total %.1f, flush %.1f, timeline API %.1f, result lock %.1f, state locks %.1f, result callbacks %.1f, "
+               "fence condition %.1f; callbacks %llu (%llu from earlier values, %.1f us per wait)",
+               k ? "later" : "first", (unsigned long long)w[WP_CALLS], (unsigned long long)w[WP_EXEC],
+               (unsigned long long)w[WP_FENCE], (unsigned long long)w[WP_READY], (unsigned long long)w[WP_FAILED],
+               w[WP_TOTAL] / n / 1e3, w[WP_FLUSH] / n / 1e3, w[WP_TIMELINE] / n / 1e3,
+               w[WP_RES_LOCK] / n / 1e3, w[WP_ST_LOCK] / n / 1e3, w[WP_CALLBACK] / n / 1e3,
+               w[WP_COND] / n / 1e3, (unsigned long long)w[WP_CALLBACKS], (unsigned long long)w[WP_PRIOR],
+               w[WP_PRIOR_NS] / n / 1e3);
+    }
+}
 
 // ---- submit batching
 // Every game submission used to be its own vkQueueSubmit2, about 150 a frame, each a trip into the driver on the render
@@ -71,6 +151,7 @@ static struct {
     VkSubmitInfo2 si[HOLD_CAP];
     VkCommandBufferSubmitInfo cbi[HOLD_CAP][2];
     VkSemaphoreSubmitInfo sig[HOLD_CAP][2];
+    SubmitProbe probe[HOLD_CAP];   // populated only with sync_probe; IDs stay paired through a partial/full flush
     uint64_t last;                    // the newest timeline value a held submission signals, 0 none
     uint64_t batches, subs;           // vkQueueSubmit2 calls and the submissions they carried
 } H;
@@ -231,13 +312,18 @@ static void hold_flush_locked(VkCtx *c) {
         __atomic_store_n(&held_n, 0, __ATOMIC_RELEASE);
         return;
     }
-    VkResult r = lost_at_due() ? VK_ERROR_DEVICE_LOST : vkQueueSubmit2(c->gfx_queue, (uint32_t)H.n, H.si, VK_NULL_HANDLE);
+    int lose = lost_at_due();
+    uint64_t handoff = sync_probe && !lose ? plat_now_ns() : 0;
+    if (handoff) probe_stamp(H.probe, H.n, handoff);   // before the GPU can complete any of these pairs
+    VkResult r = lose ? VK_ERROR_DEVICE_LOST : vkQueueSubmit2(c->gfx_queue, (uint32_t)H.n, H.si, VK_NULL_HANDLE);
+    uint64_t returned = handoff ? plat_now_ns() : 0;
     if (r != VK_SUCCESS) {
         vk_device_lost_check(r, "the submit of the replay's command buffers");
         rt_fatal("vk: vkQueueSubmit2 of %d held submissions up to value %llu failed (%d)", H.n,
                  (unsigned long long)H.last, (int)r);
     }
     if (H.last) __atomic_store_n(&queued_v, H.last, __ATOMIC_RELEASE);
+    if (handoff) probe_handoff(H.probe, H.n, handoff, returned);
     H.batches++, H.subs += (uint64_t)H.n;
     H.n = 0, H.last = 0;
     __atomic_store_n(&held_n, 0, __ATOMIC_RELEASE);
@@ -250,7 +336,7 @@ void vk_sync_flush_held(void) {
 }
 
 // The replay's submission si (signalling value, 0 for a part without a signal), held or handed to the queue.
-static void queue_submit(VkCtx *c, const VkSubmitInfo2 *si, uint64_t value) {
+static void queue_submit(VkCtx *c, const VkSubmitInfo2 *si, uint64_t value, const SubmitProbe *probe) {
     if (hold_max < 0) {
         const char *e = cfg_get("NX2NAVI_SUBMIT_BATCH");
         int v = e && *e ? atoi(e) : 4;
@@ -261,7 +347,9 @@ static void queue_submit(VkCtx *c, const VkSubmitInfo2 *si, uint64_t value) {
     // the submitting thread wait here; counted as a present wait, so the slow-frame line no longer shows such a frame
     // with nothing blocked.
     uint64_t p0 = perf_begin();
+    uint64_t q0 = probe ? plat_now_ns() : 0;
     vk_queue_lock_raw();
+    uint64_t q1 = probe ? plat_now_ns() : 0;
     perf_end(PERF_FENCE, p0);
     if (H.n == HOLD_CAP) hold_flush_locked(c);
     int i = H.n++;
@@ -275,6 +363,11 @@ static void queue_submit(VkCtx *c, const VkSubmitInfo2 *si, uint64_t value) {
     }
     if (value) H.last = value;
     uint64_t now = kern_now_ns();
+    if (probe) {
+        H.probe[i] = *probe;
+        H.probe[i].queue_ns = q1 - q0;
+        H.probe[i].held_at = plat_now_ns();
+    }
     if (i == 0) __atomic_store_n(&held_t0, now, __ATOMIC_RELEASE);
     __atomic_store_n(&held_n, H.n, __ATOMIC_RELEASE);
     // A part of a long submission (no value) goes at once with whatever is held: parts exist to start the GPU early.
@@ -318,7 +411,8 @@ static volatile int64_t ts_busy_ns, ts_parts, ts_missed;
 static volatile int64_t ts_busy_all;
 // GPU idle (with calibrated timestamps): the gap before each timed part, split by whether the part was submitted after
 // the previous one had ended (the GPU waited for the CPU: starved) or before (it waited for untimed work or a wait).
-static uint64_t ts_sub_ns[TS_PAIRS];       // CPU time the part was handed to vkQueueSubmit2
+static uint64_t ts_sub_ns[TS_PAIRS];       // legacy pre-batch enqueue time, retained for existing perf consumers
+static uint64_t ts_handoff_ns[TS_PAIRS];   // sync_probe: actual queue-call start; release/acquire across threads
 // A pair to read at its value. mirror: the copies of a mirror prologue (vk_sync.c prologue), counted apart as well.
 typedef struct { uint32_t pair; int mirror; uint64_t fence; } TsRead;
 static TsRead *ts_unsent[4];               // closed and not yet submitted (sub_lock)
@@ -328,6 +422,31 @@ static uint64_t ts_last_end_ns;            // completion thread: ts_last_end on 
 static volatile int64_t ts_idle_ns, ts_starved_ns, ts_gaps, ts_max_gap_ns, ts_queued_ns;
 static int64_t cal_tick, cal_ns, cal_at;   // completion thread: a calibrated (GPU tick, CPU ns) pair and when it was taken
 static PFN_vkGetCalibratedTimestampsKHR cal_fn;
+
+static void probe_stamp(const SubmitProbe *p, int n, uint64_t at) {
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < p[i].n; j++) __atomic_store_n(&ts_handoff_ns[p[i].pair[j]], at, __ATOMIC_RELEASE);
+}
+
+static void probe_handoff(const SubmitProbe *p, int n, uint64_t start, uint64_t end) {
+    plat_mutex_lock(&probe_lock);
+    SP.calls++, SP.submits += (uint64_t)n, SP.driver_ns += end - start;
+    if (end - start > SP.max_driver_ns) SP.max_driver_ns = end - start;
+    for (int i = 0; i < n; i++) {
+        uint64_t lag = start - p[i].enqueue;
+        SP.pairs += (uint64_t)p[i].n;
+        SP.enqueue_ns += lag, SP.queue_ns += p[i].queue_ns, SP.held_ns += start - p[i].held_at;
+        if (lag > SP.max_enqueue_ns) SP.max_enqueue_ns = lag;
+    }
+    plat_mutex_unlock(&probe_lock);
+}
+
+// Only the portion of a calibrated timed gap preceding a CPU timestamp. A call-start timestamp bounds when the
+// driver could have accepted the work; neither this nor the legacy enqueue timestamp proves the GPU was idle.
+static uint64_t probe_gap_before(int64_t at, int64_t last, int64_t start) {
+    if (at <= last) return 0;
+    return (uint64_t)((at < start ? at : start) - last);
+}
 
 // On the first submission that wants timing (perf_gpu_timing: NX2NAVI_TRACE=perf or the full performance overlay).
 static void ts_setup(VkCtx *c) {
@@ -394,17 +513,19 @@ static void max64(volatile int64_t *m, int64_t v) {
 
 static void ts_read_cb(void *arg);
 
-// Just before vkQueueSubmit2 (sub_lock held): the parts closed since the last submit leave the CPU now. Their reads
+// Before queue_submit (sub_lock held): the parts closed since the last submit enter the batching path. Their reads
 // are queued in the order the GPU runs them: a mirror prologue is closed after the part it was made for but runs
 // first. Read after its part, its copies counted neither as busy time nor as a gap of their own: they showed up as
 // idle time with work queued, 7-8 ms a frame over PCIe 3.0 in Kokiri Forest, and the frame as CPU-bound.
-static void ts_submitted(void) {
+static void ts_submitted(SubmitProbe *probe) {
     uint64_t now = plat_now_ns();
+    if (probe) *probe = (SubmitProbe){.enqueue = now};
     for (int pass = 0; pass < 2; pass++)
         for (int i = 0; i < ts_n_unsent; i++) {
             TsRead *t = ts_unsent[i];
             if (!t->mirror != pass) continue;   // the prologues first
             ts_sub_ns[t->pair] = now;
+            if (probe) probe->pair[probe->n++] = t->pair;   // ts_unsent holds at most four
             vk_completion_add(t->fence, ts_read_cb, t);
         }
     ts_n_unsent = 0;
@@ -414,13 +535,22 @@ static void ts_read_cb(void *arg) {   // completion thread, in submission order
     TsRead *t = arg;
     VkCtx *c = vk_ctx();
     uint64_t v[2];
+    uint64_t handoff = sync_probe ? __atomic_load_n(&ts_handoff_ns[t->pair], __ATOMIC_ACQUIRE) : 0;
+    uint64_t pgap = 0, pold = 0, pphysical = 0;
+    int calibrated = 0;
     if (vkGetQueryPoolResults(c->device, ts_pool, 2 * t->pair, 2, sizeof v, v, sizeof v[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         uint64_t s = v[0] & ts_mask, e = v[1] & ts_mask;
         if (e >= s) {
             if (cal_refresh(c)) {
                 int64_t sn = tick_ns(s), en = tick_ns(e), sub = (int64_t)ts_sub_ns[t->pair];
+                calibrated = 1;
                 if (ts_last_end_ns && sn > ts_last_end_ns) {
                     int64_t gap = sn - ts_last_end_ns, late = sub - ts_last_end_ns;
+                    if (handoff) {
+                        pgap = (uint64_t)gap;
+                        pold = probe_gap_before(sub, (int64_t)ts_last_end_ns, sn);
+                        pphysical = probe_gap_before((int64_t)handoff, (int64_t)ts_last_end_ns, sn);
+                    }
                     plat_add64(&ts_idle_ns, gap);
                     if (late > 0) plat_add64(&ts_starved_ns, late < gap ? late : gap);
                     if (gap > 500000) plat_inc64(&ts_gaps);
@@ -441,6 +571,12 @@ static void ts_read_cb(void *arg) {   // completion thread, in submission order
             plat_inc64(&ts_parts);
         } else plat_inc64(&ts_missed);   // the counter wrapped
     } else plat_inc64(&ts_missed);
+    if (sync_probe) {
+        plat_mutex_lock(&probe_lock);
+        SP.timed++, SP.unpaired += !handoff, SP.calibrated += (uint64_t)calibrated;
+        SP.gaps += pgap != 0, SP.gap_ns += pgap, SP.old_late_ns += pold, SP.physical_late_ns += pphysical;
+        plat_mutex_unlock(&probe_lock);
+    }
     __atomic_store_n(&ts_busy[t->pair], 0, __ATOMIC_RELEASE);
     free(t);
 }
@@ -467,6 +603,7 @@ static void ts_close(VkCommandBuffer cb, int pair, uint64_t fence, int mirror) {
     if (pair < 0) return;
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ts_pool, 2 * (uint32_t)pair + 1);
     ts_sub_ns[pair] = 0;
+    if (sync_probe) __atomic_store_n(&ts_handoff_ns[pair], 0, __ATOMIC_RELEASE);
     TsRead *t = malloc(sizeof *t);
     if (!t) rt_fatal("vk: out of memory");
     *t = (TsRead){(uint32_t)pair, mirror, fence};
@@ -561,7 +698,7 @@ static void completion_main(void *arg) {
         // done stays where it is, the waiters stay asleep, and the thread that saw the loss ends the process.
         if (vk_device_is_lost()) break;
         plat_mutex_unlock(&st_lock);
-        results_run(reached);   // what the game reads first; a waiter after its submit may have run them already
+        results_run(reached, NULL);   // what the game reads first; a waiter after its submit may have run them already
         plat_mutex_lock(&st_lock);
         if (vk_device_is_lost()) break;
         while (qn && queue[qhead].fence <= reached) {
@@ -613,6 +750,11 @@ void vk_sync_start(void) {
     plat_mutex_lock(&start_lock);
     if (!started) {
         if (!vk_init()) rt_fatal("vk: no usable Vulkan device (see the vk: lines above; NX2NAVI_GPU=null runs without a GPU)");
+        const char *probe = cfg_get("NX2NAVI_SYNC_PROBE");
+        sync_probe = probe && !strcmp(probe, "1");
+        if (sync_probe)
+            rt_log("sync-probe: on; existing waits/order/perf counters retained; GPU gap correlation requires existing "
+                   "GPU timestamps (trace perf or full overlay); host intervals include scheduling delays");
         VkCtx *c = vk_ctx();
         VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                       .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -715,8 +857,9 @@ static VkCommandBuffer split_part(int exec) {
                                   .value = cur_fence, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     if (exec && exec_tl && exec_sig < cur_fence)
         si.signalSemaphoreInfoCount = 1, si.pSignalSemaphoreInfos = &esig, exec_sig = cur_fence;
-    ts_submitted();
-    queue_submit(c, &si, 0);         // held or handed to the queue (submit batching)
+    SubmitProbe probe;
+    ts_submitted(sync_probe ? &probe : NULL);
+    queue_submit(c, &si, 0, sync_probe ? &probe : NULL);   // held or handed to the queue (submit batching)
     vk_mem_lazy_handed();
     vk_mem_note_submit(cur_fence);   // objects destroyed from here on may be in use by the part just submitted
     CmdSlot *s = take_slot(c, cur_fence);   // the submitted part keeps its slot until the value is reached
@@ -798,8 +941,9 @@ static uint64_t submit(const uint64_t *handles, int n, const OwnCommands *own) {
                         .commandBufferInfoCount = (pro ? 1u : 0u) + (recorded ? 1u : 0u),
                         .pCommandBufferInfos = pro ? cbi : cbi + 1, .signalSemaphoreInfoCount = both ? 2u : 1u,
                         .pSignalSemaphoreInfos = sig};
-    ts_submitted();
-    queue_submit(c, &si, fence);   // held or handed to the queue (submit batching)
+    SubmitProbe probe;
+    ts_submitted(sync_probe ? &probe : NULL);
+    queue_submit(c, &si, fence, sync_probe ? &probe : NULL);   // held or handed to the queue (submit batching)
     vk_mem_lazy_handed();
     s->fence = recorded ? fence : 0;
     vk_mem_note_submit(fence);
@@ -815,6 +959,7 @@ static uint64_t submit(const uint64_t *handles, int n, const OwnCommands *own) {
                    (unsigned long long)H.batches, H.batches ? (double)H.subs / (double)H.batches : 0.0);
     }
     plat_mutex_unlock(&sub_lock);
+    probe_log();
     return fence;
 }
 
@@ -862,36 +1007,61 @@ void vk_completion_add_result(uint64_t fence, void (*fn)(void *), void *arg) {
 
 // Runs the results queued for the values up to upto, which the GPU has passed: on the completion thread for each
 // value it reaches, and on a guest thread whose wait on exec_tl has just returned. st_lock not held.
-static void results_run(uint64_t upto) {
+static void results_run(uint64_t upto, WaitProbe *probe) {
+    uint64_t t0 = probe ? plat_now_ns() : 0;
     plat_mutex_lock(&res_lock);
+    if (probe) probe->v[WP_RES_LOCK] += plat_now_ns() - t0;
+    t0 = probe ? plat_now_ns() : 0;
     plat_mutex_lock(&st_lock);
+    if (probe) probe->v[WP_ST_LOCK] += plat_now_ns() - t0;
     while (rqn && rqueue[rqhead].fence <= upto && !vk_device_is_lost()) {
         Pending p = rqueue[rqhead++];
         rqn--;
         plat_mutex_unlock(&st_lock);
         __atomic_store_n(&cb_late, p.fence <= __atomic_load_n(&exw_value, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
+        uint64_t cb0 = probe ? plat_now_ns() : 0;
         p.fn(p.arg);
+        if (probe) {
+            uint64_t ns = plat_now_ns() - cb0;
+            probe->v[WP_CALLBACK] += ns;
+            probe->v[WP_CALLBACKS]++;
+            probe->v[WP_PRIOR] += p.fence < upto;
+            if (p.fence < upto) probe->v[WP_PRIOR_NS] += ns;
+        }
         __atomic_store_n(&cb_late, 0, __ATOMIC_RELAXED);
+        t0 = probe ? plat_now_ns() : 0;
         plat_mutex_lock(&st_lock);
+        if (probe) probe->v[WP_ST_LOCK] += plat_now_ns() - t0;
     }
     plat_mutex_unlock(&st_lock);
     plat_mutex_unlock(&res_lock);
 }
 
-static int fence_wait_impl(uint64_t value, uint64_t timeout_ns);
+static int fence_wait_impl(uint64_t value, uint64_t timeout_ns, WaitProbe *probe);
 
 int vk_sync_fence_wait(uint64_t value, uint64_t timeout_ns) {
+    WaitProbe detail, *probe = probe_wait_begin(&detail);
+    if (probe) probe->v[WP_FENCE] = 1;
     uint64_t p0 = perf_begin();
-    int ok = fence_wait_impl(value, timeout_ns);
+    int ok = fence_wait_impl(value, timeout_ns, probe);
     perf_end(PERF_FENCE, p0);
     perf_gpu_wait(p0);
+    probe_wait_end(probe, ok);
+    if (probe) probe_log();
     return ok;
 }
 
-static int fence_wait_impl(uint64_t value, uint64_t timeout_ns) {
+static int fence_wait_impl(uint64_t value, uint64_t timeout_ns, WaitProbe *probe) {
     vk_sync_start();
+    uint64_t t0p = probe ? plat_now_ns() : 0;
     hold_release(value, 0, 0);   // a held submission the waiter needs goes to the queue now
+    if (probe) probe->v[WP_FLUSH] += plat_now_ns() - t0p;
+    t0p = probe ? plat_now_ns() : 0;
     plat_mutex_lock(&st_lock);
+    if (probe) {
+        probe->v[WP_ST_LOCK] += plat_now_ns() - t0p;
+        probe->v[WP_READY] = done >= value;
+    }
     int ok;
     if (value > issued && value > reserved) {
         ok = 0;   // never submitted nor queued: never reached (as in the null back end)
@@ -901,9 +1071,13 @@ static int fence_wait_impl(uint64_t value, uint64_t timeout_ns) {
             if (timeout_ns < (1ull << 62)) {
                 uint64_t el = kern_now_ns() - t0;
                 if (el >= timeout_ns) break;
+                t0p = probe ? plat_now_ns() : 0;
                 plat_cond_wait_ns(&cv_done, &st_lock, timeout_ns - el);
+                if (probe) probe->v[WP_COND] += plat_now_ns() - t0p;
             } else {
+                t0p = probe ? plat_now_ns() : 0;
                 plat_cond_wait(&cv_done, &st_lock);
+                if (probe) probe->v[WP_COND] += plat_now_ns() - t0p;
             }
         }
         ok = done >= value;
@@ -927,20 +1101,31 @@ int vk_sync_exec_wait(uint64_t value, uint64_t timeout_ns) {
     // will not be reached.
     if (vk_device_is_lost()) return __atomic_load_n(&done, __ATOMIC_ACQUIRE) >= value;
     if (!vk_sync_wb_split()) return vk_sync_fence_wait(value, timeout_ns);
-    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE) >= value) return 1;
+    WaitProbe detail, *probe = probe_wait_begin(&detail);
+    if (probe) probe->v[WP_EXEC] = 1;
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE) >= value) {
+        if (probe) probe->v[WP_READY] = 1;
+        probe_wait_end(probe, 1);
+        if (probe) probe_log();
+        return 1;
+    }
     uint64_t p0 = perf_begin();
+    uint64_t t0p = probe ? plat_now_ns() : 0;
     hold_release(value, 0, 0);   // a held submission the waiter needs goes to the queue now
+    if (probe) probe->v[WP_FLUSH] += plat_now_ns() - t0p;
     VkCtx *c = vk_ctx();
     VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
                               .pSemaphores = &exec_tl, .pValues = &value};
+    t0p = probe ? plat_now_ns() : 0;
     VkResult r = vkWaitSemaphores(c->device, &wi, timeout_ns);
+    if (probe) probe->v[WP_TIMELINE] += plat_now_ns() - t0p;
     if (r != VK_SUCCESS && r != VK_TIMEOUT) {
         vk_device_lost_check(r, "the wait for a submission's commands");
         rt_fatal("vk: the wait for a submission's commands failed (%d; device lost?)", (int)r);
     }
     // The results the game reads, of this submission and of those before it, which the GPU ran first: here, not when
     // the completion thread gets to them behind the other side effects of the last frame's submissions.
-    if (r == VK_SUCCESS && wb_results) results_run(value);
+    if (r == VK_SUCCESS && wb_results) results_run(value, probe);
     perf_end(PERF_FENCE, p0);
     perf_gpu_wait(p0);
     if (r == VK_SUCCESS) {
@@ -951,6 +1136,8 @@ int vk_sync_exec_wait(uint64_t value, uint64_t timeout_ns) {
             __atomic_store_n(&exw_value, value, __ATOMIC_RELEASE);
         }
     }
+    probe_wait_end(probe, r == VK_SUCCESS);
+    if (probe) probe_log();
     return r == VK_SUCCESS;
 }
 
