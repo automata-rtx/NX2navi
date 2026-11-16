@@ -131,6 +131,11 @@ static uint32_t agen[AGEN_N];
 // 20 bits), unlike tslots, which moves when it grows.
 static uint64_t *sinfo;
 static uint32_t reg_serial;
+// First registrations waiting for their storage to be copied. Holding only slot ids lets
+// registration replace a texture or release its memory before the next present.
+enum { PRELOAD_SLOTS = 8192 };
+static uint32_t preload_slots[PRELOAD_SLOTS];
+static uint64_t preload_read, preload_write;
 static uint64_t n_same_regs;   // vk_texture_register calls that changed nothing (vk_texture_same_regs)
 
 static uint32_t agen_idx(uint64_t addr) { return (uint32_t)(addr * 0x9E3779B97F4A7C15ull >> 48); }
@@ -806,7 +811,6 @@ static void upload(Tex *e) {
         return;
     }
     e->chash_ok = e->t.L.size <= CHASH_MAX;   // the hash of what this upload copies (make_fresh_snap compares it)
-    if (e->chash_ok) e->chash = content_hash((const void *)(uintptr_t)e->pub.addr, e->t.L.size);
     static __thread char ctx[160];   // what this thread copies, for a crash report
     snprintf(ctx, sizeof ctx, "texture upload %#llx (%llu bytes, fmt %#x %ux%u)", (unsigned long long)e->pub.addr,
              (unsigned long long)e->t.L.size, d->format, d->width, d->height);
@@ -843,7 +847,8 @@ static void upload(Tex *e) {
         if (k0) parts++;
         uint64_t stage_start = perf_begin();
         VkCommandBuffer cb = vk_upload_begin();
-        uint8_t *stg = vk_staging(size, &sb, NULL);
+        VkDeviceSize staging_offset = 0;
+        uint8_t *stg = acheck ? vk_staging(size, &sb, NULL) : vk_texture_staging(size, &sb, &staging_offset);
         if (acheck) rmap = vk_staging(decoded, &rbuf, &ralloc);
         perf_end(PERF_TEX_STAGE, stage_start);
         // The part's copies out of the storage, with it held mapped (mem_read_hold): the game releases a texture's
@@ -853,8 +858,11 @@ static void upload(Tex *e) {
         uint64_t copy_start = perf_begin();
         uint8_t **tmps = calloc(k1 - k0, sizeof *tmps);
         int held = mem_read_hold(e->pub.addr, e->t.L.size);
-        if (held) plat_crash_context(ctx);
-        else {
+        if (held) {
+            plat_crash_context(ctx);
+            if (!k0 && e->chash_ok) e->chash = content_hash((const void *)(uintptr_t)e->pub.addr, e->t.L.size);
+        } else {
+            e->chash_ok = 0;
             static volatile int32_t n_gone;
             log_limited(&n_gone, "texture %#llx (%llu bytes): storage released during the upload; uploaded as zeros",
                         (unsigned long long)e->pub.addr, (unsigned long long)e->t.L.size);
@@ -886,7 +894,7 @@ static void upload(Tex *e) {
             uint32_t rb = (w + bw - 1) / bw * (uint32_t)bpb, rows = (h + bh - 1) / bh;
             uint8_t *dst = stg + rg[k].bufferOffset, *tmp = tmps[k - k0];
             if (agpu) {
-                ar[k] = (VkAstcRegion){.src = rg[k].bufferOffset, .w = w, .h = h, .slices = sl, .level = lv, .layer = ly};
+                ar[k] = (VkAstcRegion){.src = staging_offset + rg[k].bufferOffset, .w = w, .h = h, .slices = sl, .level = lv, .layer = ly};
             } else if (astc) {
                 uint64_t a0 = perf_begin();
                 for (uint32_t z = 0; z < sl; z++)
@@ -910,13 +918,14 @@ static void upload(Tex *e) {
         barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         if (agpu) {
             uint64_t a0 = perf_begin();
-            checked = vk_astc_record(cb, sb, size, ar, (int)n, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb, e->f.astc_bc,
+            checked = vk_astc_record(cb, sb, staging_offset + size, ar, (int)n, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb, e->f.astc_bc,
                                      e->pub.image, e->pub.aspect, rbuf);
             perf_end(PERF_ASTC, a0);
             if (!checked)
                 log_limited(&n_undecoded, "ASTC texture %#llx (fmt %#x %ux%u) not decoded on the GPU: left as it was",
                             (unsigned long long)e->pub.addr, d->format, d->width, d->height);
         } else {
+            for (k = k0; k < k1; k++) rg[k].bufferOffset += staging_offset;
             vkCmdCopyBufferToImage(cb, sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, k1 - k0, rg + k0);
         }
         barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
@@ -1326,6 +1335,7 @@ void vk_texture_register(int id, const tex_t *t, const view_t *v) {
         unlock();
         return;
     }
+    int new_storage = !s->used || s->t.serial != t->serial;
     s->t = *t;
     s->used = 1;
     s->ce = NULL;
@@ -1338,7 +1348,10 @@ void vk_texture_register(int id, const tex_t *t, const view_t *v) {
     if (v) s->v = *v;
     else memset(&s->v, 0, sizeof s->v);
     s->khash = 0;
-    if (!tex_mirrored(t)) {   // FNV-1a over the key (make_key zeroes its padding) and the view
+    if (tex_mirrored(t)) {
+        if (new_storage && id < VK_POOL_TEX && t->serial)
+            preload_slots[preload_write++ % PRELOAD_SLOTS] = (uint32_t)id;
+    } else {   // FNV-1a over the key (make_key zeroes its padding) and the view
         TexKey k;
         make_key(t, &k);
         uint64_t h = 0xcbf29ce484222325ull;
@@ -1347,6 +1360,42 @@ void vk_texture_register(int id, const tex_t *t, const view_t *v) {
         b = (const uint8_t *)&s->v;
         for (size_t i = 0; i < sizeof s->v; i++) h = (h ^ b[i]) * 0x100000001b3ull;
         s->khash = (h ^ s->has_view) | 1;
+    }
+    unlock();
+}
+
+// Scene assets are registered while the game loads, often many presents before the first
+// draw that uses the descriptor pool. Upload a few each present. Draws still check for
+// newer writes and can load any texture immediately, including work left outside the budget.
+void vk_texture_preload(void) {
+    static unsigned checks;
+    static int headroom;
+    lock();
+    if (preload_write - preload_read > PRELOAD_SLOTS) preload_read = preload_write - PRELOAD_SLOTS;
+    if (preload_read < preload_write && !(checks++ % 32)) {
+        uint64_t used, budget;
+        int exact;
+        headroom = vk_mem_vram(&used, &budget, &exact) && used < budget - budget / 5;
+    }
+    if (!headroom) preload_read = preload_write;
+    else if (preload_read < preload_write) {
+        uint64_t until = kern_now_ns() + 3000000;
+        do {
+            TexSlot *s = &tslots[preload_slots[preload_read++ % PRELOAD_SLOTS]];
+            uint64_t addr = (uintptr_t)s->t.mem;
+            tex_t live;
+            // Leave reused storage and GPU-owned content to the normal draw-time alias
+            // resolution. The live serial excludes finalized or replaced registrations.
+            if (addr && s->t.L.size && s->t.L.size <= (16u << 20) && tex_mirrored(&s->t) &&
+                !nvn_hm_get(&by_addr, &addr) && nvn_tex_live_at(s->t.mem, &live) &&
+                live.serial == s->t.serial && mem_readable(addr, s->t.L.size)) {
+                TexVkFormat format;
+                if (tex_vk_format(s->t.d.format, &format) && (!format.astc_bw || vk_astc_gpu())) {
+                    Tex *e = entry_of(&s->t);
+                    if (e) make_fresh(e);
+                }
+            }
+        } while (preload_read < preload_write && kern_now_ns() < until);
     }
     unlock();
 }
@@ -2333,6 +2382,7 @@ void vk_texture_shutdown(void) {
     free(tslots), free(sslots);
     tslots = NULL, sslots = NULL, ntslots = nsslots = 0, nreleased = 0;
     rel_head = rel_tail = NULL;
+    preload_read = preload_write = 0;
     if (sinfo) memset(sinfo, 0, sizeof *sinfo << 20);   // no slot is registered: tokens 0
     unlock();
 }

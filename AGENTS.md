@@ -29,6 +29,10 @@ The repository's additions are all rights reserved (`LICENSE-ADDITIONS`). It nev
 - Graphics bugs: [docs/maxwell.md](docs/maxwell.md) lists the Maxwell behaviour the Vulkan path must match, what goes wrong when it does not, and what our runtime does.
 - Comments say what the code does and why, in words that stand on their own. Cite our code by file plus function (a line number may follow as a hint). Comments and docs do not name other projects or say where code came from: the license header of copied code and its `THIRD_PARTY_NOTICES.md` row carry that.
 
+## Local benchmark launches
+
+Use a standard Windows user token for game benchmarks. The benchmark harness checks the token and exits if it has Administrator privileges. For an authorized interactive game run, describe any sandbox desktop-access request as permission to show the game window under that standard token. Windows elevation for a system trace is a separate operation.
+
 ## Writing
 
 Code, comments, docs and commit messages are in English. Commit messages are plain sentences without type prefixes.

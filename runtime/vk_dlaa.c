@@ -283,6 +283,19 @@ void vk_dlaa_init(void) {
 
 int vk_dlaa_available(void) { return vk_dlaa_wanted() && N.available; }
 
+// The share follows the upscaler that runs, not the setting: DLSS and FSR 3.1 start only after a restart
+// (vk_dlaa_wanted is read once) and DLSS only where NGX came up (vk_dlaa_available), so a mode picked in the menu, or one
+// this PC cannot run, no longer shrinks the scene with nothing to scale it back up. A mode change while one runs still
+// applies at once.
+// dlaa switched off in the menu stops DLSS at once (vk_dlaa.c vk_dlaa_frame reads it each frame), so the share follows
+// the setting too: the scene goes back to the game's own scale instead of staying small with nothing to enlarge it.
+double vk_dlaa_render_share(void) {
+    if (!vk_dlaa_wanted() || !cfg_bool("NX2NAVI_DLAA") || (!vk_dlaa_fsr3() && !vk_dlaa_available())) return 0;
+    const char *m = cfg_value("NX2NAVI_DLSS");
+    return !strcmp(m, "quality") ? 2.0 / 3 : !strcmp(m, "balanced") ? 0.58 : !strcmp(m, "performance") ? 0.5
+         : !strcmp(m, "ultra_performance") ? 1.0 / 3 : 1.0;
+}
+
 // ---------------------------------------------------------------- where DLAA runs in NX2navi's frame
 // Measured (NX2NAVI_DUMP, frame 2100 at Lookout Landing, 2560x1440 scene): the G-buffer passes draw into five targets with
 // the scene depth (d32f at the scene size), one of them the R11G11B10F light target; lighting and the transparents
@@ -498,8 +511,10 @@ static struct Size *size_for(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_
         !image2d(w, h, VK_FORMAT_R8_UNORM, u8, &e->chars[0], &e->chars_mem[0], &e->chars_view[0]) ||
         !image2d(w, h, VK_FORMAT_R8_UNORM, u8, &e->chars[1], &e->chars_mem[1], &e->chars_view[1]) ||
         !image2d(w, h, VK_FORMAT_R32_SFLOAT, u8, &e->dist[0], &e->dist_mem[0], &e->dist_view[0]) ||
-        !image2d(w, h, VK_FORMAT_R32_SFLOAT, u8, &e->dist[1], &e->dist_mem[1], &e->dist_view[1]))
+        !image2d(w, h, VK_FORMAT_R32_SFLOAT, u8, &e->dist[1], &e->dist_mem[1], &e->dist_view[1])) {
+        free_size(e);
         return NULL;
+    }
     VkImageMemoryBarrier2 ib[7];
     VkImage im[7] = {e->out, e->mv, e->mask, e->chars[0], e->chars[1], e->dist[0], e->dist[1]};
     for (int i = 0; i < 7; i++)
@@ -1396,6 +1411,56 @@ int vk_dlaa_ui_image(Nx2SlImage *image) {
     return 1;
 }
 
+static NgxResult create_feature(VkCommandBuffer cb, NgxParam *p, NgxHandle **feature,
+                                uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int preset) {
+    p_setu(p, "CreationNodeMask", 1);
+    p_setu(p, "VisibilityNodeMask", 1);
+    p_setu(p, "Width", w);
+    p_setu(p, "Height", h);
+    p_setu(p, "OutWidth", ow);
+    p_setu(p, "OutHeight", oh);
+    p_seti(p, "PerfQualityValue", perf_quality(w, ow));
+    // IsHDR | MVLowRes | AutoExposure: linear scene light, motion vectors at the render size, no exposure texture
+    p_seti(p, "DLSS.Feature.Create.Flags", (1 << 0) | (1 << 1) | (1 << 6));
+    p_seti(p, "DLSS.Enable.Output.Subrects", 0);
+    // The model per mode (NVSDK_NGX_DLSS_Hint_Render_Preset: 1 A ... 11 K, 12 L, 13 M), as NVIDIA recommends for
+    // DLSS 4.5 (310.x): K (transformer) for DLAA, Quality and Balanced, M for Performance, L for Ultra Performance.
+    // M and L cost more on cards without FP8 (RTX 20/30). dlss_preset (preset, preset_check) takes one model for
+    // every mode instead.
+    int pk = preset ? preset : 11, pm = preset ? preset : 13, pl = preset ? preset : 12;
+    p_setu(p, "DLSS.Hint.Render.Preset.DLAA", (unsigned)pk);
+    p_setu(p, "DLSS.Hint.Render.Preset.UltraQuality", (unsigned)pk);
+    p_setu(p, "DLSS.Hint.Render.Preset.Quality", (unsigned)pk);
+    p_setu(p, "DLSS.Hint.Render.Preset.Balanced", (unsigned)pk);
+    p_setu(p, "DLSS.Hint.Render.Preset.Performance", (unsigned)pm);
+    p_setu(p, "DLSS.Hint.Render.Preset.UltraPerformance", (unsigned)pl);
+    return N.create(cb, NGX_FEATURE_SUPERSAMPLING, p, feature);
+}
+
+// Prepare the same size-cache entry the first scene will request. A different
+// resolution uses its own entry, and a preset change invalidates the usual cache.
+static void prepare_feature(uint32_t ow, uint32_t oh) {
+    static int attempted;
+    if (attempted || rt_game_version != 111 || fsr3() || !ow || !oh || D.evals) return;
+    double share = vk_dlaa_render_share();
+    if (!share) return;
+    uint32_t w = (uint32_t)lround(ow * share), h = (uint32_t)lround(oh * share);
+    if (w < DLAA_SCENE_MIN_W || !h || D.sizes[0].out) return;
+    attempted = 1;
+    if (!D.params && (!NGX_OK(N.alloc_params(&D.params)) || !D.params)) return;
+    VkCommandBuffer cb = vk_upload_begin();
+    struct Size *e = size_for(cb, w, h, ow, oh);
+    NgxHandle *feature = NULL;
+    NgxResult r = e ? create_feature(cb, D.params, &feature, w, h, ow, oh, D.preset) : 0;
+    vk_upload_end();
+    vk_upload_flush(1);
+    if (e && NGX_OK(r) && feature) {
+        e->feat = feature;
+        D.preset_dirty = 0;   // the first entry was created with the current model
+        rt_log("dlaa: prepared DLSS at %ux%u -> %ux%u", w, h, ow, oh);
+    } else if (feature) N.release(feature);
+}
+
 static void evaluate(VkExec *ex, const VkExecTarget *dst, VkImage linear, VkImageView linear_view, VkFormat linear_format, VkImageView grade_target) {
     const VkExecTarget *t = &D.color, *z = &D.depth;
     if (!dst) dst = t;
@@ -1460,31 +1525,10 @@ static void evaluate(VkExec *ex, const VkExecTarget *dst, VkImage linear, VkImag
         goto evaluated;
     }
     if (!e->feat) {
-        p_setu(p, "CreationNodeMask", 1);
-        p_setu(p, "VisibilityNodeMask", 1);
-        p_setu(p, "Width", w);
-        p_setu(p, "Height", h);
-        p_setu(p, "OutWidth", ow);
-        p_setu(p, "OutHeight", oh);
-        p_seti(p, "PerfQualityValue", perf_quality(w, ow));
-        // IsHDR | MVLowRes | AutoExposure: linear scene light, motion vectors at the render size, no exposure texture
-        p_seti(p, "DLSS.Feature.Create.Flags", (1 << 0) | (1 << 1) | (1 << 6));
-        p_seti(p, "DLSS.Enable.Output.Subrects", 0);
-        // The model per mode (NVSDK_NGX_DLSS_Hint_Render_Preset: 1 A ... 11 K, 12 L, 13 M), as NVIDIA recommends for
-        // DLSS 4.5 (310.x): K (transformer) for DLAA, Quality and Balanced, M for Performance, L for Ultra Performance.
-        // M and L cost more on cards without FP8 (RTX 20/30). dlss_preset (D.preset, preset_check) takes one model for
-        // every mode instead.
-        int pk = D.preset ? D.preset : 11, pm = D.preset ? D.preset : 13, pl = D.preset ? D.preset : 12;
-        p_setu(p, "DLSS.Hint.Render.Preset.DLAA", (unsigned)pk);
-        p_setu(p, "DLSS.Hint.Render.Preset.UltraQuality", (unsigned)pk);
-        p_setu(p, "DLSS.Hint.Render.Preset.Quality", (unsigned)pk);
-        p_setu(p, "DLSS.Hint.Render.Preset.Balanced", (unsigned)pk);
-        p_setu(p, "DLSS.Hint.Render.Preset.Performance", (unsigned)pm);
-        p_setu(p, "DLSS.Hint.Render.Preset.UltraPerformance", (unsigned)pl);
-        NgxResult r = N.create(cb, NGX_FEATURE_SUPERSAMPLING, p, &e->feat);
+        NgxResult r = create_feature(cb, p, &e->feat, w, h, ow, oh, D.preset);
         if (!NGX_OK(r) || !e->feat) return dl_fail("DLSS feature creation", r);
         D.reset = 1;
-        int q = perf_quality(w, ow), pr = q == 0 ? pm : q == 3 ? pl : pk;
+        int q = perf_quality(w, ow), pr = D.preset ? D.preset : q == 0 ? 13 : q == 3 ? 12 : 11;
         rt_log("dlaa: DLSS feature created at %ux%u -> %ux%u, quality value %d, preset %c (scene format %d, depth format "
                "%d)", w, h, ow, oh, q, 'A' + pr - 1, (int)t->format, (int)z->format);
     }
@@ -1845,7 +1889,7 @@ static void preset_check(void) {
     D.preset = p, D.preset_dirty = 1, D.reset = 1;
 }
 
-void vk_dlaa_frame(void) {
+void vk_dlaa_frame(uint32_t ow, uint32_t oh) {
     vk_scene_grade.graded = VK_NULL_HANDLE;
     D.ui_target = VK_NULL_HANDLE;
     D.depth_copies_n = 0;
@@ -1853,6 +1897,7 @@ void vk_dlaa_frame(void) {
     dlss_mode();
     preset_check();
     int on = N.available && cfg_bool("NX2NAVI_DLAA");
+    if (on) prepare_feature(ow, oh);
     if (on != D.on) {
         rt_log("dlaa: %s", on ? "on" : "off");
         D.on = on;

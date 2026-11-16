@@ -2180,6 +2180,9 @@ typedef struct {
     uint64_t seq;
     Staging *stg;
     int nstg, cap;
+    VkBuffer texture_buffer;
+    uint8_t *texture_map;
+    VkDeviceSize texture_used, texture_capacity, texture_bytes;
 } Batch;
 
 enum { DEAD_IMAGE = 1, DEAD_IMAGE_VMA, DEAD_VIEW, DEAD_BUFFER_VMA };
@@ -2190,6 +2193,7 @@ static PlatOnce cmd_once = PLAT_ONCE_INIT;
 static VkCommandPool cmd_pool;
 static Batch open_b;
 static int open_active;
+static unsigned upload_depth;
 static Batch *inflight;
 static int ninflight, cap_inflight;
 static Batch *spare;                  // completed batches whose command buffer and fence are reused
@@ -2255,6 +2259,7 @@ static void collect_locked(VkCtx *c) {
 VkCommandBuffer vk_upload_begin(void) {
     plat_once(&cmd_once, cmd_init, NULL);
     plat_rmutex_lock(&cmd_lock);
+    upload_depth++;
     VkCtx *c = vk_ctx();
     if (!c) rt_fatal("vk: upload before vk_init");
     if (open_active) return open_b.cb;
@@ -2288,7 +2293,13 @@ VkCommandBuffer vk_upload_begin(void) {
     return open_b.cb;
 }
 
-void vk_upload_end(void) { plat_rmutex_unlock(&cmd_lock); }
+void vk_upload_end(void) {
+    // Start a large texture transfer while the CPU prepares the next group. A nested
+    // recorder still has a live command buffer until its outermost end.
+    if (!--upload_depth && open_active && open_b.texture_bytes >= (32ull << 20))
+        vk_upload_flush(0);
+    plat_rmutex_unlock(&cmd_lock);
+}
 
 // Staging memory comes from a pool of its own that keeps STG_MIN_BLOCKS blocks from its first use (at boot). In the
 // default pools VMA creates a block under the lock of its memory type (VmaBlockVector::Allocate), so a block made by
@@ -2335,6 +2346,29 @@ void *vk_staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc) {
         open_b.stg[open_b.nstg++] = (Staging){b, a};
     }
     return info.pMappedData;
+}
+
+// Pack a burst of small texture copies into shared staging buffers. Each buffer belongs
+// to this command batch and is freed only after its fence signals. A solitary upload
+// keeps its exact allocation size.
+void *vk_texture_staging(VkDeviceSize size, VkBuffer *buf, VkDeviceSize *offset) {
+    const VkDeviceSize chunk = 4ull << 20;
+    VkDeviceSize pos = (open_b.texture_used + 47) / 48 * 48;   // aligned for texel blocks and 4-byte copies
+    int first = !open_b.texture_bytes;
+    open_b.texture_bytes += size;
+    *offset = 0;
+    if (first || size >= chunk) return vk_staging(size, buf, NULL);
+    if (pos + size > open_b.texture_capacity || !open_b.texture_map) {
+        VkDeviceSize capacity = 64ull << 10;
+        while (capacity < chunk && capacity < open_b.texture_bytes) capacity *= 2;
+        open_b.texture_capacity = capacity;
+        open_b.texture_map = vk_staging(capacity, &open_b.texture_buffer, NULL);
+        pos = 0;
+    }
+    open_b.texture_used = pos + size;
+    *buf = open_b.texture_buffer;
+    *offset = pos;
+    return open_b.texture_map + pos;
 }
 
 uint64_t vk_upload_flush(int wait) {

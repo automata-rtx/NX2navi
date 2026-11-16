@@ -463,7 +463,7 @@ static tex_t make_tex(pool_t *pool, uint64_t off, int format, uint32_t w, uint32
     t.magic = MAGIC('T', 'E', 'X', 0);
     t.d.target = 1, t.d.format = format, t.d.width = w, t.d.height = h, t.d.depth = 1, t.d.levels = levels;
     nvn_tex_layout(&t.d, &t.L);
-    t.pool = pool, t.off = (int64_t)off, t.mem = pool->mem + off, t.serial = serial;
+    t.pool = pool, t.pool_flags = (uint16_t)pool->flags, t.off = (int64_t)off, t.mem = pool->mem + off, t.serial = serial;
     return t;
 }
 
@@ -505,6 +505,22 @@ static int test_textures(pool_t *tpool, pool_t *phys) {
     if (fill_storage(&t, lin)) return 1;
     const VkTexImage *img = vk_texture_get(&t);
     GCHECK(img && img->mirrored && img->levels == 3 && img->format == VK_FORMAT_R8G8B8A8_UNORM, "RGBA8 texture image");
+    // Record two more uploads before submitting. The last starts at a nonzero
+    // staging offset and each mip must still read back its own source bytes.
+    tex_t extra[2];
+    uint8_t *pixels[2][4] = {0};
+    for (int i = 0; i < 2; i++) {
+        extra[i] = make_tex(tpool, 0x60000 + i * 0x10000, 0x25, 61, 39, 3, 10 + i);
+        if (fill_storage(&extra[i], pixels[i])) return 1;
+        GCHECK(vk_texture_get(&extra[i]), "batched RGBA8 texture image");
+    }
+    for (int i = 0; i < 2; i++) {
+        for (unsigned lv = 0; lv < 3; lv++) {
+            if (read_back(&extra[i], lv, pixels[i], 1, "batched RGBA8")) return 1;
+            free(pixels[i][lv]);
+        }
+        vk_texture_release(&extra[i]);
+    }
     for (unsigned lv = 0; lv < 3; lv++)
         if (read_back(&t, lv, lin, 1, "RGBA8")) return 1;
     // CPU writes to the storage: write watch -> re-upload on the next use
@@ -536,11 +552,12 @@ static int test_textures(pool_t *tpool, pool_t *phys) {
     vk_write_texels(&g, NULL, &all, gl[0], 256, 256 * 64);
     if (read_back(&g, 0, gl, 0, "physical-pool RGBA8 WriteTexels")) return 1;
 
-    // a slot of a finalized texture follows the live texture at the same storage
+    // A slot of a finalized texture follows the new GPU-written image at its storage.
     vk_texture_register(5, &b, NULL);
     vk_texture_release(&b);
     tex_t b2 = make_tex(tpool, 0x40000, 0x25, 16, 12, 1, 4);
     const VkTexImage *live = vk_texture_get(&b2);
+    vk_texture_gpu_written(&b2);
     VkImage live_img = live ? live->image : VK_NULL_HANDLE;
     const VkTexImage *slot = vk_texture_by_id(5, NULL, NULL);
     GCHECK(live && slot && slot->image == live_img, "slot 5 does not follow the live texture at its storage");
@@ -594,6 +611,9 @@ int probe_vkmem(void) {
            "%u unsupported by the GPU, %u unmapped, %u with a fallback)\n",
            g_cases, g_astc_blocks, n_mapped, n_supported, n_unsupported, n_unmapped, n_fallback);
     int bad = test_gpu();
+    // Pool finalization retires imported buffers after the next submission.
+    vk_sync_submit(NULL, 0);
+    vk_sync_shutdown();
     vk_mem_shutdown();
     vk_shutdown();
     long errors = vk_validation_errors_total();

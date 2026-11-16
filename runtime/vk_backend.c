@@ -102,7 +102,7 @@ static void present_image(void *token, const tex_t *t, const int crop[4], uint64
                           uint64_t value) {
     static volatile int32_t n_skipped;
     vk_exec_frame_log(t, frame);
-    vk_dlaa_frame();
+    vk_dlaa_frame(t ? t->d.width : 0, t ? t->d.height : 0);
     vk_mvsurvey_frame();
     vk_mvprev_frame();
     vk_mem_census(frame);
@@ -126,7 +126,8 @@ static void present_image(void *token, const tex_t *t, const int crop[4], uint64
         j.has_crop = 1;
         for (int i = 0; i < 4; i++) j.crop[i] = crop[i];
     }
-    vk_upload_flush(0);   // an upload vk_texture_get just recorded goes before the blit
+    vk_texture_preload();
+    vk_upload_flush(0);   // uploads precede the blit and the next scene submission
     plat_mutex_lock(&pl);
     if (!present_thread) {
         if (!plat_thread_spawn(present_main, NULL, "vk present", 0)) rt_fatal("vk: cannot start the present thread");
