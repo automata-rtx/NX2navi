@@ -153,10 +153,10 @@ beside the game.
 ## Playing
 
 - **F1** opens the settings menu. Settings are saved in `nx2navi.ini` beside the game; saves go to `profile\`.
-- Every shader was prepared during the build. After an update of your graphics driver, the next start shows
-  "Preparing shaders" once while the driver rebuilds them. With a driver that has Vulkan's graphics pipeline library
-  it lasts at most about 20 seconds once the shaders are translated, and the remaining pipelines are built in the
-  background while you play.
+- Setup prepares game shaders. At startup the renderer builds the known graphics pipelines that use them.
+  After a driver update, the "Preparing shaders" screen can stay longer while the driver recompiles pipelines.
+  On drivers with fast linking, setting `NX2NAVI_PREWARM_FULL=0` resumes play after about 20 seconds of pipeline
+  building. First draws can then wait for pipelines still being built.
 - On an NVIDIA card, set **Shader Cache Size** to **Unlimited** in the NVIDIA app (Graphics, Global Settings). The
   driver keeps the prepared shaders' libraries in that cache, and a smaller limit drops the oldest as new ones come in
   (a 2048 MB cache could not hold them): every start then builds them again in the background, and play stutters, with

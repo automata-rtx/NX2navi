@@ -63,6 +63,7 @@ void perf_mark_add(int kind, uint64_t ns, uint64_t bytes);   // nothing while th
 // snapshot, and starts one named name (the input script's MARK lines, input.c). perf_scene notes an area's load
 // (romfs.c, the area's static placement file) and takes the memory snapshot once no area has loaded for 10 s.
 void perf_segment(const char *name);
+void perf_segment_draw_wait(uint64_t ns, int pending, int no_picture, int shader);
 void perf_scene(const char *name);
 // NX2NAVI_TRACE=perf "mem: sizes" lines (perf.c sizes_log): the entries and bytes of the caches, pools and tables no
 // other line gives, every 600 presents and with each memory snapshot. Each subsystem's *_sizes function (weak no-ops

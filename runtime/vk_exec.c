@@ -915,6 +915,15 @@ void vk_exec_pass_begin(VkExec *ex) {
     if (tonemap) vk_dlaa_tonemap_begin(ex, ca, &da, &ri);
     ex->hud_alpha_attachment = !tonemap && vk_dlaa_hud_attachment(ex, &ca[1]);
     if (ex->hud_alpha_attachment) ri.colorAttachmentCount = 2;
+    ex->motion_attachment = 0;
+    VkRenderingAttachmentInfo motion;
+    if (vk_dlaa_motion_attachment(ex, &motion)) {
+        if (tonemap || ex->hud_alpha_attachment || ri.colorAttachmentCount >= 8) vk_dlaa_motion_incomplete();
+        else {
+            ca[ri.colorAttachmentCount++] = motion;
+            ex->motion_attachment = ri.colorAttachmentCount;
+        }
+    }
     vkCmdBeginRendering(ex->cb, &ri);
     vk_exec_frame.passes++;
     ex->recorded++;
@@ -928,6 +937,7 @@ void vk_exec_pass_end(VkExec *ex) {
     vkCmdEndRendering(ex->cb);
     ex->recorded++;
     ex->in_pass = 0;
+    if (ex->motion_attachment && vk_dlaa_motion_tracing()) vk_dlaa_motion_sample(ex, 0);
     if (ex->tonemap_extent.width) vk_dlaa_tonemap_end(ex);
     if (ex->mark) {
         // vk_exec_frame_log resets the frame counters at a present (NX2NAVI_TRACE=gfx): then only the draws since it count
@@ -1110,6 +1120,7 @@ static void clear_ds(VkExec *ex, const p_clear_ds *c) {
         else warn_once(W_STENCIL_MASK, "stencil clear with mask %#x is not replayed: skipped", sm);
     }
     if (!asp) return;
+    if (asp & VK_IMAGE_ASPECT_DEPTH_BIT) vk_dlaa_motion_clear(t->image);
     float d = c->depth < 0.0f ? 0.0f : c->depth > 1.0f ? 1.0f : c->depth;
     VkClearDepthStencilValue v = {d, (uint32_t)c->stencil & 0xff};
     if (whole_target(ex, t)) {
@@ -1612,6 +1623,9 @@ static struct {
 } AH = {.on = -1};
 
 static void ahead_set_rt(VkExec *sx, const p_set_rt *r) {
+    // Lookahead knows the active velocity scope. A changed target needs actual view
+    // resolution before it can be treated as another eligible motion scope.
+    sx->motion_attachment = 0;
     sx->rt = *r;
     int n = r->n < 0 ? 0 : r->n > 8 ? 8 : r->n, samples = 0;
     for (int i = 0; i < 8; i++) {
@@ -1674,7 +1688,7 @@ void vk_exec_ahead(VkExec *ex) {
         case OP_DEPTH_CLAMP: sx.pipe.depth_clamp = ((const p_flag *)a)->value != 0; break;
         case OP_RASTER_DISCARD: sx.pipe.raster_discard = ((const p_flag *)a)->value != 0; break;
         case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_TEX: case OP_BIND_IMG:
-        case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_IDX_IND:
+        case OP_BIND_UBO: case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_IDX_IND:
             vk_exec_ahead_op(&sx, h->op, a);
             break;
         default: break;

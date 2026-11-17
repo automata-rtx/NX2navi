@@ -84,6 +84,23 @@ int main(void) {
     p = vk_bind_recipe_create(&info, 0);
     assert(p && !p->op[0].stable); // mixed c0/constant/zero/uniform arrays never skip the dynamic c0 contribution
     free(p);
+    // The same bank number can name a real guest binding or a previous-pose override.
+    // Only the injected vertex binding must resolve on every draw.
+    u.slot = 18;
+    b = binding(0, GFX_STAGE_VS, GFX_RES_UBO, &u, 1);
+    info.motion_uniforms = 1u << 18;
+    p = vk_bind_recipe_create(&info, 0);
+    assert(p && !p->op[0].stable && p->input[0].reuse == VK_BR_ALWAYS && p->input[0].source == VK_BR_NO_SOURCE);
+    free(p);
+    b.stage = GFX_STAGE_FS;
+    p = vk_bind_recipe_create(&info, 0);
+    assert(p && p->op[0].stable && p->input[0].reuse == VK_BR_UNIFORM);
+    free(p);
+    b.stage = GFX_STAGE_VS;
+    info.motion_uniforms = 0;
+    p = vk_bind_recipe_create(&info, 0);
+    assert(p && p->op[0].stable && p->input[0].reuse == VK_BR_UNIFORM);
+    free(p);
     puts("bind_recipe: graphics, compute, mesh, stage remapping, arrays, pools and ordered resources passed");
     return 0;
 }

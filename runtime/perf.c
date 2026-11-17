@@ -280,9 +280,34 @@ static void mem_text(char *out, size_t cap, int vram) {
         snprintf(out + n, cap - (size_t)n, "; vram %.0f of %.0f MiB", used / 1048576.0, budget / 1048576.0);
 }
 
+// Count completed lookups between the same present boundaries as the segment timer.
+typedef struct { uint64_t count, ns, pending, no_picture, no_picture_ns, shaders; } SegmentDrawWaits;
+static SegmentDrawWaits segment_waits;
+void perf_segment_draw_wait(uint64_t ns, int pending, int no_picture, int shader) {
+    if (!(rt_trace & RT_TRACE_PERF)) return;
+    plat_mutex_lock(&seg_lock);
+    segment_waits.count++;
+    segment_waits.ns += ns;
+    segment_waits.pending += pending != 0;
+    segment_waits.shaders += shader != 0;
+    if (no_picture) {
+        segment_waits.no_picture++;
+        segment_waits.no_picture_ns += ns;
+    }
+    plat_mutex_unlock(&seg_lock);
+}
+
 static void seg_close(uint64_t frame, uint64_t now, int at_exit) {
     if (!seg.on) return;
     seg.on = 0;
+    plat_mutex_lock(&seg_lock);
+    SegmentDrawWaits waits = segment_waits;
+    segment_waits = (SegmentDrawWaits){0};
+    plat_mutex_unlock(&seg_lock);
+    rt_log("draw waits: segment '%s': %llu misses, %.3f ms, %llu still pending, %llu for shaders; "
+           "%llu full-screen with no picture, %.3f ms", seg.name, (unsigned long long)waits.count,
+           waits.ns / 1e6, (unsigned long long)waits.pending, (unsigned long long)waits.shaders,
+           (unsigned long long)waits.no_picture, waits.no_picture_ns / 1e6);
     char mem[160], marks[700];
     mem_text(mem, sizeof mem, !at_exit);
     marks[0] = 0;

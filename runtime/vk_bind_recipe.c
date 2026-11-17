@@ -14,13 +14,16 @@ static uint32_t buffer_source(int st, int slot, int uniform) {
                      slot * sizeof(p_bind_buf));
 }
 
-static void input_init(VkBindRecipeInput *in, const VkBindRecipeOp *op, uint32_t k) {
+static void input_init(VkBindRecipeInput *in, const VkBindRecipeOp *op, uint32_t k, uint32_t motion_uniforms) {
     const GfxShaderRes *r = op->binding->res;
     int st = op->stage;
     *in = (VkBindRecipeInput){.source = VK_BR_NO_SOURCE, .reuse = VK_BR_ALWAYS};
     if (op->kind == VK_BR_SUPPORT) return;
     in->slot = r->slot + (int)k;
     if (op->kind == VK_BR_UBO) {
+        // The geometry owns these previous-pose descriptors. Resolve every one at
+        // draw time even when all ordinary bindings of its prepared set are reusable.
+        if (st == 0 && in->slot >= 18 && in->slot < 32 && (motion_uniforms & (1u << in->slot))) return;
         if (in->slot >= 3 && in->slot < 21) {
             in->source = buffer_source(st, in->slot - 3, 1);
             in->reuse = VK_BR_UNIFORM;
@@ -92,7 +95,7 @@ VkBindRecipe *vk_bind_recipe_create(const VkPipeInfo *info, int stage_override) 
                                b->kind == GFX_RES_IMG ? VK_BR_IMAGE : VK_BR_TEXTURE;
                 } else goto invalid;
             }
-            for (uint32_t k = 0; k < op->count; k++) input_init(&p->input[p->n_desc + k], op, k);
+            for (uint32_t k = 0; k < op->count; k++) input_init(&p->input[p->n_desc + k], op, k, info->motion_uniforms);
             op->stable = op->kind != VK_BR_SUPPORT && op->kind != VK_BR_IMAGE &&
                          (op->kind != VK_BR_TEXTURE || !op->binding->res->exact);
             for (uint32_t k = 0; k < op->count; k++)

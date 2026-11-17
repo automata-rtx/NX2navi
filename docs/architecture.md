@@ -111,10 +111,11 @@ keeps per-core data without locks and relies on that, so the host models it (`ru
   play are prepared at the next boot. The game waits for it (`runtime/boot.c` `boot_wait`): about half a second
   when warm; after a GPU or driver change, or a translator change with nothing to carry (below), a "Preparing
   shaders" screen shows the progress (`ui/menu.cpp`
-  `menu_boot_frame`). With the graphics pipeline library the boot builds recorded pipelines in record order for at
-  most 20 s after the shaders are ready and leaves the rest to the pipeline workers below normal priority; a draw
-  that meets one before it is built gets a fast-linked pipeline (`vk_pipeline.c` `PREWARM_PIPE_MS`).
-  `NX2NAVI_PREWARM_FULL=1`, and drivers without the library, wait for every pipeline. `NX2NAVI_PREWARM_WAIT_MS` caps
+  `menu_boot_frame`). Boot waits for the recorded and installer-supplied graphics pipelines, including recorded
+  original-draw materials. A generated motion-replay fragment shader is reconstructed from its varying location.
+  Drivers with fast linking can use `NX2NAVI_PREWARM_FULL=0` to hand unfinished work to the background after
+  20 seconds. An empty driver cache can make subsequent draws wait for missing stage libraries in this mode.
+  The memory gate can defer work, and `NX2NAVI_PREWARM_WAIT_MS` caps
   the whole wait, after which the rest finishes in the background.
 - Translator updates: every cache key names the translator, so a new one has no translations. The cache carries the
   previous translator's (`NX2NAVI_SHADER_CARRY`, `runtime/gfx_shader.c` "Carry"): `shader-cache/identities.txt`
@@ -198,6 +199,40 @@ keeps per-core data without locks and relies on that, so the host models it (`ru
   `taa` is DLSS or FSR at the scene's size with the game's SMAA. While DLSS or FSR runs (`dlaa`, any mode), the other
   values still choose the pass: in the native modes it smooths the upscaler's picture after the bloom, in the scaling
   modes it runs on the scene before the upscaler scales it.
+- Original-draw motion on Windows, game 1.1.1, is enabled by default. Each setting below defaults to 1 and can be disabled at launch.
+
+  | Setting | Coverage |
+  | --- | --- |
+  | `NX2NAVI_DRAW_VELOCITY=1` | Young or Adult Link, worn equipment and held item models attached to the active player. |
+  | `NX2NAVI_DRAW_VELOCITY_RIGID=1` | Also track the three Kakariko windmill actors. Each shape uses its own submitted transforms. |
+  | `NX2NAVI_DRAW_VELOCITY_NPC=1` | Also track eligible models on Hylian, Kokiri, Goron, Zora and Gerudo NPC actors. The game 1.1.1 actor index has 307 definitions matching these five name prefixes. The Kakariko diagnostic registered 20 distinct NPC actor names. Visual checks covered four villagers. |
+
+  With the master switch off, the existing player/equipment replay handles object motion. With it on, the original material writes
+  the previous clip position and current depth alongside color. Later opaque geometry invalidates covered samples.
+  `vk_dlaa.c` checks the final scene depth and writes the accepted samples into the render-resolution motion image used by both
+  DLSS/DLAA reconstruction and frame generation. A missing attachment pipeline can warm on a worker while the visible draw
+  proceeds through its ordinary pipeline. A frame that cannot preserve ownership uses the existing final-depth resolve.
+  Newly visible geometry and surfaces without a matching previous pose use the camera fallback.
+  The large Kakariko windmill's sail samples textures to deform in the vertex stage. On devices with vertex-stage
+  storage writes, its scene-depth draw saves the final clip position by vertex index. The next matching draw reads
+  that position. The fabric cutout and final visible-depth check determine which pixels contribute motion.
+  Missing or ambiguous draw history, a reset, or unavailable storage leaves camera motion on the affected
+  pixels. A submission retains its sail buffers through GPU completion. Other texture-driven deformation,
+  streamed vertex animation and blended surfaces have no dedicated history.
+
+  `motion_owner.c` identifies actor instances and shape buffers on the producer. It validates the guest fields that establish
+  those bindings, including model replacements and buffer changes. It identifies the playable age by the active body model.
+  Clothes, boots and masks that share the player's bones can be identified by a generation-checked equipment slot.
+  Other held models require a live chain of attachments to the player, including nested parts such as a nocked arrow.
+  Detachment ends that item's player history. An identical model displayed in a shop has a different owner. Animation uniforms are taken from each rendered submission.
+  `vk_shield_motion.inc` verifies the index and vertex ranges and keeps matching geometry across frames. The CPU still checks
+  those ranges. `velocity-pipeline-keys.bin` retains the source material and its additional shader output for prewarming.
+
+  For a coverage check, `NX2NAVI_DRAW_VELOCITY_SHOW=1` colors accepted original-draw pixels red. Add
+  `NX2NAVI_DRAW_VELOCITY_WORLD_ONLY=1` and disable the other world family to isolate it. `NX2NAVI_SHIELD_TRACE=1` reports
+  per-class draws, geometry costs and owner-cache activity. `NX2NAVI_MOTION_LAYOUT_CHECK=1` periodically compares a
+  reused mapping against a fresh walk. Use normal output with these diagnostics off when measuring frame times.
+
 - DLSS Frame Generation takes the postprocessed scene before the HUD and a separate single-channel opacity image.
   `vk_dlaa.c` clears opacity when it captures that scene. Later draws to the same target accumulate opacity in a
   second attachment using their original fragment coverage. Source-over draws accumulate `a + (1 - a) * previous`.

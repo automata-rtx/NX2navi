@@ -65,6 +65,15 @@ int64_t vk_dlaa_vram(void);
 // frame (vk_dlaa_frame).
 typedef struct VkExec VkExec;
 void vk_dlaa_pass(VkExec *ex);
+int vk_sail_depth_shader(const GfxShader *vs);
+const GfxShader *vk_sail_history_shader(const GfxShader *vs);
+const GfxShader *vk_motion_material(const GfxShader *fs, int previous, unsigned target);
+int vk_dlaa_motion_attachment(const VkExec *ex, VkRenderingAttachmentInfo *attachment);
+void vk_dlaa_motion_incomplete(void);
+void vk_dlaa_motion_sample(VkExec *ex, int final);
+int vk_dlaa_motion_tracing(void);
+void vk_dlaa_motion_clear(VkImage depth);
+void vk_dlaa_motion_written(uint64_t camera);
 int vk_dlaa_hud_attachment(const VkExec *ex, VkRenderingAttachmentInfo *attachment);
 int vk_hud_alpha_pipeline(VkPipeState *s);
 void vk_dlaa_hud_incomplete(void);
@@ -96,14 +105,16 @@ void vk_mvprev_draw(VkExec *ex);   // vk_mvprev.c: notes the scene draw's object
 // vk_dlaa_prev_camera: last frame's camera block and this frame's jitter, 0 when there is no history.
 uint64_t vk_dlaa_scene_frame(void);
 void vk_shield_frame(uint64_t frame);
-int vk_shield_resolve(VkExec *ex, uint64_t camera, VkImage depth, VkImageView zv, VkImageView mv, uint32_t w, uint32_t h, int reset);
+int vk_shield_original_ready(uint64_t camera, VkImage depth);
+int vk_shield_resolve(VkExec *ex, uint64_t camera, VkImage depth, VkImageView zv, VkImageView mv, uint32_t w, uint32_t h, int reset, int original);
 int vk_mvobj_execute(VkExec *ex, uint64_t cam, VkImageView mv, VkImageView depth, VkFormat depth_fmt, uint32_t w,
                      uint32_t h);
 int vk_dlaa_prev_camera(VkDescriptorBufferInfo *out, float jitter[2]);
 // vk_mvcheck.c (NX2NAVI_MV_CHECK, test): mv_pass hands it the motion image after the camera pass and, after the object
 // pass, the motion image again and the scene light target it ran on; it measures how well the vectors fit the picture.
+int vk_mvcheck_begin(uint32_t w, uint32_t h);
 void vk_mvcheck_camera(VkCommandBuffer cb, VkImage mv, uint32_t w, uint32_t h, float jx, float jy);
-void vk_mvcheck_final(VkCommandBuffer cb, uint64_t fence, VkImage mv, VkImage cimg, VkFormat cfmt, uint32_t level,
+void vk_mvcheck_final(VkCommandBuffer cb, uint64_t fence, VkImage mv, VkImage validity, VkImage cimg, VkFormat cfmt, uint32_t level,
                       uint32_t layer, uint32_t w, uint32_t h, float jx, float jy);
 const char *vk_mvobj_frame_masks(void);   // vk_exec_draw.c: the last motion list, per position and changed banks
 void vk_mvcheck_output(VkCommandBuffer cb, VkImage out, uint32_t ow, uint32_t oh);   // after DLSS on a check frame

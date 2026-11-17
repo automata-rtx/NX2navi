@@ -154,7 +154,12 @@ void rt_dispatch_init(const RtModule *mods, int count, RtDispatchHook *hook) {
 
     // Function tables: sorted, aligned, inside their module. Range of guest starts and of host functions.
     uint64_t lo = UINT64_MAX, hi = 0;
-    uintptr_t host_lo = hook ? (uintptr_t)hook->wrapper : UINTPTR_MAX, host_hi = hook ? host_lo : 0;
+    uintptr_t host_lo = UINTPTR_MAX, host_hi = 0;
+    for (RtDispatchHook *h = hook; h; h = h->next) {
+        uintptr_t f = (uintptr_t)h->wrapper;
+        if (f < host_lo) host_lo = f;
+        if (f > host_hi) host_hi = f;
+    }
     for (int i = 0; i < g_nmods; i++) {
         const RtModule *m = g_mods[i];
         for (uint64_t k = 0; k < m->count; k++) {
@@ -198,7 +203,8 @@ void rt_dispatch_init(const RtModule *mods, int count, RtDispatchHook *hook) {
             slot[(m->addrs[k] - lo) >> 2] = (uint32_t)((uintptr_t)m->fns[k] - anchor);
         g_functions += m->count;
     }
-    if (hook && hook->pc >= lo && hook->pc < hi && !(hook->pc & 3)) {
+    for (; hook; hook = hook->next) {
+        if (hook->pc < lo || hook->pc >= hi || (hook->pc & 3)) continue;
         uint32_t *entry = &slot[(hook->pc - lo) >> 2];
         if (*entry) {
             hook->original = (GuestFn)(anchor + *entry);

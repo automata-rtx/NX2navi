@@ -1,10 +1,12 @@
 #pragma once
 #include <stdint.h>
 
-#define MOTION_OWNER_BINDINGS 128
-enum MotionEquipmentKind { MOTION_SWORD = 1, MOTION_SHIELD, MOTION_SHEATH, MOTION_PLAYER };
+#define MOTION_OWNER_BINDINGS 512
+struct RtDispatchHook;
+struct RtDispatchHook *motion_owner_hooks(struct RtDispatchHook *next);
+enum MotionEquipmentKind { MOTION_SWORD = 1, MOTION_SHIELD, MOTION_SHEATH, MOTION_TOOL, MOTION_ARMOR, MOTION_PLAYER, MOTION_WINDMILL, MOTION_HUMANOID };
 typedef struct {
-    uint64_t player, actor, link, model, resource, part, lifetime;
+    uint64_t player, actor, link, model, resource, part, lifetime, player_form;
     uint32_t generation, kind;
 } MotionOwner;
 typedef struct {

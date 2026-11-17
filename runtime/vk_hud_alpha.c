@@ -134,7 +134,7 @@ static const GfxShader *coverage_shader(const GfxShader *fs, enum Coverage mode)
     size_t words;
     uint32_t *code = coverage_code(w, n, mode, &words);
     if (!code) return NULL;
-    const GfxShader *variant = gfx_shader_variant(fs, code, words);
+    const GfxShader *variant = gfx_shader_variant(fs, code, words, 0);
     free(code);
     return variant;
 }
@@ -185,3 +185,6 @@ int vk_hud_alpha_pipeline(VkPipeState *s) {
                              NVN_BLEND_EQUATION_ADD, NVN_BLEND_EQUATION_ADD};
     return 1;
 }
+
+#include "vk_motion_material.inc"
+#include "vk_sail_history.inc"

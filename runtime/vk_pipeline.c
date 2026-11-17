@@ -52,6 +52,7 @@
 #include "tex.h"
 #include "vk_build_gate.h"
 #include "vk_cache_file.h"
+#include "vk_dlaa.h"
 #include "vk_save_retry.h"
 #include "vk_warm_progress.h"
 
@@ -3782,6 +3783,7 @@ static struct {
 // built the pipeline and appended by the present thread (vk_pipeline_autosave) or at exit (vk_pipeline_save). A file
 // with another magic, version or record size is ignored and rewritten; a version 3 file (no task stage) is converted
 // and rewritten. Bump KEYS_VERSION when VkPipeState or the record changes meaning without changing size.
+#define VELOCITY_KEYS_VERSION 5        // fragment inputs also describe the motion material to reproduce at boot
 #define KEYS_VERSION 4                 // 3: shaders named by input id (gfx_shader.c); 4: mesh pipelines, with their task stage
 typedef struct { char magic[8]; uint32_t version, rec_size; } KeysHeader;
 typedef struct {
@@ -3797,6 +3799,7 @@ typedef struct {
 } KeyRec;
 static struct {
     char path[PLAT_PATH_MAX * 2];
+    int velocity;                      // dedicated key file with reproducible motion-material recipes
     int header_ok;                     // the file exists with our header: append
     uint64_t *seen;                    // open addressing set of record hashes (0 empty)
     uint32_t seen_cap, seen_n;
@@ -3847,8 +3850,15 @@ static int seen_add(uint64_t h) {
 
 static void rec_fill(KeyRec *r, const VkPipeState *s) {
     memset(r, 0, sizeof *r);
-    memcpy(r->vs, gfx_shader_input_id(s->vs), 32);
-    if (s->fs) memcpy(r->fs, gfx_shader_input_id(s->fs), 32), r->has_fs = 1;
+    const GfxShader *vertex_source;
+    unsigned history = gfx_shader_recipe(s->vs, &vertex_source);
+    memcpy(r->vs, gfx_shader_input_id(vertex_source), 32);
+    if (s->fs) {
+        const GfxShader *source;
+        unsigned recipe = gfx_shader_recipe(s->fs, &source);
+        memcpy(r->fs, gfx_shader_input_id(source), 32);
+        r->has_fs = 1u | (recipe << 1) | (history ? 1u << 12 : 0);
+    }
     if (s->ts) memcpy(r->ts, gfx_shader_input_id(s->ts), 32), r->has_ts = 1;
     r->s = *s;
     r->s.vs = r->s.fs = r->s.ts = NULL;
@@ -3859,9 +3869,12 @@ static void rec_fill(KeyRec *r, const VkPipeState *s) {
 static void keys_note(const VkPipeState *s) {
     if (!A.on || !K.path[0]) return;
     static const uint8_t none[32];
-    if (s->fs && !memcmp(gfx_shader_input_id(s->fs), none, 32)) return;   // the runtime's own shader (gfx_shader_own)
+    const GfxShader *source;
+    if (gfx_shader_recipe(s->fs, &source) && !K.velocity) return;
+    if (source && !memcmp(gfx_shader_input_id(source), none, 32)) return;
     if (s->ts && !memcmp(gfx_shader_input_id(s->ts), none, 32)) return;
-    if (!memcmp(gfx_shader_input_id(s->vs), none, 32)) return;   // the mesh fallback's vertex stage (vk_exec_draw.c mfb_vs_get)
+    gfx_shader_recipe(s->vs, &source);
+    if (!memcmp(gfx_shader_input_id(source), none, 32)) return;   // the mesh fallback's vertex stage (vk_exec_draw.c mfb_vs_get)
     KeyRec r;
     rec_fill(&r, s);
     if (!seen_add(rec_hash(&r))) return;
@@ -3887,7 +3900,7 @@ static void keys_flush(void) {
         FILE *f = fopen(K.path, K.header_ok ? "ab" : "wb");
         int ok = f != NULL;
         if (ok && !K.header_ok) {
-            KeysHeader h = {{'N', 'X', '2', 'N', 'P', 'K', 'E', 'Y'}, KEYS_VERSION, sizeof(KeyRec)};
+            KeysHeader h = {{'N', 'X', '2', 'N', 'P', 'K', 'E', 'Y'}, K.velocity ? VELOCITY_KEYS_VERSION : KEYS_VERSION, sizeof(KeyRec)};
             ok = fwrite(&h, sizeof h, 1, f) == 1;
         }
         if (ok) ok = fwrite(r, sizeof *r, n, f) == n;
@@ -3900,14 +3913,17 @@ static void keys_flush(void) {
     plat_mutex_unlock(&K.io);
 }
 
-static void keys_open_seed(void);
+static void keys_append_file(const char *name, uint32_t version);
 
 // Reads the key file into K.file and its record hashes into the set, then adds the shared list's records
 // (keys_open_seed). Caller holds P.lock (ensure_init).
 static void keys_open_own(void);
 static void keys_open(void) {
     keys_open_own();
-    if (K.path[0]) keys_open_seed();
+    if (!K.path[0]) return;
+    if (K.velocity) keys_append_file("pipeline-keys.bin", KEYS_VERSION);
+    else keys_append_file("velocity-pipeline-keys.bin", VELOCITY_KEYS_VERSION);
+    if (cfg_bool("NX2NAVI_PIPE_SEED")) keys_append_file("seed-pipeline-keys.bin", KEYS_VERSION);
 }
 
 static int seen_has(uint64_t h) {   // caller holds P.lock
@@ -3922,18 +3938,16 @@ static int seen_has(uint64_t h) {   // caller holds P.lock
 // built only what this install drew, so a new install met every pipeline in play: in Hyrule Field one 600-frame
 // stretch of a first visit had 1,769 draws wait 461 ms in all for their pipelines, the longest frame 88 ms. The list's
 // records now follow the install's own in K.file, so the prewarm counts their pairs in the vertex output unions (and the
-// pipelines it builds from them are the ones draws ask for) and builds them as it builds the install's: the boot for at
-// most PREWARM_PIPE_MS, the pool workers the rest. The preparation builds the same list into the caches
+// pipelines it builds from them are the ones draws ask for). The preparation builds the same list into the caches
 // (seed_pipelines, NX2NAVI_PREPARE_PIPELINES=all), so that boot finds them there. They are not added to the set or the
 // file: pipeline-keys.bin keeps what this install drew, and a pipeline a draw builds that the prewarm did not still goes
 // into it. A list in another record layout is left out, as the preparation leaves it.
-static void keys_open_seed(void) {
-    if (!cfg_bool("NX2NAVI_PIPE_SEED")) return;
+static void keys_append_file(const char *name, uint32_t version) {
     char path[sizeof K.path];
     snprintf(path, sizeof path, "%s", K.path);
     char *slash = strrchr(path, '\\'), *fslash = strrchr(path, '/');
     if (fslash > slash) slash = fslash;
-    snprintf(slash ? slash + 1 : path, sizeof path - (size_t)(slash ? slash + 1 - path : 0), "seed-pipeline-keys.bin");
+    snprintf(slash ? slash + 1 : path, sizeof path - (size_t)(slash ? slash + 1 - path : 0), "%s", name);
     FILE *f = fopen(path, "rb");
     if (!f) return;
     KeysHeader h;
@@ -3943,7 +3957,7 @@ static void keys_open_seed(void) {
     size_t n = len > (long)sizeof h ? ((size_t)len - sizeof h) / sizeof(KeyRec) : 0;
     KeyRec *seed = NULL;
     int ok = len >= (long)sizeof h && fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "NX2NPKEY", 8) &&
-             h.version == KEYS_VERSION && h.rec_size == sizeof(KeyRec) && n && (seed = malloc(n * sizeof *seed)) &&
+             h.version == version && h.rec_size == sizeof(KeyRec) && n && (seed = malloc(n * sizeof *seed)) &&
              fread(seed, sizeof *seed, n, f) == n;
     fclose(f);
     if (!ok) {
@@ -3959,7 +3973,7 @@ static void keys_open_seed(void) {
     K.file = (uint8_t *)all;
     size_t added = 0;
     for (size_t i = 0; i < n; i++)   // after the install's own: those met first in play keep coming first
-        if (!seen_has(rec_hash(&seed[i]))) all[K.file_n + added++] = seed[i];
+        if ((K.velocity || seed[i].has_fs <= 1) && !seen_has(rec_hash(&seed[i]))) all[K.file_n + added++] = seed[i];
     K.file_n += added;
     free(seed);
     rt_log("vk_pipeline: %s: %zu listed pipelines, %zu of them not recorded by this install; built with its own "
@@ -3971,7 +3985,9 @@ static void keys_open_own(void) {
     snprintf(K.path, sizeof K.path, "%s", P.cache_path);
     char *slash = strrchr(K.path, '\\'), *fslash = strrchr(K.path, '/');
     if (fslash > slash) slash = fslash;
-    snprintf(slash ? slash + 1 : K.path, sizeof K.path - (size_t)(slash ? slash + 1 - K.path : 0), "pipeline-keys.bin");
+    K.velocity = rt_knob("DRAW_VELOCITY", "1") && RT_V111;
+    snprintf(slash ? slash + 1 : K.path, sizeof K.path - (size_t)(slash ? slash + 1 - K.path : 0), "%s",
+             K.velocity ? "velocity-pipeline-keys.bin" : "pipeline-keys.bin");
     gfx_shader_record_at(K.path);   // shader-answers.bin next to it (gfx_shader.c)
     FILE *f = fopen(K.path, "rb");
     if (!f) return;
@@ -3980,7 +3996,7 @@ static void keys_open_own(void) {
     long len = ftell(f);
     fseek(f, 0, SEEK_SET);
     int head = len >= (long)sizeof h && fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "NX2NPKEY", 8);
-    if (head && h.version == KEYS_VERSION && h.rec_size == sizeof(KeyRec)) {
+    if (head && h.version == (K.velocity ? VELOCITY_KEYS_VERSION : KEYS_VERSION) && h.rec_size == sizeof(KeyRec)) {
         K.header_ok = 1;
         size_t n = ((size_t)len - sizeof h) / sizeof(KeyRec);
         if (n && (K.file = malloc(n * sizeof(KeyRec))) && fread(K.file, sizeof(KeyRec), n, f) == n) K.file_n = n;
@@ -4035,6 +4051,8 @@ static void ready_note(Pipe *p, int fast) {
     P.g.ready_nofast += !fast;
     const Job *j = p->job;
     if (!j) return;
+    // The first usable fast link can precede its optimized build by an entire play session.
+    if (fast && !j->prebuild) keys_note(&j->s);
     int mesh = is_mesh(&j->s);
     int fresh = gfx_shader_origin(j->s.vs) == 2 || (j->s.fs && gfx_shader_origin(j->s.fs) == 2) ||
                 (j->s.ts && gfx_shader_origin(j->s.ts) == 2);
@@ -4554,6 +4572,8 @@ static Pipe *pipe_miss(const VkPipeState *s, const GKey *k, uint64_t h, int mode
     Job *j = NULL;
     if (!why && mode && workers_start() && (j = calloc(1, sizeof *j))) {
         *j = (Job){.l = l, .fs_off = span - 1, .low = mode == 2, .prebuild = mode == 2, .worker = -1, .s = *s, .k = *k};
+    } else if (!why && mode == 3) {
+        return NULL;  // An optional attachment must never compile on the recording thread.
     } else if (!why && !(pipe = create_graphics(s, k, l, span - 1))) {
         why = "pipeline creation failed";
     }
@@ -4565,13 +4585,35 @@ static Pipe *pipe_miss(const VkPipeState *s, const GKey *k, uint64_t h, int mode
         if (mode != 2) keys_note(s);
     }
     Pipe *p = pipe_add(k, sizeof *k, h, pipe, l, l ? &B : NULL, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx_shader_inputs(s->vs, NULL));
+    if (p && s->fs) {
+        const GfxShader *source;
+        unsigned recipe = gfx_shader_recipe(s->fs, &source);
+        if (recipe && (recipe - 1) % 33)
+            p->info.motion_uniforms = (gfx_shader_mvprev_banks(s->vs) & 0x1fff8u) << 15;
+    }
     if (!j || !p) {
         free(j);
         return p;
     }
     j->p = p;
     p->building = 1, p->job = j;
-    if (mode != 2) p->t_miss = plat_now_ns();
+    if (mode != 2) {
+        p->t_miss = plat_now_ns();
+        static unsigned samples;
+        if ((rt_trace & RT_TRACE_PERF) && samples < 64) {
+            KeyRec rec;
+            rec_fill(&rec, s);
+            uint64_t hash = rec_hash(&rec);
+            uint32_t vi, fi;
+            memcpy(&vi, rec.vs, sizeof vi);
+            memcpy(&fi, rec.fs, sizeof fi);
+            rt_log("vk_pipeline: unprepared graphics key %016llx vs %08x fs %08x flags %u targets %u "
+                   "feedback %u locally recorded %d replay fragment %d optional %d", (unsigned long long)hash,
+                   vi, fi, rec.has_fs, k->n_color, k->fbl, seen_has(hash),
+                   s->fs && gfx_shader_is_motion_fragment(s->fs), mode == 3);
+            samples++;
+        }
+    }
     if (mode == 2) {
         j->prev = A.low_tail;
         if (A.low_tail) A.low_tail->next = j;
@@ -4808,6 +4850,23 @@ static VkPipeline graphics(const VkPipeState *s, const VkPipeInfo **info, int as
     return pipe;
 }
 
+// Return a ready pipeline, or queue the exact state and let the original draw proceed.
+VkPipeline vk_pipeline_optional(const VkPipeState *s, const VkPipeInfo **info) {
+    *info = NULL;
+    if (!s->vs || !A.on || !ensure_init()) return VK_NULL_HANDLE;
+    GKey key;
+    gkey_fill(s, &key);
+    uint64_t h = key_hash(&key, sizeof key);
+    plat_mutex_lock(&P.lock);
+    Pipe *p = pipe_find(&key, sizeof key, h);
+    int queued;
+    if (!p) p = pipe_miss(s, &key, h, 3, &queued);
+    VkPipeline ready = p ? p->info.pipeline : VK_NULL_HANDLE;
+    if (ready) *info = &p->info;
+    plat_mutex_unlock(&P.lock);
+    return ready;
+}
+
 VkPipeline vk_pipeline_graphics(const VkPipeState *s, const VkPipeInfo **info) {
     return graphics(s, info, 0, NULL, 0);
 }
@@ -4867,13 +4926,20 @@ static void warm_builder(void *arg) {
         j->p->building = 0;
         j->p->job = NULL;
         if (pipe) {
-            P.stats.graphics++, P.stats.async_built++, K.built++;
+            P.stats.graphics++, P.stats.async_built++;
+            if (!j->prebuild) keys_note(&j->s);
         } else {
-            P.stats.failures++, K.failed++;
+            P.stats.failures++;
             rt_log("vk_pipeline: graphics pipeline not built: pipeline creation failed");
         }
-        K.promoted += j->demanded;
-        K.left--;
+        // An explicit boot timeout can start replay while these builders still drain
+        // the low queue. A fast-linked draw's optimized job shares that queue.
+        if (j->prebuild) {
+            if (pipe) K.built++;
+            else K.failed++;
+            K.promoted += j->demanded;
+            K.left--;
+        }
         if (!--A.inflight) plat_cond_broadcast(&A.idle);
         plat_cond_broadcast(&done_cv);
         free(j);
@@ -4900,16 +4966,18 @@ void vk_pipeline_prewarm_progress(VkPrewarmProgress *p) {
     p->pipe_total = __atomic_load_n(&pw_pipe_total, __ATOMIC_RELAXED);
 }
 
+static const GfxShader *record_material(const GfxShader *fs, uint32_t flags) {
+    unsigned recipe = (flags & ~(1u << 12)) >> 1;
+    if (!recipe || !fs) return fs;
+    if (!(flags & 1u) || recipe > 8 * 33) return NULL;
+    return vk_motion_material(fs, (int)((recipe - 1) % 33) - 1, (recipe - 1) / 33);
+}
+
 static void prewarm_run(void);
 
-// The boot's share of the pipeline prebuild with the graphics pipeline library. The boot builds the recorded
-// pipelines in record order, so those met first in play (the title screen, the first places) come first, for at most
-// this long after the shaders are ready; the rest stay queued for the pool workers, which build them below normal
-// priority while the game runs. A draw that meets one of them before it is built gets a pipeline linked from stage
-// libraries at once (gpl_link), as for any new pipeline in play. After a driver update, when every pipeline is built
-// from nothing, the boot thus waits this long instead of for all of them (15 minutes and more with a long play
-// history). Without the library a draw would have to wait for a whole build, so the boot waits for all; so it does
-// with NX2NAVI_PREWARM_FULL=1.
+// A fast link still needs its shader libraries. When those are cold, handing known pipelines
+// to the background can make several consecutive frames wait on the same fullscreen pass.
+// The 20-second handoff is available explicitly on drivers with fast linking.
 #define PREWARM_PIPE_MS 20000.0
 
 void vk_pipeline_prewarm(void) {
@@ -4973,7 +5041,10 @@ static void prewarm_run(void) {
             const uint8_t (*f)[32] = r[i].has_fs ? bsearch(r[i].fs, ids, u, 32, id_cmp) : NULL;
             if (!v || !f || !sh[v - ids] || !sh[f - ids] || gfx_shader_stage(sh[v - ids]) != GFX_STAGE_VS) continue;
             GfxShaderIo io[32];
-            vs_outs(sh[v - ids], sh[f - ids], io);
+            const GfxShader *material = record_material(sh[f - ids], r[i].has_fs);
+            const GfxShader *vertex = (r[i].has_fs & (1u << 12)) ? vk_sail_history_shader(sh[v - ids]) : sh[v - ids];
+            if (!material || !vertex) continue;
+            vs_outs(vertex, material, io);
             pair += (uint64_t)__builtin_popcount(gfx_shader_inputs(sh[f - ids], NULL)), pairs++;
         }
         for (uint32_t j = 0; j < VS_OUTS_CAP; j++) uni += VO.vs[j] ? (uint64_t)__builtin_popcount(VO.mask[j]) : 0;
@@ -4998,7 +5069,8 @@ static void prewarm_run(void) {
         const uint8_t (*v)[32] = bsearch(r[i].vs, ids, u, 32, id_cmp);
         const uint8_t (*f)[32] = r[i].has_fs ? bsearch(r[i].fs, ids, u, 32, id_cmp) : NULL;
         const uint8_t (*t)[32] = r[i].has_ts ? bsearch(r[i].ts, ids, u, 32, id_cmp) : NULL;
-        const GfxShader *vs = v ? sh[v - ids] : NULL, *fs = f ? sh[f - ids] : NULL, *ts = t ? sh[t - ids] : NULL;
+        const GfxShader *vs = v ? sh[v - ids] : NULL, *fs = f ? record_material(sh[f - ids], r[i].has_fs) : NULL, *ts = t ? sh[t - ids] : NULL;
+        if (r[i].has_fs & (1u << 12)) vs = vk_sail_history_shader(vs);
         if (!vs || (r[i].has_fs && !fs) || (r[i].has_ts && !ts)) {
             dropped++;
             continue;
@@ -5030,7 +5102,8 @@ static void prewarm_run(void) {
     __atomic_store_n(&pw_pipe_total, (int64_t)queued, __ATOMIC_RELAXED);
     __atomic_store_n(&pw_phase, 2, __ATOMIC_RELEASE);
     const char *full = cfg_get("NX2NAVI_PREWARM_FULL");
-    K.until = P.gpl && !(full && !strcmp(full, "1")) ? now_ms() + PREWARM_PIPE_MS : 0;   // before the builders start
+    K.until = P.gpl && full && !strcmp(full, "0") ? now_ms() + PREWARM_PIPE_MS : 0;
+    rt_log("vk_pipeline: prewarm policy: %s", K.until ? "20-second handoff" : "finish known graphics pipelines before play");
     PlatThread *t[64];
     int nt = 0;
     if (queued) warm_builder((void *)1);   // the first alone (warm_builder)

@@ -62,7 +62,7 @@ void vk_caps_driver(VkPhysicalDevice p) {
 // for the first time, which asks for a burst of new pipelines linked from stage libraries, and building them whole
 // avoids it. The price there: with libraries off a pipeline the game needs for the first time is built whole by a
 // worker while its draw is left out (vk_exec_draw.c, "pipeline still building"), so new things appear some frames
-// late, and the start waits for every recorded pipeline instead of 20 s at most (vk_pipeline.c prewarm_run). The
+// late, and startup always requests the full prewarm (vk_pipeline.c prewarm_run). The
 // same driver had libraries off before, for device losses at boot (issue #5), whose cause was GPU writes past 3D BC
 // images (vk_exec.c, "3D BC render targets"); it boots with them since that was fixed, so gpl = 1 is there to try on
 // a newer driver. RDNA 4 under RADV is reported to hang the GPU at the title screen with GPL.

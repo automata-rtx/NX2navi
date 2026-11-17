@@ -12,6 +12,7 @@
 #include "host.h"
 #ifdef _WIN32
 #include "vk_dlssg.h"
+#include "motion_owner.h"
 #endif
 
 #define MAX_HOSTFN 4096   // dispatch.c holds HOST_CAP / 2 host functions
@@ -185,7 +186,7 @@ void hostfn_seal(void) {
     int n = rt_linked_modules(mods, 16);
     RtDispatchHook *hook = NULL;
 #ifdef _WIN32
-    hook = vk_dlssg_update_hook();
+    hook = motion_owner_hooks(vk_dlssg_update_hook());
 #endif
     rt_dispatch_init(mods, n, hook);
 }

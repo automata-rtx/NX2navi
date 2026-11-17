@@ -109,9 +109,13 @@ const char *gfx_shader_res_json(const GfxShader *s);        // the translator's 
 int gfx_shader_write_code(const GfxShader *s, const char *path);   // the guest program, from the stored inputs
 // A shader of the runtime's own (SPIR-V and a .res.json text as the translator writes them), outside the cache and
 // never freed; its key is the sha256 of both. NULL when the SPIR-V is malformed.
+const GfxShader *gfx_shader_motion_fragment(int loc);
+int gfx_shader_is_motion_fragment(const GfxShader *shader);
 const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const char *res_json);
 // A variant of an already translated module with the original bindings and new SPIR-V outputs.
-const GfxShader *gfx_shader_variant(const GfxShader *original, const uint32_t *spirv, uint64_t words);
+const GfxShader *gfx_shader_variant_resources(const GfxShader *original, const uint32_t *spirv, uint64_t words, const char *resources, unsigned recipe);
+unsigned gfx_shader_recipe(const GfxShader *s, const GfxShader **source);
+const GfxShader *gfx_shader_variant(const GfxShader *original, const uint32_t *spirv, uint64_t words, unsigned recipe);
 // vk_hdr.c: with NX2NAVI_HDR=1, splices the HDR tonemap into a fragment shader's SPIR-V (malloc'd, *words long) when it
 // is the game's tonemap, and unclamps the game's FSR pass; gfx_shader.c calls it for every fragment shader entering the cache.
 void vk_hdr_shader_swap(uint32_t **spirv, uint64_t *words);

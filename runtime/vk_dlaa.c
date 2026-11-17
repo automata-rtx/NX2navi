@@ -479,6 +479,12 @@ static struct {
     VkImage composite;           // guest tonemap destination for this frame
     struct Size {                // a DLSS feature and its work images per scene size (dynamic resolution flips it)
         uint32_t w, h, ow, oh;   // render size, output size
+        VkImage validity;
+        VkImageView validity_view;
+        VmaAllocation validity_mem;
+        VkImage object_clip;
+        VkImageView clip_view;
+        VmaAllocation clip_mem;
         VkImage out, mv;
         VmaAllocation out_mem, mv_mem;
         VkImageView out_view, mv_view;
@@ -493,6 +499,10 @@ static struct {
         NgxHandle *feat;
         uint64_t used;           // evals count when it last ran
     } sizes[DLSS_SIZES], *last;  // last: the one the previous DLAA frame ran with
+    uint64_t motion_frame, motion_camera;
+    int motion_bad, motion_writes;
+    uint64_t motion_trace_frame;
+    unsigned motion_trace_count;
     VkImage last_color;          // the target DLAA ran on last frame: another one means a new history
     NgxParam *params;
     int failed, reset;
@@ -752,6 +762,10 @@ static int idle_free(void) {
 static void destroy_size(struct Size *e) {
     const VkCtx *c = vk_ctx();
     if (e->out_view) vkDestroyImageView(c->device, e->out_view, NULL);
+    if (e->validity_view) vkDestroyImageView(c->device, e->validity_view, NULL);
+    if (e->validity) vmaDestroyImage(c->vma, e->validity, e->validity_mem);
+    if (e->clip_view) vkDestroyImageView(c->device, e->clip_view, NULL);
+    if (e->object_clip) vmaDestroyImage(c->vma, e->object_clip, e->clip_mem);
     if (e->mv_view) vkDestroyImageView(c->device, e->mv_view, NULL);
     if (e->out) vmaDestroyImage(c->vma, e->out, e->out_mem);
     if (e->mv) vmaDestroyImage(c->vma, e->mv, e->mv_mem);
@@ -776,6 +790,16 @@ static void free_size(struct Size *e) {
 // the target) and motion vectors (RG16F at the scene size, render pixels), both kept in GENERAL like every image of the
 // back end. NX2navi's dynamic resolution switches between a few sizes; each keeps its feature, the least recently used
 // goes for a new one.
+static int original_motion(void) {
+    static int mode = -1;
+    int v = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    if (v < 0) {
+        v = RT_V111 && rt_knob("DRAW_VELOCITY", "1");
+        __atomic_store_n(&mode, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
 static struct Size *size_for(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh) {
     struct Size *e = NULL, *lru = &D.sizes[0];
     for (int i = 0; i < DLSS_SIZES; i++) {
@@ -798,9 +822,15 @@ static struct Size *size_for(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_
         !image2d(w, h, VK_FORMAT_R32_SFLOAT, u8, &e->dist[0], &e->dist_mem[0], &e->dist_view[0]) ||
         !image2d(w, h, VK_FORMAT_R32_SFLOAT, u8, &e->dist[1], &e->dist_mem[1], &e->dist_view[1]))
         return NULL;
-    VkImageMemoryBarrier2 ib[7];
-    VkImage im[7] = {e->out, e->mv, e->mask, e->chars[0], e->chars[1], e->dist[0], e->dist[1]};
-    for (int i = 0; i < 7; i++)
+    if (original_motion())
+        image2d(w, h, VK_FORMAT_R32G32B32A32_SFLOAT, u | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                &e->object_clip, &e->clip_mem, &e->clip_view);
+    if (e->clip_view && rt_knob("DRAW_VELOCITY_SHOW", "0"))
+        image2d(w, h, VK_FORMAT_R8_UNORM, u, &e->validity, &e->validity_mem, &e->validity_view);
+    VkImageMemoryBarrier2 ib[9];
+    VkImage im[9] = {e->out, e->mv, e->mask, e->chars[0], e->chars[1], e->dist[0], e->dist[1], e->object_clip, e->validity};
+    unsigned images = e->validity_view ? 9 : e->clip_view ? 8 : 7;
+    for (unsigned i = 0; i < images; i++)
         ib[i] = (VkImageMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                                         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -809,7 +839,7 @@ static struct Size *size_for(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_
                                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = im[i],
                                         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 7,
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = images,
                            .pImageMemoryBarriers = ib};
     vkCmdPipelineBarrier2(cb, &di);
     e->w = w, e->h = h, e->ow = ow, e->oh = oh;
@@ -908,6 +938,7 @@ static void times_begin(VkCommandBuffer cb) {
 typedef struct {
     float size[2], jitter[2], bias, prev_ok, zfit, zprev_ok;
     float dz[4];   // the projection's [2][2], [2][3], [3][2], [3][3]
+    float show_valid, use_clip;
     float zmask;
 } MvPush;
 
@@ -915,7 +946,7 @@ static int mv_init(void) {
     if (D.mv_ok >= 0) return D.mv_ok;
     D.mv_ok = 0;
     const VkCtx *c = vk_ctx();
-    VkDescriptorSetLayoutBinding b[10] = {
+    VkDescriptorSetLayoutBinding b[12] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
@@ -925,10 +956,12 @@ static int mv_init(void) {
         {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
+        {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
     VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
-                                           .bindingCount = 10, .pBindings = b};
+                                           .bindingCount = 12, .pBindings = b};
     VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(MvPush)};
     VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST,
                               .minFilter = VK_FILTER_NEAREST, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
@@ -1293,7 +1326,18 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
     VkDescriptorImageInfo coi = {VK_NULL_HANDLE, e->chars_view[cur_c], VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo dpi = {VK_NULL_HANDLE, e->dist_view[e->dist_cur ^ 1], VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo doi = {VK_NULL_HANDLE, e->dist_view[e->dist_cur], VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet wr[10] = {
+    int original = e == D.last && e->clip_view && D.motion_frame == D.presents && !D.reset &&
+                   D.depth.image == D.jdepth && D.cam_size == OCAM_BLOCK &&
+                   !__atomic_load_n(&D.motion_bad, __ATOMIC_RELAXED) &&
+                   __atomic_load_n(&D.motion_camera, __ATOMIC_RELAXED) == D.cam_addr &&
+                   __atomic_load_n(&D.motion_writes, __ATOMIC_RELAXED) > 0 && vk_shield_original_ready(D.cam_addr, D.depth.image);
+    if (original && !D.motion_trace_frame && rt_knob("DRAW_VELOCITY_TRACE", "0"))
+        D.motion_trace_frame = D.presents + 2;
+    if (D.motion_trace_frame && D.motion_trace_frame == D.presents)
+        vk_dlaa_motion_sample(ex, 1);
+    VkDescriptorImageInfo clip = {D.mv_samp, original ? e->clip_view : e->mask_view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo validity = {VK_NULL_HANDLE, e->validity_view ? e->validity_view : e->mask_view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet wr[12] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &zi},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1,
@@ -1313,11 +1357,15 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 8, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &dpi},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 9, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &doi}};
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &doi},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 10, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &clip},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 11, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &validity}};
     times_begin(cb);
     times_mark(cb, T_MV0);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, D.mv_pipe);
-    rec_push(vk_pipeline_push_fn(), cb, VK_PIPELINE_BIND_POINT_COMPUTE, D.mv_layout, 0, 10, wr);
+    rec_push(vk_pipeline_push_fn(), cb, VK_PIPELINE_BIND_POINT_COMPUTE, D.mv_layout, 0, 12, wr);
     // The depth check (dlaa_mv.comp, depth_prev) where nothing else gives characters their own motion: Ocarina's frame,
     // which has neither the per-object pass nor the class buffer. Its distances take the projection's depth terms from
     // rows 7-10 of the scene context (ocam_vp). NX2NAVI_DLAA_ZFIT=0 (test): the camera's motion alone, as before.
@@ -1327,20 +1375,30 @@ static int mv_pass(VkExec *ex, struct Size *e, VkImageView zv, float jx, float j
     MvPush pc = {{(float)w, (float)h}, {jx, jy}, use ? bias : 0.0f, use && e->chars_ok ? 1.0f : 0.0f,
                  zfit ? 1.0f : 0.0f, zfit && e->dist_ok ? 1.0f : 0.0f,
                  {zfit ? cr[38] : 0.0f, zfit ? cr[39] : 0.0f, zfit ? cr[42] : 0.0f, zfit ? cr[43] : 0.0f},
-                 zfit ? bias : 0.0f};
+                 e->validity_view != VK_NULL_HANDLE, original, zfit ? bias : 0.0f};
+    int sample_camera = vk_mvcheck_begin(w, h);
+    if (sample_camera && original) {
+        pc.use_clip = 0;
+        vkCmdPushConstants(cb, D.mv_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
+        full_barrier(cb);
+        vk_mvcheck_camera(cb, e->mv, w, h, jx, jy);
+        full_barrier(cb);
+        pc.use_clip = 1;
+    }
     vkCmdPushConstants(cb, D.mv_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
     full_barrier(cb);
     times_mark(cb, T_MV1);
-    vk_mvcheck_camera(cb, e->mv, w, h, jx, jy);   // NX2NAVI_MV_CHECK (test)
+    if (sample_camera && !original) vk_mvcheck_camera(cb, e->mv, w, h, jx, jy);   // NX2NAVI_MV_CHECK (test)
     // the characters' own motion over the camera's (vk_exec_draw.c, per-object motion)
     uint64_t c0 = T.on > 0 ? kern_now_ns() : 0;
-    if (D.cam_size == OCAM_BLOCK && vk_shield_resolve(ex, D.cam_addr, D.depth.image, zv, e->mv_view, w, h, D.reset)) full_barrier(cb);
+    if (D.cam_size == OCAM_BLOCK && vk_shield_resolve(ex, D.cam_addr, D.depth.image, zv, e->mv_view, w, h, D.reset, original)) full_barrier(cb);
     if (D.cam_size == CAM_BLOCK && vk_mvobj_execute(ex, D.cam_addr, e->mv_view, zv, D.depth.format, w, h)) full_barrier(cb);
     if (T.on > 0) T.cpu_mv += kern_now_ns() - c0;
     times_mark(cb, T_OBJ);
     if (T.on > 0) T.used[T.slot] = 1;   // the DLSS marks follow in evaluate
-    vk_mvcheck_final(cb, ex->fence, e->mv, D.color.image, D.color.format, D.color.level, D.color.base_layer, w, h, jx, jy);
+    vk_mvcheck_final(cb, ex->fence, e->mv, e->validity, D.color.image, D.color.format, D.color.level, D.color.base_layer, w, h, jx, jy);
     D.mv_frames++;
     if (use) e->chars_cur ^= 1, e->chars_ok = 1, D.masked++;
     else e->chars_ok = 0;
@@ -2113,7 +2171,7 @@ evaluated:
     static int maskdebug = -1;
     if (maskdebug < 0) maskdebug = rt_knob("DLAA_MASKDEBUG", "0");
     // (NX2NAVI_DLAA_MASKDEBUG=1 shows whichever bias mask DLSS got: the reactive one, or the characters')
-    VkImage shown = mvdebug ? e->mv : maskdebug && mk ? mk->mask : maskdebug && masked ? e->mask : e->out;
+    VkImage shown = e->validity_view && mv == 1 ? e->validity : mvdebug ? e->mv : maskdebug && mk ? mk->mask : maskdebug && masked ? e->mask : e->out;
     D.debug_image = shown != e->out;
     if (D.debug_image) b.srcOffsets[1] = (VkOffset3D){(int32_t)w, (int32_t)h, 1};
     vkCmdBlitImage(cb, shown, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &b,
@@ -2130,6 +2188,16 @@ evaluated:
     }
     ex->recorded += 4;
     vk_exec_draw_new_cb();   // NGX bound pipelines and descriptor sets of its own: the next draw binds everything again
+    if (e->clip_view) {
+        VkClearColorValue zero = {0};
+        VkImageSubresourceRange sub = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        full_barrier(cb);
+        vkCmdClearColorImage(cb, e->object_clip, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &sub);
+        full_barrier(cb);
+        D.motion_frame = D.presents + 1;
+        D.motion_bad = D.motion_writes = 0;
+        D.motion_camera = 0;
+    }
     D.jdepth = z->image, D.jw = z->width, D.jh = z->height;
     // for frame generation at this frame's present (vk_dlaa_fg_inputs)
     D.fg_depth = (VkFfxImage){z->image, z->format, w, h, 0};
@@ -2194,6 +2262,40 @@ void vk_dlaa_hud_incomplete(void) { __atomic_store_n(&D.alpha_incomplete, 1, __A
 
 void vk_dlaa_hud_write(VkImage image) {
     if (image && image == D.hud_target && D.hl_at == D.presents) vk_dlaa_hud_incomplete();
+}
+
+#include "vk_motion_trace.inc"
+
+void vk_dlaa_motion_incomplete(void) {
+    __atomic_store_n(&D.motion_bad, 1, __ATOMIC_RELAXED);
+}
+
+void vk_dlaa_motion_clear(VkImage depth) {
+    if (depth == D.jdepth && D.motion_frame == D.presents && __atomic_load_n(&D.motion_writes, __ATOMIC_RELAXED))
+        vk_dlaa_motion_incomplete();
+}
+
+void vk_dlaa_motion_written(uint64_t camera) {
+    uint64_t known = 0;
+    if (!__atomic_compare_exchange_n(&D.motion_camera, &known, camera, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) &&
+        known != camera) vk_dlaa_motion_incomplete();
+    __atomic_add_fetch(&D.motion_writes, 1, __ATOMIC_RELAXED);
+}
+
+int vk_dlaa_motion_attachment(const VkExec *ex, VkRenderingAttachmentInfo *a) {
+    const struct Size *e = D.last;
+    if (!e || !e->clip_view || !D.on || D.motion_frame != D.presents || !D.jdepth ||
+        __atomic_load_n(&D.motion_bad, __ATOMIC_RELAXED) ||
+        ex->depth.image != D.jdepth) return 0;
+    if (ex->depth.level || ex->depth.base_layer || ex->pass_w != e->w || ex->pass_h != e->h ||
+        ex->pass_layers != 1 || ex->pass_samples > 1 || ex->pass_ncolor >= vk_ctx()->props.limits.maxColorAttachments) {
+        vk_dlaa_motion_incomplete();
+        return 0;
+    }
+    *a = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = e->clip_view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    return 1;
 }
 
 int vk_dlaa_hud_attachment(const VkExec *ex, VkRenderingAttachmentInfo *a) {

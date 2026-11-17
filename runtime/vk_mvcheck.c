@@ -40,8 +40,11 @@
 #define OBJ_MIN 0.25f   // final and camera vectors differ by more than this (render pixels): an object pixel
 
 #define OUT_SAMPLES 4000
-enum { PREV, CUR, MV_CAM, MV_FIN, OUT, NBUF };
+enum { PREV, CUR, MV_CAM, MV_FIN, OUT, VALID, NBUF };
 static struct {
+    const char *crop_prefix;
+    unsigned crops, capture_valid;
+    uint64_t crop_frame;
     int period;                  // 0 off, -1 not read yet
     VkBuffer buf[NBUF];
     VmaAllocation mem[NBUF];
@@ -62,6 +65,7 @@ static struct {
 static int on(void) {
     if (K.period < 0) {
         const char *v = cfg_get("NX2NAVI_MV_CHECK");
+        K.crop_prefix = cfg_get("NX2NAVI_MV_CROP_PREFIX");
         K.period = v && *v ? atoi(v) : 0;
         if (K.period < 0) K.period = 0;
         if (K.period && K.period < 4) K.period = 4;
@@ -253,10 +257,38 @@ static uint32_t mix(uint32_t x, uint32_t y) {   // a fixed pseudo-random pick of
     return v;
 }
 
+// A bounded diagnostic of one render-pixel rectangle. Every plane comes from the
+// same command stream; the reference color is the previous rendered frame.
+static void save_motion_crop(void) {
+    if (!K.capture_valid) return;
+    uint32_t x = K.w / 3, y = 0, w = K.w / 2, h = K.h / 4;
+    if (!w || !h) return;
+    unsigned valid = 0;
+    for (unsigned j = 0; j < h; ++j)
+        for (unsigned i = 0; i < w; ++i) valid += K.map[VALID][(y+j)*K.w+x+i] != 0;
+    if (valid < 16) return;
+    char path[1024];
+    int len = snprintf(path, sizeof path, "%s-%llu.bin", K.crop_prefix, (unsigned long long)K.crop_frame);
+    if (len < 0 || (size_t)len >= sizeof path) return;
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    uint32_t header[] = {0x3156434d, K.w, K.h, x, y, w, h, K.cfmt, (uint32_t)K.crop_frame};
+    float jitter[] = {K.u[0], K.u[1], K.uprev[0], K.uprev[1]};
+    int ok = fwrite(header, sizeof header, 1, f) == 1 && fwrite(jitter, sizeof jitter, 1, f) == 1;
+    const unsigned plane[] = {CUR, PREV, MV_CAM, MV_FIN, VALID};
+    unsigned color = (unsigned)cbytes(K.cfmt), bytes[] = {color, color, 4, 4, 1};
+    for (unsigned p = 0; ok && p < 5; ++p)
+        for (unsigned j = 0; ok && j < h; ++j)
+            ok = fwrite(K.map[plane[p]] + ((size_t)(y+j)*K.w+x)*bytes[p], bytes[p], w, f) == w;
+    if (fclose(f) || !ok) remove(path);
+    else ++K.crops;
+}
+
 static void analyse(void *arg) {
     (void)arg;
     VmaAllocator vma = vk_ctx()->vma;
-    for (int i = 0; i < NBUF; i++) vmaInvalidateAllocation(vma, K.mem[i], 0, VK_WHOLE_SIZE);
+    for (int i = 0; i < NBUF; i++) if (K.mem[i]) vmaInvalidateAllocation(vma, K.mem[i], 0, VK_WHOLE_SIZE);
+    save_motion_crop();
     uint32_t w = K.w, h = K.h, n = w * h;
     float *cur = malloc(sizeof(float) * n), *prev = malloc(sizeof(float) * n), *e_cam = NULL, *e_fin = NULL,
           *e_st = NULL;
@@ -427,20 +459,22 @@ out:
 
 // ---- capture (vk_dlaa.c mv_pass)
 
-void vk_mvcheck_camera(VkCommandBuffer cb, VkImage mv, uint32_t w, uint32_t h, float jx, float jy) {
+int vk_mvcheck_begin(uint32_t w, uint32_t h) {
     K.check = 0;
-    if (!on()) return;
-    K.n++;
+    if (!on()) return 0;
+    ++K.n;
     uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
-    if (K.n % (uint64_t)K.period || __atomic_load_n(&K.busy, __ATOMIC_ACQUIRE) || K.prev_frame + 1 != frame ||
-        K.w != w || K.h != h)
-        return;
+    return !(K.n % (uint64_t)K.period) && !__atomic_load_n(&K.busy, __ATOMIC_ACQUIRE) &&
+           K.prev_frame + 1 == frame && K.w == w && K.h == h;
+}
+
+void vk_mvcheck_camera(VkCommandBuffer cb, VkImage mv, uint32_t w, uint32_t h, float jx, float jy) {
     if (!ensure(MV_CAM, (uint64_t)w * h * 4) || !ensure(MV_FIN, (uint64_t)w * h * 4)) return;
     copy(cb, MV_CAM, mv, 0, 0, w, h);
     K.check = 1, K.u[0] = jx, K.u[1] = jy, K.uprev[0] = K.prev_u[0], K.uprev[1] = K.prev_u[1];
 }
 
-void vk_mvcheck_final(VkCommandBuffer cb, uint64_t fence, VkImage mv, VkImage cimg, VkFormat cfmt, uint32_t level,
+void vk_mvcheck_final(VkCommandBuffer cb, uint64_t fence, VkImage mv, VkImage validity, VkImage cimg, VkFormat cfmt, uint32_t level,
                       uint32_t layer, uint32_t w, uint32_t h, float jx, float jy) {
     if (!on()) return;
     uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
@@ -451,6 +485,12 @@ void vk_mvcheck_final(VkCommandBuffer cb, uint64_t fence, VkImage mv, VkImage ci
         if (!ensure(CUR, (uint64_t)w * h * (uint64_t)b)) return;
         copy(cb, MV_FIN, mv, 0, 0, w, h);
         copy(cb, CUR, cimg, level, layer, w, h);
+        K.capture_valid = 0;
+        if (K.crop_prefix && *K.crop_prefix && K.crops < 24 && validity && ensure(VALID, (uint64_t)w*h)) {
+            copy(cb, VALID, validity, 0, 0, w, h);
+            K.capture_valid = 1;
+            K.crop_frame = frame;
+        }
         K.check = 0, K.prev_frame = 0, K.ow = K.oh = 0, K.want_out = 1;
         snprintf(K.masks, sizeof K.masks, "%s", vk_mvobj_frame_masks());
         __atomic_store_n(&K.busy, 1, __ATOMIC_RELEASE);

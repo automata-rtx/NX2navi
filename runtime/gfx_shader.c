@@ -113,6 +113,8 @@ typedef struct UseEnt {                                    // code hash -> use m
 struct GfxShader {
     struct GfxShader *next;
     uint8_t key[32];
+    const struct GfxShader *variant_source;
+    unsigned variant_recipe;
     uint8_t iid[32];                                       // input id (see the keys at the top)
     uint32_t *spirv;
     uint64_t words;
@@ -807,7 +809,7 @@ static GfxShader *disk_load_from(const uint8_t key[32], const uint8_t *iid, int 
     return s;
 }
 
-static const GfxShader *own_shader(const uint32_t *spirv, uint64_t words, const char *res_json, int patch_txd) {
+static GfxShader *own_shader(const uint32_t *spirv, uint64_t words, const char *res_json, int patch_txd) {
     if (words < 5 || spirv[0] != 0x07230203 || !spirv_complete(spirv, words) ||
         !reflection_valid(res_json, strlen(res_json)))
         return NULL;
@@ -830,9 +832,51 @@ const GfxShader *gfx_shader_own(const uint32_t *spirv, uint64_t words, const cha
     return own_shader(spirv, words, res_json, 1);
 }
 
-const GfxShader *gfx_shader_variant(const GfxShader *original, const uint32_t *spirv, uint64_t words) {
+#include "mvobj_fs_spv.h"
+static const char MO_FS_RES[] = "{\"key\":\"mvobj\",\"stage\":\"ps\",\"notes\":[],\"cbufs\":[{\"binding\":1,\"slot\":3}],"
+                                "\"sbufs\":[],\"textures\":[],\"images\":[]}";
+
+// A built-in has no guest shader binary to translate. Its input identity names the
+// runtime recipe and the varying it reads. Both boot and replay use the same instance.
+static const uint8_t motion_fragment_id[31] = "NX2Navi motion fragment v1";
+int gfx_shader_is_motion_fragment(const GfxShader *s) {
+    return s && !memcmp(s->iid, motion_fragment_id, sizeof motion_fragment_id) && s->iid[31] < 16;
+}
+const GfxShader *gfx_shader_motion_fragment(int loc) {
+    static GfxShader *shaders[16];
+    static PlatMutex lock = PLAT_MUTEX_INIT;
+    if (loc < 0 || loc >= 16) return NULL;
+    GfxShader *s = __atomic_load_n(&shaders[loc], __ATOMIC_ACQUIRE);
+    if (s) return s;
+    plat_mutex_lock(&lock);
+    s = shaders[loc];
+    if (!s) {
+        uint32_t w[sizeof mvobj_fs_spv / sizeof(uint32_t)];
+        memcpy(w, mvobj_fs_spv, sizeof w);
+        w[MVOBJ_FS_LOCATION_WORD] = (uint32_t)loc;
+        s = own_shader(w, sizeof w / sizeof *w, MO_FS_RES, 1);
+        if (s) {
+            memcpy(s->iid, motion_fragment_id, sizeof motion_fragment_id);
+            s->iid[31] = (uint8_t)loc;
+            __atomic_store_n(&shaders[loc], s, __ATOMIC_RELEASE);
+        }
+    }
+    plat_mutex_unlock(&lock);
+    return s;
+}
+
+const GfxShader *gfx_shader_variant_resources(const GfxShader *original, const uint32_t *spirv, uint64_t words, const char *resources, unsigned recipe) {
     // The input is the already patched in-memory module. Transposing its gradients again changes texture samples.
-    return own_shader(spirv, words, original->reflection, 0);
+    GfxShader *s = own_shader(spirv, words, resources, 0);
+    if (s && recipe) {
+        s->variant_source = original;
+        s->variant_recipe = recipe;
+    }
+    return s;
+}
+
+const GfxShader *gfx_shader_variant(const GfxShader *original, const uint32_t *spirv, uint64_t words, unsigned recipe) {
+    return gfx_shader_variant_resources(original, spirv, words, original->reflection, recipe);
 }
 
 // The pack, then the loose files (a newer translation of a key the pack holds a bad copy of); NULL when neither has a
@@ -2264,12 +2308,18 @@ const uint8_t *gfx_shader_key(const GfxShader *s) { return s->key; }
 int gfx_shader_origin(const GfxShader *s) { return s->fresh ? 2 : s->carried ? 1 : 0; }
 
 const uint8_t *gfx_shader_translation_id(void) { paths(); return xlate_id; }
+unsigned gfx_shader_recipe(const GfxShader *s, const GfxShader **source) {
+    *source = s && s->variant_source ? s->variant_source : s;
+    return s ? s->variant_recipe : 0;
+}
+
 const uint8_t *gfx_shader_input_id(const GfxShader *s) { return s->iid; }
 
 // By input id: memory, then the disk cache under the current translator, then (xlate 1) a translation from the stored
 // inputs; a previous translator's entry in between as get_one takes them. NULL when none has it; a failed translation
 // is counted as a failure.
 const GfxShader *gfx_shader_load_input(const uint8_t iid[32], int xlate) {
+    if (!memcmp(iid, motion_fragment_id, sizeof motion_fragment_id)) return gfx_shader_motion_fragment(iid[31]);
     paths();
     if (!cache_dir[0]) return NULL;
     uint8_t key[32];
@@ -2290,6 +2340,7 @@ const GfxShader *gfx_shader_load_input(const uint8_t iid[32], int xlate) {
 // cache has it, that entry is returned with *owned 0 and must not be released. NULL when not cached.
 const GfxShader *gfx_shader_load_private(const uint8_t iid[32], int *owned) {
     *owned = 0;
+    if (!memcmp(iid, motion_fragment_id, sizeof motion_fragment_id)) return gfx_shader_motion_fragment(iid[31]);
     paths();
     if (!cache_dir[0]) return NULL;
     uint8_t key[32];

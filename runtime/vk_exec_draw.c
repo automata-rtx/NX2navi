@@ -36,6 +36,7 @@
 #include "vk_mesh_fb.h"
 #include "platform/platform.h"
 #include "vk_dlaa.h"
+#include "motion_owner.h"
 #include "vk_prep_cost.h"
 #include "replay_work_trace.h"
 
@@ -141,6 +142,8 @@ typedef struct {
     int nwritten, cwritten;
     PacketBlock *packets;
     uint32_t packet_bytes;
+    VkUsnapArena *motion_arenas[4];  // previous poses referenced until this submission completes
+    unsigned motion_arena_count;
 } CbRes;
 
 // Descriptor pools and full-size transient chunks go back to these lists when their command buffer completes, instead
@@ -407,6 +410,7 @@ static uint64_t pool_retry_peak;
 // transient resources (res). A thread reaches the one it records with through dc; every thread starts with dc_main,
 // the replay's, which is the only one while the replay records on a single thread. Shared tables (image views,
 // shaders, descriptor lists, the texture pool sets, the stand-ins) stay file statics.
+enum { MOTION_BIND_REPLAY = 1, MOTION_BIND_ORIGINAL, MOTION_BIND_SAIL };
 typedef struct DrawCtx {
     CbRes *res;                          // transient resources of the submission being recorded (cb_res)
     uint64_t res_fence;                  // the submission they belong to
@@ -420,6 +424,7 @@ typedef struct DrawCtx {
     AcSlots AC[8];                       // answers_for: texture and image types per stage
     StageMemo stagem[STAGEM_N];          // find_stage: the shader serving each NVN stage, per program serial
     SlotMask slotm[SLOTM_N];             // slot_mask_of: the slots a (program, stage) translation reads
+    const GfxShader *motion_material_fs;
     int sf_mvprev;                       // shader_for asks for the vertex shader's previous-frame variant (motion)
     struct ShieldDraw *motion_packet;    // private to this recorder until it publishes a complete draw
     int mfb_stage;                       // the mesh fallback binds this NVN stage's resources (nvn_stage_of)
@@ -431,6 +436,7 @@ typedef struct DrawCtx {
     uint64_t pb_key_cur[4];              // pb_take to pb_keep: the descriptor's values
     int pb_key_ok;                       // ... and whether it may be kept at all
     PbCount pb_cnt_cur;
+    VkDescriptorBufferInfo sail_buffers[2];
     int mo_ovr_on;                       // per-object motion: mo_ovr replaces uniform bindings (ubo_info)
     VkDescriptorBufferInfo mo_ovr[2][32];   // [vertex, fragment][slot]; buffer 0: not replaced
     struct { int valid, has_fs; MemoKey k; const GfxShader *vs, *fs; } SM;   // the shader memo (shader_memo_on)
@@ -671,6 +677,7 @@ static PlatMutex pool_mt = PLAT_MUTEX_INIT;       // pool_sync from a chunk
 
 static void cb_done(void *arg) {   // completion thread
     CbRes *r = arg;
+    for (unsigned i = 0; i < r->motion_arena_count; ++i) vk_usnap_release(r->motion_arenas[i]);
     VkCtx *c = vk_ctx();
     for (int i = 0; i < r->nwritten; i++)
         if (r->written[i].back) vk_gpu_written_back(r->written[i].addr, r->written[i].size);
@@ -1792,7 +1799,7 @@ static void limits_init(void) {
 
 static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
     DrawCtx *const cx = ex->dc;
-    if (cx->mo_ovr_on && (st == NVN_STAGE_VS || st == NVN_STAGE_FS) && slot >= 0 && slot < 32 &&
+    if (cx->mo_ovr_on && cx->mo_ovr_on != MOTION_BIND_SAIL && (st == NVN_STAGE_VS || st == NVN_STAGE_FS) && slot >= 0 && slot < 32 &&
         cx->mo_ovr[st][slot].buffer)
         return cx->mo_ovr[st][slot];
     if (!__atomic_load_n(&LIM.ubo_max, __ATOMIC_ACQUIRE)) limits_init();
@@ -4009,7 +4016,8 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
     bind_stats(info);
     // This fullscreen draw binds the reconstructed scene view chosen during replay.
     // Resolve its descriptors here even if a packet was prepared against the guest view.
-    int prep_mode = ex->tonemap_extent.width ? 0 : resource_prep_mode();
+    int external_pose = cx->mo_ovr_on == MOTION_BIND_ORIGINAL && info->motion_uniforms;
+    int prep_mode = ex->tonemap_extent.width || (cx->mo_ovr_on && !external_pose) ? 0 : resource_prep_mode();
     if (ex->tonemap_extent.width) cx->B.res_valid = 0;
     // Establish the completion owner before resolving or inspecting pointers retained from a previous submission.
     if (prep_mode) cb_res(ex);
@@ -4028,7 +4036,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
     if (recipe && !prepared) recipe = NULL;
     DescriptorState *state = &cx->B.descriptors[!gfx];
     DsSig *sig = &cx->DS[!gfx];
-    int skip = gfx && !recipe && !ex->tonemap_extent.width ? bind_skip_on() : 0, same = 0, was_valid = cx->B.res_valid;
+    int skip = gfx && !recipe && !ex->tonemap_extent.width && !cx->mo_ovr_on ? bind_skip_on() : 0, same = 0, was_valid = cx->B.res_valid;
     if (recipe) cx->B.res_valid = 0, cx->RS.rec = 0;
     if (skip) {
         uint64_t sig_t0 = bt_now();
@@ -4101,6 +4109,8 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
                 pb_keep(cx, nd + k, &o[k]);
             }
             vk_exec_frame.bind_buf_ns += (uint64_t)(bt_now() - bt);
+        } else if (cx->mo_ovr_on == MOTION_BIND_SAIL && st == NVN_STAGE_VS && b->kind == GFX_RES_SSBO && (unsigned)r->slot < 2) {
+            o->buffer = cx->sail_buffers[r->slot];
         } else if (b->kind == GFX_RES_SSBO) {
             uint64_t bt = bt_now();
             for (uint32_t k = 0; k < cnt; k++) {
@@ -4547,6 +4557,7 @@ static struct { uint64_t n[WK_N], ns[WK_N], max_ns[WK_N], left[WK_N], frame_ns, 
 static void wait_note(int kind, uint64_t t0, int left) {
     uint64_t ns = kern_now_ns() - t0, f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     WS.n[kind]++, WS.ns[kind] += ns, WS.left[kind] += left != 0;
+    perf_segment_draw_wait(ns, left, kind == WK_LAST, kind == WK_SHADER);
     if (ns > WS.max_ns[kind]) WS.max_ns[kind] = ns;
     if (f != WS.frame) WS.frame = f, WS.frame_ns = 0;
     WS.frame_ns += ns;
@@ -4768,11 +4779,32 @@ static void prog_lead(const prog_t *p, int mesh) {
                (unsigned long long)PLD.n[m][4], (unsigned long long)PLD.n[m][5]);
 }
 
+// Both materials sample the rendered scene on a single full-screen triangle. Their pixels
+// retain the underlying surface's motion. Match the translation input so another three-vertex
+// material using the same viewport still participates in the normal ownership test.
+static int motion_scene_composite(const GfxShader *fs) {
+    static const uint8_t inputs[][32] = {
+        {0xea, 0x6d, 0x99, 0xb5, 0xa9, 0x61, 0xea, 0x3f, 0x6a, 0xfb, 0xae, 0x18, 0xdd, 0x5b, 0x98, 0x1d,
+         0x98, 0xc0, 0xf6, 0x81, 0x25, 0x03, 0x08, 0x14, 0x67, 0x65, 0xfb, 0xab, 0x3a, 0x96, 0xdb, 0x51},
+        {0x69, 0x0f, 0xcc, 0xc3, 0x6f, 0xd8, 0x13, 0xe8, 0xd5, 0x13, 0x0e, 0x71, 0x4f, 0xc2, 0xd1, 0xeb,
+         0x29, 0xd8, 0xd4, 0x54, 0x30, 0x43, 0xe2, 0x31, 0x66, 0xba, 0xf1, 0x09, 0xe6, 0x4e, 0xa3, 0x7b}
+    };
+    const uint8_t *id = gfx_shader_input_id(fs);
+    return !memcmp(id, inputs[0], 32) || !memcmp(id, inputs[1], 32);
+}
+
 // mesh: a mesh draw (op_draw_mesh): the program's mesh and task stages stand in for the vertex stage, and nothing
 // vertex-related (vertex buffers, motion vector bookkeeping of vertex shaders) is bound or noted. 2: a mesh draw of
 // the mesh fallback (mfb_draw): the vertex stage is DrawCtx.mfb_cur_vs, in an ordinary pipeline without vertex input.
 
-static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh, int direct_mesh) {
+typedef struct {
+    const p_draw_idx *draw;
+    struct ShieldDraw *packet;
+    int direct;
+} IndexedMotion;
+static VkPipeline choose_motion_pipeline(VkExec *ex, IndexedMotion *indexed, VkPipeState *state, const VkPipeInfo **info);
+
+static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh, int direct_mesh, IndexedMotion *indexed) {
     RWT_STAGE(work_target, RWT_STAGE_TARGET);
     DrawCtx *const cx = ex->dc;
     VkExecPoolRequirement *requirement = vk_exec_pool_requirement_begin();
@@ -4851,6 +4883,60 @@ static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int
     uint32_t fbl = RWT_CALL(RWT_STAGE_TARGET, feedback_prepare(ex, fs));
     VkPipeState s = ex->pipe;
     s.vs = vs, s.fs = fs, s.ts = ts;
+    cx->motion_material_fs = fs;
+    static int sail_trace = -1;
+    if (sail_trace < 0) sail_trace = rt_knob("WINDMILL_TRACE", "0");
+    if (sail_trace && vk_dlaa_scene_frame() % 120 == 0) {
+        for (int bank = 0; bank < 14; ++bank) {
+            const p_bind_buf *u = &ex->ubo[0][bank];
+            MotionOwner owner = {0};
+            if (!u->size || !vk_usnap_motion_owner(u->addr, u->size, &owner) || owner.kind != MOTION_WINDMILL) continue;
+            uint64_t vs_key = 0, fs_key = 0;
+            if (vs) memcpy(&vs_key, gfx_shader_key(vs), sizeof vs_key);
+            if (fs) memcpy(&fs_key, gfx_shader_key(fs), sizeof fs_key);
+            rt_log("windmill material: frame %llu model %llu shape %llu vertices %d indexed %d mesh %d "
+                   "vs %016llx fs %016llx bank %d scene %llu attachment %u colors %u mask %08x "
+                   "blend %x factors %u/%u depth %u/%u/%u stencil %u a2c %u target %ux%u",
+                   (unsigned long long)vk_dlaa_scene_frame(), (unsigned long long)owner.lifetime,
+                   (unsigned long long)owner.part, count, indexed != NULL, mesh, (unsigned long long)vs_key,
+                   (unsigned long long)fs_key, bank, (unsigned long long)ex->ubo[0][0].size,
+                   ex->motion_attachment, ex->pass_ncolor, s.chmask.mask, s.color.blend_en,
+                   (unsigned)s.blend[0].src_rgb, (unsigned)s.blend[0].dst_rgb, s.ds.dt, s.ds.dw,
+                   s.ds.df, s.ds.st, s.ms.a2c, ex->pass_w, ex->pass_h);
+            break;
+        }
+    }
+    if (ex->motion_attachment) {
+        unsigned target = ex->motion_attachment - 1;
+        s.color_fmt[target] = NVN_FORMAT_RGBA32F;
+        unsigned mask = 15u << (4 * target);
+        s.chmask.mask &= ~mask;
+        s.color.blend_en &= ~(1u << target);
+        // Preserve an opaque fragment's actual discard when replacing same-depth velocity.
+        // Blended effects without depth writes leave the underlying surface in the field.
+        // A screen composite shades the image of the scene without replacing its depth surface.
+        // Keep the velocity underneath the full-screen triangle or quad. Draws that compete
+        // for depth still invalidate covered samples, including later equal-depth replacements.
+        int composite = fs && !mesh && count == 3 && !s.ds.dt && !s.ds.dw && motion_scene_composite(fs) &&
+                        (uint64_t)sc.extent.width * sc.extent.height * 2 >= (uint64_t)ex->pass_w * ex->pass_h;
+        if (!composite && fs && (s.ds.dw || !(s.color.blend_en & 1)) && vk_pipeline_target_wmask(&s, 0)) {
+            const GfxShader *invalidate = vk_motion_material(fs, -1, target);
+            if (invalidate && s.color.logic_op == NVN_LOGIC_OP_COPY) {
+                if (vk_dlaa_motion_tracing()) {
+                    uint32_t key;
+                    memcpy(&key, gfx_shader_key(fs), sizeof key);
+                    rt_log("velocity writer: seq %llu tag %06x program %llu count %d test %u write %u compare %u scene bank %llu",
+                           (unsigned long long)vk_exec_stream_pos(), key & 0x7fffffu,
+                           (unsigned long long)ex->prog->serial, count, s.ds.dt, s.ds.dw, s.ds.df,
+                           (unsigned long long)ex->ubo[0][0].size);
+                }
+                s.fs = invalidate;
+                s.chmask.mask |= mask;
+            } else if (fs || s.ds.dw) {
+                vk_dlaa_motion_incomplete();
+            }
+        }
+    }
     if (ex->hud_alpha_attachment && !vk_hud_alpha_pipeline(&s)) vk_dlaa_hud_incomplete();
     if (mesh) foliage_shadow_cull(ex, &s);
     if (fb) memset(s.vattr, 0, sizeof s.vattr), memset(s.vstream, 0, sizeof s.vstream);   // whatever the last vertex draw left
@@ -4904,7 +4990,21 @@ static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int
         // Nearly every draw finds its pipeline, so the first lookup waits for nothing and the clock is read only for a
         // draw that missed. A miss first has the rest of the submission read ahead (vk_exec_ahead: the stage libraries
         // of the later draws' pipelines build on the workers from here on), inside this draw's wait budget.
-        p = vk_pipeline_graphics_async(&s, &info, &pending, 0);
+        if (ex->motion_attachment) {
+            p = vk_pipeline_optional(&s, &info);
+            pending = 0;
+            if (!p) {
+                // The attachment count belongs to the rendering scope. Reopen it with normal
+                // attachments before recording the same visible draw using its usual pipeline.
+                vk_dlaa_motion_incomplete();
+                vk_exec_ahead(ex);
+                vk_exec_pass_end(ex);
+                RWT_STAGE_END(work_pipeline);
+                return prepare_draw_ex(ex, prim, count, restart, fb ? 2 : mesh, direct_mesh, indexed);
+            }
+        } else {
+            p = vk_pipeline_graphics_async(&s, &info, &pending, 0);
+        }
         if (pending) {
             m0 = kern_now_ns();
             kind = oneshot > 0 ? (mesh ? WK_ONESHOT_MESH : WK_ONESHOT) : fullscreen ? WK_FULL : WK_LINK;
@@ -4972,6 +5072,10 @@ static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int
     if (pending) return draw_skipped(ex, mesh, SK_PIPE_PENDING);   // a background worker is building it: skipped until it is ready
     if (!p || !info) return draw_skipped(ex, mesh, SK_PIPE_FAILED);
     if (info->pool && !pool_on()) return draw_skipped(ex, mesh, SK_POOL_OFF);
+    if (indexed && ex->motion_attachment) {
+        VkPipeline chosen = choose_motion_pipeline(ex, indexed, &s, &info);
+        if (chosen) p = chosen;
+    }
     RWT_STAGE_END(work_pipeline);
     RWT_STAGE(work_state, RWT_STAGE_STATE);
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
@@ -5000,7 +5104,12 @@ static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int
     repeat_stats(ex, info);
     {   // the replay's binding path is the CPU cost the frame profile needs to separate from recording
         uint64_t bt = bt_now();
+        if (indexed && indexed->direct) cx->mo_ovr_on = indexed->direct;
         bind_resources(ex, info);
+        if (indexed && indexed->direct) {
+            cx->mo_ovr_on = 0;
+            cx->B.res_valid = 0;
+        }
         vk_exec_frame.bind_ns += (uint64_t)(bt_now() - bt);
         vk_exec_frame.bind_calls++;
     }
@@ -5021,7 +5130,7 @@ static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int
 }
 
 static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {
-    return prepare_draw_ex(ex, prim, count, restart, 0, 0);
+    return prepare_draw_ex(ex, prim, count, restart, 0, 0, NULL);
 }
 
 // ---- looking ahead (vk_exec.c vk_exec_ahead): the binds and draws of ops the replay has not reached, applied to sx, a
@@ -5033,7 +5142,8 @@ static struct { int valid; const prog_t *prog; uint64_t serial; uint32_t tex_ser
 
 void vk_exec_ahead_begin(void) { AHL.valid = 0; }
 
-static void ahead_draw(VkExec *sx) {
+static int shape_owner(VkExec *ex, const GfxShader *vs, MotionOwner *owner);
+static void ahead_draw(VkExec *sx, int indexed) {
     vk_exec_ahead_draws++;
     if (!sx->prog) return;
     if (AHL.valid && AHL.prog == sx->prog && AHL.serial == sx->prog->serial && AHL.tex_serial == sx->tex_serial &&
@@ -5054,6 +5164,36 @@ static void ahead_draw(VkExec *sx) {
     s.y_flip = 1;
     s.prim_restart = 0;
     vk_pipeline_hint(&s);
+    if (!sx->motion_attachment || !fs) return;
+    unsigned target = sx->motion_attachment - 1;
+    unsigned mask = 15u << (4 * target);
+    s.color_fmt[target] = NVN_FORMAT_RGBA32F;
+    s.chmask.mask &= ~mask;
+    s.color.blend_en &= ~(1u << target);
+    vk_pipeline_hint(&s);
+    if (s.color.logic_op != NVN_LOGIC_OP_COPY) return;
+    if ((s.ds.dw || !(s.color.blend_en & 1)) && vk_pipeline_target_wmask(&s, 0)) {
+        s.fs = vk_motion_material(fs, -1, target);
+        s.chmask.mask |= mask;
+        if (s.fs) vk_pipeline_hint(&s);
+    }
+    MotionOwner owner = {0};
+    if (!indexed || !s.ds.dt || !shape_owner(sx, vs, &owner)) return;
+    const GfxShader *prev;
+    if (owner.kind == MOTION_WINDMILL && owner.part == 7 && vk_sail_depth_shader(vs))
+        prev = vk_sail_history_shader(vs);
+    else {
+        sx->dc->sf_mvprev = 1;
+        prev = shader_for(sx, NVN_STAGE_VS, &has_vs, &vs_wait, 0);
+        sx->dc->sf_mvprev = 0;
+    }
+    if (!prev || vs_wait) return;
+    uint32_t extra = gfx_shader_outputs(prev, NULL) & ~gfx_shader_outputs(vs, NULL);
+    if (!extra || (extra & (extra - 1))) return;
+    s.fs = vk_motion_material(fs, __builtin_ctz(extra), target);
+    s.chmask.mask |= mask;
+    s.vs = prev;
+    if (s.fs) vk_pipeline_hint(&s);
 }
 
 void vk_exec_ahead_op(VkExec *sx, uint32_t op, const void *payload) {
@@ -5103,7 +5243,15 @@ void vk_exec_ahead_op(VkExec *sx, uint32_t op, const void *payload) {
         sx->tex_serial++;
         break;
     }
-    case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_IDX_IND: ahead_draw(sx); break;
+    case OP_BIND_UBO: {
+        const p_bind_buf *b = payload;
+        if (sx->motion_attachment && b->stage == NVN_STAGE_VS && b->index >= 0 && b->index < 18) {
+            sx->ubo[b->stage][b->index] = *b;
+            AHL.valid = 0;
+        }
+        break;
+    }
+    case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_IDX_IND: ahead_draw(sx, op == OP_DRAW_IDX); break;
     default: break;
     }
 }
@@ -5121,11 +5269,7 @@ void vk_exec_ahead_op(VkExec *sx, uint32_t op, const void *payload) {
 // vk_mvprev_find and mo_prev_block; the camera: vk_dlaa_prev_camera. A draw whose variant or pipeline is still
 // building, or whose last-frame blocks are not in the snapshot, keeps the camera's motion. NX2NAVI_DLAA_OBJMV=0 turns it
 // off (vk_mvprev.c).
-#include "mvobj_fs_spv.h"
-static const char MO_FS_RES[] = "{\"key\":\"mvobj\",\"stage\":\"ps\",\"notes\":[],\"cbufs\":[{\"binding\":1,\"slot\":3}],"
-                                "\"sbufs\":[],\"textures\":[],\"images\":[]}";
 static struct {
-    const GfxShader *fs[16];     // per input Location
     int failed;
     uint64_t cand, still, draws, nodata, building, ran, dropped;
     uint64_t ns_check, ns_rec, n_rec, ns_emit, ns_still;
@@ -5224,21 +5368,9 @@ static void mo_begin(VkExec *ex, uint64_t frame) {
 }
 
 static const GfxShader *mo_fs(int loc) {
-    if (loc < 0 || loc >= 16) return NULL;
-    const GfxShader *fs = __atomic_load_n(&MO.fs[loc], __ATOMIC_ACQUIRE);
-    if (fs) return fs;
-    static PlatMutex init_lock = PLAT_MUTEX_INIT;
-    plat_mutex_lock(&init_lock);
-    fs = __atomic_load_n(&MO.fs[loc], __ATOMIC_RELAXED);
-    if (!fs) {
-        uint32_t w[sizeof mvobj_fs_spv / 4];
-        memcpy(w, mvobj_fs_spv, sizeof w);
-        w[MVOBJ_FS_LOCATION_WORD] = (uint32_t)loc;
-        fs = gfx_shader_own(w, sizeof w / 4, MO_FS_RES);
-        __atomic_store_n(&MO.fs[loc], fs, __ATOMIC_RELEASE);
-        if (!fs) MO.failed = 1, rt_log("vk_exec: the per-object motion fragment shader is malformed: off");
-    }
-    plat_mutex_unlock(&init_lock);
+    const GfxShader *fs = gfx_shader_motion_fragment(loc);
+    if (!fs && loc >= 0 && loc < 16 && !__atomic_exchange_n(&MO.failed, 1, __ATOMIC_RELAXED))
+        rt_log("vk_exec: the per-object motion fragment shader is malformed: off");
     return fs;
 }
 
@@ -5429,7 +5561,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
 static PlatMutex mo_lock = PLAT_MUTEX_INIT;
 
 static void mvobj_draw(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSize ib_off) {
-    if (MO.failed || !vk_mvprev_on() || !ex->dc->B.st_valid || vk_texture_deferred()) return;
+    if (__atomic_load_n(&MO.failed, __ATOMIC_RELAXED) || !vk_mvprev_on() || !ex->dc->B.st_valid || vk_texture_deferred()) return;
     static int timed = -1;
     if (timed < 0) timed = rt_knob("MVOBJ_TIMES", "0");   // NX2NAVI_MVOBJ_TIMES=1: the summary's times (the clock reads cost)
     uint64_t t0 = timed ? kern_now_ns() : 0;
@@ -5788,7 +5920,7 @@ static void mvobj_draw_(VkExec *ex, const p_draw_idx *d, VkBuffer ib, VkDeviceSi
     for (int bk = 3; bk <= 16; bk++)   // last frame's block, or this frame's where none was found
         cx->mo_ovr[NVN_STAGE_VS][bk + 15] = bk == 4 ? cam : have >> bk & 1 ? prevb[bk] : ubo_info(ex, NVN_STAGE_VS, bk);
     cx->mo_ovr[NVN_STAGE_FS][3] = MQ.par;
-    cx->mo_ovr_on = 1;
+    cx->mo_ovr_on = MOTION_BIND_REPLAY;
     int bound = mo_desc(ex, info, q);
     cx->mo_ovr_on = 0;
     if (vk_texture_deferred()) return;
@@ -6238,7 +6370,7 @@ static void mfb_draw(VkExec *ex, uint32_t count, const VkMemSpan *ind) {
     cx->c0_binst = 0;
     cx->mfb_cur_vs = vs;
     int prim = c->mi.ipp == 1 ? NVN_DRAW_PRIMITIVE_POINTS : c->mi.ipp == 2 ? NVN_DRAW_PRIMITIVE_LINES : NVN_DRAW_PRIMITIVE_TRIANGLES;
-    if (!prepare_draw_ex(ex, prim, 0x7fffffff, 0, 2, 0)) return;
+    if (!prepare_draw_ex(ex, prim, 0x7fffffff, 0, 2, 0, NULL)) return;
     vk_exec_frame.draws++;
     vkCmdDrawIndirect(ex->cb, rec, at + 32, 1, sizeof(VkDrawIndirectCommand));
     ex->recorded++;
@@ -6256,7 +6388,7 @@ static void op_draw_mesh(VkExec *ex, const p_draw_mesh *d) {
     PFN_vkCmdDrawMeshTasksEXT fn = draw_mesh_fn();
     if (!fn) return warn_once(W_MESH, "mesh draws need VK_EXT_mesh_shader: skipped");
     ex->dc->c0_binst = 0;
-    if (!prepare_draw_ex(ex, NVN_DRAW_PRIMITIVE_TRIANGLES, 0x7fffffff, 0, 1, 1)) return;
+    if (!prepare_draw_ex(ex, NVN_DRAW_PRIMITIVE_TRIANGLES, 0x7fffffff, 0, 1, 1, NULL)) return;
     if (d->first) warn_once(W_MESH, "a mesh draw from workgroup %u: drawn from workgroup 0", d->first);
     vk_exec_frame.draws++;
     static uint32_t n_logged;
@@ -6430,7 +6562,7 @@ static void op_draw_mesh_ind(VkExec *ex, const p_draw_mesh_ind *d) {
     }
     VkDeviceSize at;
     if (!mesh_ring_entry(ex, d, &ip, &at)) return warn_once(W_MESH, "the indirect mesh ring could not be created: skipped");
-    if (!prepare_draw_ex(ex, NVN_DRAW_PRIMITIVE_TRIANGLES, 0x7fffffff, 0, 1, 0)) return;
+    if (!prepare_draw_ex(ex, NVN_DRAW_PRIMITIVE_TRIANGLES, 0x7fffffff, 0, 1, 0, NULL)) return;
     vk_exec_frame.draws++;
     static uint32_t n_logged;
     if (n_logged < 8 && knob_log_mesh()) {
@@ -6512,7 +6644,8 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
     static const uint32_t isize[3] = {1, 2, 4};
     if (d->itype < 0 || d->itype > 2) return warn_once(W_INDEX, "index type %d is unknown: draw skipped", d->itype);
     int restart = restart_for(ex, d->prim, d->itype);
-    if (d->count <= 0 || !prepare_draw(ex, d->prim, d->count, restart)) return;
+    IndexedMotion indexed = {.draw = d};
+    if (d->count <= 0 || !prepare_draw_ex(ex, d->prim, d->count, restart, 0, 0, &indexed)) return;
     vk_exec_frame.draws++;
     uint64_t bytes = (uint64_t)d->count * isize[d->itype];
     VkMemSpan sp;
@@ -6538,11 +6671,17 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
         vk_mem_count(sp.cls, VK_MUSE_IB, bytes);
         VK_MEM_BOUND(sp);
     }
+    ShieldDraw *motion = indexed.packet;
+    if (!ex->motion_attachment && RT_V111 && ex->dc->B.st_valid)
+        motion = shield_capture(ex, d, &ex->dc->B.st);
     vkCmdDrawIndexed(ex->cb, (uint32_t)d->count, d->instances > 0 ? (uint32_t)d->instances : 1, 0, d->base_vertex,
                      (uint32_t)d->base_instance);
     ex->recorded++;
     if (ex->tonemap_extent.width) ex->tonemap_drawn = 1;
-    if (RT_V111) shield_capture(ex,d);
+    if (motion) {
+        motion->issued = 1;
+        if ((motion->direct = indexed.direct != 0)) vk_dlaa_motion_written(motion->camera);
+    }
     if (d->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE) mvobj_draw(ex, d, sp.buffer, sp.offset);
 }
 

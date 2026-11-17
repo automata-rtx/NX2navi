@@ -6,7 +6,7 @@
 // immutable interfaces once at discovery. Resources and packets still belong to the recording context.
 static int same_binding_interface(const VkPipeInfo *a, const VkPipeInfo *b) {
     if (a->layout != b->layout || a->bind_point != b->bind_point || a->n_bindings != b->n_bindings ||
-        a->n_sets != b->n_sets || a->pool != b->pool || a->push != b->push || a->push1 != b->push1 ||
+        a->motion_uniforms != b->motion_uniforms || a->n_sets != b->n_sets || a->pool != b->pool || a->push != b->push || a->push1 != b->push1 ||
         a->set_layout != b->set_layout || a->set_layout1 != b->set_layout1 ||
         a->tpl[0] != b->tpl[0] || a->tpl[1] != b->tpl[1]) return 0;
     for (uint32_t i = 0; i < a->n_bindings; i++) {
@@ -388,7 +388,7 @@ static void prepared_count(DrawCtx *cx, const PreparedSlot *s) {
 // The input address and size are direct reads at compiled offsets, not a reconstructed four-word PB key. A lease
 // proves the exact snapshot range, so a write dropping some other region does not discard this descriptor.
 static int prepared_buffer_valid(VkExec *ex, const VkBindRecipeInput *in, const PreparedSlot *s) {
-    if (!s->valid || in->reuse == VK_BR_ALWAYS || ex->dc->mo_ovr_on) return 0;
+    if (!s->valid || in->reuse == VK_BR_ALWAYS || ex->dc->mo_ovr_on == MOTION_BIND_REPLAY) return 0;
     const p_bind_buf *b = prepared_buffer(ex, in);
     if (b && (s->input[0] != b->addr || s->input[1] != b->size)) return 0;
     if (s->lease.capture) return vk_usnap_lease_valid(&s->lease);
@@ -410,7 +410,7 @@ static void prepared_buffer_begin(VkExec *ex, const VkBindRecipeInput *in, Prepa
 
 static void prepared_buffer_end(VkExec *ex, const VkBindRecipeInput *in, PreparedSlot *s) {
     ex->dc->pb_cap = NULL, ex->dc->prep_capture = NULL;
-    s->valid = in->reuse != VK_BR_ALWAYS && !ex->dc->pb_spoiled && !ex->dc->mo_ovr_on;
+    s->valid = in->reuse != VK_BR_ALWAYS && !ex->dc->pb_spoiled && ex->dc->mo_ovr_on != MOTION_BIND_REPLAY;
     vk_exec_frame.bind_resolved++;
     ex->dc->prep_stats.resolved++;
 }
@@ -527,7 +527,7 @@ static void prepared_uniforms(VkExec *ex, const VkBindRecipeOp *op, PreparedBind
         if (check && hit) prior = *s;
         prepared_refresh_record(p, op, j);
         prepared_buffer_begin(ex, in, s);
-        if (in->reuse == VK_BR_UNIFORM && !ex->dc->mo_ovr_on) ex->dc->prep_capture = &s->lease;
+        if (in->reuse == VK_BR_UNIFORM && ex->dc->mo_ovr_on != MOTION_BIND_REPLAY) ex->dc->prep_capture = &s->lease;
         out->buffer = ubo_info(ex, op->stage, in->slot);
         prepared_buffer_end(ex, in, s);
         prepared_check(ex, op, p, j, check && hit && s->valid, &prior, &before, out);
@@ -564,7 +564,7 @@ static void prepared_images(VkExec *ex, const VkBindRecipeOp *op, PreparedBindin
     int storage = op->kind == VK_BR_IMAGE, locked = 0;
     // These are the same dependency boundaries as TexMemo. Exact-level promotion, DLSS substitution and depth twins
     // retain their ordered resolver; storage images must mark their writes even when their descriptor is identical.
-    int reusable = !storage && !r->exact && td_mode() == 1 && !vk_dlaa_swap_img && !twin_dispatch && !ex->dc->mo_ovr_on;
+    int reusable = !storage && !r->exact && td_mode() == 1 && !vk_dlaa_swap_img && !twin_dispatch && ex->dc->mo_ovr_on != MOTION_BIND_REPLAY;
     uint64_t start = bt_now();
     for (uint32_t k = 0; k < op->count; k++) {
         uint32_t j = op->first + k;
@@ -668,7 +668,7 @@ static int prepared_stamp_equal(const PreparedStamp *a, const PreparedStamp *b, 
 }
 
 static int prepared_texture_reusable(const VkExec *ex) {
-    return td_mode() == 1 && !vk_dlaa_swap_img && !twin_dispatch && !ex->dc->mo_ovr_on;
+    return td_mode() == 1 && !vk_dlaa_swap_img && !twin_dispatch && ex->dc->mo_ovr_on != MOTION_BIND_REPLAY;
 }
 
 // Sealing may follow an ordered op that changed state after an earlier contribution was skipped. Revalidate each
@@ -688,7 +688,7 @@ static int prepared_texture_valid(VkExec *ex, const VkBindRecipeInput *in, Prepa
 static int prepared_group_valid(VkExec *ex, PreparedGroup *s) {
     uint64_t prep_guard_start = PC_NOW(ex->dc);
     if (!s->sealed) PC_GUARD_RETURN(ex, PC_GUARD_UNSEALED, 0);
-    if (ex->dc->mo_ovr_on) PC_GUARD_RETURN(ex, PC_GUARD_OVERRIDE, 0);
+    if (ex->dc->mo_ovr_on == MOTION_BIND_REPLAY) PC_GUARD_RETURN(ex, PC_GUARD_OVERRIDE, 0);
     if ((s->flags & PREP_TEXTURE) && !prepared_texture_reusable(ex)) PC_GUARD_RETURN(ex, PC_GUARD_TEXTURE_MODE, 0);
     const PreparedStamp *saved = &s->stamp;
     if ((s->flags & (PREP_LIVE | PREP_TEXTURE)) && saved->mem != vk_mem_gen()) PC_GUARD_RETURN(ex, PC_GUARD_MEMORY, 0);
@@ -864,7 +864,7 @@ static void prepared_seal(VkExec *ex, PreparedBindings *p, uint32_t set, unsigne
     }
     PreparedGroup *s = &p->set[set].group[group];
     s->sealed = 0, s->flags = 0, s->ncounts = 0;
-    if (ex->dc->mo_ovr_on) return;
+    if (ex->dc->mo_ovr_on == MOTION_BIND_REPLAY) return;
     PC_COUNT(ex->dc, PC_FULL_SEAL);
     uint64_t prep_seal_start = PC_NOW(ex->dc);
     int ok = 1;

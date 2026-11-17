@@ -510,6 +510,12 @@
 # camera's, so DLSS keeps their history instead of smearing or rejecting it. Costs some CPU time each frame (about 1-2 ms
 # on a laptop CPU); 0 leaves camera-only motion. Read at start.
 # dlaa_objmv = 1
+# On game 1.1.1, eligible original draws write motion for Link and his equipment, the Kakariko
+# windmills and their sail, and supported humanoid NPCs. Set draw_velocity to 0 for the legacy
+# player/equipment path, or turn off rigid objects or NPCs individually. Read at startup.
+# draw_velocity = 1
+# draw_velocity_rigid = 1
+# draw_velocity_npc = 1
 # Characters' trails: where a character, animal or held item moves without motion vectors of its own (all of them with
 # dlaa_objmv = 0), DLSS can drag a faint copy of it. The G-buffer marks those objects; on them and where they were the
 # frame before, DLSS is told to favour the current frame by this percentage (0, 35, 65 or 100; 0 off). Higher removes
