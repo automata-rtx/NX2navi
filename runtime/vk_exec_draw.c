@@ -421,6 +421,7 @@ typedef struct DrawCtx {
     StageMemo stagem[STAGEM_N];          // find_stage: the shader serving each NVN stage, per program serial
     SlotMask slotm[SLOTM_N];             // slot_mask_of: the slots a (program, stage) translation reads
     int sf_mvprev;                       // shader_for asks for the vertex shader's previous-frame variant (motion)
+    struct ShieldDraw *motion_packet;    // private to this recorder until it publishes a complete draw
     int mfb_stage;                       // the mesh fallback binds this NVN stage's resources (nvn_stage_of)
     const GfxShader *mfb_cur_vs;         // the mesh fallback's vertex stage (prepare_draw_ex)
     PbCount *pb_cap;                     // per-binding reuse: where the resolving descriptor's census count goes
@@ -5224,14 +5225,21 @@ static void mo_begin(VkExec *ex, uint64_t frame) {
 
 static const GfxShader *mo_fs(int loc) {
     if (loc < 0 || loc >= 16) return NULL;
-    if (!MO.fs[loc]) {
+    const GfxShader *fs = __atomic_load_n(&MO.fs[loc], __ATOMIC_ACQUIRE);
+    if (fs) return fs;
+    static PlatMutex init_lock = PLAT_MUTEX_INIT;
+    plat_mutex_lock(&init_lock);
+    fs = __atomic_load_n(&MO.fs[loc], __ATOMIC_RELAXED);
+    if (!fs) {
         uint32_t w[sizeof mvobj_fs_spv / 4];
         memcpy(w, mvobj_fs_spv, sizeof w);
         w[MVOBJ_FS_LOCATION_WORD] = (uint32_t)loc;
-        MO.fs[loc] = gfx_shader_own(w, sizeof w / 4, MO_FS_RES);
-        if (!MO.fs[loc]) MO.failed = 1, rt_log("vk_exec: the per-object motion fragment shader is malformed: off");
+        fs = gfx_shader_own(w, sizeof w / 4, MO_FS_RES);
+        __atomic_store_n(&MO.fs[loc], fs, __ATOMIC_RELEASE);
+        if (!fs) MO.failed = 1, rt_log("vk_exec: the per-object motion fragment shader is malformed: off");
     }
-    return MO.fs[loc];
+    plat_mutex_unlock(&init_lock);
+    return fs;
 }
 
 // The write of binding b from its packed descriptors.

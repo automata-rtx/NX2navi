@@ -1,13 +1,12 @@
-// Each supported opaque player or equipment draw uses the game's translated vertex program twice. Keep a small, owned
-// copy of its draw inputs until the scene resolve. Scratch buffers and descriptors from the original
-// submission may already have retired by then. All Vulkan allocations below belong to the resolve.
+// Replay visible player and equipment geometry with two poses. Immutable submit uniforms can be
+// bound directly for both frames. Draw-local data and the compact fallback are owned by the packet.
 #include "motion_owner.h"
 
 enum { PLAYER_DRAWS = 80, EQUIPMENT_DRAWS = 48, SHIELD_DRAWS = PLAYER_DRAWS + EQUIPMENT_DRAWS, SHIELD_BYTES = 2 * 1024 * 1024 };
 typedef struct {
     uint32_t offset, bytes;
 } ShieldSlice;
-typedef struct {
+typedef struct ShieldDraw {
     MotionOwner owner;
     VkPipeState state;
     VkViewport viewport;
@@ -18,6 +17,7 @@ typedef struct {
     float bias[3], support[3];
     ShieldSlice indices, vertex[16], bank[17];
     const uint8_t *shared_bank[17];
+    VkDescriptorBufferInfo submitted[17];
     uint32_t size, geom_size, geometry_id, vertex_mask;
     uint64_t first_vertex;
     uint32_t capacity;
@@ -27,13 +27,18 @@ typedef struct {
 typedef struct {
     uint64_t frame;
     unsigned count;
-    unsigned players, overflow, bank_count;
+    unsigned players, overflow, arena_count;
+    uint64_t arena_bytes;
+    VkUsnapArena *arenas[4];
+    unsigned compact_count;
     struct {
         uint64_t capture, address;
         uint32_t size, capacity;
         uint8_t *data;
-    } banks[64];
-    ShieldDraw draws[SHIELD_DRAWS];
+    } compact[64];
+    ShieldDraw *draws[SHIELD_DRAWS];
+    // One-based chains preserve all candidates for the same shape, including conflicting poses.
+    uint16_t heads[256], next[SHIELD_DRAWS];
 } ShieldFrame;
 
 static ShieldFrame shield_frames[2];
@@ -43,6 +48,86 @@ static VkImage shield_last_depth;
 static uint64_t shield_last_camera;
 static uint32_t shield_width, shield_height;
 static PlatMutex shield_lock = PLAT_MUTEX_INIT;
+static PlatMutex mesh_cache_lock = PLAT_MUTEX_INIT;
+
+static unsigned shape_bucket(const MotionOwner *owner) {
+    uint64_t h = owner->lifetime * UINT64_C(0x9e3779b97f4a7c15) + owner->part;
+    return (unsigned)((h * UINT64_C(0xd6e8feb86659fd93)) >> 56);
+}
+
+static void release_motion_arenas(ShieldFrame *f) {
+    for (unsigned i = 0; i < f->arena_count; ++i) vk_usnap_release(f->arenas[i]);
+    f->arena_count = 0;
+    f->arena_bytes = 0;
+}
+
+// Present runs after submission recording drains its workers. Rotate even in menus or if
+// motion is turned off, so history can't keep a submission arena alive indefinitely.
+void vk_shield_frame(uint64_t frame) {
+    ShieldFrame *f = &shield_frames[frame & 1];
+    release_motion_arenas(f);
+    f->frame = frame;
+    if (f->count) memset(f->heads, 0, sizeof f->heads);
+    f->count = f->players = f->overflow = f->compact_count = 0;
+}
+
+// All dynamic uniforms of a draw come from a single immutable submission. Keep at most
+// 16 MiB of arena capacity per history frame. Larger submissions use compact owned bytes.
+static int pin_motion_arena(ShieldFrame *f, const VkUsnapView *view) {
+    plat_mutex_lock(&shield_lock);
+    for (unsigned i = 0; i < f->arena_count; ++i) {
+        if (f->arenas[i] == view->arena) {
+            plat_mutex_unlock(&shield_lock);
+            return 1;
+        }
+    }
+    int fits = f->arena_count < sizeof f->arenas / sizeof *f->arenas &&
+               view->arena_size <= (16u << 20) - f->arena_bytes;
+    if (fits) {
+        vk_usnap_retain(view->arena);
+        f->arenas[f->arena_count++] = view->arena;
+        f->arena_bytes += view->arena_size;
+    }
+    plat_mutex_unlock(&shield_lock);
+    return fits;
+}
+
+// When a whole submission is too large to pin, its shapes can still share a compact camera
+// or bone block. The transient address is an identity only within this capture.
+static const uint8_t *compact_motion_bank(ShieldFrame *f, uint64_t address, uint32_t size, const uint8_t *src) {
+    if (size < 512 || size > 65536) return NULL;
+    uint64_t capture = vk_usnap_capture();
+    const uint8_t *result = NULL;
+    plat_mutex_lock(&shield_lock);
+    unsigned i = f->compact_count;
+    while (i) {
+        --i;
+        if (f->compact[i].capture == capture && f->compact[i].address == address && f->compact[i].size == size) {
+            result = f->compact[i].data;
+            break;
+        }
+    }
+    if (!result && f->compact_count < sizeof f->compact / sizeof *f->compact) {
+        i = f->compact_count;
+        if (f->compact[i].capacity < size) {
+            uint8_t *data = realloc(f->compact[i].data, size);
+            if (data) {
+                f->compact[i].data = data;
+                f->compact[i].capacity = size;
+            }
+        }
+        if (f->compact[i].capacity >= size) {
+            memcpy(f->compact[i].data, src, size);
+            f->compact[i].capture = capture;
+            f->compact[i].address = address;
+            f->compact[i].size = size;
+            result = f->compact[i].data;
+            ++f->compact_count;
+        }
+    }
+    plat_mutex_unlock(&shield_lock);
+    return result;
+}
 static int shield_trace(void) {
     static int trace = -1;
     if (trace < 0) trace = rt_knob("SHIELD_TRACE", "0");
@@ -127,8 +212,8 @@ static unsigned remember_geometry(const ShieldDraw *p) {
 // Test the actual bound ranges against the retained index and vertex bytes. A changed
 // stream, layout or topology takes the full capture path and has to earn fresh history.
 static int reuse_motion_geometry(VkExec *ex, ShieldDraw *p, const ShieldFrame *last) {
-    for (unsigned i = 0; i < last->count; ++i) {
-        const ShieldDraw *q = &last->draws[i];
+    for (unsigned entry = last->heads[shape_bucket(&p->owner)]; entry; entry = last->next[entry - 1]) {
+        const ShieldDraw *q = last->draws[entry - 1];
         if (q->owner.lifetime != p->owner.lifetime || q->owner.part != p->owner.part ||
             q->draw.ibuf != p->draw.ibuf || q->draw.count != p->draw.count || q->draw.itype != p->draw.itype ||
             q->draw.base_vertex != p->draw.base_vertex || q->vertex_mask != p->vertex_mask ||
@@ -149,7 +234,12 @@ static int reuse_motion_geometry(VkExec *ex, ShieldDraw *p, const ShieldFrame *l
         if (j != 16) continue;
         // A cache entry must earn its place by recurring with the same fetched data.
         // Rigid equipment shares the same proof and lifetime checks as the animated mesh.
-        unsigned id = q->geometry_id ? q->geometry_id : remember_geometry(q);
+        unsigned id = q->geometry_id;
+        if (!id) {
+            plat_mutex_lock(&mesh_cache_lock);
+            id = remember_geometry(q);
+            plat_mutex_unlock(&mesh_cache_lock);
+        }
         if (!id) return 0;
         p->first_vertex = q->first_vertex;
         p->indices = q->indices;
@@ -198,30 +288,6 @@ static int shield_geometry(VkExec *ex, ShieldDraw *p) {
     return 1;
 }
 
-// vk_usnap_bytes validates the range at the draw's replay epoch. Equal ranges
-// within that immutable submission snapshot share one owned copy for both poses.
-static const uint8_t *retain_bank(ShieldFrame *f, uint64_t capture, uint64_t address, uint32_t size, const uint8_t *src) {
-    if (size < 512 || size > 65536 || !capture) return NULL;
-    for (unsigned i = f->bank_count; i--;) {
-        if (f->banks[i].capture == capture && f->banks[i].address == address && f->banks[i].size == size)
-            return f->banks[i].data;
-    }
-    if (f->bank_count == sizeof f->banks / sizeof *f->banks) return NULL;
-    unsigned i = f->bank_count;
-    if (f->banks[i].capacity < size) {
-        uint8_t *data = realloc(f->banks[i].data, size);
-        if (!data) return NULL;
-        f->banks[i].data = data;
-        f->banks[i].capacity = size;
-    }
-    memcpy(f->banks[i].data, src, size);
-    f->banks[i].capture = capture;
-    f->banks[i].address = address;
-    f->banks[i].size = size;
-    ++f->bank_count;
-    return f->banks[i].data;
-}
-
 static const uint8_t *pose_bank(const ShieldDraw *p, unsigned slot) {
     return p->shared_bank[slot] ? p->shared_bank[slot] : p->data + p->bank[slot].offset;
 }
@@ -236,6 +302,7 @@ static int same_pose(const ShieldDraw *a, const ShieldDraw *b) {
 }
 
 static int shield_uniforms(VkExec *ex, ShieldFrame *f, ShieldDraw *p) {
+    int pinned = -1;
     const GfxShaderRes *r;
     int n = gfx_shader_resources(p->state.vs, GFX_RES_UBO, &r);
     for (int i = 0; i < n; ++i) {
@@ -256,11 +323,19 @@ static int shield_uniforms(VkExec *ex, ShieldFrame *f, ShieldDraw *p) {
         } else {
             if (slot < 3) return 0;
             const p_bind_buf *u = &ex->ubo[0][slot - 3];
-            const uint8_t *snapshot = vk_usnap_bytes(u->addr, u->size);
-            if (!snapshot || !u->size || u->size > SHIELD_BYTES) return 0;
-            p->shared_bank[slot] = retain_bank(f, vk_usnap_capture(), u->addr, (uint32_t)u->size, snapshot);
-            if (p->shared_bank[slot]) p->bank[slot].bytes = (uint32_t)u->size;
-            else if (!shield_copy(p, &p->bank[slot], snapshot, 0, u->size)) return 0;
+            VkUsnapView view;
+            if (!u->size || u->size > SHIELD_BYTES || !vk_usnap_view(u->addr, u->size, &view)) return 0;
+            if (pinned < 0) pinned = pin_motion_arena(f, &view);
+            if (pinned) {
+                p->shared_bank[slot] = view.bytes;
+                p->bank[slot].bytes = (uint32_t)u->size;
+                if (view.uniform.offset % LIM.ubo_align == 0 && u->size <= LIM.ubo_max)
+                    p->submitted[slot] = view.uniform;
+            } else {
+                p->shared_bank[slot] = compact_motion_bank(f, u->addr, (uint32_t)u->size, view.bytes);
+                if (p->shared_bank[slot]) p->bank[slot].bytes = (uint32_t)u->size;
+                else if (!shield_copy(p, &p->bank[slot], view.bytes, 0, u->size)) return 0;
+            }
         }
     }
     return 1;
@@ -284,17 +359,27 @@ static void shield_capture(VkExec *ex, const p_draw_idx *d) {
     VkViewport v = draw_viewport(ex);
     if (v.width != ex->depth.width || -v.height != ex->depth.height || fabsf(v.x) > 1 || fabsf(v.y + v.height) > 1)
         return;
+    int pending = 0, has = 0;
+    ex->dc->sf_mvprev = 1;
+    const GfxShader *variant = shader_for(ex, NVN_STAGE_VS, &has, &pending, 0);
+    ex->dc->sf_mvprev = 0;
+    if (!variant || pending) return;
+    GfxShaderIo io[32];
+    uint32_t extra = gfx_shader_outputs(variant, io) & ~gfx_shader_outputs(s->vs, io);
+    unsigned banks = gfx_shader_mvprev_banks(variant);
+    if (!extra || !(banks & (1u << 3)) || !(banks & ~(1u << 3))) return;
+    if (!__atomic_load_n(&LIM.ubo_max, __ATOMIC_ACQUIRE)) limits_init();
+
     uint64_t frame = vk_dlaa_scene_frame();
-    plat_mutex_lock(&shield_lock);
     ShieldFrame *f = &shield_frames[frame & 1];
-    if (f->frame != frame) f->frame = frame, f->count = f->players = f->overflow = f->bank_count = 0;
-    int player = owner.kind == MOTION_PLAYER;
-    if (player ? f->players == PLAYER_DRAWS : f->count - f->players == EQUIPMENT_DRAWS) {
-        f->overflow |= player ? 1u : 2u;
-        plat_mutex_unlock(&shield_lock);
-        return;
+    const GfxShader *fs = mo_fs(31 - __builtin_clz(extra));
+    if (!fs) return;
+    ShieldDraw *p = ex->dc->motion_packet;
+    if (!p) {
+        p = calloc(1, sizeof *p);
+        if (!p) return;
+        ex->dc->motion_packet = p;
     }
-    ShieldDraw *p = &f->draws[f->count];
     memset(p, 0, offsetof(ShieldDraw, capacity));
     p->owner = owner;
     p->draw = *d;
@@ -312,36 +397,29 @@ static void shield_capture(VkExec *ex, const p_draw_idx *d) {
     p->vertex_mask = gfx_shader_inputs(p->state.vs, NULL);
     const ShieldFrame *last = &shield_frames[(frame & 1) ^ 1];
     int geometry = (last->frame + 1 == frame && reuse_motion_geometry(ex, p, last)) || shield_geometry(ex, p);
-    int uniforms = geometry && shield_uniforms(ex, f, p);
-    if (uniforms) {
-        int pending = 0, has = 0;
-        ex->dc->sf_mvprev = 1;
-        const GfxShader *variant = shader_for(ex, NVN_STAGE_VS, &has, &pending, 0);
-        ex->dc->sf_mvprev = 0;
-        if (variant && !pending) {
-            GfxShaderIo io[32];
-            uint32_t extra = gfx_shader_outputs(variant, io) & ~gfx_shader_outputs(s->vs, io);
-            unsigned banks = gfx_shader_mvprev_banks(variant);
-            if (extra && (banks & (1u << 3)) && (banks & ~(1u << 3))) {
-                p->state.fs = mo_fs(31 - __builtin_clz(extra));
-                p->state.vs = variant;
-                if (p->state.fs) {
-                    ++f->count;
-                    f->players += player;
-                }
-            }
-        }
+    if (!geometry || !shield_uniforms(ex, f, p)) return;
+    p->state.fs = fs;
+    p->state.vs = variant;
+    int player = owner.kind == MOTION_PLAYER;
+    plat_mutex_lock(&shield_lock);
+    if (player ? f->players == PLAYER_DRAWS : f->count - f->players == EQUIPMENT_DRAWS) {
+        f->overflow |= player ? 1u : 2u;
+    } else {
+        unsigned i = f->count++;
+        unsigned bucket = shape_bucket(&owner);
+        ex->dc->motion_packet = f->draws[i];
+        f->draws[i] = p;
+        f->next[i] = f->heads[bucket];
+        f->heads[bucket] = (uint16_t)(i + 1);
+        f->players += player;
     }
-    if (shield_trace() && (frame % 30 == 0 || f->count < 2))
-        rt_log("shield capture: frame %llu part %llu geometry %d uniforms %d retained %u bytes %u",
-               (unsigned long long)frame, (unsigned long long)owner.part, geometry, uniforms, f->count, p->size);
     plat_mutex_unlock(&shield_lock);
 }
 
 static const ShieldDraw *shield_previous(const ShieldFrame *f, const ShieldDraw *p) {
     const ShieldDraw *found = NULL;
-    for (unsigned i = 0; i < f->count; ++i) {
-        const ShieldDraw *q = f->draws + i;
+    for (unsigned entry = f->heads[shape_bucket(&p->owner)]; entry; entry = f->next[entry - 1]) {
+        const ShieldDraw *q = f->draws[entry - 1];
         if (q->camera != shield_last_camera || q->depth != shield_last_depth ||
             q->owner.lifetime != p->owner.lifetime || q->owner.part != p->owner.part ||
             q->owner.model != p->owner.model || q->state.vs != p->state.vs || q->draw.ibuf != p->draw.ibuf ||
@@ -364,15 +442,27 @@ static VkDescriptorBufferInfo shield_upload(VkExec *ex, const void *src, uint32_
     return d;
 }
 
+static void free_motion_packet(ShieldDraw *p) {
+    if (p) free(p->data);
+    free(p);
+}
+
 static void player_mesh_shutdown(void) {
     if (player_mesh.buffer) vmaDestroyBuffer(vk_ctx()->vma, player_mesh.buffer, player_mesh.allocation);
     for (unsigned i = 0; i < player_mesh.count; ++i) free(player_mesh.entries[i].bytes);
     memset(&player_mesh, 0, sizeof player_mesh);
-    for (unsigned f = 0; f < 2; ++f)
-        for (unsigned i = 0; i < SHIELD_DRAWS; ++i) free(shield_frames[f].draws[i].data);
-    for (unsigned f = 0; f < 2; ++f)
-        for (unsigned i = 0; i < sizeof shield_frames[f].banks / sizeof *shield_frames[f].banks; ++i)
-            free(shield_frames[f].banks[i].data);
+    for (unsigned f = 0; f < 2; ++f) {
+        release_motion_arenas(&shield_frames[f]);
+        for (unsigned i = 0; i < sizeof shield_frames[f].compact / sizeof *shield_frames[f].compact; ++i)
+            free(shield_frames[f].compact[i].data);
+        for (unsigned i = 0; i < SHIELD_DRAWS; ++i) free_motion_packet(shield_frames[f].draws[i]);
+    }
+    free_motion_packet(dc_main.motion_packet);
+    dc_main.motion_packet = NULL;
+    for (DrawCtx *ctx = prepared_contexts; ctx; ctx = ctx->prep_next_context) {
+        free_motion_packet(ctx->motion_packet);
+        ctx->motion_packet = NULL;
+    }
     memset(shield_frames, 0, sizeof shield_frames);
     shield_had_scene = 0;
 }
@@ -433,6 +523,7 @@ static int shield_emit(VkExec *ex, ShieldDraw *p, const ShieldDraw *prev, uint32
         const void *data;
         uint32_t bytes;
         PoseUpload *shared = NULL;
+        VkDescriptorBufferInfo submitted = {0};
         if (b->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b->count > 1) return 0;
         if (b->kind == VK_PIPE_SUPPORT) {
             data = support;
@@ -451,11 +542,14 @@ static int shield_emit(VkExec *ex, ShieldDraw *p, const ShieldDraw *prev, uint32
             }
             if (slot < 0 || slot > 16 || !source->bank[slot].bytes) return 0;
             ShieldSlice bank = source->bank[slot];
+            submitted = source->submitted[slot];
             data = pose_bank(source, slot);
             bytes = bank.bytes;
             if (bytes >= 512) shared = &uploads[b->res->slot];
         }
-        if (shared && shared->buffer.range == bytes &&
+        if (submitted.buffer) {
+            inputs[i] = submitted;
+        } else if (shared && shared->buffer.range == bytes &&
             (data == shared->data || !memcmp(data, shared->data, bytes))) {
             inputs[i] = shared->buffer;
         } else {
@@ -534,7 +628,7 @@ int vk_shield_resolve(VkExec *ex, uint64_t camera, VkImage depth, VkImageView zv
         ShieldDraw *sorted[SHIELD_DRAWS];
         unsigned n = 0;
         for (unsigned i = 0; i < now->count; ++i) {
-            ShieldDraw *p = now->draws + i;
+            ShieldDraw *p = now->draws[i];
             if ((now->overflow | last->overflow) & (p->owner.kind == MOTION_PLAYER ? 1u : 2u)) continue;
             if (p->camera != camera || p->depth != depth) continue;
             unsigned j = n++;
@@ -571,6 +665,17 @@ int vk_shield_resolve(VkExec *ex, uint64_t camera, VkImage depth, VkImageView zv
                 cross += p->fence != ex->fence;
             }
         }
+        if (written) {
+            // The history slot can roll over before this command buffer finishes reading it.
+            ShieldFrame *used[] = {now, last};
+            for (unsigned j = 0; j < 2; ++j) {
+                for (unsigned i = 0; i < used[j]->arena_count; ++i) {
+                    VkUsnapArena *arena = used[j]->arenas[i];
+                    vk_usnap_retain(arena);
+                    vk_completion_add(ex->fence, vk_usnap_release, arena);
+                }
+            }
+        }
         if (matched) {
             vkCmdEndRendering(ex->cb);
             vk_exec_draw_new_cb();
@@ -579,8 +684,10 @@ int vk_shield_resolve(VkExec *ex, uint64_t camera, VkImage depth, VkImageView zv
         }
     }
     if (shield_trace() && (frame % 15 == 0 || written))
-        rt_log("shield resolve: frame %llu captures %u matched %u emitted %u across submissions %u reset %d",
-               (unsigned long long)frame, now->frame == frame ? now->count : 0, matched, written, cross, reset);
+        rt_log("shield resolve: frame %llu captures %u matched %u emitted %u across submissions %u reset %d "
+               "retained submit arenas %u (%llu KiB), compact uniform blocks %u",
+               (unsigned long long)frame, now->frame == frame ? now->count : 0, matched, written, cross, reset,
+               now->arena_count, (unsigned long long)(now->arena_bytes >> 10), now->compact_count);
     shield_had_scene = 1;
     shield_last_frame = frame;
     shield_last_camera = camera;

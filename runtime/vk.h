@@ -355,6 +355,17 @@ int vk_usnap_proof_valid(VkUsnapProof *proof);
 int vk_usnap_proof_inherit(VkUsnapProof *building, const VkUsnapProof *prior);
 const uint8_t *vk_usnap_map(void);   // a host copy of the current arena, at the offsets vk_usnap_find gives
 const uint8_t *vk_usnap_bytes(uint64_t addr, uint64_t n);   // the copy of [addr, addr+n) as of the submit, NULL: none
+// A view into the immutable submit copy. Retain the arena before replay leaves the submission.
+typedef struct VkUsnapArena VkUsnapArena;
+typedef struct {
+    VkUsnapArena *arena;
+    VkDescriptorBufferInfo uniform;
+    const uint8_t *bytes;
+    uint64_t arena_size;
+} VkUsnapView;
+int vk_usnap_view(uint64_t addr, uint64_t size, VkUsnapView *out);
+void vk_usnap_retain(VkUsnapArena *arena);
+void vk_usnap_release(void *arena);
 void vk_usnap_drop(uint64_t addr, uint64_t n);   // the replay makes the GPU write [addr, addr+n) of guest memory
 uint64_t vk_usnap_gen(void);                      // changes whenever a binding may resolve differently
 // [addr, addr+n) into dst: 1 from this submission's copy, 2 from guest memory where the copy lacks it but the bytes are

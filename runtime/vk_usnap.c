@@ -35,11 +35,13 @@
 #define ARENA_MIN (4u << 20)
 #define CALL_DEPTH 16
 
-typedef struct Arena {
-    struct Arena *next;
+typedef struct VkUsnapArena {
+    struct VkUsnapArena *next;
+    unsigned refs;
     VkBuffer buf;
     VmaAllocation alloc;
     uint8_t *map;
+    const uint8_t *read_copy;   // the CPU-readable source populated for this use of the arena
     uint8_t *cpu;    // with DLSS (vk_dlaa_available), the same bytes in host memory for the CPU's reads (vk_usnap_bytes):
                      // map is often device memory through the BAR, written fast but read back at about a microsecond a
                      // cache line. Without DLSS nothing reads them back, and the bytes go into map in one copy.
@@ -106,7 +108,10 @@ static Arena *arena_get(uint64_t need) {
             break;
         }
     plat_mutex_unlock(&free_lock);
-    if (a) return a;
+    if (a) {
+        a->refs = 1;
+        return a;
+    }
     a = calloc(1, sizeof *a);
     if (!a) rt_fatal("vk_usnap: out of memory");
     a->size = need < ARENA_MIN ? ARENA_MIN : (need + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
@@ -126,12 +131,18 @@ static Arena *arena_get(uint64_t need) {
         return NULL;
     }
     a->map = info.pMappedData;
+    a->refs = 1;
     rt_log("vk_usnap: new arena of %.1f MiB", a->size / 1048576.0);
     return a;
 }
 
-static void arena_done(void *arg) {   // completion thread: the GPU has read it
+void vk_usnap_retain(VkUsnapArena *arena) {
+    __atomic_add_fetch(&arena->refs, 1, __ATOMIC_RELAXED);
+}
+
+void vk_usnap_release(void *arg) {
     Arena *a = arg;
+    if (__atomic_sub_fetch(&a->refs, 1, __ATOMIC_ACQ_REL)) return;
     plat_mutex_lock(&free_lock);
     a->next = free_arenas, free_arenas = a;
     plat_mutex_unlock(&free_lock);
@@ -308,6 +319,7 @@ static void copy_regions(Arena *a, const Reg *reg, int nreg, uint64_t total, int
         if (!a->cpu && !(a->cpu = malloc(a->size))) rt_fatal("vk_usnap: out of memory");
         dst = a->cpu;
     }
+    a->read_copy = dst;
     CopyJob j = {dst, a->map, reg, total};
     if (par) vk_exec_par(copy_some, &j, nreg, 48);
     else copy_some(&j, 0, nreg);
@@ -361,7 +373,7 @@ void vk_usnap_take(const uint64_t *handles, int n) {
 }
 
 static void taken_free(Taken *t) {
-    if (t->arena) arena_done(t->arena);
+    if (t->arena) vk_usnap_release(t->arena);
     motion_owner_release(t->owners);
     free(t->reg);
     free(t);
@@ -467,7 +479,7 @@ void vk_usnap_begin(const uint64_t *handles, int n, uint64_t fence) {
 }
 
 void vk_usnap_end(uint64_t fence) {
-    if (U.arena) vk_completion_add(fence, arena_done, U.arena), U.arena = NULL;
+    if (U.arena) vk_completion_add(fence, vk_usnap_release, U.arena), U.arena = NULL;
     motion_owner_release(U.owners), U.owners = NULL;
     U.on = 0, U.gen++;
     // The next begin advances capture even if it reuses the same arena and region indices.
@@ -706,13 +718,20 @@ int vk_usnap_why(uint64_t addr, uint64_t n) {
 }
 
 // the host copy where there is one (DLSS), else the device copy
-static uint8_t *host_copy(void) { return U.arena->cpu ? U.arena->cpu : U.arena->map; }
+static const uint8_t *host_copy(void) { return U.arena->read_copy; }
 
 const uint8_t *vk_usnap_map(void) { return U.arena ? host_copy() : NULL; }
 
 const uint8_t *vk_usnap_bytes(uint64_t addr, uint64_t n) {
     VkDescriptorBufferInfo bi;
     return vk_usnap_find(addr, n, 1, &bi) ? host_copy() + bi.offset : NULL;
+}
+
+int vk_usnap_view(uint64_t addr, uint64_t size, VkUsnapView *out) {
+    VkDescriptorBufferInfo uniform;
+    if (!vk_usnap_find(addr, size, 1, &uniform)) return 0;
+    *out = (VkUsnapView){U.arena, uniform, host_copy() + uniform.offset, U.arena->size};
+    return 1;
 }
 
 // The arenas back on the free list (vk_exec_draw_shutdown: the device is idle, every completion ran).

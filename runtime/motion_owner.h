@@ -8,9 +8,8 @@ typedef struct {
     uint32_t generation, kind;
 } MotionOwner;
 typedef struct {
-    uint64_t address, size, observed, buffer;
+    uint64_t address, size, buffer;
     MotionOwner owner;
-    int ambiguous;
 } MotionOwnerBinding;
 typedef struct {
     MotionOwnerBinding bindings[MOTION_OWNER_BINDINGS];

@@ -51,6 +51,19 @@ static uint64_t ptr(uint64_t a) {
     return read_at(a, &p, sizeof p) ? p : 0;
 }
 static uint64_t field(uint64_t object, uint32_t offset) { return object ? ptr(object + offset) : 0; }
+
+// Copy just the pointers from a contiguous guest array under a single mapping hold.
+static int read_pointer_column(uint64_t address, unsigned count, unsigned stride, uint64_t *out) {
+    if (!address || !count) return 0;
+    size_t bytes = (size_t)(count - 1) * stride + sizeof *out;
+    if (address > UINT64_MAX - bytes) return 0;
+    mem_kernel_access(address, bytes);
+    if (!mem_read_hold(address, bytes)) return 0;
+    for (unsigned i = 0; i < count; ++i)
+        memcpy(out + i, (const void *)(uintptr_t)(address + (size_t)i * stride), sizeof *out);
+    mem_read_release();
+    return 1;
+}
 static uint64_t component(uint64_t actor, uint32_t offset) { return field(field(actor, 0x270), offset); }
 static uint64_t player_actor(void) {
     uint64_t p = field(ptr(MOD_MAIN_BASE + 0x4e371d0), 0x480);
@@ -225,10 +238,19 @@ static void capture_model_buffers(MotionOwnerSnapshot *out) {
         uint32_t count = 0;
         if (!read_at(owner.model + 0x20, &count, 4) || count > 128) continue;
         uint64_t shapes = field(owner.model, 0x100);
+        uint64_t shape_blocks[128];
+        if (!shapes || shapes > UINT64_MAX - (0x20 + (uint64_t)count * 0x70)) continue;
+        int complete = read_pointer_column(shapes + 0x20, count, 0x70, shape_blocks);
         for (unsigned shape = 0; shape < count; ++shape) {
-            uint64_t blocks = field(shapes + (uint64_t)shape * 0x70, 0x20);
+            uint64_t blocks = complete ? shape_blocks[shape] : field(shapes + (uint64_t)shape * 0x70, 0x20);
+            uint64_t buffers[2];
+            if (!blocks || blocks > UINT64_MAX - 0x58) continue;
+            if (!read_pointer_column(blocks + 8, 2, 0x48, buffers)) {
+                buffers[0] = field(blocks, 8);
+                buffers[1] = field(blocks, 0x50);
+            }
             for (unsigned slot = 0; slot < 2; ++slot) {
-                uint64_t buffer = field(blocks + (uint64_t)slot * 0x48, 8);
+                uint64_t buffer = buffers[slot];
                 buf_t b;
                 pool_t pool;
                 if (!read_at(buffer, &b, sizeof b) || b.magic != MAGIC('B', 'U', 'F', 0) ||
@@ -236,7 +258,9 @@ static void capture_model_buffers(MotionOwnerSnapshot *out) {
                     b.off < 0 || b.size < 256 || b.size > 65536 || !pool.mem || (uint64_t)b.off > pool.size ||
                     b.size > pool.size - (uint64_t)b.off)
                     continue;
-                uint64_t address = (uint64_t)(uintptr_t)pool.mem + (uint64_t)b.off;
+                uint64_t base = (uint64_t)(uintptr_t)pool.mem;
+                if (base > UINT64_MAX - (uint64_t)b.off || base + (uint64_t)b.off > UINT64_MAX - b.size) continue;
+                uint64_t address = base + (uint64_t)b.off;
                 if (out->count == MOTION_OWNER_BINDINGS) {
                     ++O.capacity_misses;
                     out->count = owner.kind == MOTION_PLAYER ? equipment_bindings : 0;
@@ -244,7 +268,7 @@ static void capture_model_buffers(MotionOwnerSnapshot *out) {
                 }
                 owner.part = (uint64_t)shape + 1;
                 out->bindings[out->count++] = (MotionOwnerBinding){
-                    .address = address, .size = b.size, .observed = O.producer_frame, .buffer = buffer, .owner = owner};
+                    .address = address, .size = b.size, .buffer = buffer, .owner = owner};
             }
         }
         if (owner.kind != MOTION_PLAYER) equipment_bindings = out->count;
@@ -270,8 +294,6 @@ MotionOwnerSnapshot *motion_owner_acquire(void) {
     if (!motion_owner_enabled()) return NULL;
     plat_mutex_lock(&owner_lock);
     if (!O.valid) {
-        motion_owner_release(O.published);
-        O.published = NULL;
         refresh(O.producer_frame, 1);
         O.cached.count = 0;
         capture_model_buffers(&O.cached);
@@ -292,6 +314,11 @@ MotionOwnerSnapshot *motion_owner_acquire(void) {
             i = next;
         }
         O.cached.count = kept;
+        if (O.published && (O.published->count != kept ||
+            memcmp(O.published->bindings, O.cached.bindings, kept * sizeof *O.cached.bindings))) {
+            motion_owner_release(O.published);
+            O.published = NULL;
+        }
     }
     if (!O.published && O.cached.count) {
         O.published = malloc(sizeof *O.published);

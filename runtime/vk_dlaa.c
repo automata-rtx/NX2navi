@@ -2631,7 +2631,8 @@ void vk_dlaa_frame(void) {
     static unsigned cfg_seen;
     static int cfg_known;
     unsigned v = cfg_version();
-    __atomic_add_fetch(&D.presents, 1, __ATOMIC_RELAXED);
+    uint64_t frame = __atomic_add_fetch(&D.presents, 1, __ATOMIC_RELAXED);
+    if (RT_V111) vk_shield_frame(frame);
     if (cfg_known && v != cfg_seen) setting_presents = SETTING_PRESENTS;
     else if (setting_presents) setting_presents--;
     cfg_seen = v, cfg_known = 1;
