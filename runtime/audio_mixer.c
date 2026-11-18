@@ -42,7 +42,13 @@
 #define SPLITTER_UNUSED 0xffffffffu
 #define dm_guest_write_prepare(p, n) ((void)(p), (void)(n))   // guest memory is plain host memory on Windows
 
-typedef struct { float vol[24]; int32_t dest; uint8_t used; AudrenBiquadFloat biquads[2]; float state[2][2]; } SplitDest;
+typedef struct {
+    float vol[24], previous_vol[24];
+    int32_t dest, previous_dest;
+    uint8_t used, previously_used;
+    AudrenBiquadFloat biquads[2];
+    float state[2][2];
+} SplitDest;
 typedef struct { int32_t ndest; int32_t *ids; } SplitInfo;
 typedef struct {
     Reverb3d *reverb; Reverb3dParam param; int pending;
@@ -54,6 +60,7 @@ typedef struct Mixer {
     float *buf; int nbuf, frame;
     int *offset;                                   // first mix buffer of each mix id
     float *voice_ends;                             // last routed sample per voice and mix buffer
+    float (*channel_gains)[24];                    // channel resource gains from the last rendered block
     struct { int mix, channel; } last_layout[MAX_MIX_BUFFERS];
     int last_buffer_count;
     SplitInfo *split; int nsplit; SplitDest *dest; int ndest;
@@ -571,12 +578,14 @@ void audio_mixer_open(AudioRenderer *r) {
     if (m->frame <= 0 || m->frame > MAX_FRAME || m->nbuf <= 0 || m->nbuf > MAX_MIX_BUFFERS) rt_fatal("audio mixer frame / buffer count");
     m->buf = calloc((size_t)m->nbuf * (size_t)m->frame, sizeof(float));
     m->voice_ends = calloc((size_t)m->nbuf * (size_t)r->param.voice_count, sizeof(float));
+    m->channel_gains = calloc((size_t)r->param.voice_count * 6, sizeof *m->channel_gains);
     m->offset = calloc((size_t)r->param.submix_count + 1, sizeof(int));
     m->nsplit = r->param.splitter_count;
     m->ndest = r->param.splitter_destination_count;
     m->split = calloc((size_t)(m->nsplit ? m->nsplit : 1), sizeof *m->split);
     m->dest = calloc((size_t)(m->ndest ? m->ndest : 1), sizeof *m->dest);
-    if (!m->buf || !m->voice_ends || !m->offset || !m->split || !m->dest) rt_fatal("audio mixer tables");
+    if (!m->buf || !m->voice_ends || !m->channel_gains || !m->offset || !m->split || !m->dest)
+        rt_fatal("audio mixer tables");
     m->effect = calloc((size_t)(r->param.effect_count ? r->param.effect_count : 1), sizeof *m->effect);
     m->effect_order = calloc((size_t)(r->param.effect_count ? r->param.effect_count : 1), sizeof *m->effect_order);
     if (!m->effect || !m->effect_order) rt_fatal("audio effect tables");
@@ -632,6 +641,7 @@ void audio_mixer_close(AudioRenderer *r) {
     free(m->effect_order);
     free(m->buf);
     free(m->voice_ends);
+    free(m->channel_gains);
     free(m->offset);
     free(m->split);
     free(m->dest);
@@ -900,14 +910,14 @@ static void release_voice_output(AudioRenderer *r, const float *ends) {
     }
 }
 
-static void mix_voice_channel(Mixer *m, int buffer, const float *src, float route_gain,
+static void mix_voice_channel(Mixer *m, int buffer, const float *src, float route_gain, float previous_route_gain,
                               const ServerVoice *v, float *ends) {
-    if (route_gain == 0 || buffer < 0 || buffer >= m->nbuf) return;
+    if (buffer < 0 || buffer >= m->nbuf) return;
     float gain = v->in.volume * route_gain;
-    if (v->mixed_gain == v->in.volume) {
+    float from = v->mixed_gain * previous_route_gain;
+    if (from == gain) {
         accumulate(m, buffer, src, gain, m->frame);
     } else {
-        float from = v->mixed_gain * route_gain;
         float step = (gain - from) / m->frame;
         float *dst = mixbuf(m, buffer);
         for (int k = 0; k < m->frame; k++) dst[k] += src[k] * (from + step * (k + 1));
@@ -1129,6 +1139,7 @@ void audio_mixer_render(AudioRenderer *r, double seconds) {
             playing = 0;
         }
         float *ends = m->voice_ends + (size_t)i * m->nbuf;
+        int continuing = v->mixed && !v->restart_mix;
         if (v->mixed) {
             if (v->state != SV_STARTED || v->restart_mix) {
                 release_voice_output(r, ends);
@@ -1186,15 +1197,20 @@ void audio_mixer_render(AudioRenderer *r, double seconds) {
                 SplitDest *d = &m->dest[s->ids[k]];
                 if (!d->used || !mix_valid(r, d->dest)) continue;
                 const float *source=splitter_filter(d,vs[c],filtered,frames);
-                for (int b = 0; b < r->mixes[d->dest].buffer_count && b < 24; b++)
-                    mix_voice_channel(m, m->offset[d->dest] + b, source, d->vol[b], v, ends);
+                int same_destination = continuing && d->previously_used && d->previous_dest == d->dest;
+                for (int b = 0; b < r->mixes[d->dest].buffer_count && b < 24; b++) {
+                    float previous = same_destination ? d->previous_vol[b] : d->vol[b];
+                    mix_voice_channel(m, m->offset[d->dest] + b, source, d->vol[b], previous, v, ends);
+                }
             }
         } else if (mix_valid(r, v->in.mix_id)) {
             for (int c = 0; c < cc; c++) {
                 int32_t id = v->in.channel_ids[c]; if (id < 0 || id >= r->param.voice_count * 6) continue;
                 const AudrenChannelIn *ch = &r->channels[id];
-                for (int b = 0; b < r->mixes[v->in.mix_id].buffer_count && b < 24; b++)
-                    mix_voice_channel(m, m->offset[v->in.mix_id] + b, vs[c], ch->mix[b], v, ends);
+                for (int b = 0; b < r->mixes[v->in.mix_id].buffer_count && b < 24; b++) {
+                    float previous = continuing ? m->channel_gains[id][b] : ch->mix[b];
+                    mix_voice_channel(m, m->offset[v->in.mix_id] + b, vs[c], ch->mix[b], previous, v, ends);
+                }
             }
         }
         v->mixed_gain = v->in.volume;
@@ -1208,6 +1224,15 @@ void audio_mixer_render(AudioRenderer *r, double seconds) {
         }
     }
     m->last_buffer_count = at;
+    // RequestUpdate can run several times between blocks. Ramp from the values that reached the output.
+    for (int id = 0; id < r->param.voice_count * 6; id++)
+        memcpy(m->channel_gains[id], r->channels[id].mix, sizeof m->channel_gains[id]);
+    for (int id = 0; id < m->ndest; id++) {
+        SplitDest *d = &m->dest[id];
+        memcpy(d->previous_vol, d->vol, sizeof d->previous_vol);
+        d->previous_dest = d->dest;
+        d->previously_used = d->used;
+    }
     if (rt_trace & RT_TRACE_AUDIO) {
         // Voices mixed in the last pass and not in this one, and why; then voices that read the same wave buffer memory
         // in this pass (one stream heard twice, offset by how far apart the two read).

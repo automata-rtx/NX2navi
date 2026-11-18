@@ -36,7 +36,7 @@ typedef struct {
     ServerVoice voice;
     AudrenVoiceIn in;
     AudrenMixIn mixes[2];
-    AudrenChannelIn channel;
+    AudrenChannelIn channels[6];
     AudrenSinkIn sink;
 } Fixture;
 
@@ -45,10 +45,10 @@ static void setup(Fixture *f, int frames) {
     f->renderer = (AudioRenderer){
         .param = {.sample_rate = 48000, .sample_count = frames, .voice_count = 1, .mix_buffer_count = 4,
                   .sink_count = 1, .submix_count = 1, .splitter_count = 1, .splitter_destination_count = 1},
-        .voices = &f->voice, .channels = &f->channel, .mixes = f->mixes, .sinks = &f->sink
+        .voices = &f->voice, .channels = f->channels, .mixes = f->mixes, .sinks = &f->sink
     };
     f->mixes[0] = (AudrenMixIn){.in_use = 1, .buffer_count = 2, .volume = 1};
-    f->channel.mix[0] = 1;
+    f->channels[0].mix[0] = 1;
     f->sink = (AudrenSinkIn){.type = SINK_DEVICE, .in_use = 1, .input_count = 2, .inputs = {0, 1}};
     f->in = (AudrenVoiceIn){.is_new = 1, .in_use = 1, .play_state = PLAY_STARTED, .sample_format = FMT_PCMF32,
                             .sample_rate = 48000, .pitch = 1, .volume = 1, .channel_count = 1,
@@ -213,6 +213,53 @@ static void adpcm_refill_check(void) {
     audio_mixer_close(&f.renderer);
 }
 
+static void route_gain_check(int split) {
+    Fixture f;
+    setup(&f, 240);
+    Mixer *m = f.renderer.mixer;
+    float tone = .5f;
+    f.in.wave_buffers[0] = (AudrenWaveBuffer){
+        .address = (uintptr_t)&tone, .size = sizeof tone, .end = 1, .loop = 1, .loop_count = -1
+    };
+    float *gains = f.channels[0].mix;
+    if (split) {
+        f.in.splitter_id = 0;
+        m->split[0].ndest = 1;
+        m->split[0].ids = calloc(1, sizeof(int));
+        m->dest[0] = (SplitDest){.dest = 0, .used = 1, .vol = {1}};
+        gains = m->dest[0].vol;
+    }
+    submit(&f);
+    assert(render(&f)[478] == .5f);
+    // A held tone changes speaker level through the channel resource, with the voice volume fixed.
+    gains[0] = 0;
+    gains[1] = 1;
+    const float *out = render(&f);
+    for (int k = 0; k < 240; k++) {
+        float right = .5f * (k + 1) / 240;
+        assert(fabsf(out[2*k] - (.5f - right)) < 1e-6f);
+        assert(fabsf(out[2*k+1] - right) < 1e-6f);
+    }
+    out = render(&f);
+    assert(out[0] == 0 && out[1] == .5f);
+    // Several parameter updates before a render still begin at the last audible level.
+    f.in.volume = .75f;
+    gains[1] = .75f;
+    submit(&f);
+    f.in.volume = .5f;
+    gains[1] = .5f;
+    submit(&f);
+    out = render(&f);
+    for (int k = 0; k < 240; k++)
+        assert(fabsf(out[2*k+1] - (.5f - .375f * (k + 1) / 240)) < 1e-6f);
+    gains[1] = 0;
+    out = render(&f);
+    for (int k = 0; k < 240; k++)
+        assert(fabsf(out[2*k+1] - .125f * (1 - (k + 1) / 240.0f)) < 1e-6f);
+    assert(render(&f)[1] == 0);
+    audio_mixer_close(&f.renderer);
+}
+
 int main(void) {
     loop_check();
     adpcm_check(0);
@@ -220,6 +267,8 @@ int main(void) {
     adpcm_refill_check();
     transition_check(0);
     transition_check(1);
+    route_gain_check(0);
+    route_gain_check(1);
     puts("Audio loop, decoder history and voice transition checks passed.");
     return 0;
 }
