@@ -123,9 +123,9 @@ SCAN_TOOL = '55ea0c150aaf9dac93a2e6fd3b4ca11e1c572b5eee8b6bd74960535964384634'
 # The same for the tools that draw the button prompts (tools/pad_prompts.py, prompt_art.py, button_icons.py) in the
 # prompts step's key, which held the digest of the three scripts' bytes: two of four releases changed a script, and
 # each time every install drew its prompts again, a minute. Changed by hand when a change to the scripts can change
-# what they write. Its value is their digest in 0.7.0 and 0.7.1, so the key of an install made by those stays what it
-# is. tests/launcher_test.py test_the_prompt_tools_logic_is_the_recorded_one asks the question when the logic changes.
-PROMPT_TOOLS = 'ad59f2c4533f6ea2630b916ef5f3695f72daffe9b2b7663eea4168a4f08e4249'
+# what they write. The independent X/Y layouts add six folders. tests/launcher_test.py
+# test_the_prompt_tools_logic_is_the_recorded_one checks this version against the generator.
+PROMPT_TOOLS = 'native-shoulder-labels-1'
 
 # Bring-up fixes in the lifted SDK, each anchored on exact generated text that must occur once.
 LIFT_FIXES = [
@@ -1534,8 +1534,8 @@ def resource_file(rt):
     takes a .res among its inputs and builds the exe's resource section from it.
 
     Python writes it, so no tool opens a path by the system's ANSI code page: windres does (binutils), and a build
-    folder or a user folder whose name holds a character outside that code page (C:\\Users\\VÃƒÂ­ctor on a Cyrillic or a
-    Japanese Windows, D:\\Games\\ZeldaÃ¯Â¼Å¡Ocarina) failed with "Invalid argument" or "Cannot create temporary file"."""
+    folder or a user folder whose name holds a character outside that code page (C:\\Users\\VÃƒÆ’Ã‚Â­ctor on a Cyrillic or a
+    Japanese Windows, D:\\Games\\ZeldaÃƒÂ¯Ã‚Â¼Ã…Â¡Ocarina) failed with "Invalid argument" or "Cannot create temporary file"."""
     def resource(typ, name, data, flags):
         head = struct.pack('<HHHHIHHII', 0xffff, typ, 0xffff, name, 0, flags, 0x0409, 0, 0)
         return struct.pack('<II', len(data), 8 + len(head)) + head + data + b'\0' * (-len(data) % 4)
@@ -2048,27 +2048,22 @@ def refresh_pipeline_seed(out):
 
 
 def warm_driver_cache(out):
-    """After an update that carries the shaders over: every prepared stage library is built into the graphics driver's
-    cache again (`nx2navi.exe --warm-shaders`). It takes seconds while the driver still has them. It takes minutes when
-    the update changed what a library is built with, which gives each one another entry in the driver's cache: without
-    this run every pipeline a draw first needed then compiled in play, which skipped that draw for some frames or made
-    it wait (on an RX 7900 XT 100 to 340 ms a library against 3 ms from the cache, after dynamic vertex input was
-    turned off for that driver). A run that fails is not an error of the build: the game checks the cache at every
-    start and warms it in the background itself (runtime/vk_pipeline.c lw_start)."""
+    """Refresh the seed pipelines and reuse completed stage-library work after validating
+    the saved preparation against the current Vulkan device and effective library recipe."""
     exe = out / EXE_NAME
     if not exe.is_file() or not (out / 'shader-prepared.bin').is_file():
         return
     refresh_pipeline_seed(out)
-    say("  the prepared shaders are built into the graphics driver's cache again")
+    say('  checking prepared pipelines and repairing missing libraries')
     t0 = time.monotonic()
     try:
-        rc = shader_run([str(exe), '--warm-shaders'], cwd=str(out), build_only=True)
+        rc = shader_run([str(exe), '--refresh-shaders'], cwd=str(out), build_only=True)
     except OSError as e:
         rc = str(e)
     if rc:
-        say(f'  that did not finish ({rc}); the game does it in the background while it runs')
+        say(f'  that did not finish ({rc}); the game can repair missing libraries during play')
     else:
-        say(f"  driver's cache warm in {time.monotonic() - t0:.0f} s")
+        say(f"  pipeline refresh finished in {time.monotonic() - t0:.0f} s")
 
 
 def step_shaders(out, update=False):

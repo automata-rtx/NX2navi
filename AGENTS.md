@@ -2,6 +2,12 @@
 
 Static recompilation of *Ocarina of Time* (Switch 2, ARM64, game version 1.1.1) into a native Windows x86-64 exe with a Vulkan renderer. Design: [docs/architecture.md](docs/architecture.md). Toolchain, build commands and tests: [docs/building.md](docs/building.md). The players' launcher, setup and updates: [docs/launcher.md](docs/launcher.md).
 
+## Evidence before work
+
+Do not implement or delegate speculative work. Before scheduling a fix, broader build, or game run, identify the observed failure or explicit requirement, what should work at this stage and any foundation it still needs, and the outcome that would distinguish the plausible explanations. Use existing evidence and verified working upstream or dependency behavior when relevant. If evidence is missing, gather the cheapest observation that can distinguish the explanations.
+
+When failures recur, stop patching individual cases. Trace the full producer-to-consumer path against verified working behavior and test the shared explanation across affected paths. Measure progress against the user's acceptance test.
+
 ## Game content boundary
 
 The repository's additions are all rights reserved (`LICENSE-ADDITIONS`). It never holds game data: game data lives outside it and every derived file stays in ignored folders.

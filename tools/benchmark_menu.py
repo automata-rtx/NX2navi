@@ -2,7 +2,7 @@
 
 import ctypes as c
 from ctypes import wintypes as w
-import os, threading, time
+import os, re, threading, time
 from benchmark_processes import competing
 
 k = c.WinDLL("kernel32", use_last_error=True)
@@ -43,7 +43,8 @@ class MenuGate:
                     "library warm: ends for this run",
                     "library warm: the prepared libraries are cold again",
                 )
-                reason = next((s for s in conditions if s in msg), None)
+                terminal = re.search(r"library reuse: terminal ([a-z-]+)", msg)
+                reason = terminal.group(0) if terminal else next((s for s in conditions if s in msg), None)
                 if self.pid and competing(self.pid):
                     quiet_since = time.monotonic()
                 quiet = quiet_since is None or time.monotonic() - quiet_since >= 15

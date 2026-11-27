@@ -273,6 +273,12 @@ def run_route(args, folder, scene, reference):
             "library warm: done," in before_route
             or "driver's cache has the prepared libraries" in before_route
         )
+        terminal = re.search(r"library reuse: terminal ([a-z-]+)", before_route)
+        if terminal:
+            meta["library_reuse"] = terminal.group(1)
+            # A representative hit sample is comparable to the historical sample gate.
+            # Keep repair launches separate even when the repair succeeded.
+            warm = terminal.group(1) == "sample-reused"
         meta["comparable_fully_warm"] = warm and not overlaps
     finally:
         gate.cancel.set()

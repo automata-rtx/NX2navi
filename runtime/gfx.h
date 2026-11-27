@@ -65,6 +65,7 @@ void gfx_shader_disk_counts(uint64_t *sync, uint64_t *sync_ns, uint64_t *bg);   
 void gfx_shader_set_host(int float64, uint32_t sbuf_align, const uint32_t subgroup[3], uint32_t gather_bits, int zero_locals,
                          int bda);
 const uint8_t *gfx_shader_key(const GfxShader *s);          // the 32-byte cache key (stable while the translator is)
+const uint8_t *gfx_shader_translation_id(void);            // active 32-byte identity including host options
 const uint8_t *gfx_shader_input_id(const GfxShader *s);     // the 32-byte input id (stable across translators)
 // Where the translation in use came from: 0 the shader cache, under the current translator; 1 the shader cache, a
 // previous translator's (gfx_shader.c "Carry"); 2 translated in this process, so nothing was prepared from it.
@@ -164,9 +165,8 @@ typedef struct {
     // Queues the present and returns at once; the host present goes out at at_ns (kern_now_ns clock), at once when that
     // has passed or at_ns is 0.
     void (*present)(const tex_t *t, const int crop[4], uint64_t at_ns);
-    // The game starts a frame (nvn_api_obj.c nvnWindowAcquireTexture), after the image's own waits (the pacer's hold
-    // and the GPU's): the back end may hold it longer (vk_dlssg.c vk_dlssg_frame_start, Reflex's sleep for DLSS Frame
-    // Generation). NULL: nothing to do.
+    // The guest acquired a render image after the image's own waits. Reflex uses this as a fallback when no
+    // instrumented guest update paced the frame.
     void (*frame_start)(void);
     void (*finish)(void);
     void (*read_texels)(const tex_t *t, const view_t *v, const NVNcopyRegion *r, uint8_t *dst, uint64_t row, uint64_t img);
