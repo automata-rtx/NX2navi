@@ -1,0 +1,42 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -1412,7 +1412,7 @@
+         "{\"key\":\"sample-restore-vs\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
+     const GfxShader *fs = gfx_shader_own(sample_restore_probe_spv, sizeof sample_restore_probe_spv / sizeof *sample_restore_probe_spv,
+         "{\"key\":\"sample-restore-fs\",\"stage\":\"ps\",\"cbufs\":[],\"sbufs\":[],\"images\":[],"
+-        "\"textures\":[{\"binding\":0,\"cbuf_slot\":2,\"handle\":8,\"type\":2}]}");
++        "\"textures\":[{\"binding\":1,\"cbuf_slot\":2,\"handle\":8,\"type\":2}]}");
+     CHECK(vs && fs, "owned fullscreen and sampled shader modules");
+     static uint8_t control[2][0x880], code[2][0x80];
+     prog_t program = {.magic = NVN_PROG_MAGIC, .serial = nvn_new_serial(), .nstage = 2};
+--- a/tools/make_sample_restore_probe.py
++++ b/tools/make_sample_restore_probe.py
+@@ -1,7 +1,7 @@
+ """Build the fragment stage of the ordered sampled-texture restore probe.
+ 
+ Equivalent GLSL fragment code is `color = texture(source, uv)` with location-zero
+-vec2 input, location-zero vec4 output and binding zero of descriptor set zero.
++vec2 input, location-zero vec4 output and binding one of descriptor set zero.
+ """
+ from make_dlaa_mask import Asm, string
+ 
+@@ -19,7 +19,7 @@
+ a.op("dec", 71, uv, 30, 0)  # OpDecorate Location
+ a.op("dec", 71, color, 30, 0)
+ a.op("dec", 71, source, 34, 0)  # DescriptorSet
+-a.op("dec", 71, source, 33, 0)  # Binding
++a.op("dec", 71, source, 33, 1)  # Binding 0 is the NVN support buffer.
+ a.op("types", 19, void)
+ a.op("types", 33, fn, void)
+ a.op("types", 22, f32, 32)
+--- a/runtime/sample_restore_probe_spv.h
++++ b/runtime/sample_restore_probe_spv.h
+@@ -6,7 +6,7 @@
+     0x00000000, 0x00000001, 0x0007000f, 0x00000004, 0x00000001, 0x6e69616d, 0x00000000, 0x0000000c,
+     0x0000000d, 0x00030010, 0x00000001, 0x00000007, 0x00040047, 0x0000000c, 0x0000001e, 0x00000000,
+     0x00040047, 0x0000000d, 0x0000001e, 0x00000000, 0x00040047, 0x0000000e, 0x00000022, 0x00000000,
+-    0x00040047, 0x0000000e, 0x00000021, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
++    0x00040047, 0x0000000e, 0x00000021, 0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
+     0x00000002, 0x00030016, 0x00000004, 0x00000020, 0x00040017, 0x00000005, 0x00000004, 0x00000002,
+     0x00040017, 0x00000006, 0x00000004, 0x00000004, 0x00090019, 0x00000007, 0x00000004, 0x00000001,
+     0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001b, 0x00000008, 0x00000007,

@@ -1,0 +1,64 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2508,6 +2508,9 @@
+     uint64_t handle = finite || dynamic ? 0 : LEFT | ((uint64_t)SAMPLER << 20);
+     CHECK(probe_sample_draw(b, &program.program, &output, handle, indices, NULL, NULL), "native alias sample draw completed");
+     vk_texture_alias_probe_counts(&confirmed_writes, &confirmed_composed);
++    rt_log("vk: alias dynamic post-draw mode %d physical producers %llu->%llu compositions %llu->%llu", mode,
++           (unsigned long long)writes, (unsigned long long)confirmed_writes, (unsigned long long)composed,
++           (unsigned long long)confirmed_composed);
+     CHECK(confirmed_writes == writes && confirmed_composed > composed,
+           "drawing composed exact reads created no fabricated image writer");
+     const uint64_t observed_finite = vk_exec_pool_probe_finite_bindings() - finite_binds;
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -5159,6 +5159,8 @@
+     if (member) return member->kinds >> kind & 1 ? -1 : 0;
+     PoolAliasMember selected = {.slot = id};
+     int status = vk_texture_alias_sample_capture_locked((int)id, &selected.read, &selected.sample, &selected.image, force);
++    if ((id == 17 || id == 18) && cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS"))
++        rt_log("vk: alias dynamic capture member %u kind %u force %d status %d finite %d", id, kind, force, status, request->indices != NULL);
+     if (status <= 0) {
+         request->aliases->refused |= status < 0;
+         return status;
+@@ -5209,6 +5211,9 @@
+ static int pool_slot_binding_receipt(uint32_t id,uint32_t kinds,RcRegistryPosition *next) {
+     // A positionless refresh or earlier producer can leave a current source unavailable. Recheck it at
+     // the actual read before sealing that slot. A stand-in from maintenance carries no source receipt.
++    if ((id == 17 || id == 18) && cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS"))
++        rt_log("vk: alias dynamic receipt member %u kinds %#x missing %d kind2 image %p canonical %d",
++               id, kinds, PL.registration_gone[id], (void *)PL.image[2 * VK_POOL_TEX + id], PL.ps[id].selected.canonical);
+     if (PL.registration_gone[id] == POOL_SOURCE_REFUSED) return 0;
+     const PoolSlot *slot = &PL.ps[id];
+     int canonical = kinds && slot->selected.canonical && (slot->selected_kinds & kinds) == kinds;
+@@ -6047,6 +6052,9 @@
+         VkImage img;
+         VkTextureReadKey selected;
+         tex_info_full_sample(ex, &r, tok ? id | 1ull << 63 : 0, 0, 1, &ii, &img, 0, &selected, &current_sample);
++        if ((id == 17 || id == 18) && cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS"))
++            rt_log("vk: alias dynamic fill member %u kind %d token %llu registration state %d selected reg %llu image %p refused %d",
++                   id, k, (unsigned long long)tok, status, (unsigned long long)selected.registration, (void *)img, selected.refused);
+         if (selected.refused || (!img && (previously_issued >> k & 1)))
+             pool_sample_availability(id, POOL_SOURCE_REFUSED);
+         if (selected.registration) {
+@@ -10957,6 +10965,11 @@
+         int ready=!request.restore && !missing && eligible && !vk_texture_deferred() &&
+             (indices ? pool_selected_members_current(indices,read) : pool_order_current());
+         graphics_pool_restore = NULL;
++        if (cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS"))
++            rt_log("vk: alias dynamic issue scene %llu/%llu kinds %#x finite %d ready %d eligible %d missing %u reason %u deferred %d restore %d alias count %u refused %d pending %d",
++                   (unsigned long long)read.scene, (unsigned long long)read.ordinal, kinds, indices != NULL, ready,
++                   eligible, missing, reason, vk_texture_deferred(), request.restore != NULL,
++                   aliases.count, aliases.refused, graphics_pool_alias_pending(&aliases));
+         if (ready && !aliases.refused && !graphics_pool_alias_pending(&aliases))
+             *out = pool_hold_grant_locked(request.base, indices, read);
+         plat_mutex_unlock(&pool_mt);
+@@ -11115,6 +11128,8 @@
+     if (!draw->use.info->pool) return graphics_required_device_inputs(ex, draw);
+     uint32_t kinds = vk_exec_pool_shader_kinds(draw->state.vs) | vk_exec_pool_shader_kinds(draw->state.fs) |
+                      vk_exec_pool_shader_kinds(draw->state.ts);
++    if (cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS"))
++        rt_log("vk: alias dynamic pipeline ordered %d prefix %d kinds %#x finite only %d", ordered, allow_prefix, kinds, finite_only);
+     // A late 3D view can depend on the compatibility path's actual flat-to-3D copy.
+     if (!allow_prefix) for (uint32_t k = 0; k < VK_POOL_KINDS; k++)
+         if ((kinds >> k & 1) && (pool_kind_type(k) & 0xff) == 4) return VK_EXEC_GRAPHICS_READY;

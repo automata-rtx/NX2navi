@@ -1,0 +1,11 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -1619,7 +1619,7 @@
+     enum { SIDE = 32, LEFT_SLOT = 17, RIGHT_SLOT = 18, SAMP_SLOT = 3, COMPUTE = 5, SAMPLES = 32 };
+     const GfxShader *cs = gfx_shader_own(pool_dispatch_probe_spv, sizeof pool_dispatch_probe_spv / sizeof *pool_dispatch_probe_spv,
+         "{\"key\":\"pool-dispatch-cs\",\"stage\":\"cs\",\"cbufs\":[],\"images\":[],"
+-        "\"sbufs\":[{\"binding\":3,\"slot\":0,\"flags\":1}],\"textures\":["
++        "\"sbufs\":[{\"binding\":3,\"slot\":0,\"cb_slot\":0,\"cb_offset\":196,\"flags\":1}],\"textures\":["
+         "{\"binding\":1,\"type\":3,\"array\":32768,\"pool\":1,\"separate\":true},"
+         "{\"binding\":2,\"array\":4096,\"pool\":2,\"separate\":true}]}");
+     CHECK(cs, "owned pooled compute and reflected writable storage binding");

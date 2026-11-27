@@ -1,0 +1,224 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -581,6 +581,8 @@
+ int vk_mem_span_input_cpu_visible(const VkMemSpanCapture *);
+ // Value identity only, from this exact original allocation rather than a new VA selection.
+ int vk_mem_span_buffer_location(const VkMemSpanCapture *, const VkMemSpan *, RcRegistryBufferLocation *);
++// An installed and already synchronized mirror with its real imported twin. This never refreshes it.
++int vk_mem_span_gpa_donor(const VkMemSpanCapture *, const VkMemSpan *, RcRegistryBufferLocation *, VkBuffer *twin);
+ // The caller keeps the captured provider alive and proves/reuses the same span when recording the transfer.
+ RcRegistryResult vk_mem_span_buffer_fragments(const VkMemSpanCapture *, const VkMemSpan *,
+     uint64_t address, uint64_t size, RcRegistryGpuCapture, RcRegistryPosition,
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -4218,6 +4218,23 @@
+     return current && location->allocation;
+ }
+ 
++int vk_mem_span_gpa_donor(const VkMemSpanCapture *capture, const VkMemSpan *selected,
++                          RcRegistryBufferLocation *location, VkBuffer *twin) {
++    *location = (RcRegistryBufferLocation){0};
++    *twin = VK_NULL_HANDLE;
++    if (!capture || !selected || !capture->native_input || !capture->mirror_incarnation) return 0;
++    plat_mutex_lock_shared(&pool_lock);
++    const PoolRec *owner = capture->provider;
++    int current = owner->kind == POOL_IMPORT && !owner->smap && owner->buf && owner->publication &&
++        owner->acc_sub == msub && span_capture_match(capture, selected);
++    if (current) {
++        *location = (RcRegistryBufferLocation){owner->publication, capture->mirror_incarnation, selected->offset};
++        *twin = owner->buf;
++    }
++    plat_mutex_unlock_shared(&pool_lock);
++    return current;
++}
++
+ RcRegistryResult vk_mem_span_buffer_fragments(const VkMemSpanCapture *capture, const VkMemSpan *selected,
+     uint64_t address, uint64_t size, RcRegistryGpuCapture token, RcRegistryPosition read,
+     const VkMemBufferInlineProof *inline_proofs, uint32_t inline_count,
+--- a/runtime/vk_gpa.h
++++ b/runtime/vk_gpa.h
+@@ -51,6 +51,8 @@
+ void vk_gpa_write_abandon(VkGpaWriteScope *scope, int may_have_executed);
+ void vk_gpa_write_complete(VkGpaWriteScope *scope, uint64_t fence);
+ void vk_gpa_write_note_recorded(VkGpaWriteScope *, const VkGpaWriteOrigin *);
++// Optional donor proof from an already recorded, fully matched native primary/twin store plan.
++void vk_gpa_write_record_definite(VkGpaWriteScope *, const VkGpaEffectRange *, uint32_t count);
+ void vk_gpa_report_write_blocker(RcRegistryWrite, RcSourceRange);
+ int vk_gpa_write_prefix_ready(const VkGpaPrefixRequest *);
+ int vk_gpa_write_scene_may_need_prefix(uint64_t scene);
+--- a/runtime/vk_gpa.c
++++ b/runtime/vk_gpa.c
+@@ -127,6 +127,15 @@
+     GpaCoverage canonical;
+ } GpaSceneManifest;
+ static GpaSceneManifest *scene_manifests;
++// One single-invocation effect plan has at most 32 stores, or 16 primary/twin pairs.
++enum { GPA_DEFINITE_RANGES = 16, GPA_DEFINITE_SPANS = 32 };
++typedef struct {
++    VkMemSpanCapture *holds[GPA_DEFINITE_RANGES];
++    RcRegistryBufferSpan spans[GPA_DEFINITE_SPANS];
++    uint32_t held, count;
++    int invalid;
++} GpaDefiniteWrite;
++
+ struct VkGpaWriteScope {
+     struct VkGpaWriteScope *next;
+     GpaWriteRange *ranges;
+@@ -137,9 +146,11 @@
+     GpaSceneManifest *manifest;
+     RcRegistryPosition position;
+     VkGpaWriteOrigin origin;
++    GpaDefiniteWrite *definite;
+     int origin_recorded, settled;
+ };
+ static VkGpaWriteScope *write_scopes;
++static uint32_t definite_scopes;
+ static struct {uint64_t scopes,mappings,uncertainty,begin_ns,end_ns,map_joins,manifests,manifest_reuses;uint32_t live,peak;} writer_cost;
+ 
+ // The pending reservation is symbolic: an unknown shader needs one domain ticket, not one ticket per mapped pool.
+@@ -435,6 +446,10 @@
+     const GpaCoverage *coverage = scope->manifest ? &scope->manifest->canonical : &scope->canonical;
+     RcRegistryWriteCompletion completion = {scope->guard, coverage->written.items, coverage->uncertain.items,
+                                              coverage->written.count, coverage->uncertain.count};
++    const GpaDefiniteWrite *definite = scope->definite;
++    if (!coverage->unknown && definite && !definite->invalid &&
++        rc_registry_write_complete_gpa_projection(registry, &completion, definite->spans, definite->count) == RC_REGISTRY_OK)
++        return;
+     if (coverage->unknown || rc_registry_write_complete_extents(registry, &completion, 1) != RC_REGISTRY_OK)
+         rc_registry_write_guard_accumulate(registry, scope->guard);
+ }
+@@ -460,6 +475,7 @@
+         free(r->uncertain);
+     }
+     finish_canonical_scope(scope, fence, abandoned_execution);
++    if (scope->definite) --definite_scopes;
+     coverage_free(&scope->canonical);
+     if(scope->manifest && !--scope->manifest->refs) {
+         GpaSceneManifest *m=scope->manifest,**link=&scene_manifests;
+@@ -476,11 +492,18 @@
+     writer_cost.live--;writer_cost.end_ns+=plat_now_ns()-start;
+ }
+ 
++static void definite_release(GpaDefiniteWrite *write) {
++    if (!write) return;
++    for (uint32_t i = 0; i < write->held; i++) vk_mem_span_capture_release(&write->holds[i]);
++    free(write);
++}
++
+ static void write_scope_end(VkGpaWriteScope *scope,uint64_t fence,int abandoned_execution) {
+     if (!scope) return;
+     plat_mutex_lock(&gpa_lock);
+     if (!scope->settled) write_scope_settle_locked(scope, fence, abandoned_execution);
+     plat_mutex_unlock(&gpa_lock);
++    definite_release(scope->definite);
+     free(scope);
+ }
+ 
+@@ -698,6 +721,89 @@
+     return L2_WORD + blk * L2_N + (uint32_t)(page & (L2_N - 1));
+ }
+ 
++// Exact selected host mapping and actual primary/twin addresses for every page the emitted store can touch.
++static int definite_mapping_current(RcInterval span, uint64_t primary_delta, uint64_t twin_delta) {
++    const uint64_t end = span.address + span.range.size;
++    for (uint64_t at = span.address; at < end;) {
++        const uint64_t page_end = ((at >> PAGE_SHIFT) + 1) << PAGE_SHIFT;
++        uint64_t until = page_end < end ? page_end : end;
++        uint32_t word = page_word(at >> PAGE_SHIFT, 0);
++        uint32_t r = word ? G.storage.cpu[word] : 0;
++        if (!r || !G.authority[r].cpu_visible || G.aliases[r].alias ||
++            G.authority[r].lo > at || G.authority[r].hi < until) return 0;
++        const uint32_t *record = &G.storage.cpu[REC_WORD + r * REC_WORDS];
++        uint64_t primary = ((uint64_t)record[1] << 32) | record[0];
++        uint64_t twin = ((uint64_t)record[3] << 32) | record[2];
++        if (primary != primary_delta || twin != twin_delta || twin == primary) return 0;
++        const RcInterval *host = G.authority[r].host;
++        for (uint32_t i = 0; i < G.authority[r].host_count && at < until; i++) {
++            const RcInterval map = host[i];
++            const uint64_t map_end = map.address + map.range.size;
++            if (map_end <= at) continue;
++            if (map.address > at || map.mapping != span.mapping || map.range.backing != span.range.backing ||
++                map.range.offset + (at - map.address) != span.range.offset + (at - span.address)) return 0;
++            at = map_end < until ? map_end : until;
++        }
++        if (at != until) return 0;
++    }
++    return 1;
++}
++
++void vk_gpa_write_record_definite(VkGpaWriteScope *scope, const VkGpaEffectRange *ranges, uint32_t count) {
++    if (!scope || !ranges || !count || count > GPA_DEFINITE_RANGES || scope->whole_domain || !scope->guard.id)
++        return;
++    GpaDefiniteWrite *write = calloc(1, sizeof *write);
++    if (!write) return;
++    uint64_t primary[GPA_DEFINITE_SPANS], twin[GPA_DEFINITE_SPANS];
++    uint64_t remaining = GPA_DEFINITE_RANGES * sizeof(uint32_t);
++    for (uint32_t i = 0; i < count; i++) {
++        const VkGpaEffectRange range = ranges[i];
++        if (!range.size || range.size > remaining || ((range.addr | range.size) & 3) ||
++            i >= scope->count || range.addr != scope->ranges[i].lo ||
++            range.size != scope->ranges[i].hi - scope->ranges[i].lo) goto refuse;
++        remaining -= range.size;
++        VkMemSpan span;
++        VkMemSpanCapture **hold = &write->holds[write->held];
++        if (vk_mem_span_native_input(range.addr, range.size, 0, &span, hold) != RC_REGISTRY_OK) goto refuse;
++        write->held++;
++        RcRegistryBufferLocation location;
++        VkBuffer twin_buffer;
++        if (!vk_mem_span_gpa_donor(*hold, &span, &location, &twin_buffer)) goto refuse;
++        uint64_t primary_address = vk_gpa_device_address(span.buffer), twin_address = vk_gpa_device_address(twin_buffer);
++        if (!primary_address || !twin_address || primary_address == twin_address ||
++            span.offset > UINT64_MAX - primary_address || span.offset > UINT64_MAX - twin_address)
++            goto refuse;
++        RcInterval *mapped = NULL;
++        uint32_t mapped_count = vk_mem_span_input_intervals(*hold, range.addr, range.size, &mapped);
++        uint64_t at = range.addr, end = range.addr + range.size;
++        for (uint32_t j = 0; j < mapped_count && write->count < GPA_DEFINITE_SPANS; j++) {
++            RcInterval part = mapped[j];
++            if (!part.mapping || !rc_range_valid(part.range) || part.address != at || part.range.size > end - at)
++                break;
++            uint32_t k = write->count++;
++            write->spans[k] = (RcRegistryBufferSpan){part, {location.allocation, location.incarnation,
++                                                          location.offset + (at - range.addr)}};
++            primary[k] = primary_address + span.offset - range.addr;
++            twin[k] = twin_address + span.offset - range.addr;
++            at += part.range.size;
++        }
++        free(mapped);
++        if (at != end) goto refuse;
++    }
++    plat_mutex_lock(&gpa_lock);
++    int current = G.ready && scope->count == count && !scope->definite;
++    for (uint32_t i = 0; i < write->count && current; i++)
++        current = definite_mapping_current(write->spans[i].interval, primary[i], twin[i]);
++    if (current) {
++        scope->definite = write;
++        definite_scopes++;
++    }
++    plat_mutex_unlock(&gpa_lock);
++    if (current) return;
++refuse:
++    definite_release(write);
++}
++
+ // Capture only virtual pages currently projected by this block. Older scopes already hold their prior coverage.
+ static void write_scope_alias_block(GpaWriteRange *range, GpaCoverage *coverage, uint32_t blk,
+                                     uint64_t base, uint64_t lo, uint64_t hi) {
+@@ -750,6 +856,17 @@
+ static void page_put(uint32_t w, uint32_t r, uint32_t *retired) {
+     uint32_t blk = (w - L2_WORD) / L2_N, old = G.storage.cpu[w];
+     if (old == r) return;
++    if (definite_scopes) {
++        uint64_t page = (uint64_t)G.blk_l1[blk] * L2_N + (w - L2_WORD) % L2_N;
++        for (VkGpaWriteScope *scope = write_scopes; scope; scope = scope->next) {
++            GpaDefiniteWrite *write = scope->definite;
++            for (uint32_t i = 0; write && !write->invalid && i < write->count; i++) {
++                RcInterval span = write->spans[i].interval;
++                if ((span.address >> PAGE_SHIFT) <= page && page <= ((span.address + span.range.size - 1) >> PAGE_SHIFT))
++                    write->invalid = 1;
++            }
++        }
++    }
+     put(w, r);
+     if (!old && r) G.blk_pages[blk]++, G.mapped_pages++;
+     else if (old && !r) G.blk_pages[blk]--, G.mapped_pages--;

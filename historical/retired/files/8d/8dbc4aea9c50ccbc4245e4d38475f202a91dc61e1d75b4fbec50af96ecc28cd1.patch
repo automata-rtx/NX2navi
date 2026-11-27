@@ -1,0 +1,158 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -26,6 +26,7 @@
+ #include "pool_restore_probe_spv.h"
+ #include "pool_finite_probe_spv.h"
+ #include "pool_dispatch_probe_spv.h"
++#include "device_pointer_draw_spv.h"
+ 
+ #define SUBMITS 100
+ #define TAIL 10
+@@ -1907,10 +1908,11 @@
+ }
+ 
+ static int probe_sample_draw(const GfxBackend *b, const prog_t *program, tex_t *target, uint64_t bound_handle,
+-                             uint64_t pool_indices) {
++                             uint64_t pool_indices, const p_copy_b2b *seed, const p_bind_buf *storage) {
+     _Alignas(8) uint8_t stream[4096];
+     uint32_t side = target->d.width;
+     uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
++    if (seed) next = put(next, OP_COPY_B2B, seed, sizeof *seed);
+     const p_set_rt attachments = {.n = 1, .color = {target}};
+     next = put(next, OP_SET_RT, &attachments, sizeof attachments);
+     const p_clear_color clear = {0, 0xf, {0, 0, 0, 1}};
+@@ -1927,6 +1929,7 @@
+         const p_bind_buf uniforms = {NVN_STAGE_FS, 1, pool_indices, 16};
+         next = put(next, OP_BIND_UBO, &uniforms, sizeof uniforms);
+     }
++    if (storage) next = put(next, OP_BIND_SSBO, storage, sizeof *storage);
+     if (bound_handle) {
+         const p_bind_handles sample = {.stage = NVN_STAGE_FS, .n = 1, .h = {bound_handle}};
+         next = put(next, OP_BIND_TEX, &sample, sizeof sample);
+@@ -1936,6 +1939,58 @@
+     put(next, OP_END, NULL, 0);
+     uint64_t handle = (uint64_t)(uintptr_t)stream;
+     return b->fence_wait(b->submit(&handle, 1), UINT64_C(5000000000));
++}
++
++static int test_graphics_device_pointer(const GfxBackend *b, uint8_t *guest) {
++    enum { SIDE=32, PAGE=0x10000 };
++    const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv, sizeof hdr_fullscreen_spv / sizeof *hdr_fullscreen_spv,
++        "{\"key\":\"device-pointer-vs\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
++    const GfxShader *fs = gfx_shader_own(device_pointer_draw_spv, sizeof device_pointer_draw_spv / sizeof *device_pointer_draw_spv,
++        "{\"key\":\"device-pointer-fs\",\"stage\":\"ps\",\"cbufs\":[],\"textures\":[],\"images\":[],"
++        "\"sbufs\":[{\"binding\":1,\"slot\":0,\"cb_slot\":0,\"cb_offset\":328,\"flags\":0,\"ptr\":0}]}");
++    CHECK(vs && fs, "own fullscreen and readonly pointer-selected shader");
++    ProbeSampleProgram program = {0};
++    probe_sample_program(&program, vs, fs);
++
++    pool_t host={.magic=NVN_POOL_MAGIC,.flags=0x22,.mem=guest+0xc00000,.game_mem=guest+0xc00000,.size=0x100000};
++    pool_t physical={.magic=NVN_POOL_MAGIC,.flags=0x189,.mem=(uint8_t *)(uintptr_t)RT_GPU_VA_BASE,
++                     .game_mem=guest+0xa00000,.size=2*PAGE};
++    pool_t virtual={.magic=NVN_POOL_MAGIC,.flags=0x2a1,.mem=(uint8_t *)(uintptr_t)(RT_GPU_VA_BASE+2*PAGE),
++                    .size=PAGE,.span=PAGE};
++    CHECK(b->pool_init(&host,&host) && b->pool_init(&physical,&physical) && b->pool_init(&virtual,&virtual),
++          "make host result and CPU-invisible graphics pointer table");
++    tex_t target;
++    init_tex(&target, &host, 0, NVN_FORMAT_RGBA8);
++    target.serial=nvn_new_serial();
++    target.d.width=target.d.height=SIDE;
++    nvn_tex_layout(&target.d, &target.L);
++    const NVNcopyRegion full={0,0,0,SIDE,SIDE,1};
++    const float colors[2][4]={{1,0,0,1},{0,1,0,1}};
++    const uint32_t expected[2]={0xff0000ff,0xff00ff00};
++    const p_bind_buf table={.stage=NVN_STAGE_FS,.index=1,.addr=(uintptr_t)virtual.mem,.size=8};
++    uint32_t pixels[SIDE*SIDE];
++    for (unsigned phase=0; phase<2; phase++) {
++        const nvn_mapping_t map={(const NVNmemoryPool *)(const void *)&physical, (int64_t)phase*PAGE, 0, PAGE};
++        CHECK(b->pool_map_virtual(&virtual, 1, &map), "set graphics pointer mapping %u", phase);
++        uint8_t *payload=host.mem+0x20000+phase*PAGE;
++        uint64_t selected=(uintptr_t)payload;
++        memcpy(payload, colors[phase], sizeof colors[phase]);
++        memcpy(host.mem+0x50000, &selected, sizeof selected);
++        b->guest_written(selected, sizeof colors[phase]);
++        b->guest_written((uintptr_t)(host.mem+0x50000), sizeof selected);
++        const p_copy_b2b seed={(uintptr_t)(host.mem+0x50000), (uintptr_t)virtual.mem, sizeof selected};
++        CHECK(probe_sample_draw(b,&program.program,&target,0,0,&seed,&table), "ordered graphics pointer draw %u completed", phase);
++        b->read_texels(&target,NULL,&full,(uint8_t *)pixels,SIDE*sizeof *pixels,sizeof pixels);
++        for (unsigned i=0; i<SIDE*SIDE; i++)
++            CHECK(pixels[i]==expected[phase], "native fragment pointer %u pixel %u was %08x, expected %08x",
++                  phase,i,pixels[i],expected[phase]);
++    }
++    b->texture_release(&target);
++    b->pool_fini(&virtual);
++    b->pool_fini(&physical);
++    b->pool_fini(&host);
++    puts("probe-vkexec: actual fragment pointer table remap produced 1024 exact pixels per mapping");
++    return 0;
+ }
+ 
+ static int test_pool_restore(const GfxBackend *b, uint8_t *guest, int finite) {
+@@ -1998,7 +2053,7 @@
+         CHECK(pixels[0] == 0xff32cdef, "unrelated slot starts with real material");
+         vk_texture_register(COLD_SLOT, &textures[3], NULL);
+     }
+-    CHECK(probe_sample_draw(b, &pool_program.program, &textures[2], 0, uniform_addr),
++    CHECK(probe_sample_draw(b, &pool_program.program, &textures[2], 0, uniform_addr, NULL, NULL),
+           "first actual bindless draw completed");
+     CHECK(vk_exec_pool_probe_finite_bindings() == prior_bindings + (unsigned)finite,
+           "first draw only used a finite native grant in the uniform-index case");
+@@ -2015,7 +2070,7 @@
+     for (unsigned i = 0; i < SIDE * SIDE; i++) pixels[i] = replacement;
+     b->write_texels(&textures[1], NULL, &full, (const uint8_t *)pixels, SIDE * 4, sizeof pixels);
+     uint64_t right_handle = RIGHT_SLOT | ((uint64_t)SAMP_SLOT << 20);
+-    CHECK(probe_sample_draw(b, &direct_program.program, &textures[2], right_handle, 0),
++    CHECK(probe_sample_draw(b, &direct_program.program, &textures[2], right_handle, 0, NULL, NULL),
+           "new right source completed an exact direct draw");
+     b->read_texels(&textures[2], NULL, &full, (uint8_t *)pixels, SIDE * 4, sizeof pixels);
+     for (unsigned i = 0; i < SIDE * SIDE; i++)
+@@ -2028,7 +2083,7 @@
+     CHECK(vk_texture_restore_probe_evict(&textures[1]), "evict unpublished replacement right residency");
+     if (finite) CHECK(vk_texture_restore_probe_evict(&textures[3]), "evict unrelated current pool member");
+     uint64_t before = vk_texture_restore_probe_count();
+-    CHECK(probe_sample_draw(b, &pool_program.program, &textures[2], 0, uniform_addr),
++    CHECK(probe_sample_draw(b, &pool_program.program, &textures[2], 0, uniform_addr, NULL, NULL),
+           "required bindless draw completed after detaching selected sources");
+     CHECK(vk_exec_pool_probe_finite_bindings() == prior_bindings + 2 * (unsigned)finite,
+           "draw after restoration only used a finite native grant in the uniform-index case");
+@@ -2406,6 +2461,8 @@
+     int dispatch_only = dispatch_probe && !strcmp(dispatch_probe, "1");
+     const char *pointer_probe = cfg_get("NX2NAVI_PROBE_DEVICE_POINTER_TABLE");
+     int pointer_only = pointer_probe && !strcmp(pointer_probe, "1");
++    const char *graphics_pointer_probe = cfg_get("NX2NAVI_PROBE_GRAPHICS_DEVICE_POINTER");
++    int graphics_pointer_only = graphics_pointer_probe && !strcmp(graphics_pointer_probe, "1");
+     const char *b2t_probe = cfg_get("NX2NAVI_PROBE_PINNED_B2T");
+     int b2t_only = b2t_probe && !strcmp(b2t_probe, "1");
+     const char *storage_write_probe = cfg_get("NX2NAVI_PROBE_STORAGE_FIRST_WRITE");
+@@ -2430,6 +2487,8 @@
+         bad = test_ordered_texture_copy(b, guest);
+     } else if (b2t_only) {
+         bad = test_pinned_buffer_texture(b, guest);
++    } else if (graphics_pointer_only) {
++        bad = test_graphics_device_pointer(b, guest);
+     } else if (dispatch_only || pointer_only) {
+         bad = test_pool_dispatch(b, guest, pointer_only);
+     } else if (pool_only) {
+@@ -2483,6 +2542,10 @@
+     }
+     if (b2t_only) {
+         printf("probe-vkexec: ordered pinned B2T %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
++        return bad || errors;
++    }
++    if (graphics_pointer_only) {
++        printf("probe-vkexec: ordered graphics device pointer %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
+     }
+     if (dispatch_only || pointer_only) {
+--- /dev/null
++++ b/runtime/shaders/device_pointer_draw.frag
+@@ -0,0 +1,9 @@
++#version 450
++layout(set = 0, binding = 1, std430) readonly buffer SelectedColor {
++    vec4 color;
++} selectedColor;
++layout(location = 0) out vec4 outputColor;
++
++void main() {
++    outputColor = selectedColor.color;
++}

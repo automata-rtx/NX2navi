@@ -1,0 +1,75 @@
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -3304,8 +3304,9 @@
+            before->interval.address + before->interval.range.size == after->interval.address;
+ }
+ 
+-RcRegistryResult rc_registry_native_image_fragments(RcRegistry *r, const RcInterval *demands, uint32_t count,
+-    RcRegistryPosition read, RcRegistryNativeImageFragment *out, uint32_t capacity, uint32_t *fragment_count) {
++static RcRegistryResult native_image_fragments(RcRegistry *r, const RcInterval *demands, uint32_t count,
++    RcRegistryPosition read, uint64_t image, RcRegistryNativeImageFragment *out, uint32_t capacity,
++    uint32_t *fragment_count) {
+     if (fragment_count) *fragment_count = 0;
+     if (!r || !demands || !count || (capacity && !out) || !fragment_count || !rc_registry_position_valid(read))
+         return RC_REGISTRY_INVALID;
+@@ -3322,18 +3323,22 @@
+             slice.range.size = slice.end - slice.range.offset;
+             const Writer *held = writer_of(r, slice.binding.hold);
+             if (!slice.winner || slice.ambiguous || !slice.winner->confirmed || !held || held->image_forgotten ||
++                (image && slice.binding.image != image) ||
+                 (slice.winner->output.scene != read.scene && rc_registry_position_compare(slice.winner->output, r->handed) > 0) ||
+                 authority_overlaps(r, slice.range, native_projection_blocker, &slice)) {
+                 result = RC_REGISTRY_BLOCKED;
+                 break;
+             }
+-            RcRegistryNativeImageFragment fragment = {.interval = {
+-                .address = held->image_address + (slice.range.offset - held->interval.range.offset),
+-                .mapping = held->image_mapping, .range = slice.range},
+-                .binding = slice.binding, .output = slice.winner->output, .demand = i};
+-            if (used && native_fragment_adjacent(&out[used - 1], &fragment)) out[used - 1].interval.range.size += slice.range.size;
+-            else if (used == capacity) { result = RC_REGISTRY_CAPACITY; break; }
+-            else out[used++] = fragment;
++            if (!image) {
++                RcRegistryNativeImageFragment fragment = {.interval = {
++                    .address = held->image_address + (slice.range.offset - held->interval.range.offset),
++                    .mapping = held->image_mapping, .range = slice.range},
++                    .binding = slice.binding, .output = slice.winner->output, .demand = i};
++                if (used && native_fragment_adjacent(&out[used - 1], &fragment))
++                    out[used - 1].interval.range.size += slice.range.size;
++                else if (used == capacity) { result = RC_REGISTRY_CAPACITY; break; }
++                else out[used++] = fragment;
++            }
+             remaining.offset = slice.end;
+             remaining.size -= slice.range.size;
+         }
+@@ -3341,6 +3346,17 @@
+     if (result == RC_REGISTRY_OK) *fragment_count = used;
+     unlock_registry(r);
+     return result;
++}
++
++RcRegistryResult rc_registry_native_image_fragments(RcRegistry *r, const RcInterval *demands, uint32_t count,
++    RcRegistryPosition read, RcRegistryNativeImageFragment *out, uint32_t capacity, uint32_t *fragment_count) {
++    return native_image_fragments(r, demands, count, read, 0, out, capacity, fragment_count);
++}
++
++int rc_registry_native_image_covers(RcRegistry *r, uint64_t image, const RcInterval *demands, uint32_t count,
++                                    RcRegistryPosition read) {
++    uint32_t fragments;
++    return image && native_image_fragments(r, demands, count, read, image, NULL, 0, &fragments) == RC_REGISTRY_OK;
+ }
+ 
+ static void finish_writer_locked(RcRegistry *r, uint32_t index, int cpu_visible, int notify);
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -509,6 +509,10 @@
+ // The caller retains actual native providers and repeats this query at the original read before using them.
+ RcRegistryResult rc_registry_native_image_fragments(RcRegistry *, const RcInterval *demands, uint32_t count,
+     RcRegistryPosition read, RcRegistryNativeImageFragment *, uint32_t capacity, uint32_t *fragment_count);
++// True only if every demand has the same validated native winner. The caller still retains that image and
++// validates its actual mapping and LOAD operation before committing a new output.
++int rc_registry_native_image_covers(RcRegistry *, uint64_t image, const RcInterval *demands, uint32_t count,
++                                    RcRegistryPosition read);
+ // Retire only the matching image hold set after a readback. Visible spans are sorted nonoverlapping guest byte
+ // ranges actually transferred to the captured destinations. Uncovered parts retain foreign authority.
+ RcRegistryResult rc_registry_image_hold_readback(RcRegistry *, uint64_t image, const RcRegistryImageWriteExtent *,

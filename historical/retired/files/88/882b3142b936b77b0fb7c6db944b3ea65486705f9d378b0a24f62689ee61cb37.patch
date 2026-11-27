@@ -1,0 +1,1471 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -231,6 +231,7 @@
+     uint64_t fence;
+     VkGpaWriteScope *gpa_writes;
+     int committed_gpa;
++    struct TwinUse *compare_uses;
+     TextureImagePublication *images; // exact sampled images retained by this descriptor-packet completion owner
+     PacketBlock *packets;
+     uint32_t packet_bytes;
+@@ -978,6 +979,8 @@
+     scratch_destroy_detached(detached, count);
+ }
+ 
++static void twin_use_release(struct TwinUse *use);
++
+ static void cb_finish(CbRes *r, int completed, int may_have_executed) {
+     RWT_COMPLETION(work_completion,r->fence);
+     RWT_CHAIN(work_cleanup,RWT_REGION_COMPLETION);
+@@ -1036,6 +1039,7 @@
+         if (!kept) free(packet);
+         packet = next;
+     }
++    twin_use_release(r->compare_uses);
+     vk_texture_publication_release(r->images);
+     for (int i = 0; i < r->ninput_providers; i++) vk_mem_input_provider_release(r->input_providers[i]);
+     free(r->input_providers);
+@@ -1317,19 +1321,6 @@
+     vkCmdPipelineBarrier2(cb, &di);
+ }
+ 
+-// The lazy storage-format owner still queues its own clear ahead of the first command that can bind it.
+-static void make_dummy(int i, VkFormat fmt, const VkClearColorValue *clear, VkImage *image, VmaAllocation *alloc,
+-                       VkImageView *view, VkImageView *sview) {
+-    VkCtx *c = vk_ctx();
+-    VkImageCreateInfo ii = dummy_image_info(i, fmt);
+-    VmaAllocationCreateInfo ia = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+-    if (vmaCreateImage(c->vma, &ii, &ia, image, alloc, NULL) != VK_SUCCESS) rt_fatal("vk: stand-in image %d failed", i);
+-    if (dummy_image_views(c, i, fmt, *image, view, sview) != VK_SUCCESS) rt_fatal("vk: stand-in view failed");
+-    VkCommandBuffer cb = vk_upload_begin();
+-    dummy_image_clear(cb, i, *image, clear);
+-    vk_upload_end();
+-}
+-
+ // Sampled stand-ins read as mid grey, opaque: a missing roughness or metalness map gives a middling value, a missing
+ // two-channel normal map a flat normal, a missing colour map grey. Storage stand-ins (any format, written by shaders that
+ // have no image) start at zero.
+@@ -1348,28 +1339,223 @@
+     VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16B16A16_UINT,
+     VK_FORMAT_R16G16B16A16_SINT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT,
+     VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32, VK_FORMAT_B10G11R11_UFLOAT_PACK32};
+-static struct { int used, di; VkFormat fmt; VkImage image; VmaAllocation alloc; VkImageView view, sview; } SD[48];
+-
+-static VkImageView storage_dummy(int di, int code) {
+-    VkFormat fmt = code > 0 && code < 40 ? tex_format[code] : VK_FORMAT_R8G8B8A8_UNORM;
+-    if (fmt == VK_FORMAT_R8G8B8A8_UNORM || dinfo[di].s != VK_SAMPLE_COUNT_1_BIT) return Z.img[di].sview;
+-    for (int i = 0; i < 48; i++) {
+-        if (!SD[i].used) {
+-            SD[i].used = 1, SD[i].di = di, SD[i].fmt = fmt;
+-            make_dummy(di, fmt, &DUMMY_STORAGE, &SD[i].image, &SD[i].alloc, &SD[i].view, &SD[i].sview);
+-            return SD[i].sview;
+-        }
+-        if (SD[i].di == di && SD[i].fmt == fmt) return SD[i].sview;
+-    }
+-    return Z.img[di].sview;
+-}
+-
+ static int fixed_peak_add(RcAdmissionVector *total, const RcAdmissionVector *part) {
+     for (unsigned d = 0; d < RC_ADMISSION_MAX_DOMAINS; d++) {
+         if (part->amount[d] > UINT64_MAX - total->amount[d]) return 0;
+         total->amount[d] += part->amount[d];
+     }
+     return 1;
++}
++
++static VkImageViewType res_view_type(uint16_t type);
++static int dummy_index(VkImageViewType type, int ms);
++
++#define SD_FORMATS (sizeof tex_format / sizeof *tex_format)
++typedef struct {
++    uint8_t shape, format;
++} StorageStandinKey;
++typedef struct {
++    StorageStandinKey key;
++    DrawDummyImage native;
++} StorageStandinItem;
++typedef struct {
++    StorageStandinItem items[DV_COUNT * SD_FORMATS];
++    unsigned count;
++    VkResult result;
++    RcVmaDependency dependency;
++} StorageStandinPlan;
++
++// These are device-lifetime descriptors. No image is replaced while a native set can still contain its view.
++// Inspect/publish under the texture lock. Planning and native materialization use the exclusive parked recorder.
++static DrawDummyImage SD[DV_COUNT][SD_FORMATS];
++static StorageStandinItem storage_unproven[DV_COUNT * SD_FORMATS];
++static unsigned storage_unproven_count;
++static uint64_t storage_unproven_sequence;
++
++static int storage_standin_key(int shape, int code, StorageStandinKey *key) {
++    if (shape < 0 || shape >= DV_COUNT || code < 0 || (unsigned)code >= SD_FORMATS) return 0;
++    // Fixed single-sample RGBA views have storage usage. The sampled-MS fixed image does not.
++    if (tex_format[code] == VK_FORMAT_R8G8B8A8_UNORM)
++        code = dinfo[shape].s == VK_SAMPLE_COUNT_1_BIT ? 0 : 25;
++    *key = (StorageStandinKey){(uint8_t)shape, (uint8_t)code};
++    return 1;
++}
++
++static VkImageView storage_dummy(int shape, int code) {
++    StorageStandinKey key;
++    if (!storage_standin_key(shape, code, &key)) return VK_NULL_HANDLE;
++    return key.format ? SD[key.shape][key.format].sview : Z.img[key.shape].sview;
++}
++
++static void storage_standin_destroy(VkCtx *c, DrawDummyImage *image) {
++    if (image->sview && image->sview != image->view) vkDestroyImageView(c->device, image->sview, NULL);
++    if (image->view) vkDestroyImageView(c->device, image->view, NULL);
++    if (image->image || image->alloc) resource_core_vma_destroy_image(c->vma, image->image, image->alloc);
++    *image = (DrawDummyImage){0};
++}
++
++static VkResult storage_standins_materialize(VkCtx *c, StorageStandinPlan *plan) {
++    const VmaAllocationCreateInfo device = {
++        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
++        .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
++    };
++    RcVmaRequest request = {.producer = RC_BUDGET_TEXTURE, .required = 1};
++    VkImageCreateInfo images[DV_COUNT * SD_FORMATS];
++    VmaAllocationCreateInfo placement[DV_COUNT * SD_FORMATS];
++    RcAdmissionVector total = {{0}};
++    plan->dependency = (RcVmaDependency){0};
++    for (unsigned i = 0; i < plan->count; i++) {
++        StorageStandinKey key = plan->items[i].key;
++        VkImageCreateInfo image = dummy_image_info(key.shape, tex_format[key.format]);
++        image.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++        VkImageFormatProperties support;
++        VkResult result = vkGetPhysicalDeviceImageFormatProperties(c->phys, image.format, image.imageType,
++            image.tiling, image.usage, image.flags, &support);
++        if (result != VK_SUCCESS) return result;
++        if (!(support.sampleCounts & image.samples) || support.maxArrayLayers < image.arrayLayers)
++            return VK_ERROR_FORMAT_NOT_SUPPORTED;
++        images[i] = image;
++        RcAdmissionVector peak;
++        result = resource_core_vma_image_peak(&request, &images[i], &device, &placement[i], &peak);
++        if (result != VK_SUCCESS) return result;
++        if (!fixed_peak_add(&total, &peak)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++    }
++    RcBudgetTicket reservation = {0};
++    resource_core_budget_readiness(1, &plan->dependency.before);
++    plan->dependency.selected = 1;
++    plan->dependency.peak = total;
++    RcAdmissionStatus admitted = resource_core_budget_reserve(request.producer, 1, &total, &reservation);
++    if (admitted == RC_ADMISSION_REFUSED || admitted == RC_ADMISSION_NO_RECORDS) return VK_NOT_READY;
++    if (admitted != RC_ADMISSION_OK) return VK_ERROR_FEATURE_NOT_PRESENT;
++    request.peak_ticket = &reservation;
++    RcVmaDependency failed_placement = {0};
++    request.dependency = &failed_placement;
++    VkResult result = VK_SUCCESS;
++    for (unsigned i = 0; i < plan->count && result == VK_SUCCESS; i++) {
++        StorageStandinItem *item = &plan->items[i];
++        DrawDummyImage *image = &item->native;
++        result = resource_core_vma_create_image(&request, c->vma, &images[i], &placement[i],
++                                                &image->image, &image->alloc, NULL, NULL);
++        if (result == VK_SUCCESS && (!image->image || !image->alloc)) result = VK_ERROR_INITIALIZATION_FAILED;
++        if (result == VK_SUCCESS) {
++            unsigned shape = item->key.shape;
++            VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++                .image = image->image, .format = images[i].format,
++                .viewType = dinfo[shape].f ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : dinfo[shape].vt,
++                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, dinfo[shape].layers}};
++            result = vkCreateImageView(c->device, &view, NULL, &image->view);
++            if (result == VK_SUCCESS && !image->view) result = VK_ERROR_INITIALIZATION_FAILED;
++            if (result == VK_SUCCESS) image->sview = image->view;
++        }
++    }
++    plan->dependency.owner_full = failed_placement.owner_full;
++    if (resource_core_budget_cancel(&reservation) != RC_ADMISSION_OK)
++        rt_fatal("vk: typed storage stand-ins lost their allocation reservation");
++    return result;
++}
++
++static int storage_standins_parked(void *opaque) {
++    StorageStandinPlan *plan = opaque;
++    VkCtx *c = vk_ctx();
++    if (storage_unproven_count || !c) {
++        plan->result = VK_ERROR_INITIALIZATION_FAILED;
++        return 1;
++    }
++    plan->result = storage_standins_materialize(c, plan);
++    uint64_t sequence = 0, completed = 0;
++    if (plan->result == VK_SUCCESS && !vk_sync_stopping() && !vk_device_is_lost()) {
++        VkCommandBuffer cb = vk_upload_begin();
++        if (cb) sequence = vk_upload_recording_sequence(cb);
++        if (sequence)
++            for (unsigned i = 0; i < plan->count; i++)
++                dummy_image_clear(cb, plan->items[i].key.shape, plan->items[i].native.image, &DUMMY_STORAGE);
++        vk_upload_end();
++        if (sequence && vk_upload_flush(1) >= sequence) vk_upload_progress(NULL, &completed);
++        if (!sequence || completed < sequence) plan->result = VK_ERROR_INITIALIZATION_FAILED;
++    }
++    if (vk_device_is_lost() || vk_sync_stopping()) plan->result = VK_ERROR_DEVICE_LOST;
++    if (plan->result != VK_SUCCESS) {
++        if (sequence && completed < sequence) {
++            memcpy(storage_unproven, plan->items, plan->count * sizeof *plan->items);
++            storage_unproven_count = plan->count;
++            storage_unproven_sequence = sequence;
++        } else for (unsigned i = 0; i < plan->count; i++)
++            storage_standin_destroy(c, &plan->items[i].native);
++    }
++    return 1;
++}
++
++VkResult vk_exec_draw_storage_standins_prepare(VkExec *ex, const VkPipeInfo *selected, int allow_ordered) {
++    // Existing fully selected recipes are lookup-only. A required cold set has one transaction for every missing key.
++    uint8_t needed[DV_COUNT][SD_FORMATS] = {{0}};
++    unsigned count = 0;
++    int locked = 0;
++    for (uint32_t i = 0; i < selected->n_bindings; i++) {
++        const VkPipeBinding *binding = &selected->bindings[i];
++        if (binding->kind != GFX_RES_IMG || binding->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) continue;
++        if (!locked) {
++            vk_texture_lock();
++            locked = 1;
++        }
++        const GfxShaderRes *r = binding->res;
++        StorageStandinKey key;
++        if (!storage_standin_key(dummy_index(res_view_type(r->type), (r->type & 0x200) != 0), r->format, &key)) {
++            vk_texture_unlock();
++            return VK_ERROR_FORMAT_NOT_SUPPORTED;
++        }
++        if (key.format && !SD[key.shape][key.format].sview && !needed[key.shape][key.format]) {
++            needed[key.shape][key.format] = 1;
++            count++;
++        }
++    }
++    if (locked) vk_texture_unlock();
++    if (!count) return VK_SUCCESS;
++    if (!allow_ordered) return VK_NOT_READY;
++
++    StorageStandinPlan plan = {0};
++    for (int shape = 0; shape < DV_COUNT; shape++)
++        for (unsigned format = 1; format < SD_FORMATS; format++)
++            if (needed[shape][format])
++                plan.items[plan.count++].key = (StorageStandinKey){(uint8_t)shape, (uint8_t)format};
++    uint64_t observed_prior = 0;
++    for (;;) {
++        VkSyncProgressResult progress = vk_exec_graphics_progress_prepare(ex, storage_standins_parked, &plan);
++        if (progress == VK_SYNC_PROGRESS_UNAVAILABLE) return VK_NOT_READY;
++        if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT) {
++            // A cleared but unpublished set can be destroyed once its upload is known complete.
++            if (plan.result == VK_SUCCESS)
++                for (unsigned i = 0; i < plan.count; i++) storage_standin_destroy(vk_ctx(), &plan.items[i].native);
++            return VK_ERROR_DEVICE_LOST;
++        }
++        if (plan.result == VK_SUCCESS) {
++            vk_texture_lock();
++            for (unsigned i = 0; i < plan.count; i++) {
++                StorageStandinItem *item = &plan.items[i];
++                DrawDummyImage *entry = &SD[item->key.shape][item->key.format];
++                if (entry->image || !item->native.sview) rt_fatal("vk: typed storage stand-in publication changed during prepare");
++                *entry = item->native;
++            }
++            vk_texture_unlock();
++            return VK_SUCCESS;
++        }
++        progress = vk_exec_texture_capacity(ex, &plan.dependency, plan.result, NULL, NULL, &observed_prior);
++        if (progress != VK_SYNC_PROGRESS_COMPLETE)
++            return progress == VK_SYNC_PROGRESS_STOPPED ? VK_ERROR_DEVICE_LOST : plan.result;
++    }
++}
++
++static void storage_standins_shutdown(VkCtx *c) {
++    uint64_t completed = 0;
++    if (storage_unproven_count) vk_upload_progress(NULL, &completed);
++    if (storage_unproven_count && completed < storage_unproven_sequence)
++        rt_fatal("vk: cannot retire typed storage stand-ins without actual upload completion");
++    for (unsigned i = 0; i < storage_unproven_count; i++)
++        storage_standin_destroy(c, &storage_unproven[i].native);
++    storage_unproven_count = 0;
++    storage_unproven_sequence = 0;
++    for (int shape = 0; shape < DV_COUNT; shape++)
++        for (unsigned format = 1; format < SD_FORMATS; format++)
++            storage_standin_destroy(c, &SD[shape][format]);
+ }
+ 
+ static void fixed_draw_destroy(VkCtx *c, const FixedDrawResources *resources) {
+@@ -1555,6 +1741,13 @@
+ 
+ static void twins_release(VkCtx *c);
+ 
++void vk_exec_draw_fallback_shutdown(void) {
++    VkCtx *c = vk_ctx();
++    if (!c || vk_device_is_lost()) return;
++    twins_release(c);
++    storage_standins_shutdown(c);
++}
++
+ // The draw-local resources are released after an idle probe. Fixed stand-ins belong to the device shutdown.
+ static void mesh_ring_release(VkCtx *c);
+ static void pool_marks_release(VkCtx *c);
+@@ -1584,13 +1777,7 @@
+     if (vk_ctx()) mesh_ring_release(vk_ctx()), pool_marks_release(vk_ctx());   // made without the stand-ins below too
+     VkCtx *c = vk_ctx();
+     if (!c) return;
+-    twins_release(c);
+-    for (int i = 0; i < 48 && SD[i].used; i++) {
+-        if (SD[i].sview != SD[i].view) vkDestroyImageView(c->device, SD[i].sview, NULL);
+-        vkDestroyImageView(c->device, SD[i].view, NULL);
+-        vmaDestroyImage(c->vma, SD[i].image, SD[i].alloc);
+-    }
+-    memset(SD, 0, sizeof SD);
++    vk_exec_draw_fallback_shutdown();
+     nvn_hm_clear(&binding_recipes, NULL);
+     for (size_t i = 0; i < BIND_FAMILY_BUCKETS; i++) {
+         BindingFamily *f = binding_families[i];
+@@ -3507,6 +3694,13 @@
+ }
+ 
+ static _Thread_local int twin_dispatch;
++static void twin_capture_view(const VkTexImage *, const view_t *, int, uint64_t, const GfxShaderRes *,
++                              VkTextureReadKey, int, VkDescriptorImageInfo *);
++static int twin_compare_resource(const GfxShaderRes *resource) {
++    VkImageViewType type = res_view_type(resource->type);
++    return (resource->type & 0x400) && !resource->separate &&
++        (type == VK_IMAGE_VIEW_TYPE_2D || type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
++}
+ static const VkTextureSample *graphics_sample(const GfxShaderRes *resource, uint64_t handle, VkTextureSample *out);
+ static int graphics_samples_active(void);
+ 
+@@ -3537,7 +3731,8 @@
+             }
+         } else {
+             unsigned flags = demanded ? VK_TEXTURE_READ_REQUIRED : 0;
+-            if (r->exact || vk_dlaa_swap_img || twin_dispatch || ex->dc->mo_ovr_on) flags |= VK_TEXTURE_READ_FORCE_COMPAT;
++            if (r->exact || vk_dlaa_swap_img || (twin_dispatch && !twin_compare_resource(r)) || ex->dc->mo_ovr_on)
++                flags |= VK_TEXTURE_READ_FORCE_COMPAT;
+             VkTextureSample sample;
+             VkTextureSampleStatus status;
+             // Pure views of this same slot under the texture lock share one qualified source selection.
+@@ -3591,6 +3786,8 @@
+         VkTextureReadKey key = {.registration = registration, .native_slot = native, .canonical = canonical};
+         if (img) view = get_view_actual(ex, img, &v, hv, r->type, storage, image,
+                                         demanded || flat3d_pool_consuming, key);
++        if (view && !storage && *image == img->image)
++            twin_capture_view(img, &v, hv, h, r, key, historical, out);
+         if (view && !storage && !historical) {
+             if (*image == img->image) vk_texture_registration_note_locked(native, img, &v, hv);
+             if (selected && registration && (*image == img->image || vk_texture_flat3d_selected_current_locked(key, *image)))
+@@ -3616,6 +3813,10 @@
+         layout = VK_IMAGE_LAYOUT_GENERAL;
+         int di = dummy_index(res_view_type(r->type), ms);
+         view = storage ? storage_dummy(di, r->format) : Z.img[di].view;
++        if (!view && storage) {
++            vk_exec_required_graphics_unavailable(ex, 0, "typed storage stand-in is unavailable");
++            return 0;
++        }
+     }
+     if (!samp) samp = r->type & 0x400 ? Z.samp_shadow : Z.samp;
+     *out = (VkDescriptorImageInfo){separate || storage ? VK_NULL_HANDLE : samp, view, layout};
+@@ -5819,29 +6020,17 @@
+ // that samples it (a dispatch is outside any render pass), and the dispatch samples the twin. Draws keep the colour
+ // image: a copy cannot go inside their pass.
+ // NX2NAVI_DEPTH_TWIN=0: off.
+-#define TWINS 8
+-typedef struct { VkImage src, img; VmaAllocation mem; VkImageView view[2]; uint32_t w, h, layers; VkFormat fmt; } Twin;
+-static Twin twins[TWINS];
+-static unsigned twin_next;
+-// op_dispatch*: the resources being bound are a dispatch's, on this thread (the replay workers record draws meanwhile)
+-static VkBuffer twin_buf;
+-static VmaAllocation twin_buf_mem;
+-static VkDeviceSize twin_buf_cap;
+-
+-static void twin_free(void *arg) {   // completion thread, after the last submission that may sample it
+-    Twin *t = arg;
+-    VkCtx *c = vk_ctx();
+-    for (int k = 0; k < 2; k++)
+-        if (t->view[k]) vkDestroyImageView(c->device, t->view[k], NULL);
+-    vmaDestroyImage(c->vma, t->img, t->mem);
+-    free(t);
+-}
+-
+-typedef struct { VkBuffer buf; VmaAllocation mem; } TwinBuf;
+-static void twin_buf_free(void *arg) {   // completion thread, after the last submission that may copy through it
+-    TwinBuf *b = arg;
+-    vmaDestroyBuffer(vk_ctx()->vma, b->buf, b->mem);
+-    free(b);
++static int twin_probe_force;
++static uint64_t twin_probe_copies;
++
++void vk_exec_draw_probe_force_compare(void) { twin_probe_force = 1; }
++uint64_t vk_exec_draw_probe_compare_copies(void) { return twin_probe_copies; }
++
++int vk_exec_draw_probe_typed_storage_ready(void) {
++    vk_texture_lock();
++    int ready = storage_dummy(DV_2D, 11) != VK_NULL_HANDLE;
++    vk_texture_unlock();
++    return ready;
+ }
+ 
+ static VkFormat twin_format(const VkTexImage *img) {
+@@ -5861,113 +6050,507 @@
+         rt_log("vk_exec: %s under a compare sampler: %s", i ? "R16_UNORM" : "R32_SFLOAT",
+                compares[i] ? "compared by the driver" : "sampled through a depth twin in compute passes");
+     }
+-    return compares[i] ? VK_FORMAT_UNDEFINED : df;
++    return compares[i] && !twin_probe_force ? VK_FORMAT_UNDEFINED : df;
++}
++
++typedef struct TwinImage {
++    unsigned refs;
++    VkImage image;
++    VmaAllocation allocation;
++    VkImageView view;
++} TwinImage;
++typedef struct TwinTransfer {
++    unsigned refs;
++    VkBuffer buffer;
++    VmaAllocation allocation;
++    VkDeviceSize capacity;
++} TwinTransfer;
++typedef struct {
++    VkImage source;
++    VkFormat format;
++    VkImageViewType view_type;
++    uint32_t base_level, levels, base_layer, layers, width, height;
++} TwinKey;
++typedef struct TwinUse {
++    struct TwinUse *next;
++    TwinImage *image;
++    TwinTransfer *transfer;
++    VkTexturePresentSource *source;
++} TwinUse;
++typedef struct TwinBinding {
++    struct TwinBinding *next;
++    VkDescriptorImageInfo *descriptor;
++    VkTextureReadKey source_key;
++    int logical, historical;
++} TwinBinding;
++typedef struct TwinPlanItem {
++    struct TwinPlanItem *next;
++    TwinKey key;
++    TwinBinding *bindings;
++    VkTexImage source;
++    TwinUse *use;
++    int created;
++} TwinPlanItem;
++typedef struct {
++    TwinPlanItem *items;
++    TwinTransfer *transfer;
++    VkDeviceSize bytes;
++    int created_transfer, logical;
++    uint64_t registration;
++    const char *phase;
++    VkResult result;
++    RcVmaDependency dependency;
++} TwinPlan;
++
++#define TWINS 8
++static struct { TwinKey key; TwinImage *image; } twins[TWINS];
++static unsigned twin_next;
++static TwinTransfer *twin_transfer;
++
++// These references belong either to the cache, a preparation receipt, or an actual recording's completion owner.
++static TwinImage *twin_image_retain(TwinImage *image) {
++    if (image) __atomic_fetch_add(&image->refs, 1, __ATOMIC_RELAXED);
++    return image;
++}
++
++static void twin_image_release(TwinImage *image) {
++    if (!image || __atomic_sub_fetch(&image->refs, 1, __ATOMIC_ACQ_REL)) return;
++    VkCtx *c = vk_ctx();
++    if (image->view) vkDestroyImageView(c->device, image->view, NULL);
++    if (image->allocation) resource_core_vma_destroy_image(c->vma, image->image, image->allocation);
++    free(image);
++}
++
++static TwinTransfer *twin_transfer_retain(TwinTransfer *buffer) {
++    if (buffer) __atomic_fetch_add(&buffer->refs, 1, __ATOMIC_RELAXED);
++    return buffer;
++}
++
++static void twin_transfer_release(TwinTransfer *buffer) {
++    if (!buffer || __atomic_sub_fetch(&buffer->refs, 1, __ATOMIC_ACQ_REL)) return;
++    if (buffer->allocation) resource_core_vma_destroy_buffer(vk_ctx()->vma, buffer->buffer, buffer->allocation);
++    free(buffer);
++}
++
++static void twin_use_release(TwinUse *use) {
++    while (use) {
++        TwinUse *next = use->next;
++        vk_texture_present_release(use->source);
++        twin_image_release(use->image);
++        twin_transfer_release(use->transfer);
++        free(use);
++        use = next;
++    }
++}
++
++static void twin_plan_release(TwinPlan *plan) {
++    if (!plan) return;
++    TwinPlanItem *item = plan->items;
++    while (item) {
++        TwinPlanItem *next = item->next;
++        for (TwinBinding *binding = item->bindings; binding;) {
++            TwinBinding *later = binding->next;
++            free(binding);
++            binding = later;
++        }
++        twin_use_release(item->use);
++        free(item);
++        item = next;
++    }
++    twin_transfer_release(plan->transfer);
++    free(plan);
++}
++
++static VkImageCreateInfo twin_image_create_info(const TwinKey *key) {
++    return (VkImageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++        .imageType = VK_IMAGE_TYPE_2D, .format = key->format, .extent = {key->width, key->height, 1},
++        .mipLevels = key->levels, .arrayLayers = key->layers, .samples = VK_SAMPLE_COUNT_1_BIT,
++        .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
++}
++
++static VkResult twin_image_materialize(VkCtx *c, const TwinKey *key, const VkImageCreateInfo *info,
++                                       const VmaAllocationCreateInfo *placement, RcVmaRequest *request, TwinImage **out) {
++    TwinImage *image = calloc(1, sizeof *image);
++    if (!image) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    image->refs = 1;
++    VkResult result = resource_core_vma_create_image(request, c->vma, info, placement,
++        &image->image, &image->allocation, NULL, NULL);
++    if (result == VK_SUCCESS && (!image->image || !image->allocation)) result = VK_ERROR_INITIALIZATION_FAILED;
++    if (result == VK_SUCCESS) {
++        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++            .image = image->image, .viewType = key->view_type, .format = key->format,
++            .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, key->levels, 0, key->layers}};
++        result = vkCreateImageView(c->device, &vi, NULL, &image->view);
++        if (result == VK_SUCCESS && !image->view) result = VK_ERROR_INITIALIZATION_FAILED;
++    }
++    if (result == VK_SUCCESS) *out = image;
++    else twin_image_release(image);
++    return result;
++}
++
++static VkResult twin_transfer_materialize(VkCtx *c, const VkBufferCreateInfo *info,
++                                          const VmaAllocationCreateInfo *placement, RcVmaRequest *request,
++                                          TwinTransfer **out) {
++    TwinTransfer *buffer = calloc(1, sizeof *buffer);
++    if (!buffer) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    buffer->refs = 1;
++    buffer->capacity = info->size;
++    VkResult result = resource_core_vma_create_buffer(request, c->vma, info, placement,
++        &buffer->buffer, &buffer->allocation, NULL, NULL);
++    if (result == VK_SUCCESS && (!buffer->buffer || !buffer->allocation)) result = VK_ERROR_INITIALIZATION_FAILED;
++    if (result == VK_SUCCESS) *out = buffer;
++    else twin_transfer_release(buffer);
++    return result;
++}
++
++typedef struct {
++    TwinPlanItem *item;
++    VkImageCreateInfo info;
++    VmaAllocationCreateInfo placement;
++} TwinImagePlacement;
++
++static VkResult twin_plan_materialize(VkCtx *c, TwinPlan *plan) {
++    const VmaAllocationCreateInfo device = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
++        .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT};
++    RcVmaRequest request = {.producer = RC_BUDGET_TEXTURE, .required = 1};
++    RcAdmissionVector peak = {{0}}, part;
++    VkDeviceSize capacity = 64u << 10;
++    while (capacity < plan->bytes) capacity *= 2;
++    VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++        .size = capacity, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
++    VmaAllocationCreateInfo buffer_placement;
++    TwinImagePlacement images[MAX_DESC];
++    unsigned n_images = 0;
++    plan->dependency = (RcVmaDependency){0};
++    if (!plan->transfer) {
++        VkResult result = resource_core_vma_buffer_peak(&request, &buffer_info, &device, &buffer_placement, &part);
++        if (result != VK_SUCCESS) return result;
++        if (!fixed_peak_add(&peak, &part)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++    }
++    for (TwinPlanItem *item = plan->items; item; item = item->next) {
++        if (item->use->image) continue;
++        if (n_images >= MAX_DESC) return VK_ERROR_TOO_MANY_OBJECTS;
++        TwinImagePlacement *material = &images[n_images++];
++        *material = (TwinImagePlacement){.item = item, .info = twin_image_create_info(&item->key)};
++        VkImageFormatProperties support;
++        const VkImageCreateInfo *image = &material->info;
++        VkFormatProperties3 features = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
++        VkFormatProperties2 properties = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &features};
++        vkGetPhysicalDeviceFormatProperties2(c->phys, image->format, &properties);
++        if (!(features.optimalTilingFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT))
++            return VK_ERROR_FORMAT_NOT_SUPPORTED;
++        VkResult result = vkGetPhysicalDeviceImageFormatProperties(c->phys, image->format, image->imageType,
++            image->tiling, image->usage, image->flags, &support);
++        if (result != VK_SUCCESS) return result;
++        if (support.maxMipLevels < image->mipLevels || support.maxArrayLayers < image->arrayLayers ||
++            support.maxExtent.width < image->extent.width || support.maxExtent.height < image->extent.height)
++            return VK_ERROR_FORMAT_NOT_SUPPORTED;
++        result = resource_core_vma_image_peak(&request, image, &device, &material->placement, &part);
++        if (result != VK_SUCCESS) return result;
++        if (!fixed_peak_add(&peak, &part)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++    }
++    if (plan->transfer && !n_images) return VK_SUCCESS;
++
++    resource_core_budget_readiness(1, &plan->dependency.before);
++    plan->dependency.selected = 1;
++    plan->dependency.peak = peak;
++    RcBudgetTicket reservation = {0};
++    RcAdmissionStatus admitted = resource_core_budget_reserve(request.producer, 1, &peak, &reservation);
++    if (admitted == RC_ADMISSION_REFUSED || admitted == RC_ADMISSION_NO_RECORDS) return VK_NOT_READY;
++    if (admitted != RC_ADMISSION_OK) return VK_ERROR_FEATURE_NOT_PRESENT;
++    RcVmaDependency failed_placement = {0};
++    request.peak_ticket = &reservation;
++    request.dependency = &failed_placement;
++    VkResult result = VK_SUCCESS;
++    if (!plan->transfer) {
++        result = twin_transfer_materialize(c, &buffer_info, &buffer_placement, &request, &plan->transfer);
++        plan->created_transfer = result == VK_SUCCESS;
++    }
++    for (unsigned i = 0; i < n_images && result == VK_SUCCESS; i++) {
++        TwinImagePlacement *material = &images[i];
++        TwinPlanItem *item = material->item;
++        result = twin_image_materialize(c, &item->key, &material->info,
++            &material->placement, &request, &item->use->image);
++        item->created = result == VK_SUCCESS;
++    }
++    if (result != VK_SUCCESS) plan->dependency.owner_full = failed_placement.owner_full;
++    if (resource_core_budget_cancel(&reservation) != RC_ADMISSION_OK)
++        rt_fatal("vk: depth compare stand-in lost its allocation reservation");
++    if (result != VK_SUCCESS) {
++        if (plan->created_transfer) {
++            twin_transfer_release(plan->transfer);
++            plan->transfer = NULL;
++            plan->created_transfer = 0;
++        }
++        for (unsigned i = 0; i < n_images; i++) {
++            TwinPlanItem *item = images[i].item;
++            if (!item->created) continue;
++            twin_image_release(item->use->image);
++            item->use->image = NULL;
++            item->created = 0;
++        }
++    }
++    return result;
++}
++
++static int twin_plan_parked(void *opaque) {
++    TwinPlan *plan = opaque;
++    VkCtx *c = vk_ctx();
++    plan->result = c ? twin_plan_materialize(c, plan) : VK_ERROR_INITIALIZATION_FAILED;
++    return 1;
++}
++
++static VkResult twin_plan_prepare(VkExec *ex, TwinPlan *plan) {
++    uint64_t observed_prior = 0;
++    for (;;) {
++        VkSyncProgressResult progress = vk_exec_graphics_progress_prepare(ex, twin_plan_parked, plan);
++        if (progress == VK_SYNC_PROGRESS_UNAVAILABLE) return VK_NOT_READY;
++        if (progress != VK_SYNC_PROGRESS_COMPLETE) return VK_ERROR_DEVICE_LOST;
++        if (plan->result == VK_SUCCESS) return VK_SUCCESS;
++        progress = vk_exec_texture_capacity(ex, &plan->dependency, plan->result, NULL, NULL, &observed_prior);
++        if (progress != VK_SYNC_PROGRESS_COMPLETE)
++            return progress == VK_SYNC_PROGRESS_STOPPED ? VK_ERROR_DEVICE_LOST : plan->result;
++    }
++}
++
++static uint32_t twin_level_size(uint32_t extent, uint32_t level) {
++    return level >= 32 || !(extent >>= level) ? 1 : extent;
++}
++
++static int twin_key_equal(const TwinKey *a, const TwinKey *b) {
++    return a->source == b->source && a->format == b->format && a->view_type == b->view_type &&
++        a->base_level == b->base_level && a->levels == b->levels && a->base_layer == b->base_layer &&
++        a->layers == b->layers && a->width == b->width && a->height == b->height;
+ }
+ 
+ static void twins_release(VkCtx *c) {
+-    for (int i = 0; i < TWINS; i++) {
+-        for (int k = 0; k < 2; k++)
+-            if (twins[i].view[k]) vkDestroyImageView(c->device, twins[i].view[k], NULL);
+-        if (twins[i].img) vmaDestroyImage(c->vma, twins[i].img, twins[i].mem);
+-    }
++    (void)c;
++    for (int i = 0; i < TWINS; i++) twin_image_release(twins[i].image);
+     memset(twins, 0, sizeof twins);
+-    if (twin_buf) vmaDestroyBuffer(c->vma, twin_buf, twin_buf_mem);
+-    twin_buf = VK_NULL_HANDLE, twin_buf_mem = NULL, twin_buf_cap = 0;
+-}
+-
+-// The twin of img holding img's current texels, the copies recorded into ex->cb; NULL when img needs none or it cannot
+-// be made.
+-static Twin *twin_update(VkExec *ex, const VkTexImage *img) {
+-    VkFormat df = twin_format(img);
+-    if (!df) return NULL;
+-    VkCtx *c = vk_ctx();
+-    uint32_t bpp = df == VK_FORMAT_D32_SFLOAT ? 4 : 2, layers = img->layers ? img->layers : 1;
+-    VkDeviceSize bytes = (VkDeviceSize)img->width * img->height * layers * bpp;
+-    if (bytes > (64u << 20)) return NULL;
+-    if (bytes > twin_buf_cap) {   // one copy buffer, grown; the old one goes after the submission being recorded
+-        VkDeviceSize want = twin_buf_cap ? twin_buf_cap * 2 : 1u << 16;
+-        while (want < bytes) want *= 2;
+-        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = want,
+-                                 .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+-        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+-        VkBuffer nb;
+-        VmaAllocation nm;
+-        if (vmaCreateBuffer(c->vma, &bi, &ai, &nb, &nm, NULL) != VK_SUCCESS) return NULL;
+-        if (twin_buf) {
+-            TwinBuf *old = malloc(sizeof *old);
+-            if (!old) rt_fatal("vk: out of memory (depth twin)");
+-            *old = (TwinBuf){twin_buf, twin_buf_mem};
+-            vk_completion_add(vk_sync_issued() + 1, twin_buf_free, old);
+-        }
+-        twin_buf = nb, twin_buf_mem = nm, twin_buf_cap = want;
+-    }
+-    Twin *t = NULL;
+-    for (int i = 0; i < TWINS && !t; i++)
+-        if (twins[i].img && twins[i].src == img->image && twins[i].w == img->width && twins[i].h == img->height &&
+-            twins[i].layers == layers && twins[i].fmt == df)
+-            t = &twins[i];
+-    if (!t) {
+-        t = &twins[twin_next++ % TWINS];
+-        if (t->img) {   // the submission being recorded may still sample the replaced twin
+-            Twin *old = malloc(sizeof *old);
+-            if (!old) rt_fatal("vk: out of memory (depth twin)");
+-            *old = *t;
+-            vk_completion_add(vk_sync_issued() + 1, twin_free, old);
+-        }
+-        *t = (Twin){.src = img->image, .w = img->width, .h = img->height, .layers = layers, .fmt = df};
+-        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = df,
+-                                .extent = {img->width, img->height, 1}, .mipLevels = 1, .arrayLayers = layers,
+-                                .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+-                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+-        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+-        if (vmaCreateImage(c->vma, &ci, &ai, &t->img, &t->mem, NULL) != VK_SUCCESS) {
+-            *t = (Twin){0};
+-            return NULL;
+-        }
+-        for (int k = 0; k < 2; k++) {
+-            VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = t->img,
+-                                        .viewType = k ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, .format = df,
+-                                        .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, k ? layers : 1}};
+-            if (vkCreateImageView(c->device, &vi, NULL, &t->view[k]) != VK_SUCCESS) t->view[k] = VK_NULL_HANDLE;
+-        }
+-        static int nlog;
+-        if (nlog++ < 8)
+-            rt_log("vk_exec: depth twin %ux%ux%u %s for a compute pass's compare sampler", img->width, img->height,
+-                   layers, df == VK_FORMAT_D32_SFLOAT ? "D32_SFLOAT" : "D16_UNORM");
+-    }
+-    // The source's earlier writes and the twin's earlier readers before the copies; the twin's old texels are dropped.
+-    VkMemoryBarrier2 m0 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+-                           .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+-                           .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT};
+-    VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+-                                .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+-                                .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+-                                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+-                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-                                .image = t->img, .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, layers}};
+-    VkDependencyInfo d0 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &m0,
+-                           .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib};
+-    vkCmdPipelineBarrier2(ex->cb, &d0);
+-    VkBufferImageCopy src = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers},
+-                             .imageExtent = {img->width, img->height, 1}};
+-    vk_gpu_gap_note(VK_GAP_TWIN, (uint64_t)img->width * img->height);
+-    vkCmdCopyImageToBuffer(ex->cb, img->image, VK_IMAGE_LAYOUT_GENERAL, twin_buf, 1, &src);
+-    VkMemoryBarrier2 m1 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+-                           .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+-                           .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
+-    VkDependencyInfo d1 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &m1};
+-    vkCmdPipelineBarrier2(ex->cb, &d1);
+-    VkBufferImageCopy dst = {.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, layers},
+-                             .imageExtent = {img->width, img->height, 1}};
+-    vkCmdCopyBufferToImage(ex->cb, twin_buf, t->img, VK_IMAGE_LAYOUT_GENERAL, 1, &dst);
+-    // The twin's texels before the dispatch; the source's next writers and the buffer's next copy after these copies.
+-    VkMemoryBarrier2 m2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+-                           .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+-                           .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+-    VkDependencyInfo d2 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &m2};
+-    vkCmdPipelineBarrier2(ex->cb, &d2);
+-    ex->recorded += 5;
+-    return t;
++    twin_next = 0;
++    twin_transfer_release(twin_transfer);
++    twin_transfer = NULL;
++}
++
++typedef struct {
++    VkMemSpanCapture *capture;
++    VkMemSpan selected;
++} TwinIndirectReceipt;
++
++static _Thread_local TwinIndirectReceipt *twin_indirect;
++
++static void twin_indirect_end(TwinIndirectReceipt *receipt) {
++    if (twin_indirect == receipt) twin_indirect = NULL;
++    vk_mem_span_capture_release(&receipt->capture);
++}
++
++static _Thread_local TwinPlan **twin_capture;
++
++static void twin_capture_view(const VkTexImage *source, const view_t *view, int has_view, uint64_t handle,
++    const GfxShaderRes *resource, VkTextureReadKey receipt, int historical, VkDescriptorImageInfo *descriptor) {
++    if (!twin_capture || !(resource->type & 0x400) || resource->separate) return;
++    VkImageViewType type = res_view_type(resource->type);
++    if (type != VK_IMAGE_VIEW_TYPE_2D && type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) return;
++    VkFormat format = twin_format(source);
++    if (!format) return;
++    if (!*twin_capture) {
++        *twin_capture = calloc(1, sizeof **twin_capture);
++        if (!*twin_capture) rt_fatal("vk: compare source receipt allocation failed");
++        (*twin_capture)->registration = vk_texture_registration_publication();
++        (*twin_capture)->phase = "source capture";
++    }
++    TwinPlan *plan = *twin_capture;
++    if (plan->result != VK_SUCCESS) return;
++    int logical = NVN_HANDLE_TEX(handle);
++    ViewKey native;
++    if (!texture_view_key(source, view, has_view, resource->type, 0, &native) ||
++        native.image != source->image || native.aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
++        !(source->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
++        plan->result = VK_ERROR_FORMAT_NOT_SUPPORTED;
++        plan->logical = logical;
++        return;
++    }
++    TwinKey key = {.source = source->image, .format = format, .view_type = type,
++        .base_level = native.level0, .levels = native.levels, .base_layer = native.layer0, .layers = native.layers,
++        .width = twin_level_size(source->width, native.level0), .height = twin_level_size(source->height, native.level0)};
++    const uint64_t limit = 64u << 20, bpp = format == VK_FORMAT_D32_SFLOAT ? 4 : 2;
++    const uint64_t plane = (uint64_t)key.width * key.height;
++    if (!key.layers || !key.levels || plane > limit / bpp / key.layers) {
++        plan->result = VK_ERROR_FORMAT_NOT_SUPPORTED;
++        plan->logical = logical;
++        return;
++    }
++    TwinPlanItem *item = plan->items;
++    while (item && !twin_key_equal(&item->key, &key)) item = item->next;
++    if (!item) {
++        item = calloc(1, sizeof *item);
++        TwinUse *use = calloc(1, sizeof *use);
++        if (!item || !use) rt_fatal("vk: compare source capture allocation failed");
++        *item = (TwinPlanItem){.next = plan->items, .key = key, .source = *source, .use = use};
++        plan->items = item;
++        use->source = vk_texture_present_retain_image(source, source->image);
++        if (!use->source) {
++            plan->result = VK_ERROR_INITIALIZATION_FAILED;
++            plan->logical = logical;
++            return;
++        }
++        for (int i = 0; i < TWINS; i++)
++            if (twins[i].image && twin_key_equal(&twins[i].key, &key)) {
++                use->image = twin_image_retain(twins[i].image);
++                break;
++            }
++    }
++    TwinBinding *binding = malloc(sizeof *binding);
++    if (!binding) rt_fatal("vk: compare binding capture allocation failed");
++    *binding = (TwinBinding){.next = item->bindings, .descriptor = descriptor, .source_key = receipt,
++        .logical = logical, .historical = historical};
++    item->bindings = binding;
++    VkDeviceSize bytes = plane * bpp * key.layers;
++    if (bytes > plan->bytes) plan->bytes = bytes;
++}
++
++static int twin_sources_current_locked(const TwinPlan *plan) {
++    if (vk_texture_registration_publication() != plan->registration) return 0;
++    for (const TwinPlanItem *item = plan->items; item; item = item->next)
++        for (const TwinBinding *binding = item->bindings; binding; binding = binding->next) {
++            VkImage current = VK_NULL_HANDLE;
++            int registration = vk_texture_registration_expected_locked(binding->logical, &current);
++            if (binding->historical) {
++                if (registration != VK_TEXTURE_REGISTRATION_EXACT || current != item->key.source) return 0;
++            } else if (registration != VK_TEXTURE_REGISTRATION_CURRENT ||
++                       !vk_texture_resolved_receipt_locked(binding->source_key, item->key.source, NULL)) return 0;
++        }
++    return 1;
++}
++
++static void twin_copy_barrier(VkCommandBuffer cb, VkPipelineStageFlags2 src, VkAccessFlags2 src_access,
++    VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access) {
++    VkMemoryBarrier2 memory = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++        .srcStageMask = src, .srcAccessMask = src_access, .dstStageMask = dst, .dstAccessMask = dst_access};
++    VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++        .memoryBarrierCount = 1, .pMemoryBarriers = &memory};
++    vkCmdPipelineBarrier2(cb, &dependency);
++}
++
++static void twin_record_copies(VkExec *ex, const TwinPlanItem *item, const TwinTransfer *transfer) {
++    const TwinKey *key = &item->key;
++    VkImage twin = item->use->image->image;
++    VkImageMemoryBarrier2 prepare = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
++        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++        .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
++        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .image = twin, .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, key->levels, 0, key->layers}};
++    VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++        .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &prepare};
++    vkCmdPipelineBarrier2(ex->cb, &dependency);
++    for (uint32_t level = 0; level < key->levels; level++) {
++        const VkExtent3D extent = {twin_level_size(key->width, level), twin_level_size(key->height, level), 1};
++        const VkBufferImageCopy from = {
++            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, key->base_level + level, key->base_layer, key->layers},
++            .imageExtent = extent};
++        const VkBufferImageCopy into = {
++            .imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, level, 0, key->layers}, .imageExtent = extent};
++        twin_copy_barrier(ex->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
++            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
++        vkCmdCopyImageToBuffer(ex->cb, key->source, VK_IMAGE_LAYOUT_GENERAL, transfer->buffer, 1, &from);
++        twin_copy_barrier(ex->cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
++            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
++        vkCmdCopyBufferToImage(ex->cb, transfer->buffer, twin, VK_IMAGE_LAYOUT_GENERAL, 1, &into);
++        ex->recorded += 4;
++    }
++    twin_copy_barrier(ex->cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
++        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
++    ex->recorded += 2;
++    if (twin_probe_force) {
++        twin_probe_copies++;
++        rt_log("probe-vkexec: copied retained source VkImage %#llx format %d to depth VkImage %#llx format %d",
++               (unsigned long long)(uintptr_t)key->source, item->source.format,
++               (unsigned long long)(uintptr_t)twin, key->format);
++    }
++    vk_gpu_gap_note(VK_GAP_TWIN, (uint64_t)key->width * key->height);
++}
++
++static int twin_plan_record(VkExec *ex, TwinPlan *plan) {
++    if (!plan) return 1;
++    if (plan->result != VK_SUCCESS) goto unavailable;
++    if (twin_transfer && twin_transfer->capacity >= plan->bytes)
++        plan->transfer = twin_transfer_retain(twin_transfer);
++    int missing = !plan->transfer;
++    for (TwinPlanItem *item = plan->items; item; item = item->next) missing |= !item->use->image;
++    if (missing) {
++        plan->phase = "native placement";
++        plan->result = twin_plan_prepare(ex, plan);
++        if (plan->result != VK_SUCCESS) goto unavailable;
++    }
++    if (twin_indirect && (!twin_indirect->capture ||
++        !vk_mem_span_capture_current(twin_indirect->capture, &twin_indirect->selected))) {
++        plan->phase = "retained indirect span";
++        plan->result = VK_ERROR_INITIALIZATION_FAILED;
++        goto unavailable;
++    }
++    vk_texture_lock();
++    int current = twin_sources_current_locked(plan);
++    vk_texture_unlock();
++    if (!current) {
++        plan->phase = "same-position source receipt";
++        plan->result = VK_ERROR_INITIALIZATION_FAILED;
++        goto unavailable;
++    }
++    if (plan->created_transfer) {
++        TwinTransfer *old = twin_transfer;
++        twin_transfer = twin_transfer_retain(plan->transfer);
++        if (old) resource_core_vma_retire(old->allocation);
++        twin_transfer_release(old);
++    }
++    CbRes *owner = cb_res(ex);
++    for (TwinPlanItem *item = plan->items; item; item = item->next) {
++        TwinUse *use = item->use;
++        if (item->created) {
++            unsigned slot = twin_next++ % TWINS;
++            TwinImage *old = twins[slot].image;
++            twins[slot].key = item->key;
++            twins[slot].image = twin_image_retain(use->image);
++            if (old) resource_core_vma_retire(old->allocation);
++            twin_image_release(old);
++        }
++        twin_record_copies(ex, item, plan->transfer);
++        for (TwinBinding *binding = item->bindings; binding; binding = binding->next) {
++            binding->descriptor->imageView = use->image->view;
++            binding->descriptor->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++        }
++        use->transfer = twin_transfer_retain(plan->transfer);
++        use->next = owner->compare_uses;
++        owner->compare_uses = use;
++        item->use = NULL;
++    }
++    return 1;
++unavailable:
++    if (vk_sync_stopping() || vk_device_is_lost())
++        vk_exec_cancel_temporal_preparation();
++    else {
++        int logical = plan->items && plan->items->bindings ? plan->items->bindings->logical : plan->logical;
++        rt_log("vk: required depth compare prerequisite unavailable at texture slot %d during %s (VkResult %d)",
++               logical, plan->phase, plan->result);
++        vk_texture_lock();
++        vk_exec_sample_source_refused(ex, logical);
++        vk_texture_unlock();
++    }
++    return 0;
++}
++
++static int twin_may_bind(const VkPipeInfo *info) {
++    for (uint32_t i = 0; i < info->n_bindings; i++) {
++        const VkPipeBinding *binding = &info->bindings[i];
++        if (binding->kind != GFX_RES_TEX || binding->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
++        if (twin_compare_resource(binding->res)) return 1;
++    }
++    return 0;
++}
++
++static void twin_bind_cleanup(TwinPlan **plan) {
++    twin_capture = NULL;
++    twin_plan_release(*plan);
+ }
+ 
+ // The image descriptor of slot h; in a dispatch, a compare-sampled colour image the driver cannot compare is swapped
+@@ -6002,17 +6585,7 @@
+             if (chosen) *chosen = (VkTextureReadKey){0};
+             if (img_out) *img_out = vk_dlaa_swap_output;
+         }
+-    if (!twin_dispatch || storage || separate || !h || !(r->type & 0x400)) return;
+-    VkImageViewType vt = res_view_type(r->type);
+-    if (vt != VK_IMAGE_VIEW_TYPE_2D && vt != VK_IMAGE_VIEW_TYPE_2D_ARRAY) return;
+-    const VkTexImage *img = vk_texture_current_registration_locked(NVN_HANDLE_TEX(h), NULL, NULL);
+-    Twin *t = img ? twin_update(ex, img) : NULL;
+-    VkImageView v = t ? t->view[vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY] : VK_NULL_HANDLE;
+-    if (v) {
+-        out->imageView = v, out->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+-        if (chosen) *chosen = (VkTextureReadKey){0};
+-        if (img_out) *img_out = t->img;
+-    }
++
+ }
+ 
+ // A reusable command-selection builder. Native packet ownership and actual recording batches take exact forks
+@@ -6470,9 +7043,13 @@
+             if (vk_texture_deferred()) goto done;
+             VkImageView view=img?get_view(ex,img,&v,hv,r->type,1):VK_NULL_HANDLE;
+             choice->image=view?img->image:VK_NULL_HANDLE;
+-            choice->descriptor=(VkDescriptorImageInfo){VK_NULL_HANDLE,
+-                view?view:storage_dummy(dummy_index(res_view_type(r->type),(r->type&0x200)!=0),r->format),
+-                VK_IMAGE_LAYOUT_GENERAL};
++            VkImageView selected_view = view ? view :
++                storage_dummy(dummy_index(res_view_type(r->type), (r->type & 0x200) != 0), r->format);
++            if (!selected_view) {
++                vk_exec_required_graphics_unavailable(ex, 0, "typed storage stand-in is unavailable");
++                goto done;
++            }
++            choice->descriptor = (VkDescriptorImageInfo){VK_NULL_HANDLE, selected_view, VK_IMAGE_LAYOUT_GENERAL};
+             binding_manifest_select(ex,selected,choice->image);
+             if (!view) continue;
+             uint32_t j = 0;
+@@ -6527,6 +7104,9 @@
+ // template reads directly (VkPipeInfo.tpl); write structs are filled only when a set has no template.
+ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
+     if (vk_exec_recording_failed()) return;
++    int compare = twin_dispatch && twin_may_bind(info);
++    TwinPlan *twins_to_prepare __attribute__((cleanup(twin_bind_cleanup))) = NULL;
++    if (compare) twin_capture = &twins_to_prepare;
+     VkExecGraphicsScratch *prior_payload __attribute__((cleanup(graphics_payload_bind_restore))) = graphics_payload_bound;
+     VkExecGraphicsScratch *payload = graphics_payload_current;
+     graphics_payload_bound = NULL;
+@@ -6575,7 +7155,7 @@
+     bind_stats(info);
+     // This fullscreen draw binds the reconstructed scene view chosen during replay.
+     // Resolve its descriptors here even if a packet was prepared against the guest view.
+-    int exact_inputs=graphics_samples_active() || vk_texture_registration_scope_token()!=0 ||
++    int exact_inputs=compare || graphics_samples_active() || vk_texture_registration_scope_token()!=0 ||
+         (effect_current && (effect_current->image_count || (effect_capture_enabled() && effect_current->gpa)));
+     for (int st = 0; st < 8; st++) {
+         const EffectInputCapture *capture = effect_scope_capture(ex, st);
+@@ -6711,6 +7291,11 @@
+             PC_END(cx, prep_bind_start);
+             return;
+         }
++    }
++    if (!twin_plan_record(ex, twins_to_prepare)) {
++        binding_manifest_cancel(ex);
++        PC_END(cx, prep_bind_start);
++        return;
+     }
+     // Acquire native-owner and actual-batch holds before installing any descriptor bytes.
+     if (prepared) prepared_publish_images(ex, prepared);
+@@ -8593,6 +9178,15 @@
+     }
+ }
+ 
++static VkExecGraphicsResult graphics_standins_ready(VkExec *ex, const VkPipeInfo *selected, int ordered) {
++    VkResult result = vk_exec_draw_storage_standins_prepare(ex, selected, ordered);
++    if (result == VK_SUCCESS) return VK_EXEC_GRAPHICS_READY;
++    if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
++    if (result == VK_NOT_READY && !ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++    rt_log("vk: required storage-image stand-ins could not be prepared (VkResult %d)", (int)result);
++    return VK_EXEC_GRAPHICS_UNAVAILABLE;
++}
++
+ static VkExecGraphicsResult graphics_draw_select(VkExec *ex, VkExecGraphicsDraw *draw, int ordered,
+                                                  RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+     VkExecGraphicsResult result = graphics_arguments(ex, draw);
+@@ -8675,6 +9269,8 @@
+         draw->feedback_selected = 1;
+     }
+     result = graphics_pipeline_ready(ex, draw, ordered);
++    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    result = graphics_standins_ready(ex, draw->use.info, ordered);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+     result = graphics_pool_prepare(ex, draw, ordered, 1, attempted, pending);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+@@ -9093,6 +9689,12 @@
+     if (!p || !info) return draw_skipped(ex, mesh, SK_PIPE_FAILED);
+     if (info->pool && !pool_on()) return draw_skipped(ex, mesh, SK_POOL_OFF);
+     RWT_STAGE_END(work_pipeline);
++    VkExecGraphicsResult standins = graphics_standins_ready(ex, info, 1);
++    if (standins != VK_EXEC_GRAPHICS_READY) {
++        if (standins == VK_EXEC_GRAPHICS_STOPPED) vk_exec_cancel_temporal_preparation();
++        else vk_exec_required_graphics_unavailable(ex, 0, "selected compatibility storage-image stand-ins unavailable");
++        return 0;
++    }
+     return graphics_record_state(ex, &s, p, info, fbl, mesh, 0, direct_mesh, requirement, NULL);
+ }
+ 
+@@ -10611,6 +11213,8 @@
+     int needs_pool = 0;
+     for (unsigned i = 0; i < 3; ++i) {
+         if (!infos[i]) continue;
++        VkExecGraphicsResult ready = graphics_standins_ready(ex, infos[i], 1);
++        if (ready != VK_EXEC_GRAPHICS_READY) return ready;
+         if (infos[i]->pool) {
+             needs_pool = 1;
+             kinds |= vk_exec_pool_shader_kinds(shaders[i]);
+@@ -10806,6 +11410,10 @@
+     foliage_shadow_cull(ex, &draw->state);
+     if (ex->hud_alpha_attachment && !vk_hud_alpha_pipeline(&draw->state)) vk_dlaa_hud_incomplete();
+     result = graphics_pipeline_ready(ex, draw, 1);
++    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    // The final layout is chosen after the transformed phases. Prepare its selected formats without a prefix cut
++    // or a retry of those already recorded phases.
++    result = graphics_standins_ready(ex, draw->use.info, 1);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+     if (draw->use.info->pool) {
+         const uint32_t kinds = vk_exec_pool_shader_kinds(draw->state.fs);
+@@ -12056,6 +12664,12 @@
+     cx->c0_dim[0] = cx->c0_dim[1] = cx->c0_dim[2] = 0;
+     cx->B.c0_valid[2] = 0;   // a fresh c0 range: the copy below must not change one an earlier dispatch reads
+     if (!vk_exec_gpa_dispatch_binding(ex, cs, p, info, d->ind, &ip, repeatable, dispatch_current != NULL)) return;
++    TwinIndirectReceipt indirect __attribute__((cleanup(twin_indirect_end))) = {0};
++    if (twin_may_bind(info)) {
++        indirect.selected = ip;
++        indirect.capture = vk_mem_span_capture(d->ind, sizeof(VkDispatchIndirectCommand), &ip);
++        twin_indirect = &indirect;
++    }
+     twin_dispatch = 1;
+     uint64_t bt = bt_now();
+     int bound = dispatch_bind_selected_resources(ex, OP_DISPATCH_IND, cs, info);
+@@ -12223,6 +12837,23 @@
+     return VK_EXEC_DISPATCH_NATIVE;
+ }
+ 
++static int dispatch_storage_standins(VkExec *ex, const VkPipeInfo *info, uint32_t opcode,
++                                    uint64_t address, const VkMemSpan *indirect) {
++    VkResult ready = vk_exec_draw_storage_standins_prepare(ex, info, 0);
++    if (ready == VK_SUCCESS) return 1;
++    if (ready == VK_NOT_READY) {
++        VkMemSpanCapture *capture = indirect ? vk_mem_span_capture(address, sizeof(VkDispatchIndirectCommand), indirect) : NULL;
++        if (!indirect || capture) ready = vk_exec_draw_storage_standins_prepare(ex, info, 1);
++        if (ready == VK_SUCCESS && capture && !vk_mem_span_capture_current(capture, indirect))
++            ready = VK_ERROR_INITIALIZATION_FAILED;
++        vk_mem_span_capture_release(&capture);
++        if (ready == VK_SUCCESS) return 1;
++    }
++    if (vk_sync_stopping() || vk_device_is_lost()) vk_exec_cancel_temporal_preparation();
++    else vk_exec_required_graphics_unavailable(ex, opcode, "selected compute storage-image stand-ins or arguments unavailable");
++    return 0;
++}
++
+ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
+     if (d->x <= 0 || d->y <= 0 || d->z <= 0) return;
+     if (!ex->prog) return warn_once(W_PROGRAM, "a dispatch without a bound program is skipped");
+@@ -12255,7 +12886,8 @@
+     const VkPipeInfo *info = NULL;
+     VkPipeline p = RWT_CALL(RWT_STAGE_PIPELINE, vk_pipeline_compute(cs, &info));
+     if (!p || !info) return warn_once(W_PIPELINE, "a compute pipeline could not be created: dispatches with it are skipped");
+-    dispatch_direct_emit(ex, d, cs, p, info, contact_work || aa_specialized);
++    if (dispatch_storage_standins(ex, info, OP_DISPATCH, 0, NULL))
++        dispatch_direct_emit(ex, d, cs, p, info, contact_work || aa_specialized);
+ }
+ 
+ // DispatchComputeIndirect: vkCmdDispatchIndirect from the pool buffer. The shader reads the group counts from c0 0x200,
+@@ -12289,7 +12921,8 @@
+     const VkPipeInfo *info = NULL;
+     VkPipeline p = RWT_CALL(RWT_STAGE_PIPELINE, vk_pipeline_compute(cs, &info));
+     if (!p || !info) return warn_once(W_PIPELINE, "a compute pipeline could not be created: dispatches with it are skipped");
+-    dispatch_indirect_emit(ex, d, cs, p, info, ip, aa_specialized);
++    if (dispatch_storage_standins(ex, info, OP_DISPATCH_IND, d->ind, &ip))
++        dispatch_indirect_emit(ex, d, cs, p, info, ip, aa_specialized);
+ }
+ 
+ static uint64_t scratch_span_bytes(uint64_t bytes) {
+@@ -13724,7 +14357,13 @@
+         if(!view) {
+             if(ordered)rt_fatal("vk: could not create view for prepared storage image");
+             if(c->pinned.pin)vk_texture_pinned_write_release(&c->pinned);
+-            c->image.image=VK_NULL_HANDLE;fixed_require();view=storage_dummy(dummy_index(res_view_type(r->type),(r->type&0x200)!=0),r->format);
++            c->image.image = VK_NULL_HANDLE;
++            fixed_require();
++            view = storage_dummy(dummy_index(res_view_type(r->type), (r->type & 0x200) != 0), r->format);
++            if (!view) {
++                vk_exec_required_graphics_unavailable(ex, d->opcode, "typed storage stand-in is unavailable");
++                break;
++            }
+         }
+         c->descriptor=(VkDescriptorImageInfo){.imageView=view,.imageLayout=VK_IMAGE_LAYOUT_GENERAL};
+     }
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -4481,6 +4481,13 @@
+         rt_fatal("vk: required dispatch pipeline preparation failed (%s, Vulkan %d, admission %d)",
+                  work.pending.failure ? work.pending.failure : "no ready pipeline", (int)work.pending.error,
+                  (int)work.pending.admission);
++    }
++    VkResult standins = vk_exec_draw_storage_standins_prepare(ex, dispatch->info, 1);
++    if (standins != VK_SUCCESS) {
++        vk_exec_dispatch_cancel(dispatch);
++        if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_DISPATCH_STOPPED;
++        vk_exec_required_graphics_unavailable(ex, h->op, "selected compute storage stand-ins unavailable");
++        return VK_EXEC_DISPATCH_STOPPED;
+     }
+     return prepare_dispatch_inputs(ex, h, dispatch, input, attempted);
+ }
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -211,6 +211,8 @@
+ int vk_exec_draw_fixed_ready(void);
+ VkResult vk_exec_draw_fixed_prepare(RcAdmissionVector *peak);
+ int vk_sync_prepare_draw(void);
++VkResult vk_exec_draw_storage_standins_prepare(VkExec *, const VkPipeInfo *, int allow_ordered);
++void vk_exec_draw_fallback_shutdown(void);
+ void vk_exec_draw_fixed_shutdown(void); // After replay, upload and completion drain, before VMA teardown.
+ void vk_exec_draw_mfb_stop(void);       // Close intake and join CPU conversion before replay teardown.
+ void vk_exec_draw_mfb_shutdown(void);   // After healthy pipeline cache teardown, release transformed shaders.
+--- a/runtime/vk_backend.c
++++ b/runtime/vk_backend.c
+@@ -1113,6 +1113,7 @@
+     vk_dlaa_size_shutdown();
+     vk_usnap_shutdown();
+     vk_exec_draw_scratch_shutdown();
++    vk_exec_draw_fallback_shutdown();
+     vk_exec_draw_fixed_shutdown();
+     vk_mem_shutdown();
+     vk_shutdown();
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -21,6 +21,7 @@
+ #include "platform/platform.h"
+ #include "hdr_fullscreen_spv.h"
+ #include "sample_restore_probe_spv.h"
++#include "fallback_probe_spv.h"
+ #include "pool_restore_probe_spv.h"
+ #include "pool_dispatch_probe_spv.h"
+ 
+@@ -1829,6 +1830,93 @@
+     return 0;
+ }
+ 
++void vk_exec_draw_probe_force_compare(void);
++uint64_t vk_exec_draw_probe_compare_copies(void);
++int vk_exec_draw_probe_typed_storage_ready(void);
++
++static int test_required_fallbacks(const GfxBackend *b, uint8_t *guest) {
++    enum { SIDE = 16, TEXTURE = 17, SAMPLER = 3, COMPUTE = 5 };
++    const GfxShader *cs = gfx_shader_own(fallback_probe_spv, sizeof fallback_probe_spv / sizeof *fallback_probe_spv,
++        "{\"key\":\"required-fallback-cs\",\"stage\":\"cs\",\"cbufs\":[],"
++        "\"textures\":[{\"binding\":1,\"cbuf_slot\":2,\"handle\":8,\"type\":1027}],"
++        "\"images\":[{\"binding\":2,\"cbuf_slot\":2,\"handle\":72,\"type\":3,\"format\":\"R32Uint\"}],"
++        "\"sbufs\":[{\"binding\":3,\"slot\":0,\"cb_slot\":0,\"cb_offset\":196,\"flags\":1}]}");
++    CHECK(cs, "a native compare, typed read-only storage and writable SSBO module");
++    ProbeSampleProgram definition = {0};
++    definition.program = (prog_t){.magic = NVN_PROG_MAGIC, .serial = nvn_new_serial(), .nstage = 1};
++    const uint32_t stage = COMPUTE, size = sizeof definition.code[0];
++    memcpy(definition.control[0] + 0x704, &size, sizeof size);
++    memcpy(definition.control[0] + 0x714, &stage, sizeof stage);
++    definition.program.sd[0] = (NVNshaderData){.data = (uintptr_t)definition.code[0], .control = definition.control[0]};
++    vk_exec_probe_shader(definition.control[0], cs);
++
++    pool_t pool = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0xC00000,
++                   .size = 0x100000, .game_mem = guest + 0xC00000};
++    CHECK(b->pool_init(&pool, &pool), "imported native source, arguments and reports");
++    tex_t texture;
++    init_tex(&texture, &pool, 0, NVN_FORMAT_R32F);
++    texture.serial = nvn_new_serial();
++    texture.d.width = texture.d.height = SIDE;
++    nvn_tex_layout(&texture.d, &texture.L);
++    float texels[SIDE * SIDE];
++    for (unsigned i = 0; i < SIDE * SIDE; i++) texels[i] = (i % SIDE < SIDE/2) ? 0.25f : 0.75f;
++    CHECK(!nvn_swizzle(&texture.d, 0, 0, texels, SIDE * sizeof *texels, texture.mem), "known R32F compare pattern");
++    b->guest_written((uintptr_t)texture.mem, texture.L.size);
++    vk_texture_register(TEXTURE, &texture, NULL);
++    const samp_par sampler = {.minf = NVN_MIN_FILTER_NEAREST, .magf = NVN_MAG_FILTER_NEAREST,
++        .ws = NVN_WRAP_MODE_REPEAT, .wt = NVN_WRAP_MODE_REPEAT, .wr = NVN_WRAP_MODE_REPEAT,
++        .lod_max = 1, .cmp_mode = 1, .cmp_func = NVN_DEPTH_FUNC_LESS};
++    vk_sampler_register(SAMPLER, &sampler);
++    uint8_t *argument = pool.mem + 0x20000, *destination = pool.mem + 0x30000;
++    const VkDispatchIndirectCommand indirect_data = {1, 1, 1};
++    memcpy(argument, &indirect_data, sizeof indirect_data);
++    b->guest_written((uintptr_t)argument, sizeof indirect_data);
++
++    vk_exec_draw_probe_force_compare();
++    uint64_t copies = vk_exec_draw_probe_compare_copies();
++    CHECK(!vk_exec_draw_probe_typed_storage_ready(), "cold exact-format R32_UINT stand-in");
++    for (unsigned phase = 0; phase < 2; phase++) {
++        if (phase) {
++            for (unsigned i = 0; i < SIDE * SIDE; i++) texels[i] = 1.0f - texels[i];
++            const NVNcopyRegion full = {0, 0, 0, SIDE, SIDE, 1};
++            b->write_texels(&texture, NULL, &full, (const uint8_t *)texels, SIDE * 4, sizeof texels);
++        }
++        uint32_t result[2];
++        memset(destination, 0xa5, sizeof result);
++        b->guest_written((uintptr_t)destination, sizeof result);
++        _Alignas(8) uint8_t stream[4096];
++        uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
++        const p_bind_program program = {&definition.program, 1 << COMPUTE};
++        next = put(next, OP_BIND_PROGRAM, &program, sizeof program);
++        const p_bind_handles sample = {.stage = COMPUTE, .n = 1,
++            .h = {TEXTURE | ((uint64_t)SAMPLER << 20)}};
++        next = put(next, OP_BIND_TEX, &sample, sizeof sample);
++        const p_bind_buf output = {.stage = COMPUTE, .index = 0, .addr = (uintptr_t)destination, .size = sizeof result};
++        next = put(next, OP_BIND_SSBO, &output, sizeof output);
++        // Leave the declared R32_UINT storage image unbound on purpose.
++        if (phase) {
++            const p_dispatch_ind dispatch = {.ind = (uintptr_t)argument};
++            next = put(next, OP_DISPATCH_IND, &dispatch, sizeof dispatch);
++        } else {
++            const p_dispatch dispatch = {.x = 1, .y = 1, .z = 1};
++            next = put(next, OP_DISPATCH, &dispatch, sizeof dispatch);
++        }
++        put(next, OP_END, NULL, 0);
++        uint64_t handle = (uint64_t)(uintptr_t)stream;
++        CHECK(b->fence_wait(b->submit(&handle, 1), UINT64_C(5000000000)), "actual fallback compute completed");
++        b->guest_read((uintptr_t)destination, sizeof result);
++        memcpy(result, destination, sizeof result);
++        CHECK(result[0] == phase && result[1] == 1-phase,
++              "native compare and missing R32_UINT read %u/%u in phase %u", result[0], result[1], phase);
++        CHECK(vk_exec_draw_probe_compare_copies() == copies + phase+1 && vk_exec_draw_probe_typed_storage_ready(),
++              "actual earlier native compare copy and initialized typed storage provider");
++    }
++    b->texture_release(&texture);
++    b->pool_fini(&pool);
++    printf("probe-vkexec: prepared exact D32 compare and zero R32_UINT storage produced both CPU-checked outputs\n");
++    return 0;
++}
++
+ int probe_vkexec(void) {
+     vk_hdr_off();   // the present checks read 8-bit swapchain pixels
+     layouts_equal = 0;
+@@ -1837,6 +1925,7 @@
+     uint64_t heap = 0;
+     CHECK(mem_set_heap_size(16ull << 20, &heap) == 0 && heap, "SetHeapSize 16 MiB");
+     uint8_t *guest = (uint8_t *)(uintptr_t)heap;
++    int fallback_only = cfg_int("NX2NAVI_PROBE_REQUIRED_FALLBACKS");
+     const char *present_probe = cfg_get("NX2NAVI_PROBE_PRESENT_ONLY");
+     int present_only = present_probe && !strcmp(present_probe, "1");
+     const char *bc_probe = cfg_get("NX2NAVI_PROBE_BC_PASS");
+@@ -1853,7 +1942,9 @@
+     int w = 0, h = 0, inside = 0, xfer_bytes = 0;
+     int bad, sync_bad = 0, draw_bad = 0, drawn = 0, tries = 0, dispatched = 0;
+     int zero_bytes = 0, nvnx_bytes = 0, mirror_bytes = 0;
+-    if (b2t_only) {
++    if (fallback_only) {
++        bad = test_required_fallbacks(b, guest);
++    } else if (b2t_only) {
+         bad = test_pinned_buffer_texture(b, guest);
+     } else if (dispatch_only) {
+         bad = test_pool_dispatch(b, guest);
+@@ -1878,12 +1969,21 @@
+         if (!bad) bad = test_pinned_clear(b, guest);
+     }
+     b->finish();
++    if (fallback_only) {
++        vk_pipeline_stop_preparation();
++        vk_exec_draw_mfb_stop();
++        vk_sync_shutdown();
++    }
+     vk_exec_draw_mfb_stop();
+     vk_pipeline_shutdown();   // the pipelines and the draw part's stand-ins go before the device
+     vk_exec_draw_shutdown();
+     vk_exec_xfer_shutdown();
+     vk_backend_shutdown();
+     long errors = vk_validation_errors_total();
++    if (fallback_only) {
++        printf("probe-vkexec: required typed fallbacks %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
++        return bad || errors;
++    }
+     if (b2t_only) {
+         printf("probe-vkexec: ordered pinned B2T %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
+--- a/tools/build_shaders.py
++++ b/tools/build_shaders.py
+@@ -42,7 +42,8 @@
+ # header name -> the script beside this one that assembles it; the script's HEADER is the header's text
+ ASSEMBLED = {'dlaa_mask': 'make_dlaa_mask.py', 'mvobj_fs': 'make_mvobj_fs.py',
+              'sample_restore_probe': 'make_sample_restore_probe.py', 'pool_restore_probe': 'make_pool_restore_probe.py',
+-             'pool_dispatch_probe': 'make_pool_dispatch_probe.py'}
++             'pool_dispatch_probe': 'make_pool_dispatch_probe.py',
++             'fallback_probe': 'make_fallback_probe.py'}
+ # a file below runtime/ the runtime embeds -> the header of its bytes, below runtime/ too (git ignores it)
+ EMBEDDED = {'ui/fonts/Roboto-Medium.ttf': 'ui/roboto_ttf.h',
+             'third_party/smaa/AreaTex.bin': 'smaa_area_tex.h', 'third_party/smaa/SearchTex.bin': 'smaa_search_tex.h'}
+--- /dev/null
++++ b/tools/make_fallback_probe.py
+@@ -0,0 +1,65 @@
++"""Deterministic private probe for exact sampled depth and typed unbound storage."""
++from make_dlaa_mask import Asm, f32, string
++
++asm = Asm()
++main, void, fn, boolean, u32, f, u2, u3, u4, f2 = (asm.id() for _ in range(10))
++depth, sampled, storage_image, depth_pointer, storage_pointer = (asm.id() for _ in range(5))
++out_array, out_block, out_pointer, out_element, input_pointer = (asm.id() for _ in range(5))
++invocation, depth_uniform, missing_storage, report = (asm.id() for _ in range(4))
++zero, one, zero_coord, low_x, high_x, half, lod = (asm.id() for _ in range(7))
++start, thread, index, left, x, coord, d, scalar, storage, bits, storage_value, compared, sum_value, output = (
++    asm.id() for _ in range(14))
++
++asm.op('cap', 17, 1)  # Shader
++asm.op('mem', 14, 0, 1)
++asm.op('entry', 15, 5, main, *string('main'), invocation)
++asm.op('exec', 16, main, 17, 2, 1, 1)
++asm.op('dec', 71, invocation, 11, 28)
++asm.op('dec', 71, out_array, 6, 4)
++asm.op('dec', 71, out_block, 3)
++asm.op('dec', 72, out_block, 0, 35, 0)
++for binding, object_ in enumerate((depth_uniform, missing_storage, report), 1):
++    asm.op('dec', 71, object_, 34, 0)
++    asm.op('dec', 71, object_, 33, binding)
++for opcode, identification, args in (
++    (19, void, ()), (33, fn, (void,)), (20, boolean, ()), (21, u32, (32, 0)), (22, f, (32,)),
++    (23, u2, (u32, 2)), (23, u3, (u32, 3)), (23, u4, (u32, 4)), (23, f2, (f, 2)),
++    (25, depth, (f, 1, 1, 0, 0, 1, 0)), (27, sampled, (depth,)),
++    (25, storage_image, (u32, 1, 0, 0, 0, 2, 33)),  # R32ui
++    (29, out_array, (u32,)), (30, out_block, (out_array,))):
++    asm.op('types', opcode, identification, *args)
++for p, typ, space in ((depth_pointer, sampled, 0), (storage_pointer, storage_image, 0),
++                      (input_pointer, u3, 1), (out_pointer, out_block, 2), (out_element, u32, 2)):
++    asm.op('types', 32, p, space, typ)
++for spec, typ, value in ((zero, u32, 0), (one, u32, 1), (low_x, f, f32(0.25)),
++                         (high_x, f, f32(0.75)), (half, f, f32(0.5)), (lod, f, 0)):
++    asm.op('types', 43, typ, spec, value)
++asm.op('types', 44, u2, zero_coord, zero, zero)
++for p, obj, space in ((input_pointer, invocation, 1), (depth_pointer, depth_uniform, 0),
++                      (storage_pointer, missing_storage, 0), (out_pointer, report, 2)):
++    asm.op('types', 59, p, obj, space)
++
++asm.op('func', 54, void, main, 0, fn)
++asm.op('func', 248, start)
++asm.op('func', 61, u3, thread, invocation)
++asm.op('func', 81, u32, index, thread, 0)
++asm.op('func', 176, boolean, left, index, one)
++asm.op('func', 169, f, x, left, low_x, high_x)
++asm.op('func', 80, f2, coord, x, half)
++asm.op('func', 61, sampled, d, depth_uniform)
++asm.op('func', 90, f, scalar, d, coord, half, 2, lod)  # DRefExplicitLod
++asm.op('func', 109, u32, compared, scalar)  # ConvertFToU
++asm.op('func', 61, storage_image, storage, missing_storage)
++asm.op('func', 98, u4, bits, storage, zero_coord)
++asm.op('func', 81, u32, storage_value, bits, 0)
++asm.op('func', 128, u32, sum_value, compared, storage_value)
++asm.op('func', 65, out_element, output, report, zero, index)
++asm.op('func', 62, output, sum_value)
++asm.op('func', 253)
++asm.op('func', 56)
++
++words = asm.words()
++lines = ['#pragma once', '#include <stdint.h>', 'static const uint32_t fallback_probe_spv[] = {']
++for start in range(0, len(words), 8):
++    lines.append('    ' + ', '.join(f'0x{w:08x}' for w in words[start:start+8]) + ',')
++HEADER = '\n'.join([*lines, '};', ''])

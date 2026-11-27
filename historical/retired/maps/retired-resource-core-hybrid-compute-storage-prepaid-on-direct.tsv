@@ -1,0 +1,10 @@
+resource-core-hybrid-compute-storage-prepaid-on-direct/compose.py	files/e4/e428b06957c630376c88810a68be8121711c8eeb9228ee643de1929757e5d888.py
+resource-core-hybrid-compute-storage-prepaid-on-direct/fixture/probe.inc	files/dd/ddfaca16c937eadba0625b1fc35097c7be9591d86e03e79eed0e45c1a68f3766.inc
+resource-core-hybrid-compute-storage-prepaid-on-direct/lane/runtime/vk_memory.c	files/e9/e91e766bdc5bbe2a3c2a0beed8655300fe36cd95948658addfbec922518aa892.c
+resource-core-hybrid-compute-storage-prepaid-on-direct/lane/runtime/vk_native_image_plane.h	files/0d/0db762eb1b5095b0966c03fa32eaccc3ce057852635ea49c977b93a4baac2e68.h
+resource-core-hybrid-compute-storage-prepaid-on-direct/lane/runtime/vk_native_image_plane_memory.inc	files/74/74d609c7dcde98d9b528eec2e11cf12f8f743105eb0d6b44731bf5d61a5a53c6.inc
+resource-core-hybrid-compute-storage-prepaid-on-direct/lane/runtime/vk_texture.c	files/8f/8f41197fc01e810f72ff9009768f28fb4543046c1319ba84f194b2ee2ee1168c.c
+resource-core-hybrid-compute-storage-prepaid-on-direct/native-on-8d5a/inputs/runtime/vk_compute_storage_texture.inc	files/3e/3e1f7f5f961381018b67d6a1400453135b698c5e58e4b9b3b75eb5a40b570394.inc
+resource-core-hybrid-compute-storage-prepaid-on-direct/native-on-8d5a/inputs/runtime/vk_native_image_plane_memory.inc	files/a9/a93539597f182d209e426d1fd81bdd8744ccd38b7c656b576ebb137516b0b9e8.inc
+resource-core-hybrid-compute-storage-prepaid-on-direct/native_fixture.py	files/95/95c95f4e7dab89019c1eb5dcd86c965ea711e4b2ba65e8c8a82a7b02e0583835.py
+resource-core-hybrid-compute-storage-prepaid-on-direct/texture.inc	files/70/7085de6bb040128f583d74dac332cedf9d0096580fc6e11296d9c4c91dc560bf.inc

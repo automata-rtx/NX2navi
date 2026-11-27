@@ -1,0 +1,171 @@
+--- a/runtime/resource_core_effects.h
++++ b/runtime/resource_core_effects.h
+@@ -60,6 +60,13 @@
+                                   const RcEffectInputs *inputs,
+                                   RcEffectRange *ranges, size_t capacity,
+                                   size_t *count);
++// Report bytes definitely stored by the actual direct compute dispatch. The first supported class is a
++// single invocation of a one-block entry that executes every ordinary store without an exit or conditional
++// route. All address values must be exact in the same immutable binding inputs as the actual native shader.
++// These guest offsets still need checked descriptor bounds or a real GPA projection before use as produced bytes.
++RcEffectResult rc_effect_evaluate_definite_stores(const RcEffectProgram *program, const RcEffectInputs *inputs,
++    RcEffectRange *ranges, size_t capacity, size_t *count);
++int rc_effect_has_definite_store_plan(const RcEffectProgram *program);
+ // A bounded caller-owned memo shares the caller's interpreter workspace.
+ // Initialize malloc-aligned storage once. Reads must be pure for an evaluation
+ // and return only bytes matching the actual immutable GPU binding. Hits re-read
+--- a/runtime/resource_core_effects.c
++++ b/runtime/resource_core_effects.c
+@@ -146,6 +146,7 @@
+ } Pred;
+ typedef struct {
+   uint32_t kind, set, binding, low, high, bytes, block;
++  uint32_t original;
+ } Effect;
+ typedef struct {
+   uint32_t variable, block, node;
+@@ -179,7 +180,7 @@
+   uint32_t nlocal, clocal;
+   uint32_t *intern;
+   uint32_t cintern;
+-  int supported, building;
++  int supported, building, definite_stores;
+   uint32_t original_effects;
+   int recipes;
+ };
+@@ -991,7 +992,9 @@
+   p->npred = 1;
+   if (node_new(p, (Node){E_UNKNOWN, 0, 0, 0, 32, 0}) != 0)
+     goto bad;
+-  uint32_t block = 0, functions = 0;
++  uint32_t block = 0, functions = 0, entries = 0, compute_entries = 0, returns = 0;
++  int ends_in_return = 0;
++  uint32_t previous = 0;
+   for (size_t i = 5; i < words;) {
+     const uint32_t *d = w + i;
+     uint32_t len = length(d), op = opcode(d), id = 0;
+@@ -1006,6 +1009,13 @@
+       goto bad;
+     if (op == 54)
+       functions++;
++    if (op == 15) {
++      entries++;
++      compute_entries += len >= 4 && d[1] == 5;
++    }
++    if (op == 253) returns++;
++    if (op == 56) ends_in_return = previous == 253;
++    previous = op;
+     if (op == 248) {
+       if (!grow((void **)&p->blocks, &p->cblocks, p->nblocks,
+                 sizeof *p->blocks))
+@@ -1046,6 +1056,7 @@
+     p->blocks[block].end = (uint32_t)words;
+   if (functions != 1)
+     goto unsupported;
++  p->definite_stores = p->nblocks == 2 && entries == 1 && compute_entries == 1 && returns == 1 && ends_in_return;
+   for (uint32_t b = 1; b < p->nblocks; b++)
+     for (uint32_t i = p->blocks[b].start; i < p->blocks[b].end;
+          i += w[i] >> 16) {
+@@ -1215,7 +1226,7 @@
+               goto bad;
+             p->read[p->nread++] =
+                 (Effect){RC_EFFECT_SSBO,   pi.set, pi.binding, pi.offset, 0, nb,
+-                         p->id_block[d[2]]};
++                         p->id_block[d[2]], 0};
+           }
+         }
+       }
+@@ -1235,7 +1246,8 @@
+       goto unsupported;
+     if (pt[2] == 7 || pt[2] == 4 || pt[2] == 3 || pt[2] == 6)
+       continue;
+-    Effect e = {.bytes = bytes};
++    p->definite_stores &= op == 62;
++    Effect e = {.bytes = bytes, .original = p->neffect};
+     e.block = pd ? p->id_block[ptr] : 0;
+     // The effect's block is the store, not necessarily the pointer's definition
+     // block.
+@@ -1978,7 +1990,7 @@
+                                        const RcEffectInputs *in,
+                                        RcEffectRange *ranges, size_t cap,
+                                        size_t *count, int reads, uint32_t set,
+-                                       uint32_t binding) {
++                                       uint32_t binding, int definite) {
+   if (count)
+     *count = 0;
+   if (!count || !p || !p->supported || (reads && p->reads_unknown) || !in ||
+@@ -1995,20 +2007,30 @@
+             .context = 1,
+             .next_context = 1};
+   size_t nout = 0;
++  uint32_t seen = 0;
+   uint32_t total = reads ? p->nread : p->neffect;
+   for (uint32_t i = 0; i < total; i++) {
+       Effect f = reads ? p->read[i] : p->effect[i];
+       if (reads && (f.set != set || f.binding != binding)) continue;
+       e.nfacts=0;e.context=++e.next_context;
++      if (definite) {
++        // An optimized recipe may split a store among speculative paths. Only an unguarded
++        // singleton expression for each original store proves that all of these bytes were written.
++        if (p->blocks[f.block].nguards || f.original >= 32 || (seen & (UINT32_C(1) << f.original)))
++          return RC_EFFECT_UNKNOWN;
++        seen |= UINT32_C(1) << f.original;
++      }
+       if (!block_facts(&e, f.block)) {
+         TRACE("skip effect %u block %u\n", i, f.block);
+         if (e.exhausted)
+           return RC_EFFECT_UNKNOWN;
+         continue;
+       }
+-      Interval lo = eval(&e, f.low), hi = f.kind == RC_EFFECT_GPA
+-                                              ? eval(&e, f.high)
+-                                              : (Interval){0, 0};
++      Interval lo = eval(&e, f.low);
++      int stable = !e.last_unstable;
++      Interval hi = f.kind == RC_EFFECT_GPA ? eval(&e, f.high) : (Interval){0, 0};
++      if (definite && (!stable || e.last_unstable || lo.lo != lo.hi || hi.lo != hi.hi))
++        return RC_EFFECT_UNKNOWN;
+       if (e.exhausted || absent(lo) || absent(hi) || lo.hi > UINT32_MAX ||
+           hi.hi > 255) {
+         TRACE("unknown effect %u kind%u binding%u low[%llu,%llu] "
+@@ -2054,20 +2076,38 @@
+                                          first, end - first};
+       }
+   }
++  if (definite && (uint32_t)__builtin_popcount(seen) != (p->recipes ? p->original_effects : p->neffect))
++    return RC_EFFECT_UNKNOWN;
+   *count = nout;
+   return RC_EFFECT_COMPLETE;
+ }
++
++int rc_effect_has_definite_store_plan(const RcEffectProgram *p) {
++  return p && p->supported && p->definite_stores && p->neffect && p->neffect <= 32 &&
++      (!p->recipes || p->original_effects <= 32);
++}
++
++RcEffectResult rc_effect_evaluate_definite_stores(const RcEffectProgram *p, const RcEffectInputs *in,
++    RcEffectRange *ranges, size_t capacity, size_t *count) {
++  if (count) *count = 0;
++  if (!count || !rc_effect_has_definite_store_plan(p) || !in || !in->direct_dispatch) return RC_EFFECT_UNKNOWN;
++  for (unsigned d = 0; d < 3; ++d) {
++    if (in->groups[d] != 1 || in->local[d] != 1) return RC_EFFECT_UNKNOWN;
++  }
++  return evaluate_effects(p, in, ranges, capacity, count, 0, 0, 0, 1);
++}
++
+ RcEffectResult rc_effect_evaluate(const RcEffectProgram *p,
+                                   const RcEffectInputs *in,
+                                   RcEffectRange *ranges, size_t cap,
+                                   size_t *count) {
+-  return evaluate_effects(p, in, ranges, cap, count, 0, 0, 0);
++  return evaluate_effects(p, in, ranges, cap, count, 0, 0, 0, 0);
+ }
+ RcEffectResult rc_effect_read_ranges(const RcEffectProgram *p,
+                                      const RcEffectInputs *in, uint32_t set,
+                                      uint32_t binding, RcEffectRange *ranges,
+                                      size_t cap, size_t *count) {
+-  return evaluate_effects(p, in, ranges, cap, count, 1, set, binding);
++  return evaluate_effects(p, in, ranges, cap, count, 1, set, binding, 0);
+ }
+ 
+ enum { MEMO_DEPENDENCIES = 256, MEMO_BUCKETS = 512, MEMO_RANGES = 128 };

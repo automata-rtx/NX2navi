@@ -1,0 +1,12 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -3568,7 +3568,8 @@
+         if (!bad) bad = test_pinned_clear(b, guest);
+     }
+     b->finish();
+-    if (fallback_only) {
++    if (fallback_only || fragment_only) {
++        // A recorded but unhanded fragment scene can still own its pipeline revision.
+         vk_pipeline_stop_preparation();
+         vk_exec_draw_mfb_stop();
+         vk_sync_shutdown();

@@ -1,0 +1,6 @@
+resource-core-hybrid-pool-indirect-shader/probe.c	files/66/661a34027ab6f2be9c8c40add88378f0a099035caa3528b1eabfd68295b3c1f0.c
+resource-core-hybrid-pool-indirect-shader/probe.comp	files/46/460399d0194468936139d0cc83130da58593a7bd8efe499ef220264b92f2324d.comp
+resource-core-hybrid-pool-indirect-shader/probe.frag	files/81/8177e4122633358bf271fe1b53cd811a86febaa86d9e20ff356c2cf05d310977.frag
+resource-core-hybrid-pool-indirect-shader/rebind-under-test.inc	files/9f/9f6dfc9ca211d965a6e28b77fae7ac22cea600e742dc8646c0ef338a12ec3656.inc
+resource-core-hybrid-pool-indirect-shader/unsupported.frag	files/97/97426af4ce8d0d77f7f5c30d975112ddaa96cc9f406a7b35e07db538e8fa21cc.frag
+resource-core-hybrid-pool-indirect-shader/validate_corpus.py	files/6d/6d7b77b933a86d2c9bdc9a57b72f62c925a3fde40a36d384a8f1dae71113b08b.py

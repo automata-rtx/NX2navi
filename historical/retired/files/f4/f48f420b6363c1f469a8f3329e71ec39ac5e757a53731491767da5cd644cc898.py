@@ -1,0 +1,300 @@
+"""Run the host mapping adapter and native mutation ordering with a mocked memory platform."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+CC = Path(os.environ["CC"])
+MEMORY = (ROOT / "runtime/memory.c").read_text()
+
+def section(first, last):
+    start = MEMORY.index(first)
+    return MEMORY[start:MEMORY.index(last, start + len(first))]
+
+prefix = r"""
+#include <assert.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "resource_core_backing.h"
+#include "resource_core_registry.h"
+
+typedef struct MemBackingCapture MemBackingCapture;
+typedef struct {uint64_t base, size;} RtRange;
+static struct { RtRange heap, stack, alias; uint64_t pool; } L;
+typedef struct {uint64_t dst, src, size;} StackMap;
+enum { MAX_STACK_MAPS = 8, PAGE = 4096, K = 0x200000 };
+#define HEAP_CAP (32ull * K)
+#define RT_ADDRESS_LIMIT UINT64_MAX
+#define PLAT_PROT_RW 1
+#define PLAT_PROT_NONE 0
+#define PERF_M_GMEM 1
+#define R_OK 0u
+#define R_INVALID_STATE 1u
+#define R_INVALID_ADDRESS 2u
+#define R_INVALID_REGION 3u
+static uint64_t heap_size;
+static uint32_t map_gen, nstack_maps;
+static int heap_lazy;
+static uint8_t *alias_pages;
+static StackMap stack_maps[MAX_STACK_MAPS];
+static int mapping, lock, frz_lock;
+static int native_calls, fail_native, check_commit, check_decommit;
+static int capacity_disabled;
+static jmp_buf fatal_jump;
+static uint64_t expected_addr, expected_size;
+static RcBackingCapture *before_native;
+static uint64_t retired_backing, changed_backing;
+RcRegistry *rc_registry_runtime(void) { return NULL; }
+RcRegistryResult rc_registry_range_gone(RcRegistry *registry, RcSourceRange range) {
+    (void)registry; retired_backing = range.backing; return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_cpu_changed(RcRegistry *registry, RcSourceRange range) {
+    (void)registry; changed_backing = range.backing; return RC_REGISTRY_OK;
+}
+static void verify_native_order(uint64_t a, uint64_t n, int expectation);
+
+static void plat_mutex_lock(int *m) {assert(!*m); *m = 1;}
+static void plat_mutex_unlock(int *m) {assert(*m == 1); *m = 0;}
+static void plat_mutex_lock_shared(int *m) {assert(*m != 1); *m += 2;}
+static void plat_mutex_unlock_shared(int *m) {assert(*m >= 2); *m -= 2;}
+static void thaw_wait_locked(uint64_t a, uint64_t n) {(void)a; (void)n;}
+static void thaw_range_locked(uint64_t a, uint64_t n, int why) {(void)a; (void)n; (void)why;}
+static void rt_log(const char *fmt, ...) {(void)fmt;}
+static _Noreturn void rt_fatal(const char *fmt, ...) {(void)fmt; assert(fail_native); longjmp(fatal_jump, 1);}
+static int plat_mem_commit(uint64_t a, uint64_t n) {
+    ++native_calls;
+    if (check_commit) verify_native_order(a, n, 1);
+    return !fail_native;
+}
+static int plat_mem_decommit(uint64_t a, uint64_t n) {
+    ++native_calls;
+    if (check_decommit) verify_native_order(a, n, 0);
+    return !fail_native;
+}
+static int plat_mem_protect(uint64_t a, uint64_t n, int p) {(void)a; (void)n; (void)p; return 1;}
+static uint64_t perf_mark_begin(void) {return 0;}
+static void perf_mark_end(int m, uint64_t start, uint64_t bytes) {(void)m; (void)start; (void)bytes;}
+static uint64_t image_bytes(void) {return 0;}
+static void mem_mapping_publish(int *m, uint64_t a, uint64_t n, int busy) {
+    (void)a; (void)n; assert(lock == 1); *m = busy;
+}
+static int inside(uint64_t a, uint64_t n, RtRange r) {
+    return a >= r.base && n <= r.size && a - r.base <= r.size - n;
+}
+static int overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
+    return n && m && a < b + m && b < a + n;
+}
+static int readable_locked(uint64_t a, uint64_t n) {
+    for (uint32_t i = 0; i < nstack_maps; i++)
+        if (overlaps(a, n, stack_maps[i].src, stack_maps[i].size)) return 0;
+    return 1;
+}
+"""
+
+fixture = r"""
+static void verify_native_order(uint64_t a, uint64_t n, int commit) {
+    assert(a == expected_addr && n == expected_size && lock == 1 && frz_lock == 1);
+    if (capacity_disabled) {
+        assert(!commit && host_backing_status() == RC_BACKING_CAPACITY);
+        return;
+    }
+    RcBackingCapture *current = NULL;
+    assert(rc_backing_capture(host_backing_store, host_backing_map, a, n, RC_BACKING_REQUIRE_MAPPED,
+                              &current) == RC_BACKING_ABSENT && !current);
+    if (before_native) assert(!rc_backing_capture_current(host_backing_store, before_native));
+}
+
+static void start(void) {
+    assert(!host_backing_store);
+    host_backing_init();
+    assert(host_backing_status() == RC_BACKING_OK);
+}
+static void stop(void) {
+    assert(rc_backing_map_close(host_backing_store, host_backing_map) == RC_BACKING_OK);
+    assert(rc_backing_store_destroy(host_backing_store) == RC_BACKING_OK);
+    host_backing_store = NULL;
+    host_backing_map = (RcBackingMapId){0};
+    host_backing_failure = RC_BACKING_OK;
+    lock = frz_lock = native_calls = check_commit = check_decommit = fail_native = capacity_disabled = 0;
+    mapping = heap_size = heap_lazy = map_gen = nstack_maps = 0;
+    before_native = NULL;
+}
+static MemBackingCapture *capture(uint64_t a, uint64_t n) {
+    MemBackingCapture *owned = NULL;
+    assert(mem_backing_capture(a, n, &owned) == RC_BACKING_OK && owned);
+    return owned;
+}
+static RcInterval first(const MemBackingCapture *owned) {
+    uint32_t count = 0;
+    const RcInterval *intervals = mem_backing_intervals(owned, &count);
+    assert(count == 1 && intervals && intervals[0].mapping && intervals[0].range.backing > 1);
+    return intervals[0];
+}
+
+static void heap_lifetimes(void) {
+    start();
+    L.heap = (RtRange){4 * K, HEAP_CAP};
+    L.pool = HEAP_CAP;
+    MemBackingCapture *unavailable;
+    assert(mem_backing_capture(L.heap.base, PAGE, &unavailable) == RC_BACKING_ABSENT && !unavailable);
+    check_commit = 1;
+    expected_addr = L.heap.base;
+    expected_size = 2 * K;
+    assert(mem_set_heap_size(2 * K, NULL) == R_OK);
+    check_commit = 0;
+    MemBackingCapture *left = capture(L.heap.base, K), *right = capture(L.heap.base + K, K);
+    MemBackingCapture *overlap = capture(L.heap.base + K + PAGE, PAGE);
+    RcInterval old = first(right), same = first(overlap);
+    assert(old.range.backing == same.range.backing && old.mapping == same.mapping);
+    assert(same.range.offset == old.range.offset + PAGE);
+    assert(mem_backing_read_hold(left) && lock == 2);
+    mem_read_release();
+
+    check_decommit = 1;
+    expected_addr = L.heap.base + K;
+    expected_size = K;
+    before_native = right->backing;
+    assert(mem_set_heap_size(K, NULL) == R_OK);
+    check_decommit = 0;
+    before_native = NULL;
+    assert(mem_backing_current(left) && !mem_backing_current(right));
+    assert(!mem_backing_read_hold(overlap) && !lock);
+    assert(first(right).range.backing == old.range.backing);
+    assert(mem_backing_capture(L.heap.base + K, K, &unavailable) == RC_BACKING_ABSENT && !unavailable);
+
+    check_commit = 1;
+    assert(mem_set_heap_size(2 * K, NULL) == R_OK);
+    check_commit = 0;
+    MemBackingCapture *replacement = capture(L.heap.base + K, K);
+    RcInterval now = first(replacement);
+    assert(now.range.backing != old.range.backing && now.mapping != old.mapping && now.range.offset == 0);
+    assert(!mem_backing_current(right) && mem_backing_current(replacement));
+    assert(retired_backing == old.range.backing);
+    mem_backing_release(&overlap);
+    mem_backing_release(&right);
+    mem_backing_release(&replacement);
+    mem_backing_release(&left);
+    stop();
+}
+
+static void failed_commit_is_not_published(void) {
+    start();
+    L.heap = (RtRange){4 * K, HEAP_CAP};
+    L.pool = HEAP_CAP;
+    check_commit = fail_native = 1;
+    expected_addr = L.heap.base;
+    expected_size = K;
+    if (!setjmp(fatal_jump)) {
+        mem_set_heap_size(K, NULL);
+        assert(0 && "native commit failure returned");
+    }
+    lock = frz_lock = 0; // The production fatal path never returns to the guest.
+    assert(heap_size == 0);
+    MemBackingCapture *bad;
+    assert(mem_backing_capture(L.heap.base, K, &bad) == RC_BACKING_ABSENT && !bad);
+    stop();
+}
+
+static void invalidation_capacity_disables_normalization_first(void) {
+    host_backing_store = rc_backing_store_create((RcBackingConfig){2, 1, 1, 2, 2});
+    assert(host_backing_store);
+    assert(rc_backing_storage_map_create(host_backing_store, HOST_STORAGE_NAMESPACE, 0, 0,
+                                         RT_ADDRESS_LIMIT, &host_backing_map) == RC_BACKING_OK);
+    uint8_t pages[3] = {0};
+    alias_pages = pages;
+    L.alias = (RtRange){8 * K, sizeof pages * PAGE};
+    lock = 1;
+    assert(alias_runs(0, 3, 1) == 3 * PAGE);
+    lock = 0;
+    MemBackingCapture *old = capture(L.alias.base, PAGE);
+    check_decommit = capacity_disabled = 1;
+    expected_addr = L.alias.base + PAGE;
+    expected_size = PAGE;
+    lock = 1;
+    assert(alias_runs(1, 1, 0) == PAGE);
+    lock = 0;
+    assert(!pages[1] && !mem_backing_current(old));
+    MemBackingCapture *bad;
+    assert(mem_backing_capture(L.alias.base, PAGE, &bad) == RC_BACKING_CAPACITY && !bad);
+    mem_backing_release(&old);
+    stop();
+}
+
+static void stack_copy_and_late_publication(void) {
+    start();
+    static _Alignas(PAGE) uint8_t src[PAGE], dst[PAGE];
+    L.heap = (RtRange){(uintptr_t)src, PAGE};
+    L.stack = (RtRange){(uintptr_t)dst, PAGE};
+    heap_size = PAGE;
+    mem_backing_publish_module((uintptr_t)src, PAGE); // Model a stable region whose allocation has already succeeded.
+    MemBackingCapture *old = capture((uintptr_t)src, PAGE);
+    src[0] = 7;
+    assert(stack_move(0, (uintptr_t)dst, (uintptr_t)src, PAGE) == R_OK);
+    MemBackingCapture *moved = capture((uintptr_t)dst, PAGE);
+    assert(first(moved).range.backing != first(old).range.backing && dst[0] == 7);
+    assert(mem_backing_current(old) && !mem_backing_read_hold(old));
+    dst[0] = 9;
+    check_decommit = 1;
+    expected_addr = (uintptr_t)dst;
+    expected_size = PAGE;
+    before_native = moved->backing;
+    assert(stack_move(1, (uintptr_t)dst, (uintptr_t)src, PAGE) == R_OK);
+    assert(!mem_backing_current(moved) && mem_backing_current(old));
+    assert(changed_backing == first(old).range.backing && retired_backing == first(moved).range.backing);
+    assert(mem_backing_read_hold(old) && src[0] == 9);
+    mem_read_release();
+    mem_backing_release(&old);
+    mem_backing_release(&moved);
+    stop();
+}
+
+static void lazy_heap_is_logically_mapped(void) {
+    start();
+    L.heap = (RtRange){4 * K, HEAP_CAP};
+    L.pool = HEAP_CAP;
+    heap_lazy = 1;
+    assert(mem_set_heap_size(K, NULL) == R_OK && native_calls == 0);
+    MemBackingCapture *logical = capture(L.heap.base, PAGE);
+    assert(mem_backing_current(logical) && first(logical).range.offset == 0);
+    mem_backing_release(&logical);
+    stop();
+}
+
+int main(void) {
+    heap_lifetimes();
+    failed_commit_is_not_published();
+    invalidation_capacity_disables_normalization_first();
+    stack_copy_and_late_publication();
+    lazy_heap_is_logically_mapped();
+    puts("host backing: native publication, invalidation, overlapping views, retained identities and stack copies passed");
+    return 0;
+}
+"""
+
+source = "\n".join((
+    prefix,
+    section("static void commit(", "// The process is re-run"),
+    section("// A single sparse storage map", "void mem_init(void)"),
+    section("uint32_t mem_set_heap_size(", "// ---- module data permissions"),
+    section("static int alias_all_mapped(", "uint32_t mem_map(uint64_t dst"),
+    section("static uint64_t alias_runs(", "static uint32_t alias_map("),
+    section("void mem_read_release(void)", "uint32_t mem_query("),
+    fixture,
+))
+work = ROOT / "build/test"
+work.mkdir(parents=True, exist_ok=True)
+env = dict(os.environ, PATH=str(CC.parent) + os.pathsep + os.environ.get("PATH", ""))
+with tempfile.TemporaryDirectory(prefix="host-backing-", dir=work) as directory:
+    test = Path(directory) / "host_backing.c"
+    test.write_text(source)
+    exe = test.with_suffix(".exe")
+    subprocess.run([str(CC), "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=undefined", "-fsanitize-trap=all", "-DRC_BACKING_SINGLE_THREADED",
+                    "-I", str(ROOT / "runtime"), str(test), str(ROOT / "runtime/resource_core_backing.c"),
+                    "-o", str(exe)], env=env, check=True)
+    subprocess.run([str(exe)], env=env, check=True)

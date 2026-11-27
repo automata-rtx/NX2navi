@@ -1,0 +1,191 @@
+diff --git a/tests/ordered_graphics_feedback_check.py b/tests/ordered_graphics_feedback_check.py
+index 84848e2..d8be94c 100644
+--- a/tests/ordered_graphics_feedback_check.py
++++ b/tests/ordered_graphics_feedback_check.py
+@@ -43,6 +43,15 @@ typedef struct {
+     VkImage image;
+     const VkTexImage *img;
+     uint32_t level, base_layer, layers, width, height, samples, is3d;
++    VkFormat format;
++    VkImageViewType view_type;
++    VkImageAspectFlags aspect;
++    int32_t nvn_format;
++    uint32_t scale, blocks;
++    int exact_snapshot;
++    VkImage bc_backing;
++    uint64_t bc_address;
++    uint32_t bc_level;
+ } VkExecTarget;
+ typedef struct {
+     VkExecTarget color[8], depth;
+@@ -144,13 +153,14 @@ typedef struct { const VkPipeInfo *info; VkPipeline pipeline; void *revision; }
+ typedef struct { const char *reason; int error; } VkGraphicsPipelineFailure;
+ typedef struct { int pending; } VkGraphicsPipelineWait;
+ #if REAL_UBO_PASS_SPLIT
++typedef struct { uint64_t target_registration; } p_set_rt;
+ typedef struct {
+-    VkExtent2D tonemap_extent;
+-    VkImage target;
+-    uint32_t feedback_dirty;
+-    int in_pass, hud_alpha_attachment;
+-} VkExecGraphicsPassShape;
+-typedef struct { VkExecGraphicsPassShape shape; int withheld; } VkExecGraphicsPass;
++    VkExecGraphicsPassShape shape;
++    p_set_rt rt;
++    uint64_t fence;
++    int withheld;
++    VkCommandBuffer hook_cb, barrier_cb;
++} VkExecGraphicsPass;
+ typedef struct VkTextureAliasRead { int id; } VkTextureAliasRead;
+ typedef enum { VK_EXEC_GRAPHICS_PASS_READY, VK_EXEC_GRAPHICS_PASS_UNAVAILABLE } VkExecGraphicsPassResult;
+ #else
+@@ -239,17 +249,20 @@ static int graphics_ubo_merge_record_native(VkExec *ex, VkExecGraphicsScratch *s
+ static VkTextureAliasRead attachment_seed;
+ static VkExecGraphicsPass reopened;
+ static VkExecGraphicsPassShape reopen_shape;
++static p_set_rt reopen_rt;
++static int reopen_withheld;
+ static unsigned split_captures, split_cancels;
+ static const VkExecGraphicsPassShape *vk_exec_graphics_pass_shape(const VkExecGraphicsPass *pass) {
+     return &pass->shape;
+ }
+ static int vk_exec_graphics_pass_current(const VkExec *ex, const VkExecGraphicsPass *pass) {
+-    return !pass->withheld && ex->in_pass == pass->shape.in_pass;
++    return !pass->withheld && ex->fence == pass->fence && ex->in_pass == pass->shape.in_pass;
+ }
+ static VkExecGraphicsPassResult vk_exec_graphics_pass_capture_seeded(VkExec *ex, int allow_ordered,
+     VkTextureAliasRead *seeds[8], VkExecGraphicsPass **out) {
+     assert(!ex->in_pass && allow_ordered && seeds[0] == &attachment_seed && !*out);
+-    reopened = (VkExecGraphicsPass){.shape = reopen_shape};
++    reopened = (VkExecGraphicsPass){.shape = reopen_shape, .rt = reopen_rt, .fence = ex->fence,
++                                    .withheld = reopen_withheld};
+     *out = &reopened;
+     split_captures++;
+     return VK_EXEC_GRAPHICS_PASS_READY;
+@@ -437,30 +450,85 @@ static void test_fixed_indirect_activation(void) {
+ #if REAL_UBO_PASS_SPLIT
+ static void test_ubo_pass_split(void) {
+     VkExec ex = {.fence = 7, .in_pass = 1};
+-    VkExecGraphicsPass prior = {.shape = {
+-        .target = (VkImage)(uintptr_t)6, .feedback_dirty = 1, .in_pass = 1,
++    VkTexImage original_loan = {.image = (VkImage)(uintptr_t)6}, resumed_loan = original_loan;
++    VkExecGraphicsPass prior = {.fence = 7, .rt.target_registration = 17, .shape = {
++        .in_pass = 1, .feedback_dirty = 1,
++        .pass_w = 129, .pass_h = 128, .pass_layers = 1, .pass_scale = 1, .pass_samples = 1, .pass_ncolor = 1,
++        .pass_color = {VK_FORMAT_R8G8B8A8_UNORM}, .pipe_color_fmt = {NVN_FORMAT_R8},
+     }};
++    prior.shape.color[0] = (VkExecTarget){.image = original_loan.image, .img = &original_loan,
++        .format = VK_FORMAT_R8G8B8A8_UNORM, .view_type = VK_IMAGE_VIEW_TYPE_2D,
++        .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .nvn_format = NVN_FORMAT_R8,
++        .width = 129, .height = 128, .scale = 1, .layers = 1, .samples = 1, .exact_snapshot = 1};
+     GraphicsUboMerge merge = {.current = 1, .native_count = 1};
+     granted_scratch = (VkExecGraphicsScratch){.ubo_merges = &merge, .ubo_merge_count = 1};
+     VkExecGraphicsDraw draw = {.scratch = &granted_scratch, .pass = &prior, .attachment_seeds = {&attachment_seed}};
+     unsigned ends = end_count;
+ 
+     reopen_shape = prior.shape;
++    reopen_rt = prior.rt;
+     reopen_shape.in_pass = 0;
+     reopen_shape.feedback_dirty = 0;
++#if REAL_UBO_REOPEN_MATCH
++    reopen_shape.color[0].img = &resumed_loan;
++    assert(reopen_shape.color[0].img != prior.shape.color[0].img);
++    VkExecGraphicsPass same = {.shape = reopen_shape, .rt = reopen_rt, .fence = ex.fence};
++    assert(vk_exec_graphics_pass_reopen_match(&prior, &same));
++    same.shape.color[0].base_layer++;
++    assert(!vk_exec_graphics_pass_reopen_match(&prior, &same));
++    same.shape.color[0].base_layer--;
++    same.shape.color[0].exact_snapshot = 0;
++    assert(!vk_exec_graphics_pass_reopen_match(&prior, &same));
++    same.shape.color[0].exact_snapshot = 1;
++    same.rt.target_registration++;
++    assert(!vk_exec_graphics_pass_reopen_match(&prior, &same));
++#else
++    (void)resumed_loan;
++#endif
+     assert(graphics_ubo_merge_record_for_draw(&ex, &draw));
+     assert(!ex.in_pass && draw.pass == &reopened && end_count == ends + 1 && split_captures == 1 && split_cancels == 1);
++    assert(vk_exec_graphics_pass_shape(draw.pass)->color[0].img == reopen_shape.color[0].img);
+ 
+     ex.in_pass = 1;
+     draw.pass = &prior;
+-    reopen_shape.target = (VkImage)(uintptr_t)7;
++    reopen_shape.color[0].image = (VkImage)(uintptr_t)7;
+     assert(!graphics_ubo_merge_record_for_draw(&ex, &draw));
+     assert(!ex.in_pass && draw.pass == &prior && end_count == ends + 2 && split_captures == 2 && split_cancels == 2);
+ 
+     ex.in_pass = 1;
+-    prior.shape.hud_alpha_attachment = 1;
++    reopen_shape.color[0].image = prior.shape.color[0].image;
++    prior.withheld = 1;
+     assert(!graphics_ubo_merge_record_for_draw(&ex, &draw));
+     assert(ex.in_pass && draw.pass == &prior && end_count == ends + 2 && split_captures == 2 && split_cancels == 2);
++
++    prior.withheld = 0;
++    reopen_withheld = 1;
++    assert(!graphics_ubo_merge_record_for_draw(&ex, &draw));
++    assert(!ex.in_pass && draw.pass == &prior && end_count == ends + 3 && split_captures == 3 && split_cancels == 3);
++
++    ex.in_pass = 1;
++    reopen_withheld = 0;
++    prior.shape.hud_alpha_attachment = 1;
++    assert(!graphics_ubo_merge_record_for_draw(&ex, &draw));
++    assert(ex.in_pass && draw.pass == &prior && end_count == ends + 3 && split_captures == 3 && split_cancels == 3);
++#if REAL_UBO_REOPEN_ALLOWED
++    prior.shape.hud_alpha_attachment = 0;
++    prior.hook_cb = (VkCommandBuffer)(uintptr_t)1;
++    assert(!graphics_ubo_merge_record_for_draw(&ex, &draw));
++    prior.hook_cb = VK_NULL_HANDLE;
++    prior.barrier_cb = (VkCommandBuffer)(uintptr_t)1;
++    assert(!graphics_ubo_merge_record_for_draw(&ex, &draw));
++    assert(ex.in_pass && draw.pass == &prior && end_count == ends + 3 && split_captures == 3 && split_cancels == 3);
++#endif
++
++    ex.in_pass = 0;
++    reopened.withheld = 0;
++    draw.pass = &reopened;
++    assert(graphics_ubo_merge_record_for_draw(&ex, &draw));
++    assert(draw.pass == &reopened && end_count == ends + 3 && split_captures == 3 && split_cancels == 3);
++#if REAL_UBO_REOPEN_MATCH
++    puts("Graphics UBO reopen: distinct loans, exact target and current receipts passed");
++#endif
+     granted_scratch = (VkExecGraphicsScratch){0};
+ }
+ #endif
+@@ -815,7 +883,20 @@ def fixture(sources, draw_source):
+     ubo_merge = "static int graphics_ubo_merges_current(" in draw
+     activate = function(draw, "graphics_draw_activate")
+     ubo_pass_split = "graphics_ubo_merge_record_for_draw(" in activate
++    pass_shape, pass_match = "", ""
++    ubo_reopen_match = ubo_reopen_allowed = False
+     if ubo_pass_split:
++        exec_header = (sources / "vk_exec.h").read_text(encoding="utf-8")
++        pass_shape = re.search(r"^typedef struct \{[^{}]*\} VkExecGraphicsPassShape;", exec_header, re.M).group()
++        split = function(draw, "graphics_ubo_merge_record_for_draw")
++        ubo_reopen_match = "vk_exec_graphics_pass_reopen_match(" in split
++        if ubo_reopen_match:
++            assert activate.index("graphics_ubo_merge_record_for_draw(") < activate.index("graphics_vertices_record(")
++            pass_checks = ["target_same", "vk_exec_graphics_pass_reopen_match"]
++            ubo_reopen_allowed = "vk_exec_graphics_pass_reopen_allowed(" in split
++            if ubo_reopen_allowed:
++                pass_checks.append("vk_exec_graphics_pass_reopen_allowed")
++            pass_match = "\n".join(function(exec_source, name) for name in pass_checks)
+         compatibility = function(draw, "prepare_draw_phase")
+         scratch = compatibility.index("graphics_scratch_ready(")
+         materialize = compatibility.index("graphics_ubo_merge_record_native(", scratch)
+@@ -836,12 +917,14 @@ def fixture(sources, draw_source):
+         f"#define REAL_BYTE_INDEX {int(byte_index)}",
+         f"#define REAL_UBO_MERGE {int(ubo_merge)}",
+         f"#define REAL_UBO_PASS_SPLIT {int(ubo_pass_split)}",
++        f"#define REAL_UBO_REOPEN_MATCH {int(ubo_reopen_match)}",
++        f"#define REAL_UBO_REOPEN_ALLOWED {int(ubo_reopen_allowed)}",
+         f"#define REAL_UBO_NATIVE_RECORD {int(ubo_pass_split or 'graphics_ubo_merge_record_native(' in activate)}",
+         f"#define REAL_VERTEX_INPUT {int('static int graphics_vertices_record(' in draw)}",
+         STUBS, function(draw, "feedback_overlap"), function(draw, "attached_as"), SEAM, pass_mask,
+         "    (void)wasp;\n    return fbl;\n}",
+         ADAPTERS, feedback, function(dlaa, "vk_dlaa_hud_attachment"),
+-        function(hud, "vk_hud_alpha_pipeline"), *index_types, READY_STUBS, compiler,
++        function(hud, "vk_hud_alpha_pipeline"), *index_types, pass_shape, READY_STUBS, pass_match, compiler,
+         function(draw, "graphics_widen_route") if byte_index else "",
+         function(draw, "graphics_ubo_merges_current") if ubo_merge else "",
+         function(draw, "graphics_scratch_ready"),

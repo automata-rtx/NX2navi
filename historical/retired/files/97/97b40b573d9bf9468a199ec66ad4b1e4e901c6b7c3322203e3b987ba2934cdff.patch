@@ -1,0 +1,855 @@
+--- a/runtime/resource_command_effects.c
++++ b/runtime/resource_command_effects.c
+@@ -105,6 +105,7 @@
+     EffectActual *actual;
+     EffectActual inline_actual;
+     uint8_t inline_used, position_resolved;
++    uint64_t lineage_sequence;
+ } EffectClaim;
+ struct ResourceCommandEffects {
+     RcRegistryPosition position;
+@@ -112,8 +113,158 @@
+     RcRegistryWriteCompletion opaque;
+     RcSourceRange *opaque_ranges;
+     int emitted, opaque_resolved;
++    uint32_t lineage_opcode;
++    uint64_t lineage_program;
+ };
+ static _Thread_local ResourceCommandEffects *current;
++
++enum { IMAGE_LINEAGE_HISTORY = 65536, IMAGE_LINEAGE_ACTUALS = 4 };
++typedef struct {
++    RcInterval interval;
++    RcRegistryImageBinding binding;
++    uint8_t prepared, recorded, visible, owned;
++} ImageLineageActual;
++typedef struct {
++    RcRegistryPosition output;
++    RcRegistryWrite writer;
++    RcInterval effect, descriptor;
++    uint64_t program, pinned;
++    uint32_t opcode, result, actual_count, durable;
++    uint8_t known, implicit, deferred, fate;
++    ImageLineageActual actual[IMAGE_LINEAGE_ACTUALS];
++} ImageLineageEvent;
++typedef struct {
++    RcRegistryPosition output;
++    ResourceImageLineageTarget target;
++} ImageLineageTargetEvent;
++static ImageLineageEvent image_lineage_writes[IMAGE_LINEAGE_HISTORY];
++static ImageLineageTargetEvent image_lineage_targets[IMAGE_LINEAGE_HISTORY];
++static uint64_t image_lineage_write_next, image_lineage_target_next;
++static PlatMutex image_lineage_lock = PLAT_MUTEX_INIT;
++static PlatOnce image_lineage_once = PLAT_ONCE_INIT;
++static int image_lineage_enabled;
++static void image_lineage_init(void *unused) {
++    (void)unused;
++    image_lineage_enabled = rt_knob("IMAGE_PRODUCER_LINEAGE", "0");
++}
++static int image_lineage_active(void) {
++    plat_once(&image_lineage_once, image_lineage_init, NULL);
++    return image_lineage_enabled;
++}
++
++void resource_effects_lineage_origin(ResourceCommandEffects *e, uint32_t opcode, uint64_t program_serial) {
++    if (!e || !image_lineage_active()) return;
++    e->lineage_opcode = opcode;
++    e->lineage_program = program_serial;
++}
++
++void resource_effects_lineage_target(RcRegistryPosition output, const ResourceImageLineageTarget *target) {
++    if (!image_lineage_active() || !target || !target->image || !rc_registry_position_valid(output)) return;
++    plat_mutex_lock(&image_lineage_lock);
++    image_lineage_targets[image_lineage_target_next++ % IMAGE_LINEAGE_HISTORY] = (ImageLineageTargetEvent){output, *target};
++    plat_mutex_unlock(&image_lineage_lock);
++}
++
++static void image_lineage_emitted(const ResourceCommandEffects *e, EffectClaim *claim, RcRegistryWrite writer,
++                                  RcRegistryResult result, int known, int implicit) {
++    if (!image_lineage_active()) return;
++    ImageLineageEvent event = {.output = e->position, .writer = writer, .effect = claim->effect,
++        .descriptor = claim->descriptor, .program = e->lineage_program, .opcode = e->lineage_opcode,
++        .pinned = claim->pinned_image, .result = result, .known = known, .implicit = implicit};
++    for (const EffectActual *actual = claim->actual; actual; actual = actual->next) {
++        uint32_t at = event.actual_count++;
++        event.durable += actual->recorded && actual->owned;
++        if (at < IMAGE_LINEAGE_ACTUALS)
++            event.actual[at] = (ImageLineageActual){.interval = actual->interval, .binding = {actual->image, actual->hold},
++                .prepared = actual->prepared, .recorded = actual->recorded, .visible = actual->visible, .owned = actual->owned};
++    }
++    plat_mutex_lock(&image_lineage_lock);
++    claim->lineage_sequence = ++image_lineage_write_next;
++    image_lineage_writes[(claim->lineage_sequence - 1) % IMAGE_LINEAGE_HISTORY] = event;
++    plat_mutex_unlock(&image_lineage_lock);
++}
++
++static void image_lineage_fate(const ResourceCommandEffects *e, int queued, uint8_t fate) {
++    if (!image_lineage_active()) return;
++    for (const EffectClaim *claim = e->claims; claim; claim = claim->next) {
++        if (!claim->lineage_sequence) continue;
++        plat_mutex_lock(&image_lineage_lock);
++        if (image_lineage_write_next - claim->lineage_sequence < IMAGE_LINEAGE_HISTORY) {
++            ImageLineageEvent *event = &image_lineage_writes[(claim->lineage_sequence - 1) % IMAGE_LINEAGE_HISTORY];
++            event->deferred |= queued;
++            if (fate) event->fate = fate;
++        }
++        plat_mutex_unlock(&image_lineage_lock);
++    }
++}
++
++void resource_effects_lineage_report(RcRegistryWrite blocker, RcRegistryPosition output) {
++    if (!image_lineage_active() || !rc_registry_position_valid(output)) return;
++    // The terminal's blocker is exact. Copy bounded records and log without holding the trace lock.
++    ImageLineageEvent events[8];
++    ImageLineageTargetEvent targets[16];
++    uint32_t event_count = 0, target_count = 0, total_events = 0, total_targets = 0;
++    plat_mutex_lock(&image_lineage_lock);
++    uint64_t end = image_lineage_write_next, begin = end > IMAGE_LINEAGE_HISTORY ? end - IMAGE_LINEAGE_HISTORY : 0;
++    while (end > begin) {
++        const ImageLineageEvent *event = &image_lineage_writes[--end % IMAGE_LINEAGE_HISTORY];
++        if ((blocker.id && (event->writer.id != blocker.id || event->writer.index != blocker.index)) ||
++            rc_registry_position_compare(event->output, output)) continue;
++        if (event_count < sizeof events / sizeof events[0]) events[event_count++] = *event;
++        total_events++;
++    }
++    end = image_lineage_target_next;
++    begin = end > IMAGE_LINEAGE_HISTORY ? end - IMAGE_LINEAGE_HISTORY : 0;
++    while (end > begin) {
++        const ImageLineageTargetEvent *target = &image_lineage_targets[--end % IMAGE_LINEAGE_HISTORY];
++        if (rc_registry_position_compare(target->output, output)) continue;
++        if (target_count < sizeof targets / sizeof targets[0]) targets[target_count++] = *target;
++        total_targets++;
++    }
++    plat_mutex_unlock(&image_lineage_lock);
++    rt_log("vk: image producer lineage blocker %llu/%u output %llu/%llu events %u targets %u",
++        (unsigned long long)blocker.id, blocker.index, (unsigned long long)output.scene, (unsigned long long)output.ordinal,
++        total_events, total_targets);
++    for (uint32_t i = 0; i < event_count; ++i) {
++        const ImageLineageEvent *event = &events[i];
++        rt_log("vk: image producer lineage op %u program %llu result %u known %u implicit %u queued %u fate %u "
++               "pinned %llx actuals %u owned %u normalized address %llx map %llu backing %llu %llx+%llx "
++               "descriptor address %llx size %llx",
++            event->opcode, (unsigned long long)event->program, event->result, event->known, event->implicit,
++            event->deferred, event->fate, (unsigned long long)event->pinned, event->actual_count, event->durable,
++            (unsigned long long)event->effect.address, (unsigned long long)event->effect.mapping,
++            (unsigned long long)event->effect.range.backing, (unsigned long long)event->effect.range.offset,
++            (unsigned long long)event->effect.range.size, (unsigned long long)event->descriptor.address,
++            (unsigned long long)event->descriptor.range.size);
++        for (uint32_t j = 0; j < event->actual_count && j < IMAGE_LINEAGE_ACTUALS; ++j) {
++            const ImageLineageActual *a = &event->actual[j];
++            rt_log("vk: image producer actual %u image %llx hold %llu/%u prepared %u recorded %u visible %u owned %u "
++                "address %llx map %llu backing %llu %llx+%llx", j,
++                (unsigned long long)a->binding.image, (unsigned long long)a->binding.hold.id, a->binding.hold.index,
++                a->prepared, a->recorded, a->visible, a->owned, (unsigned long long)a->interval.address,
++                (unsigned long long)a->interval.mapping, (unsigned long long)a->interval.range.backing,
++                (unsigned long long)a->interval.range.offset, (unsigned long long)a->interval.range.size);
++        }
++    }
++    for (uint32_t i = 0; i < target_count; ++i) {
++        const ResourceImageLineageTarget *t = &targets[i].target;
++        if (t->activity) {
++            rt_log("vk: image producer projection step %s image %#llx descriptor %llu address %#llx "
++                   "fmt %u/%u extent %ux%u owned/raw-bound/complete-load %u/%u/%u status %u mappings %u spans %u",
++                t->activity, (unsigned long long)t->image, (unsigned long long)t->serial, (unsigned long long)t->address,
++                t->guest_format, t->native_format, t->width, t->height, t->pinned, t->bc, t->complete_load,
++                t->outcome, t->mappings, t->pieces);
++            continue;
++        }
++        rt_log("vk: image producer target slot %u image %llx view %llx descriptor %llu address %llx fmt %u/%u "
++            "size %ux%u aspect %x level %u layer %u/%u samples %u layout/load/store %u/%u/%u "
++            "rect %d,%d %ux%u pinned %u complete-load %u block %u", t->slot,
++            (unsigned long long)t->image, (unsigned long long)t->view, (unsigned long long)t->serial,
++            (unsigned long long)t->address, t->guest_format, t->native_format,t->width,t->height,
++            t->aspect,t->level,t->layer,t->layers,t->samples,t->layout,t->load,t->store,
++            t->x,t->y,t->rect_width,t->rect_height,t->pinned,t->complete_load,t->bc);
++    }
++}
+ static RcInterval guest_interval(RcSourceRange range) {
+     return (RcInterval){.address=range.offset,.range=range};
+ }
+@@ -645,7 +796,8 @@
+         }
+         // Actual command emission without a captured destination is not cancellation. Preserve the declared
+         // range through real completion; this can conservatively include an unused output of that command.
+-        if(!recorded && e->emitted) {
++        int implicit = !recorded && e->emitted;
++        if(implicit) {
+             uint32_t prepared=0;for(EffectActual *a=c->actual;a;a=a->next)prepared+=a->prepared!=0;
+             rc_registry_diagnose_missing_image(rc_registry_runtime(),image_writer,e->position,prepared);
+             EffectActual *a=actual(c,0,c->effect,0);
+@@ -653,8 +805,9 @@
+             recorded=1;known=0;
+         }
+         if(!recorded)continue;
+-        rc_registry_image_producer_resolve(rc_registry_runtime(),image_writer,e->position,known?&image:NULL,0);
++        RcRegistryResult resolved = rc_registry_image_producer_resolve(rc_registry_runtime(),image_writer,e->position,known?&image:NULL,0);
+         c->position_resolved=1;
++        image_lineage_emitted(e, c, image_writer, resolved, known, implicit);
+     }
+ }
+ static void settle_normalized(ResourceCommandEffects *e,int completed,int maybe) {
+@@ -718,6 +871,7 @@
+ }
+ static void dispose(ResourceCommandEffects *e,int completed,int may_have_executed) {
+     resource_effects_recorded(e,0);
++    image_lineage_fate(e, 0, completed ? 1 : may_have_executed ? 2 : 3);
+     settle_opaque(e,completed,may_have_executed);
+     settle_normalized(e,completed,may_have_executed);
+     EffectClaim *c=e->claims;
+@@ -810,6 +964,7 @@
+             e->opaque.ticket=(RcRegistryWrite){0};
+         }
+         cancel_normalized_idle(e,idle);
++        image_lineage_fate(e, 1, 0);
+         vk_completion_add_owned(e->position.scene,completed,canceled,e);
+     }
+     else dispose(e,0,0);
+--- a/runtime/resource_command_effects.h
++++ b/runtime/resource_command_effects.h
+@@ -68,4 +68,17 @@
+ void resource_effects_recorded(ResourceCommandEffects *, int emitted);
+ void resource_effects_release(ResourceCommandEffects *);
+ 
++typedef struct {
++    uint64_t image, view, address, serial;
++    uint32_t slot, native_format, guest_format, aspect, level, layer, layers, samples, layout, load, store;
++    uint32_t width, height;
++    int32_t x, y;
++    uint32_t rect_width, rect_height;
++    uint8_t pinned, complete_load, bc;
++    const char *activity;
++    uint32_t outcome, mappings, pieces;
++} ResourceImageLineageTarget;
++void resource_effects_lineage_origin(ResourceCommandEffects *, uint32_t opcode, uint64_t program_serial);
++void resource_effects_lineage_target(RcRegistryPosition output, const ResourceImageLineageTarget *);
++void resource_effects_lineage_report(RcRegistryWrite blocker, RcRegistryPosition output);
+ void resource_effects_report(uint64_t frame);
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -1,4 +1,5 @@
+ #include "resource_core_registry.h"
++#include "host.h"
+ #include <stdlib.h>
+ #include <string.h>
+ #include <limits.h>
+@@ -880,6 +881,34 @@
+         native_bound_output(held, binding, output) ? producer : NULL;
+ }
+ 
++void rc_registry_depth_writer_observe(RcRegistry *r, RcRegistryWrite ticket, RcRegistryPosition output) {
++    if (!r || !ticket.id || !rc_registry_position_valid(output)) return;
++    lock_registry(r);
++    Writer *w = writer_of(r, ticket);
++    if (!w) { unlock_registry(r); return; }
++    Writer writer = *w;
++    uint32_t at = image_position_lower(w, output);
++    int matched = at < w->image_count && !rc_registry_position_compare(w->image_positions[at].position, output);
++    ImageProducer p = matched ? w->image_positions[at] : (ImageProducer){0};
++    NativeImageProjection projection = {0};
++    for (const NativeImageProjection *cur = w->native_projection; cur; cur = cur->next)
++        if (!rc_registry_position_compare(cur->output, output)) { projection = *cur; break; }
++    unlock_registry(r);
++    rt_log("vk: depth LOAD exact writer %llu/%u output %llu/%llu image %#llx pending %u/%u image-position %d "
++           "refs %u unresolved %u active %u unknown %u projected %u producer-image %#llx hold %llu/%u "
++           "full %llu/%llu %#llx+%#llx native-ordered %u native-unordered %u native-bound %u "
++           "native-output %llu/%llu projection %u/%u/%u",
++        (unsigned long long)ticket.id, ticket.index, (unsigned long long)output.scene,
++        (unsigned long long)output.ordinal, (unsigned long long)writer.image, writer.kind, writer.state,
++        matched, p.refs, p.unresolved, p.active, p.unknown, p.projected,
++        (unsigned long long)p.image.image, (unsigned long long)p.image.hold.id, p.image.hold.index,
++        (unsigned long long)writer.image_mapping, (unsigned long long)writer.interval.range.backing,
++        (unsigned long long)writer.interval.range.offset, (unsigned long long)writer.interval.range.size,
++        writer.native_ordered_effect, writer.native_unordered, writer.native_bound_whole,
++        (unsigned long long)writer.native_output.scene, (unsigned long long)writer.native_output.ordinal,
++        projection.count, projection.confirmed, projection.completed);
++}
++
+ int rc_registry_image_producer_projection_pending(RcRegistry *r, RcRegistryWrite ticket,
+     RcRegistryPosition output, RcRegistryImageBinding binding) {
+     if (!r) return 0;
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -70,6 +70,79 @@
+     __atomic_store_n(&probe_pass_record, record, __ATOMIC_RELEASE);
+ }
+ 
++typedef struct {
++    const VkExec *exec;
++    uint64_t scene, serial;
++    VkRenderingAttachmentInfo attachment[9];
++    VkImage image[9];
++} TraceImagePass;
++
++static _Thread_local TraceImagePass trace_image_pass;
++
++static int trace_image_target_on(void) {
++    const char *enabled = cfg_get("NX2NAVI_IMAGE_PRODUCER_LINEAGE");
++    return enabled && *enabled && strcmp(enabled, "0");
++}
++
++static void trace_image_pass_begin(const VkExec *ex, const VkRenderingInfo *render) {
++    if (!trace_image_target_on()) return;
++    trace_image_pass = (TraceImagePass){.exec = ex, .scene = ex->fence, .serial = ex->pass_serial};
++    for (uint32_t slot = 0; slot < render->colorAttachmentCount && slot < 8; ++slot) {
++        trace_image_pass.attachment[slot] = render->pColorAttachments[slot];
++        trace_image_pass.image[slot] = ex->color[slot].image;
++    }
++    const VkRenderingAttachmentInfo *depth = render->pDepthAttachment;
++    if (!depth) depth = render->pStencilAttachment;
++    if (depth) {
++        trace_image_pass.attachment[8] = *depth;
++        trace_image_pass.image[8] = ex->depth.image;
++    }
++}
++
++static void trace_image_attachment(const VkExec *ex, unsigned slot, const VkExecTarget *target,
++                                  const VkRect2D *box, VkImageAspectFlags aspect, int pass,
++                                  int pinned, int complete_load) {
++    if (!trace_image_target_on() || !ex->resource_op || !target || !target->image) return;
++    ResourceImageLineageTarget observation = {
++        .image = (uint64_t)(uintptr_t)target->image, .address = target->img ? target->img->addr : 0,
++        .serial = target->tex ? target->tex->serial : 0,
++        .slot = slot, .native_format = target->format, .guest_format = (uint32_t)target->nvn_format,
++        .aspect = aspect ? aspect : target->aspect,
++        .level = target->level, .layer = target->base_layer, .layers = target->layers,
++        .samples = target->samples, .layout = pass ? UINT32_MAX : VK_IMAGE_LAYOUT_GENERAL,
++        .load = UINT32_MAX, .store = UINT32_MAX, .width = target->width, .height = target->height,
++        .pinned = pinned != 0, .complete_load = complete_load != 0,
++        .bc = target->blocks || target->bc_backing != VK_NULL_HANDLE,
++    };
++    if (pass && slot < 9 && trace_image_pass.exec == ex && trace_image_pass.scene == ex->fence &&
++        trace_image_pass.serial == ex->pass_serial && trace_image_pass.image[slot] == target->image) {
++        const VkRenderingAttachmentInfo *attachment = &trace_image_pass.attachment[slot];
++        observation.view = (uint64_t)(uintptr_t)attachment->imageView;
++        observation.layout = attachment->imageLayout;
++        observation.load = attachment->loadOp;
++        observation.store = attachment->storeOp;
++    }
++    VkRect2D active = box ? *box : pass ? vk_exec_scissor(ex) : (VkRect2D){{0, 0}, {target->width, target->height}};
++    observation.x = active.offset.x;
++    observation.y = active.offset.y;
++    observation.rect_width = active.extent.width;
++    observation.rect_height = active.extent.height;
++    resource_effects_lineage_target((RcRegistryPosition){ex->fence, ex->resource_op * 2 + 1}, &observation);
++}
++
++
++void vk_texture_depth_load_observe(const tex_t *, const view_t *, const VkTexImage *, RcRegistryPosition);
++void rc_registry_depth_writer_observe(RcRegistry *, RcRegistryWrite, RcRegistryPosition);
++void vk_exec_depth_observe_pass_begin(VkExec *, const char *);
++
++static void depth_load_producers(const RcRegistryNativeImageFailure *coverage) {
++    if (!trace_image_target_on()) return;
++    rc_registry_depth_writer_observe(rc_registry_runtime(), coverage->blocker, coverage->blocking_output);
++    rc_registry_depth_writer_observe(rc_registry_runtime(), coverage->selected.hold, coverage->selected_output);
++    resource_effects_lineage_report(coverage->blocker, coverage->blocking_output);
++    resource_effects_lineage_report((RcRegistryWrite){0}, coverage->selected_output);
++}
++
+ static void resource_target_prepare(const VkExecTarget *t) {
+     if (t->image && t->img && t->tex)
+         vk_texture_image_write_prepare(t->image, t->img->addr, t->tex->L.size);
+@@ -148,6 +221,8 @@
+ 
+ static int resource_attachment_written(VkExec *ex, unsigned slot) {
+     VkPinnedTextureWrite *capture = resource_target_pinned(ex, slot);
++    trace_image_attachment(ex, slot, slot == 8 ? &ex->depth : &ex->color[slot], NULL, 0, 1, capture != NULL,
++                           ex->target_bindings[slot].complete_load);
+     if (capture) {
+         vk_texture_pinned_write_recorded(capture);
+         return 0;
+@@ -1067,7 +1142,7 @@
+         if (!allow_ordered) return VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED;
+         if (reopen) vk_exec_pass_end(ex);
+         if (!ex->in_pass && ex->pass_noatt) ex->rt_resolved = 0;
+-        vk_exec_pass_begin(ex);
++        vk_exec_depth_observe_pass_begin(ex, "ambient-hook-capture");
+         if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed())
+             return VK_EXEC_GRAPHICS_PASS_STOPPED;
+         if (!ex->in_pass) return VK_EXEC_GRAPHICS_PASS_UNAVAILABLE;
+@@ -1345,6 +1420,16 @@
+             return graphics_attachment_failure(failure, VK_EXEC_PREPARATION_ORDER,
+                 VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED, i, captured);
+         if (captured < 0) {
++
++            if (depth && trace_image_target_on()) {
++                RcRegistryPosition read = vk_exec_resource_position();
++                rt_log("vk: selected depth LOAD capture refused read %llu/%llu next %llu program %llu ordered %d "
++                       "in-pass %d pass-serial %llu phase %u status %u", (unsigned long long)read.scene,
++                       (unsigned long long)read.ordinal, (unsigned long long)ex->resource_next,
++                       (unsigned long long)(ex->prog ? ex->prog->serial : 0), allow_ordered, ex->in_pass,
++                       (unsigned long long)ex->pass_serial, refused.phase, refused.status);
++                depth_load_producers(&refused.coverage);
++            }
+             static const VkExecPreparationReason reasons[] = {VK_EXEC_PREPARATION_ORDER, VK_EXEC_PREPARATION_MAPPING,
+                 VK_EXEC_PREPARATION_ATTACHMENT, VK_EXEC_PREPARATION_ORDER, VK_EXEC_PREPARATION_PLACEMENT,
+                 VK_EXEC_PREPARATION_PRESSURE};
+@@ -1777,7 +1862,8 @@
+         .pDepthAttachment = ex->pass_depth ? depth : NULL, .pStencilAttachment = ex->pass_stencil ? stencil : NULL};
+ }
+ 
+-static void pass_begin(VkExec *ex, VkExecGraphicsPass *admitted, uint32_t opcode) {
++static void pass_begin(VkExec *ex, VkExecGraphicsPass *admitted, uint32_t opcode, const char *entry) {
++    const int resolved_before = ex->rt_resolved;
+     if (ex->in_pass) return;
+     if (admitted && (vk_texture_deferred() || vk_exec_recording_failed())) return;
+     if (admitted && admitted->check_selected_hooks &&
+@@ -1811,6 +1897,19 @@
+             .material_serial = target->tex ? target->tex->serial : 0,
+             .stage = seed ? "load-seed-current" : "load-native-current",
+         };
++
++        if (i == 8 && trace_image_target_on()) {
++            RcRegistryPosition read = vk_exec_resource_position();
++            rt_log("vk: selected depth LOAD native refusal entry %s read %llu/%llu next %llu program %llu op %u "
++                   "admitted %d seed %d in-pass %d pass-serial %llu resolved-before/after %d/%d "
++                   "group %d chunk %d behind %d render %ux%u",
++                entry, (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                (unsigned long long)ex->resource_next, (unsigned long long)(ex->prog ? ex->prog->serial : 0),
++                opcode, admitted != NULL, seed != NULL, ex->in_pass, (unsigned long long)ex->pass_serial,
++                resolved_before, ex->rt_resolved, rw_chunk != NULL, rw_chunk ? rw_chunk->idx : -1, rw_behind,
++                ex->pass_w, ex->pass_h);
++            vk_texture_depth_load_observe(target->tex, ex->rt.has_dview ? &ex->rt.dview : NULL, image, read);
++        }
+         graphics_preparation_unavailable(ex, opcode, failure.result, &failure,
+                                          "attachment LOAD has no preserved current source");
+         return;
+@@ -1896,6 +1995,7 @@
+         resource_target_pin(ex, 8, &ex->depth);
+     }
+     vkCmdBeginRendering(ex->cb, &ri);
++    trace_image_pass_begin(ex, &ri);
+     if (!admitted && !tonemap) {
+         for (uint32_t i = 0; i < ex->pass_ncolor; i++) {
+             const VkExecTarget *t = &ex->color[i];
+@@ -1911,7 +2011,10 @@
+ }
+ 
+ void vk_exec_pass_begin(VkExec *ex) {
+-    pass_begin(ex, NULL, 0);
++    pass_begin(ex, NULL, 0, "public-pass");
++}
++void vk_exec_depth_observe_pass_begin(VkExec *ex, const char *entry) {
++    pass_begin(ex, NULL, 0, entry);
+ }
+ 
+ int vk_exec_record_between_renderings(VkExec *ex, int (*record)(VkCommandBuffer, void *), void *context) {
+@@ -1955,7 +2058,7 @@
+     }
+     if (!ex->in_pass) {
+         ex->dirty |= VK_EXEC_DIRTY_VIEWPORT | VK_EXEC_DIRTY_SCISSOR;
+-        pass_begin(ex, pass, 0);
++        pass_begin(ex, pass, 0, "prepared-pass");
+     }
+     pass->activated = ex->in_pass;
+     return pass->activated;
+@@ -2006,7 +2109,7 @@
+ void vk_exec_inline_end(int reopen) {
+     VkExec *ex = x_cur;   // set: the caller's vk_exec_inline_begin handed out its command buffer
+     ex->recorded++;
+-    if (reopen) vk_exec_pass_begin(ex);
++    if (reopen) vk_exec_depth_observe_pass_begin(ex, "inline-return");
+ }
+ 
+ void vk_exec_probe_inline(VkCommandBuffer cb, uint64_t fence) {
+@@ -2099,7 +2202,7 @@
+ 
+ static void clear_attachment(VkExec *ex, const VkClearAttachment *a) {
+     if (ex->has_scissor && (ex->scissor.w <= 0 || ex->scissor.h <= 0)) return;
+-    pass_begin(ex, NULL, a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT ? OP_CLEAR_COLOR : OP_CLEAR_DS);
++    pass_begin(ex, NULL, a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT ? OP_CLEAR_COLOR : OP_CLEAR_DS, "clear-attachment");
+     if (!ex->in_pass || vk_texture_deferred() || vk_exec_recording_failed()) return;
+     VkClearRect cr = {vk_exec_scissor(ex), 0, ex->pass_layers};
+     if (!cr.rect.extent.width || !cr.rect.extent.height) return;
+@@ -2110,6 +2213,7 @@
+     if (target) resource_attachment_prepare(ex, slot);
+     if (vk_exec_recording_failed()) return;
+     vkCmdClearAttachments(ex->cb, 1, a, 1, &cr);
++    trace_image_attachment(ex, slot, target, &cr.rect, a->aspectMask, 1, 0, 0);
+     ex->bc_written_mask |= ex->bc_target_mask & bit;
+     if (target && !resource_attachment_written(ex, slot))
+         clear_image_fragment(target, cr.rect, cr.layerCount, a->aspectMask);
+@@ -2255,6 +2359,7 @@
+         vk_gpu_gap_note(VK_GAP_CLEAR_TARGET, (uint64_t)t->width * t->height);
+         VkPinnedTextureWrite capture = clear_target_prepare(t);
+         vkCmdClearColorImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &r);
++        trace_image_attachment(ex, (unsigned)i, t, NULL, VK_IMAGE_ASPECT_COLOR_BIT, 0, capture.pin != NULL, 0);
+         ex->recorded++;
+         clear_target_written(t, &capture);
+         clear_image_fragment(t, (VkRect2D){{0, 0}, {t->width, t->height}}, t->layers, r.aspectMask);
+@@ -2295,6 +2400,7 @@
+         vk_gpu_gap_note(VK_GAP_CLEAR_TARGET, (uint64_t)t->width * t->height);
+         VkPinnedTextureWrite capture = clear_target_prepare(t);
+         vkCmdClearDepthStencilImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
++        trace_image_attachment(ex, 8, t, NULL, asp, 0, capture.pin != NULL, 0);
+         ex->recorded++;
+         clear_target_written(t, &capture);
+         clear_image_fragment(t, (VkRect2D){{0, 0}, {t->width, t->height}}, t->layers, r.aspectMask);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -44,6 +44,8 @@
+ #include "vk_mesh_fb.h"
+ #include "platform/platform.h"
+ #include "vk_dlaa.h"
++void vk_exec_depth_observe_pass_begin(VkExec *, const char *);
++
+ #include "vk_prep_cost.h"
+ #include "replay_work_trace.h"
+ 
+@@ -5575,7 +5577,7 @@
+         ((VkTexImage *)t->img)->fb_learned = 1;
+     }
+     vk_exec_pass_end(ex);
+-    if (reopen) vk_exec_pass_begin(ex);
++    if (reopen) vk_exec_depth_observe_pass_begin(ex, "feedback-reopen");
+     vk_exec_frame.fb_restarts++;
+ }
+ 
+@@ -14430,7 +14432,7 @@
+     VkRect2D sc = {0};
+     if (!early_indices) {
+         if (!ex->in_pass) ex->dirty |= VK_EXEC_DIRTY_VIEWPORT | VK_EXEC_DIRTY_SCISSOR;
+-        vk_exec_pass_begin(ex);
++        vk_exec_depth_observe_pass_begin(ex, "legacy-draw");
+         sc = vk_exec_scissor(ex);
+         if (!sc.extent.width || !sc.extent.height) return prepare ? 0 : draw_skipped(ex, mesh, SK_SCISSOR);
+     }
+@@ -14556,7 +14558,7 @@
+         for (int i = 0; i < 3; i++)
+             if (!flat3d_stage(ex, flat_shaders[i], flat_stages[i], 0, 0, &flat_needed)) return 0;
+     } else if (!flat3d_preflight(ex, flat_shaders, flat_stages, 3)) return 0;
+-    if (!ex->in_pass) vk_exec_pass_begin(ex);
++    if (!ex->in_pass) vk_exec_depth_observe_pass_begin(ex, "flat3d-return");
+     if (vk_texture_deferred()) return 0;
+     RWT_STAGE_END(work_shader);
+     RWT_STAGE(work_pipeline, RWT_STAGE_PIPELINE);
+@@ -14638,7 +14640,7 @@
+                 vk_exec_required_graphics_unavailable(ex, draw->opcode, "indirect mesh arguments could not be prepared");
+             return 0;
+         }
+-        if (!ex->in_pass) vk_exec_pass_begin(ex);
++        if (!ex->in_pass) vk_exec_depth_observe_pass_begin(ex, "feedback-compatibility");
+         feedback_apply(ex, &feedback, 1);
+         if (!ex->in_pass || vk_texture_deferred() || vk_exec_recording_failed() ||
+             (feedback.sampled & ex->fbl_mask) != fbl) {
+@@ -16701,7 +16703,7 @@
+ static VkExecGraphicsResult mfb_final_late(VkExec *ex, VkExecGraphicsDraw *draw, uint32_t *layouts) {
+     if (ex->pass_noatt) ex->rt_resolved = 0;
+     ex->dirty |= VK_EXEC_DIRTY_VIEWPORT | VK_EXEC_DIRTY_SCISSOR;
+-    vk_exec_pass_begin(ex);
++    vk_exec_depth_observe_pass_begin(ex, "mesh-fallback-final");
+     if (mfb_transform_stopped()) return VK_EXEC_GRAPHICS_STOPPED;
+     if (!ex->in_pass || vk_texture_deferred() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+     VkRect2D scissor = vk_exec_scissor(ex);
+@@ -16715,7 +16717,7 @@
+     if (!flat3d_stage(ex, fs, stage, 0, 0, &flat_needed) ||
+         (flat_needed && !flat3d_preflight(ex, &fs, &stage, 1)))
+         return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-    if (!ex->in_pass) vk_exec_pass_begin(ex);
++    if (!ex->in_pass) vk_exec_depth_observe_pass_begin(ex, "mesh-fallback-flat3d-return");
+     if (!ex->in_pass || vk_texture_deferred() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+     *layouts = feedback_prepare(ex, fs);
+     if (!ex->in_pass || vk_texture_deferred() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+@@ -22247,6 +22249,7 @@
+     if(d) {
+         RWT_CHAIN(work_effect,RWT_REGION_EFFECT_RECORDED);
+         storage_phase_cancel_unissued_effects(d->storage_phase, d->commands);
++        resource_effects_lineage_origin(d->commands, d->opcode, d->program_serial);
+         resource_effects_recorded(d->commands,emitted);
+     }
+ }
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -8330,10 +8330,59 @@
+         rc_registry_position_open(rc_registry_runtime(), read);
+ }
+ 
++typedef struct {
++    RcRegistryPosition read;
++    uint64_t address, bytes, backing, mapping, backing_offset, publication, native_offset, init, fill, submitted, completed;
++    uintptr_t buffer;
++    uint32_t poison, count;
++    int unknown, result;
++    const char *reason;
++} DirectRawTrace;
++static _Thread_local struct {
++    DirectRawTrace items[64];
++    unsigned next;
++} direct_raw_trace;
++
++static void direct_raw_trace_emit(const DirectRawTrace *stamp, const char *prefix) {
++    rt_log("vk: direct-source-raw-%s read %llu/%llu guest %#llx+%#llx backing %llu:%#llx mapping %llu "
++           "publication %llu buffer %#llx+%#llx initialized %#llx fill %llu submitted %llu completed %llu "
++           "poison %u unknown %d intersection %u status %d reason %s",
++           prefix, (unsigned long long)stamp->read.scene, (unsigned long long)stamp->read.ordinal,
++           (unsigned long long)stamp->address, (unsigned long long)stamp->bytes,
++           (unsigned long long)stamp->backing, (unsigned long long)stamp->backing_offset,
++           (unsigned long long)stamp->mapping, (unsigned long long)stamp->publication,
++           (unsigned long long)stamp->buffer, (unsigned long long)stamp->native_offset,
++           (unsigned long long)stamp->init, (unsigned long long)stamp->fill, (unsigned long long)stamp->submitted,
++           (unsigned long long)stamp->completed, stamp->poison, stamp->unknown, stamp->count, stamp->result, stamp->reason);
++}
++
++void vk_mem_direct_raw_trace_join(RcRegistryPosition read, uint64_t address, uint64_t bytes) {
++    unsigned joined = 0;
++    for (unsigned i = 0, size = direct_raw_trace.next < 64 ? direct_raw_trace.next : 64; i < size; ++i) {
++        const DirectRawTrace *p = &direct_raw_trace.items[(direct_raw_trace.next - 1 - i) % 64];
++        if (p->address == address && p->bytes == bytes && !rc_registry_position_compare(p->read, read)) {
++            direct_raw_trace_emit(p, "actual");
++            if (++joined == 8) break;
++        }
++    }
++    if (!joined) rt_log("vk: direct-source-raw-actual no baseline capture for this placement and original read");
++}
++
+ static void image_alias_baseline_trace(RcRegistryPosition read, uint64_t address, uint64_t bytes,
+     const RcInterval *mapping, const PoolRec *pool, const VkMemSpan *native, uint64_t submitted, uint64_t completed,
+-    uint32_t count, RcRegistryResult result, const char *reason) {
+-    if (!cfg_bool("NX2NAVI_IMAGE_BASELINE_TRACE")) return;
++    uint32_t count, RcRegistryResult result, const char *reason, int dry) {
++    if (dry || cfg_bool("NX2NAVI_DIRECT_SOURCE_PROOF_TRACE")) {
++        DirectRawTrace stamp = {.read = read, .address = address, .bytes = bytes, .backing = mapping->range.backing,
++            .mapping = mapping->mapping, .backing_offset = mapping->range.offset,
++            .publication = pool ? pool->publication : 0, .native_offset = native->offset,
++            .init = pool ? pool->physical_origin_bytes : 0, .fill = pool ? pool->physical_origin_upload : 0,
++            .submitted = submitted, .completed = completed, .buffer = (uintptr_t)native->buffer,
++            .poison = pool ? pool->physical_origin_poison_count : 0, .count = count,
++            .unknown = pool ? pool->physical_origin_unknown : 0, .result = result, .reason = reason};
++        if (dry) direct_raw_trace_emit(&stamp, "physical");
++        else direct_raw_trace.items[direct_raw_trace.next++ % 64] = stamp;
++    }
++    if (dry || !cfg_bool("NX2NAVI_IMAGE_BASELINE_TRACE")) return;
+     static uint32_t entries;
+     if (__atomic_fetch_add(&entries, 1, __ATOMIC_RELAXED) >= 128) return;
+     rt_log("vk: image baseline read %llu/%llu guest %#llx+%#llx backing %llu mapping %llu "
+@@ -8433,11 +8482,18 @@
+         rt_fatal("vk: native image baseline lost its retired capacity charge");
+ }
+ 
+-RcRegistryResult vk_mem_image_alias_baseline_capture(uint64_t address, uint64_t bytes, const RcInterval *mapping,
+-    uint32_t count, RcRegistryPosition read, VkMemImageAliasBaseline **out) {
+-    if (!out || *out || !address || !bytes || bytes > UINT64_MAX - address || !mapping || !count ||
++static RcRegistryResult image_alias_baseline_capture(uint64_t address, uint64_t bytes, const RcInterval *mapping,
++    uint32_t count, RcRegistryPosition read, VkMemImageAliasBaseline **out, RcRegistryBufferSpan *dry_spans,
++    uint32_t *dry_count) {
++    const int dry = dry_spans != NULL;
++    if ((!dry && (!out || *out)) || !address || !bytes || bytes > UINT64_MAX - address || !mapping || !count ||
+         !rc_registry_position_valid(read) || (read.ordinal & 1)) return RC_REGISTRY_INVALID;
+-    if (!image_alias_baseline_read_current(read) || vk_device_is_lost()) return RC_REGISTRY_STALE;
++    if ((!dry && !image_alias_baseline_read_current(read)) || vk_device_is_lost()) {
++        if (cfg_bool("NX2NAVI_DIRECT_SOURCE_PROOF_TRACE"))
++            image_alias_baseline_trace(read, address, bytes, mapping, NULL, &(VkMemSpan){0},
++                0, 0, 0, RC_REGISTRY_STALE, "read-not-open-or-device-lost", dry);
++        return RC_REGISTRY_STALE;
++    }
+ 
+     // This is a read-only watermark query. It never submits or waits for an initialization.
+     uint64_t submitted, completed;
+@@ -8475,7 +8531,13 @@
+             }
+         }
+     }
+-    image_alias_baseline_trace(read, address, bytes, mapping, provider, &native, submitted, completed, used, result, reason);
++    image_alias_baseline_trace(read, address, bytes, mapping, provider, &native, submitted, completed, used, result, reason, dry);
++    if (dry) {
++        *dry_count = result == RC_REGISTRY_OK ? used : 0;
++        memcpy(dry_spans, spans, *dry_count * sizeof *spans);
++        plat_mutex_unlock_shared(&pool_lock);
++        return result;
++    }
+     if (result == RC_REGISTRY_OK && used) {
+         pool_native_acquire(window);
+         if (window != provider) pool_native_acquire(provider);
+@@ -8513,6 +8575,20 @@
+     }
+     *out = owner;
+     return RC_REGISTRY_OK;
++}
++
++RcRegistryResult vk_mem_image_alias_baseline_capture(uint64_t address, uint64_t bytes, const RcInterval *mapping,
++    uint32_t count, RcRegistryPosition read, VkMemImageAliasBaseline **out) {
++    return image_alias_baseline_capture(address, bytes, mapping, count, read, out, NULL, NULL);
++}
++
++static _Thread_local RcRegistryBufferSpan dry_baseline_spans[IMAGE_ALIAS_BASELINE_LIMIT];
++
++const RcRegistryBufferSpan *vk_mem_direct_raw_trace_probe(uint64_t address, uint64_t bytes,
++    const RcInterval *mapping, uint32_t count, RcRegistryPosition read, uint32_t *used, RcRegistryResult *result) {
++    *used = 0;
++    *result = image_alias_baseline_capture(address, bytes, mapping, count, read, NULL, dry_baseline_spans, used);
++    return dry_baseline_spans;
+ }
+ 
+ const RcRegistryBufferSpan *vk_mem_image_alias_baseline_spans(const VkMemImageAliasBaseline *owner, uint32_t *count) {
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8138,6 +8138,17 @@
+     return e && e->alloc && !e->bound_to && image_alias_exact_layout(e, layout);
+ }
+ 
++static void depth_trace_image_projection(const Tex *e, RcRegistryPosition output, const char *activity,
++                                          unsigned outcome, unsigned maps, unsigned pieces, int loaded) {
++    if (!rc_registry_position_valid(output) || !rt_knob("IMAGE_PRODUCER_LINEAGE", "0")) return;
++    resource_effects_lineage_target(output, &(ResourceImageLineageTarget){
++        .activity = activity, .image = (uint64_t)(uintptr_t)e->pub.image, .serial = e->t.serial,
++        .address = e->pub.addr, .guest_format = e->t.d.format, .native_format = e->pub.format,
++        .width = e->pub.width, .height = e->pub.height, .pinned = e->pub.gpu_owned, .bc = e->bound_to != NULL,
++        .outcome = outcome, .mappings = maps, .pieces = pieces, .complete_load = loaded != 0,
++    });
++}
++
+ static int image_alias_project_write(const Tex *e, const RcInterval *mapping, uint32_t maps,
+     const RcInterval *covered, uint32_t count, RcRegistryPosition output, int bound) {
+     const int possible = !rc_registry_position_valid(output);
+@@ -8175,6 +8186,8 @@
+             bound ? rc_registry_native_image_bound_written(registry, native, writes, groups, output) :
+                     rc_registry_native_image_write_fragments(registry, native, writes, groups, output);
+         projected = result == RC_REGISTRY_OK;
++        depth_trace_image_projection(e, output, bound ? "native-bound-spans" : "independent-native-spans",
++                                     result, maps, count, 0);
+         if (projected)
+             for (uint32_t i = unwritten; i < maps; i++)
+                 resource_effects_image_unchanged_extent(native, writes[i].owner, output);
+@@ -8870,6 +8883,11 @@
+     VkMemImageAliasBaseline **prepared_baseline;
+ } ImageAliasReceiver;
+ 
++static _Thread_local int depth_load_probe;
++void vk_mem_direct_raw_trace_join(RcRegistryPosition, uint64_t address, uint64_t bytes);
++const RcRegistryBufferSpan *vk_mem_direct_raw_trace_probe(uint64_t address, uint64_t bytes,
++    const RcInterval *mapping, uint32_t count, RcRegistryPosition read, uint32_t *used, RcRegistryResult *result);
++
+ static int image_alias_read_prepare_locked(const ImageAliasReceiver *receiver, const Tex *target_entry,
+     VkTextureAliasRead **out, VkTexImage *shape, int force, int target, VkTextureAliasFailure *failure) {
+     const tex_t *t = receiver->texture;
+@@ -8934,6 +8952,33 @@
+     RcRegistryNativeImageFailure *detail = failure ? &failure->coverage : NULL;
+     RcRegistryResult coverage = rc_registry_native_image_snapshot_mixed(rc_registry_runtime(), alias->demands,
+         alias->demand_count, NULL, 0, read, alias->fragments, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->fragment_count, detail);
++    if (!out && depth_load_probe) {
++        rt_log("vk: depth-load-coverage image-only result %d demands %u fragments %u gate %d cause %d "
++               "winner %llu/%llu blocker %llu/%llu",
++               coverage, alias->demand_count, alias->fragment_count, detail->gate, detail->cause,
++               (unsigned long long)detail->selected_output.scene, (unsigned long long)detail->selected_output.ordinal,
++               (unsigned long long)detail->blocking_output.scene, (unsigned long long)detail->blocking_output.ordinal);
++        vk_mem_direct_raw_trace_join(read, alias->result.addr, alias->guest_bytes);
++        RcRegistryResult raw_status;
++        uint32_t raw_count;
++        const RcRegistryBufferSpan *raw = vk_mem_direct_raw_trace_probe(alias->result.addr, alias->guest_bytes,
++            alias->receiver_mapping, alias->mapping_count, read, &raw_count, &raw_status);
++        if (raw_status == RC_REGISTRY_OK && raw_count) {
++            *detail = (RcRegistryNativeImageFailure){0};
++            coverage = rc_registry_native_image_snapshot_mixed(rc_registry_runtime(), alias->demands,
++                alias->demand_count, raw, raw_count, read, alias->fragments, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS,
++                &alias->fragment_count, detail);
++        }
++        rt_log("vk: depth-load-coverage mixed-read-only result %d raw %d/%u demands %u fragments %u gate %d cause %d "
++               "winner %llu/%llu blocker %llu/%llu range %llu:%#llx+%#llx",
++               coverage, raw_status, raw_count, alias->demand_count, alias->fragment_count, detail->gate, detail->cause,
++               (unsigned long long)detail->selected_output.scene, (unsigned long long)detail->selected_output.ordinal,
++               (unsigned long long)detail->blocking_output.scene, (unsigned long long)detail->blocking_output.ordinal,
++               (unsigned long long)detail->interval.range.backing, (unsigned long long)detail->interval.range.offset,
++               (unsigned long long)detail->interval.range.size);
++        image_alias_release(alias);
++        return coverage != RC_REGISTRY_OK ? image_alias_refuse(failure, VK_TEXTURE_ALIAS_COVERAGE, coverage, mapped) : 1;
++    }
+     if (coverage == RC_REGISTRY_BLOCKED && out) {
+         // The existing image-only path needs no raw provider. An uncovered part can
+         // proceed only with a positive native allocation and initialization receipt.
+@@ -9504,6 +9549,8 @@
+             (view->nlayers == 1 || (!view->nlayers && t->L.layers == 1)))) &&
+         (!view->set_dsmode || view->dsmode == NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH);
+ }
++
++void vk_texture_depth_load_observe(const tex_t *, const view_t *, const VkTexImage *, RcRegistryPosition);
+ 
+ int vk_texture_alias_target_capture(const tex_t *t, const view_t *view, VkTextureAliasRead **out, int ordered,
+                                      VkTextureAliasFailure *failure) {
+@@ -9565,10 +9612,76 @@
+         image_alias_read_capture_locked(t, e, out, &shape, 1, replacement ? 2 : 1, &baseline, failure) :
+         image_alias_refuse(failure, VK_TEXTURE_ALIAS_LAYOUT, RC_REGISTRY_UNSUPPORTED, mapped);
+     vk_mem_image_alias_baseline_release(&baseline);
++    if (captured < 0 && depth && rt_knob("IMAGE_PRODUCER_LINEAGE", "0"))
++        vk_texture_depth_load_observe(t, view, e ? &e->pub : NULL, read);
+     if (captured == 1) (*out)->target_created = (uint8_t)created;
+     else if (created && e) drop_tex(e, DROP_REPLACED);
+     unlock();
+     return captured;
++}
++
++void vk_texture_depth_load_observe(const tex_t *target, const view_t *view, const VkTexImage *selected,
++                                   RcRegistryPosition read) {
++    if (!target || !cfg_bool("NX2NAVI_DEPTH_LOAD_TRACE")) return;
++    lock();
++    TexKey key;
++    make_key(target, &key);
++    const Tex *pinned = nvn_texture_pin_attachment(target);
++    const Tex *by_recipe = nvn_hm_get(&by_key, &key);
++    const NativeTextureOutput *owner = selected && selected->image ?
++        nvn_hm_get(&alias_fragment_owners, &selected->image) : NULL;
++    const Tex *exact_owner = owner ? owner->entry : NULL;
++    const Tex *candidate = pinned ? pinned : by_recipe;
++    int identity = candidate && candidate->t.serial == target->serial &&
++        (!selected || (candidate->pub.image == selected->image && candidate->pub.addr == selected->addr));
++    if (!identity && exact_owner && exact_owner->t.serial == target->serial && exact_owner->t.L.size == target->L.size &&
++        exact_owner->pub.image == selected->image && exact_owner->pub.addr == selected->addr) {
++        candidate = exact_owner;
++        identity = 1;
++    }
++    const int supported = vk_texture_alias_depth_clear_candidate(target) && vk_texture_attachment_base_view(target, view);
++    const RcInterval interval = identity && candidate->image_private_mapping_count ? candidate->image_private_mapping[0] :
++        identity && candidate->image_device_count ? candidate->image_device_intervals[0] : (RcInterval){0};
++    const VkTexImage *actual = selected ? selected : candidate ? &candidate->pub : &(VkTexImage){0};
++    const int placement = identity && image_alias_placement_current(candidate);
++    const int private_ready = exact_owner && selected && exact_owner->pub.addr == selected->addr &&
++        preserve_pool_contents_current(exact_owner);
++    const int whole_ready = identity && image_alias_whole_load_current(candidate, read);
++    rt_log("vk: depth-load-current read %llu/%llu open %d original %d serial %llu view-supported %d "
++           "guest %#llx+%#llx fmt %#x layout %u/%u/%u native %p fmt %u %ux%u preserve %d owned %d "
++           "pinned %p recipe %p selected-owner %p match %d candidate %p serial %llu mapping %llu backing %llu:%#llx+%#llx",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++           rc_registry_position_open(rc_registry_runtime(), read), !rc_registry_position_compare(read, vk_exec_resource_position()),
++           (unsigned long long)target->serial, supported, (unsigned long long)(uintptr_t)target->mem,
++           (unsigned long long)target->L.size, target->d.format, target->d.levels, target->L.layers, target->d.samples,
++           (void *)actual->image, actual->format, actual->width, actual->height, actual->preserve_pool_bytes,
++           actual->gpu_owned, (void *)(pinned ? pinned->pub.image : VK_NULL_HANDLE),
++           (void *)(by_recipe ? by_recipe->pub.image : VK_NULL_HANDLE),
++           (void *)(exact_owner ? exact_owner->pub.image : VK_NULL_HANDLE), identity,
++           (void *)(candidate ? candidate->pub.image : VK_NULL_HANDLE),
++           (unsigned long long)(candidate ? candidate->t.serial : 0),
++           (unsigned long long)interval.mapping, (unsigned long long)interval.range.backing,
++           (unsigned long long)interval.range.offset, (unsigned long long)interval.range.size);
++    if (identity) {
++        rt_log("vk: depth-load-state private-placement %d private-ready %d whole-ready %d alloc %p bound %p bound-whole %u "
++               "native-owner %u meaningful-count %u maps private %u native %u holds %u "
++               "native-out %llu/%llu revision %llu release/supersede/retire/overwrite/gone %d/%d/%d/%d/%d",
++               placement, private_ready, whole_ready, (void *)candidate->alloc, (void *)candidate->bound_to,
++               candidate->bound_alias_whole, candidate->alias_fragment_owner, candidate->alias_full_count,
++               candidate->image_private_mapping_count, candidate->image_device_count,
++               candidate->image_mapped_hold_count, (unsigned long long)candidate->native_write.scene,
++               (unsigned long long)candidate->native_write.ordinal, (unsigned long long)candidate->content_revision,
++               candidate->released, candidate->superseded, candidate->retiring, candidate->overwritten, candidate->pub.gone);
++    }
++    if (supported && placement && rc_registry_position_valid(read) &&
++        !rc_registry_position_compare(read, vk_exec_resource_position())) {
++        VkTextureAliasFailure failure = {0};
++        depth_load_probe = 1;
++        int captured = image_alias_read_capture_locked(target, candidate, NULL, NULL, 1, 0, NULL, &failure);
++        depth_load_probe = 0;
++        rt_log("vk: depth-load-current-inspection probe %d phase %d status %d", captured, failure.phase, failure.status);
++    } else rt_log("vk: depth-load-current-inspection unable to inspect same selected independent image");
++    unlock();
+ }
+ 
+ void vk_texture_alias_target_cancel(VkTextureAliasRead *alias) {
+@@ -9991,6 +10104,10 @@
+                 else if (image_alias_placement_current(e)) projected = image_alias_note_written(e, NULL, 0, output);
+             }
+         }
++        RcRegistryPosition traced = vk_exec_resource_position();
++        if (rc_registry_position_valid(traced)) traced.ordinal |= 1;
++        depth_trace_image_projection(e, traced, "issued-render-target", projected, e->image_mapped_hold_count,
++                                     e->alias_full_count, loaded);
+         unlock();
+         return projected ? 2 : 1;
+     }

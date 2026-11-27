@@ -1,0 +1,276 @@
+// Included by vk_texture.c. The texture lock owns payloads and their exact native publication.
+#pragma once
+
+enum { TEXTURE_REGISTRATION_RECORDS = VK_POOL_TEX * 2, TEXTURE_REGISTRATION_SCOPES = 4096 };
+enum { TEXTURE_REGISTRATION_CHANGES = 65536 };
+
+struct TextureRegistration {
+    TextureRegistration *retired_next;
+    RcRegistryHandle handle;
+    RcRegistryCapture retained_record;
+    tex_t descriptor;
+    view_t view, exact_view;
+    VkTexImage exact;
+    VkImage selected_image;
+    uint64_t selected_material;
+    uint8_t has_view, has_exact_view;
+};
+
+struct VkTextureRegistrationScope {
+    RcRegistryScope horizon;
+    uint64_t publication;
+    uint32_t references;
+};
+
+static RcRegistry *texture_registrations;
+static TextureImagePublication *texture_registration_images;
+static TextureRegistration *texture_retired_registration, *texture_retired_registration_tail;
+static uint32_t texture_retired_count;
+static uint64_t texture_registration_publication = 1;
+typedef struct { uint64_t owner; int logical; } TextureRegistrationChange;
+static TextureRegistrationChange texture_registration_slots[TEXTURE_REGISTRATION_CHANGES];
+
+static uint64_t texture_registration_key(uint64_t pool, uint32_t slot) {
+    return (pool << 21) | ((uint64_t)slot + 1);
+}
+
+static RcRegistry *texture_registration_store(void) {
+    if (!texture_registrations) {
+        texture_registrations = rc_registry_create((RcRegistryConfig){TEXTURE_REGISTRATION_RECORDS, 1,
+                                                                      TEXTURE_REGISTRATION_SCOPES});
+        if (!texture_registrations) rt_fatal("vk: texture registration store allocation failed");
+    }
+    return texture_registrations;
+}
+
+static void texture_registration_collect(void) {
+    if (!texture_retired_registration) return;
+    rc_registry_collect(texture_registrations, 64);
+    uint32_t visits = texture_retired_count < 64 ? texture_retired_count : 64;
+    for (uint32_t i = 0; i < visits; ++i) {
+        TextureRegistration *record = texture_retired_registration;
+        texture_retired_registration = record->retired_next;
+        if (!texture_retired_registration) texture_retired_registration_tail = NULL;
+        record->retired_next = NULL;
+        if (rc_registry_registration_reachable(texture_registrations, record->handle)) {
+            if (texture_retired_registration_tail) texture_retired_registration_tail->retired_next = record;
+            else texture_retired_registration = record;
+            texture_retired_registration_tail = record;
+            continue;
+        }
+        texture_retired_count--;
+        if (record->exact.image) {
+            vk_texture_publication_update(texture_registration_images, record->handle.index, VK_NULL_HANDLE);
+            vk_texture_publication_commit_updates(texture_registration_images);
+        }
+        if (record->retained_record.id)
+            rc_registry_capture_release(texture_registrations, record->retained_record);
+        free(record);
+    }
+}
+
+VkTextureRegistrationScope *vk_texture_registration_scope_begin(void) {
+    VkTextureRegistrationScope *scope = calloc(1, sizeof *scope);
+    if (!scope) rt_fatal("vk: texture registration scope allocation failed");
+    lock();
+    if (rc_registry_scope_begin(texture_registration_store(), &scope->horizon) != RC_REGISTRY_OK)
+        rt_fatal("vk: texture registration horizon capacity exhausted");
+    scope->publication = __atomic_load_n(&texture_registration_publication, __ATOMIC_RELAXED);
+    scope->references = 1;
+    unlock();
+    return scope;
+}
+
+VkTextureRegistrationScope *vk_texture_registration_scope_retain(VkTextureRegistrationScope *scope) {
+    if (!scope) return NULL;
+    lock();
+    if (!scope->references || scope->references == UINT32_MAX) rt_fatal("vk: invalid texture history retain");
+    scope->references++;
+    unlock();
+    return scope;
+}
+
+void vk_texture_registration_scope_end(VkTextureRegistrationScope *scope) {
+    if (!scope) return;
+    lock();
+    if (!scope->references) rt_fatal("vk: invalid texture history release");
+    if (!--scope->references) {
+        if (rc_registry_scope_end(texture_registrations, scope->horizon) != RC_REGISTRY_OK)
+            rt_fatal("vk: texture registration horizon lost");
+        free(scope);
+        texture_registration_collect();
+    }
+    unlock();
+}
+
+// Only an already selected immutable ordinary material can be retained here. A registration read deferred
+// until after an event can still choose a new mapping, but history cannot infer old bytes from current VA.
+static void texture_registration_hold(TexSlot *slot, int id) {
+    TextureRegistration *record = slot->registration;
+    if (!record || record->exact.image || !slot->ce ||
+        slot->cgen != agen[sinfo[id] & 0xffff] ||
+        !rc_registry_registration_reachable(texture_registrations, record->handle)) return;
+    Tex *entry = slot->ce;
+    if (entry->t.serial != record->descriptor.serial || !entry->material || !entry->material_version.id ||
+        !entry->uploaded || entry->up_retry || !entry->pub.image || entry->pub.gpu_owned || entry->pub.skip ||
+        entry->pub.type != VK_IMAGE_TYPE_2D || !content_use_image_find(entry->pub.image)) return;
+    if (!slot->sample_owned && (record->selected_image != entry->pub.image ||
+                               record->selected_material != entry->material_version.id)) return;
+    if (rc_registry_capture(texture_registrations, record->handle, &record->retained_record) != RC_REGISTRY_OK)
+        rt_fatal("vk: texture history lost a reachable registration");
+    if (!texture_registration_images)
+        texture_registration_images = vk_texture_publication_create_indexed(TEXTURE_REGISTRATION_RECORDS + 1);
+    vk_texture_publication_update(texture_registration_images, record->handle.index, entry->pub.image);
+    record->exact = entry->pub;
+    record->exact_view = slot->cview;
+    record->has_exact_view = slot->chas_view;
+}
+
+static void texture_registration_queue_retirement(TextureRegistration *old) {
+    if (!old) return;
+    if (texture_retired_registration_tail) texture_retired_registration_tail->retired_next = old;
+    else texture_retired_registration = old;
+    texture_retired_registration_tail = old;
+    texture_retired_count++;
+    texture_registration_collect();
+}
+
+static void texture_registration_changed(uint64_t owner, int logical) {
+    uint64_t current = __atomic_load_n(&texture_registration_publication, __ATOMIC_RELAXED);
+    if (current == UINT64_MAX) rt_fatal("vk: texture registration publication exhausted");
+    texture_registration_slots[(current + 1) % TEXTURE_REGISTRATION_CHANGES] =
+        (TextureRegistrationChange){owner, logical};
+    __atomic_store_n(&texture_registration_publication, current + 1, __ATOMIC_RELEASE);
+}
+
+static void texture_registration_publish(TexSlot *slot, int id, const tex_t *t, const view_t *view) {
+    TextureRegistration *old = slot->registration;
+    if (old) texture_registration_hold(slot, id);
+    TextureRegistration *record = calloc(1, sizeof *record);
+    if (!record) rt_fatal("vk: texture registration payload allocation failed");
+    record->descriptor = *t;
+    if (view) { record->view = *view; record->has_view = 1; }
+    RcSourceRange range = {RC_GUEST_COMPATIBILITY_BACKING, (uint64_t)(uintptr_t)t->mem, t->L.size};
+    if (!rc_range_valid(range)) range = (RcSourceRange){RC_GUEST_COMPATIBILITY_BACKING, 0, 1};
+    uint64_t object = t->serial ? t->serial : UINT64_MAX; // uninitialized descriptor metadata has no texel lease
+    if (rc_registry_register(texture_registration_store(), texture_registration_key(slot->pool_owner, (uint32_t)slot->logical_id), object,
+                             range, (uint64_t)(uintptr_t)record, &record->handle) != RC_REGISTRY_OK)
+        rt_fatal("vk: texture registration payload capacity exhausted");
+    slot->registration = record;
+    texture_registration_queue_retirement(old);
+    texture_registration_changed(slot->pool_owner, slot->logical_id);
+}
+
+static void texture_registration_finalize(TexSlot *slot, int id) {
+    if (!slot->registration) return;
+    texture_registration_hold(slot, id);
+    uint64_t object = slot->t.serial ? slot->t.serial : UINT64_MAX;
+    if (rc_registry_retire_registration(texture_registrations,
+                                        texture_registration_key(slot->pool_owner, (uint32_t)slot->logical_id),
+                                        object) != RC_REGISTRY_OK)
+        rt_fatal("vk: texture registration changed before finalization");
+    texture_registration_queue_retirement(slot->registration);
+    slot->registration = NULL;
+    texture_registration_changed(slot->pool_owner, slot->logical_id);
+}
+
+uint64_t vk_texture_registration_publication(void) {
+    VkTextureRegistrationScope *scope = vk_exec_texture_registration_scope();
+    return scope ? scope->publication : __atomic_load_n(&texture_registration_publication, __ATOMIC_ACQUIRE);
+}
+
+uint64_t vk_texture_registration_scope_token(void) {
+    VkTextureRegistrationScope *scope = vk_exec_texture_registration_scope();
+    return scope && scope->publication != __atomic_load_n(&texture_registration_publication, __ATOMIC_ACQUIRE) ?
+        scope->publication : 0;
+}
+
+int vk_texture_registration_changes_locked(uint64_t owner, uint64_t from, uint64_t to,
+                                           void (*visit)(int, void *), void *arg) {
+    uint64_t older = from < to ? from : to, newer = from < to ? to : from;
+    uint64_t published = __atomic_load_n(&texture_registration_publication, __ATOMIC_RELAXED);
+    if (!older || newer > published || published - older > TEXTURE_REGISTRATION_CHANGES) return 0;
+    while (older < newer) {
+        TextureRegistrationChange change = texture_registration_slots[++older % TEXTURE_REGISTRATION_CHANGES];
+        if (change.owner == owner) visit(change.logical, arg);
+    }
+    return 1;
+}
+
+static int texture_registration_ordinary(const tex_t *descriptor) {
+    return descriptor->mem && !nvn_gpu_only((uintptr_t)descriptor->mem) && tex_mirrored(descriptor) &&
+        !(descriptor->pool_flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_PHYSICAL)) &&
+        descriptor->d.samples <= 1 && descriptor->d.target != NVN_TEXTURE_TARGET_1D &&
+        descriptor->d.target != NVN_TEXTURE_TARGET_1D_ARRAY && descriptor->d.target != NVN_TEXTURE_TARGET_3D &&
+        descriptor->d.target != NVN_TEXTURE_TARGET_BUFFER;
+}
+
+static int texture_registration_resolve(int logical, const TextureRegistration **record) {
+    *record = NULL;
+    VkTextureRegistrationScope *scope = vk_exec_texture_registration_scope();
+    if (!scope || logical < 0 || logical >= 1 << 20) return 0;
+    uint64_t owner = vk_exec_texture_pool();
+    int id = vk_texture_pool_slot_locked(owner, logical);
+    int current = id >= 0 && id < ntslots && tslots[id].registration;
+    if (!vk_texture_registration_scope_token() && current) return 0;
+    RcRegistryRecord resolved;
+    if (rc_registry_resolve(texture_registrations, texture_registration_key(owner, (uint32_t)logical),
+                            scope->horizon, &resolved) != RC_REGISTRY_OK) {
+        return id < 0 || id >= ntslots || !tslots[id].used || texture_registration_ordinary(&tslots[id].t) ?
+            VK_TEXTURE_REGISTRATION_ABSENT : VK_TEXTURE_REGISTRATION_CURRENT;
+    }
+    const TextureRegistration *p = (const TextureRegistration *)(uintptr_t)resolved.interpretation;
+    if (current && tslots[id].registration == p && !resolved.finalized) return 0;
+    *record = p;
+    return texture_registration_ordinary(&p->descriptor) && p->exact.image ?
+        VK_TEXTURE_REGISTRATION_EXACT : VK_TEXTURE_REGISTRATION_GONE;
+}
+
+int vk_texture_registration_expected_locked(int id, VkImage *expected) {
+    const TextureRegistration *record;
+    int status = texture_registration_resolve(id, &record);
+    if (expected) *expected = status == VK_TEXTURE_REGISTRATION_EXACT ? record->exact.image : VK_NULL_HANDLE;
+    return status;
+}
+
+void vk_texture_registration_note_locked(int logical, VkImage image) {
+    if (!image) return;
+    int id = vk_texture_pool_slot_locked(vk_exec_texture_pool(), logical);
+    if (id < 0 || id >= ntslots || !tslots[id].registration) return;
+    TexSlot *slot = &tslots[id];
+    Tex *entry = slot->ce;
+    if (!entry || slot->cgen != agen[sinfo[id] & 0xffff] || entry->pub.image != image ||
+        entry->t.serial != slot->t.serial || !entry->material_version.id) return;
+    slot->registration->selected_image = image;
+    slot->registration->selected_material = entry->material_version.id;
+}
+
+int vk_texture_registration_image_locked(int id, const VkTexImage **image, view_t *view, int *has_view,
+                                         uint64_t *source_size) {
+    const TextureRegistration *record;
+    int status = texture_registration_resolve(id, &record);
+    if (status <= 0) return status;
+    vk_texture_use_images(&record->exact.image, 1);
+    *image = &record->exact;
+    if (view) *view = record->exact_view;
+    if (has_view) *has_view = record->has_exact_view;
+    if (source_size) *source_size = record->descriptor.L.size;
+    return 1;
+}
+
+static void texture_registration_shutdown(void) {
+    if (!texture_registrations) return;
+    assert(!rc_registry_stats(texture_registrations).scopes);
+    vk_texture_publication_release(texture_registration_images);
+    texture_registration_images = NULL;
+    for (int i = 0; i < ntslots; ++i) free(tslots[i].registration);
+    while (texture_retired_registration) {
+        TextureRegistration *retired = texture_retired_registration;
+        texture_retired_registration = retired->retired_next;
+        free(retired);
+    }
+    texture_retired_registration_tail = NULL;
+    texture_retired_count = 0;
+    rc_registry_destroy(texture_registrations);
+    texture_registrations = NULL;
+}

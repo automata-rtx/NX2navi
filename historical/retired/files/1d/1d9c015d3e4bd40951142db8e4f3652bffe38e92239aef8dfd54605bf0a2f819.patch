@@ -1,0 +1,169 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -3502,13 +3502,13 @@
+     return result;
+ }
+ 
+-typedef struct {
++struct VkExecPointerReadback {
+     VkPreparedStaging stage;
+     uint32_t owners;
+-} DevicePointerReadback;
++};
+ 
+ static void device_pointer_readback_drop(void *arg) {
+-    DevicePointerReadback *readback = arg;
++    VkExecPointerReadback *readback = arg;
+     if (__atomic_sub_fetch(&readback->owners, 1, __ATOMIC_ACQ_REL)) return;
+     vk_staging_prepare_cancel(&readback->stage);
+     free(readback);
+@@ -3524,6 +3524,26 @@
+     return !rc_registry_position_compare(read, vk_exec_resource_position()) &&
+         vk_mem_span_capture_current(capture, span) &&
+         rc_registry_read_device_buffer_at(rc_registry_runtime(), ranges, count, read) == RC_REGISTRY_OK;
++}
++
++static void device_pointer_record_copy(VkExec *ex, const VkMemSpan *span, VkMemSpanCapture *capture,
++                                       VkExecPointerReadback *readback) {
++    VkMemSpanCapture *native = vk_mem_span_capture_retain(capture);
++    vk_exec_record_native_input_provider(ex, &native);
++    readback->owners++;
++    vk_completion_add_owned(ex->fence, device_pointer_readback_drop, device_pointer_readback_cancel, readback);
++    vk_exec_barrier(ex);
++    VkBufferCopy copy = {span->offset, 0, sizeof(uint64_t)};
++    vkCmdCopyBuffer(ex->cb, span->buffer, readback->stage.buffer, 1, &copy);
++    VkBufferMemoryBarrier2 host = {.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
++        .srcStageMask=VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT,
++        .dstStageMask=VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask=VK_ACCESS_2_HOST_READ_BIT,
++        .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
++        .buffer=readback->stage.buffer, .size=sizeof(uint64_t)};
++    VkDependencyInfo dependency = {.sType=VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++        .bufferMemoryBarrierCount=1, .pBufferMemoryBarriers=&host};
++    vkCmdPipelineBarrier2(ex->cb, &dependency);
++    ex->recorded++;
+ }
+ 
+ VkSyncProgressResult vk_exec_read_device_pointer(VkExec *ex, uint64_t address, const VkMemSpan *span,
+@@ -3536,7 +3556,7 @@
+     group_drain(ex, PW_OP);
+     if (vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
+     if (!device_pointer_current(span, capture, ranges, count, read)) return VK_SYNC_PROGRESS_UNAVAILABLE;
+-    DevicePointerReadback *readback = calloc(1, sizeof *readback);
++    VkExecPointerReadback *readback = calloc(1, sizeof *readback);
+     if (!readback) return VK_SYNC_PROGRESS_UNAVAILABLE;
+     readback->owners = 1;
+     RcAdmissionVector peak;
+@@ -3561,22 +3581,7 @@
+         device_pointer_readback_drop(readback);
+         return vk_exec_recording_failed() ? VK_SYNC_PROGRESS_STOPPED : VK_SYNC_PROGRESS_UNAVAILABLE;
+     }
+-    VkMemSpanCapture *native = vk_mem_span_capture_retain(capture);
+-    vk_exec_record_native_input_provider(ex, &native);
+-    readback->owners++;
+-    vk_completion_add_owned(ex->fence, device_pointer_readback_drop, device_pointer_readback_cancel, readback);
+-    vk_exec_barrier(ex);
+-    VkBufferCopy copy = {span->offset, 0, sizeof *value};
+-    vkCmdCopyBuffer(ex->cb, span->buffer, readback->stage.buffer, 1, &copy);
+-    VkBufferMemoryBarrier2 host = {.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+-        .srcStageMask=VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT,
+-        .dstStageMask=VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask=VK_ACCESS_2_HOST_READ_BIT,
+-        .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+-        .buffer=readback->stage.buffer, .size=sizeof *value};
+-    VkDependencyInfo dependency = {.sType=VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+-        .bufferMemoryBarrierCount=1, .pBufferMemoryBarriers=&host};
+-    vkCmdPipelineBarrier2(ex->cb, &dependency);
+-    ex->recorded++;
++    device_pointer_record_copy(ex, span, capture, readback);
+     VkSyncProgressResult progress = vk_exec_graphics_pool_progress(ex, 0);
+     if (progress == VK_SYNC_PROGRESS_COMPLETE) {
+         VkResult visible = vmaInvalidateAllocation(vk_ctx()->vma, readback->stage.allocation, 0, sizeof *value);
+@@ -5794,6 +5799,63 @@
+         rt_fatal("vk: a native phase could not preserve its guest operation boundary");
+ }
+ 
++VkResult vk_exec_pointer_phase_prepare(VkExecPointerReadback **out) {
++    if (*out) return VK_SUCCESS;
++    VkExecPointerReadback *readback = calloc(1, sizeof *readback);
++    if (!readback) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    readback->owners = 1;
++    RcAdmissionVector peak;
++    VkResult staged = vk_staging_prepare_plan(sizeof(uint64_t), &readback->stage, &peak);
++    if (staged == VK_SUCCESS) staged = vk_staging_prepare_allocate(&readback->stage, NULL, 1);
++    if (staged != VK_SUCCESS) device_pointer_readback_drop(readback);
++    else *out = readback;
++    return staged;
++}
++
++void vk_exec_pointer_phase_cancel(VkExecPointerReadback **readback) {
++    if (!*readback) return;
++    device_pointer_readback_drop(*readback);
++    *readback = NULL;
++}
++
++VkSyncProgressResult vk_exec_read_device_pointer_phase(VkExec *ex, VkExecPointerReadback **staging,
++    const VkMemSpan *span, VkMemSpanCapture *capture, const RcInterval *input, uint32_t input_count,
++    const RcRegistryBufferPhaseExtent *task, uint32_t count, RcRegistryPosition read, uint64_t *value) {
++    if (vk_sync_stopping() || vk_device_is_lost()) return VK_SYNC_PROGRESS_STOPPED;
++    if (!ex || x_cur != ex || rw_chunk || !staging || !*staging || !span || !capture || !span->alloc ||
++        !input || !input_count || !task || !count || !value || span->cls != VK_MCLS_DEVICE || (span->offset & 3) ||
++        !ex->resource_op || ex->resource_next != ex->resource_op || ex->in_pass || ex->recorded == part_start)
++        return VK_SYNC_PROGRESS_UNAVAILABLE;
++    group_drain(ex, PW_SPLIT);
++    if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
++    if (!device_pointer_current(span, capture, input, input_count, read) || !vk_mem_span_record_input(capture, span))
++        return VK_SYNC_PROGRESS_UNAVAILABLE;
++    VkExecPointerReadback *readback = *staging;
++    *staging = NULL;
++    device_pointer_record_copy(ex, span, capture, readback);
++    VkCommandBuffer tail = VK_NULL_HANDLE;
++    VkSyncProgressResult result = vk_sync_progress_split_before(ex, &tail, read.ordinal);
++    if (tail) progress_adopt_tail(ex, tail);
++    if (result == VK_SYNC_PROGRESS_COMPLETE || result == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT) {
++        RcRegistryBufferPhaseOutcome outcome = result == VK_SYNC_PROGRESS_COMPLETE ?
++            RC_REGISTRY_BUFFER_PHASE_COMPLETED : RC_REGISTRY_BUFFER_PHASE_POSSIBLY_ISSUED;
++        if (rc_registry_buffer_phase_note(rc_registry_runtime(), task, count, read, outcome) != RC_REGISTRY_OK)
++            rt_fatal("vk: the submitted task phase lost its exact buffer writer");
++    }
++    if (result == VK_SYNC_PROGRESS_COMPLETE) {
++        VkResult visible = vmaInvalidateAllocation(vk_ctx()->vma, readback->stage.allocation, 0, sizeof *value);
++        if (visible != VK_SUCCESS) vk_device_lost_check(visible, "invalidating completed task pointer readback");
++        if (visible == VK_SUCCESS && device_pointer_current(span, capture, input, input_count, read) &&
++            rc_registry_read_device_buffer_phase(rc_registry_runtime(), input, input_count, task, count, read) == RC_REGISTRY_OK)
++            memcpy(value, readback->stage.map, sizeof *value);
++        else result = VK_SYNC_PROGRESS_UNAVAILABLE;
++        // The private semaphore is the staging lifetime proof even if the operation's tail cannot issue.
++        vk_staging_prepare_cancel(&readback->stage);
++    }
++    device_pointer_readback_drop(readback);
++    return result;
++}
++
+ void vk_exec_resource_handoff(uint64_t fence) {
+     if (X.fence != fence || !X.resource_next) return; // non-replay owned command buffer
+     if (Q.drained != Q.out) rt_fatal("vk: resource handoff preceded recording workers");
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -522,6 +522,12 @@
+ VkMemMirrorInputPolicy vk_exec_mirror_input_policy(const VkExec *, int ordered);
+ VkSyncProgressResult vk_exec_read_device_pointer(VkExec *, uint64_t address, const VkMemSpan *, VkMemSpanCapture *,
+                                                  const RcInterval *, uint32_t count, RcRegistryPosition read, uint64_t *value);
++typedef struct VkExecPointerReadback VkExecPointerReadback;
++VkResult vk_exec_pointer_phase_prepare(VkExecPointerReadback **);
++void vk_exec_pointer_phase_cancel(VkExecPointerReadback **);
++VkSyncProgressResult vk_exec_read_device_pointer_phase(VkExec *, VkExecPointerReadback **,
++    const VkMemSpan *, VkMemSpanCapture *, const RcInterval *, uint32_t,
++    const RcRegistryBufferPhaseExtent *, uint32_t, RcRegistryPosition, uint64_t *);
+ typedef void (*VkExecNativeInputCopyRecord)(uint64_t fence, void *context);
+ enum { VK_EXEC_NATIVE_INPUT_COPY_LIMIT = 16, VK_EXEC_NATIVE_INPUT_WORD_LIMIT = 16 };
+ typedef struct {
+--- a/tests/device_pointer_readback_check.py
++++ b/tests/device_pointer_readback_check.py
+@@ -10,7 +10,7 @@
+ parser.add_argument('--source', type=Path, default=ROOT/'runtime/vk_exec.c')
+ args = parser.parse_args()
+ text = args.source.read_text()
+-start = text.index('typedef struct {\n    VkPreparedStaging stage;\n    uint32_t owners;')
++start = text.index('struct VkExecPointerReadback {\n    VkPreparedStaging stage;\n    uint32_t owners;')
+ end = text.index('VkMemMirrorInputPolicy vk_exec_mirror_input_policy(', start)
+ 
+ FIXTURE = r'''

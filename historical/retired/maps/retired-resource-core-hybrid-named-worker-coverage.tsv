@@ -1,0 +1,4 @@
+resource-core-hybrid-named-worker-coverage/check.c	files/aa/aa20e1faf4c208097a160e2481f4c35f33e3de0eddb3f82d47bd0778db43ffd2.c
+resource-core-hybrid-named-worker-coverage/lane/runtime/texture_table_draw.inc	files/a1/a15f98500a166bb40e79bd56c4d44b9ae5b8463ab761837e03ed4510ee93b2b1.inc
+resource-core-hybrid-named-worker-coverage/lane/runtime/vk_exec.c	files/d6/d6a3938147549c2b460c9729abdb99ac594276c6bd95f412664c8f8325b3eee8.c
+resource-core-hybrid-named-worker-coverage/lane/runtime/vk_exec.h	files/4e/4e4eae0622927ae3b0dd1ea5dba4f5549a59d68e6dda8a02267e2a814d5ff06a.h

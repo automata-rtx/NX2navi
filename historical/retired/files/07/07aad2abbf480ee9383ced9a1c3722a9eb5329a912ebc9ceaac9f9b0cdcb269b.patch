@@ -1,0 +1,85 @@
+diff --git a/runtime/vk_exec_probe.c b/runtime/vk_exec_probe.c
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -15,6 +15,7 @@
+ #include "host.h"
+ #include "nvn_api.h"
+ #include "nvn_tex.h"
++#include "resource_core_registry.h"
+ #include "tex.h"
+ #include "vk.h"
+ #include "vk_exec.h"
+@@ -1245,7 +1246,23 @@
+ void nvnp_nvnCommandBufferCopyBufferToTexture(Cpu *);
+ void nvnp_nvnCommandBufferClearBuffer(Cpu *);
+ void nvnp_nvnCommandBufferSetCopyRowStride(Cpu *);
++void nvnp_nvnSyncWait(Cpu *);
+ uint64_t vk_exec_buffer_to_texture_probe_count(void);
++
++static void b2t_probe_blocker(const char *domain, RcSourceRange range) {
++    RcRegistryReadBlocker blocker;
++    if (!rc_registry_diagnose_read_blocker(rc_registry_runtime(), range, (RcRegistryPosition){0}, &blocker)) {
++        printf("probe-vkexec: B2T replacement %s has no intersecting current producer\n", domain);
++        return;
++    }
++    const RcRegistryDiagnosticSample *p = &blocker.sample;
++    printf("probe-vkexec: B2T replacement %s blocker %s scene %llu/%llu submitted %llu image %#llx "
++           "backing %llu:%#llx+%#llx kind %u state %u flags %#x\n",
++           domain, rc_registry_diagnostic_name(blocker.reason), (unsigned long long)p->position.scene,
++           (unsigned long long)p->position.ordinal, (unsigned long long)p->submission,
++           (unsigned long long)p->writer_image, (unsigned long long)p->range.backing,
++           (unsigned long long)p->range.offset, (unsigned long long)p->range.size, p->kind, p->state, p->flags);
++}
+ 
+ static int test_pinned_buffer_texture(const GfxBackend *b, uint8_t *guest) {
+     enum { SIDE = 32, LEVELS = 2, LAYERS = 2, PASSES = 5, STRIDE = 32, OUT_STRIDE = SIDE * SIDE * 4 };
+@@ -1328,7 +1345,13 @@
+             }
+             CHECK(copies == (pass == 1 ? 2 : 1), "B2T operation count");
+         }
+-        CHECK(b->fence_wait(b->submit(&handle, 1), UINT64_C(5000000000)), "B2T real submit %u", pass);
++        uint64_t submitted = b->submit(&handle, 1);
++        uint64_t done_after_execution = 0;
++        if (pass == 2) {
++            CHECK(b->exec_wait(submitted, UINT64_C(5000000000)), "B2T prior command execution");
++            done_after_execution = b->fence_done();
++        }
++        CHECK(b->fence_wait(submitted, UINT64_C(5000000000)), "B2T real submit %u", pass);
+         CHECK(vk_exec_buffer_to_texture_probe_count() == started + (pass >= 2) + (pass >= 3),
+               "B2T exact recorded copies after phase %u", pass);
+         if (pass == 0 || pass == 1) {
+@@ -1343,9 +1366,34 @@
+             private_image = image->image;
+             tex_builder_t builder = {.d = old.d, .pool = &cpu, .off = old.off, .pkg_data = package, .has_layout = old.has_layout};
+             memcpy(builder.layout, old.layout, sizeof builder.layout);
++            // The guest wait also settles the CPU coherence callback for completed small image writes.
++            sync_t completed = {.fenced = 1, .fence = submitted};
++            CHECK(pinned_clear_proc(nvnp_nvnSyncWait, (const uint64_t[8]){(uintptr_t)&completed, 0}) ==
++                NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, "B2T guest synchronization of completed scene");
++            uint64_t done_before_store = b->fence_done();
++            CHECK(done_before_store >= submitted, "B2T prior CPU-coherent completion");
+             CHECK(pinned_clear_proc(nvnp_nvnTextureInitialize, (const uint64_t[8]){(uintptr_t)&replacement, (uintptr_t)&builder}),
+                   "B2T fixture packaged same-VA replacement");
++            CHECK(replacement.mem == old.mem && replacement.L.size == old.L.size &&
++                  !memcmp(replacement.mem, package, old.L.size), "B2T replacement bytes stored before native resolution");
+             const VkTexImage *current = vk_texture_get(&replacement);
++            printf("probe-vkexec: B2T replacement scene %llu completion after execution %llu before store %llu "
++                   "after resolve %llu old/new serial %llu/%llu old/new image %#llx/%#llx backing %#llx/%#llx\n",
++                   (unsigned long long)submitted, (unsigned long long)done_after_execution,
++                   (unsigned long long)done_before_store, (unsigned long long)b->fence_done(),
++                   (unsigned long long)pin->serial, (unsigned long long)replacement.serial,
++                   (unsigned long long)(uintptr_t)private_image, (unsigned long long)(uintptr_t)(current ? current->image : NULL),
++                   (unsigned long long)(uintptr_t)old.mem, (unsigned long long)(uintptr_t)replacement.mem);
++            if (!current || !current->image) {
++                b2t_probe_blocker("raw", (RcSourceRange){1, (uintptr_t)replacement.mem, replacement.L.size});
++                MemBackingCapture *mapping = NULL;
++                if (mem_backing_capture((uintptr_t)replacement.mem, replacement.L.size, &mapping) == RC_BACKING_OK) {
++                    uint32_t count;
++                    const RcInterval *extents = mem_backing_intervals(mapping, &count);
++                    for (uint32_t i = 0; i < count; i++) b2t_probe_blocker("mapped", extents[i].range);
++                }
++                mem_backing_release(&mapping);
++            }
+             CHECK(replacement.mem == old.mem && replacement.serial != pin->serial && current && current->image &&
+                   current->image != private_image,
+                   "new native texture projection coexists with the older pinned B2T destination");

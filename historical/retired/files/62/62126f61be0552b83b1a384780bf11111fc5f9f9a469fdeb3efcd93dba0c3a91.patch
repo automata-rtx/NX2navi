@@ -1,0 +1,122 @@
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -576,6 +576,10 @@
+ // adapter, including old/new mappings reachable during execution. This same owned proof can recover a guard
+ // left foreign by a drained abandonment. A byte-range visibility proof or event history alone cannot settle it.
+ RcRegistryResult rc_registry_write_complete_extents(RcRegistry *, const RcRegistryWriteCompletion *, uint32_t count);
++// Settle an already handed GPU address-table writer. Only the actual definitely stored canonical
++// pieces have a native donor. Other affected pieces remain untyped and cannot overwrite a snapshot.
++RcRegistryResult rc_registry_write_complete_gpa_projection(RcRegistry *, const RcRegistryWriteCompletion *,
++    const RcRegistryBufferSpan *definite, uint32_t definite_count);
+ // A real visibility/replacement proof removes its byte coverage from completed foreign intervals, splitting them
+ // when necessary. Split-capacity refusal leaves all authority unchanged. Pending overlapping writers refuse it.
+ RcRegistryResult rc_registry_reconcile_cpu(RcRegistry *, RcSourceRange);
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -4015,8 +4015,41 @@
+     return result;
+ }
+ 
++static void complete_visibility(RcRegistry *r, RcSourceRange range, const Writer *provenance,
++                                const RcRegistryBufferSpan *definite, uint32_t count) {
++    if (!count) {
++        RcRegistryBufferLocation native = provenance->native_buffer;
++        if (native.allocation) native.offset += range.offset - provenance->interval.range.offset;
++        gpu_visibility_note_native(r, range, provenance->visibility_position, provenance->visibility_latest, native);
++        return;
++    }
++    const uint64_t end = range.offset + range.size;
++    for (uint64_t at = range.offset; at < end;) {
++        uint64_t boundary = end;
++        const RcRegistryBufferSpan *next = NULL;
++        for (uint32_t i = 0; i < count; ++i) {
++            RcSourceRange part = definite[i].interval.range;
++            if (part.backing != range.backing || part.offset < at || part.offset >= boundary) continue;
++            boundary = part.offset;
++            next = &definite[i];
++        }
++        if (boundary > at) {
++            gpu_visibility_note_native(r, (RcSourceRange){range.backing, at, boundary - at},
++                provenance->visibility_position, provenance->visibility_latest, (RcRegistryBufferLocation){0});
++        }
++        if (next) {
++            RcSourceRange part = next->interval.range;
++            gpu_visibility_note_native(r, part, provenance->visibility_position, provenance->visibility_latest,
++                                       next->native);
++            boundary += part.size;
++        }
++        at = boundary;
++    }
++}
++
+ static RcRegistryResult complete_extents_locked(RcRegistry *r, const RcRegistryWriteCompletion *completions,
+-                                                Writer *provenance, uint32_t count, int precise, int allow_guard) {
++    Writer *provenance, uint32_t count, int precise, int allow_guard,
++    const RcRegistryBufferSpan *definite, uint32_t definite_count) {
+     uint64_t needed = 0;
+     for (uint32_t i = 0; i < count; ++i) {
+         const RcRegistryWriteCompletion *completion = &completions[i];
+@@ -4041,10 +4074,7 @@
+             invalidate_topology(r, whole);
+             for (uint32_t j = 0; j < completion->written_count; ++j) {
+                 invalidate(r, completion->written[j]);
+-                RcRegistryBufferLocation native = provenance[i].native_buffer;
+-                if (native.allocation) native.offset += completion->written[j].offset - whole.offset;
+-                gpu_visibility_note_native(r, completion->written[j], provenance[i].visibility_position,
+-                                           provenance[i].visibility_latest, native);
++                complete_visibility(r, completion->written[j], &provenance[i], definite, definite_count);
+             }
+         } else {
+             invalidate(r, whole);
+@@ -4064,7 +4094,7 @@
+     RcRegistryWriteCompletion completion = {ticket, written, ranges, written_count, count};
+     Writer provenance;
+     lock_registry(r);
+-    RcRegistryResult result = complete_extents_locked(r, &completion, &provenance, 1, precise, 0);
++    RcRegistryResult result = complete_extents_locked(r, &completion, &provenance, 1, precise, 0, NULL, 0);
+     unlock_registry(r);
+     return result;
+ }
+@@ -4075,9 +4105,41 @@
+     Writer *provenance = count == 1 ? &one : malloc((size_t)count * sizeof *provenance);
+     if (!provenance) return RC_REGISTRY_CAPACITY;
+     lock_registry(r);
+-    RcRegistryResult result = complete_extents_locked(r, completions, provenance, count, 1, 1);
++    RcRegistryResult result = complete_extents_locked(r, completions, provenance, count, 1, 1, NULL, 0);
+     unlock_registry(r);
+     if (provenance != &one) free(provenance);
++    return result;
++}
++RcRegistryResult rc_registry_write_complete_gpa_projection(RcRegistry *r, const RcRegistryWriteCompletion *completion,
++    const RcRegistryBufferSpan *definite, uint32_t count) {
++    if (!r || !completion || !definite || !count || count > 128 || !completion->written ||
++        !completion->written_count || completion->written_count > 128 ||
++        completion->uncertain_count) return RC_REGISTRY_INVALID;
++    for (uint32_t i = 0; i < completion->written_count; ++i) {
++        if (!rc_range_valid(completion->written[i])) return RC_REGISTRY_INVALID;
++        for (uint32_t j = 0; j < i; ++j)
++            if (rc_range_overlap(completion->written[j], completion->written[i])) return RC_REGISTRY_INVALID;
++    }
++    for (uint32_t i = 0; i < count; ++i) {
++        RcRegistryBufferSpan part = definite[i];
++        if (!buffer_native_span_valid(part)) return RC_REGISTRY_INVALID;
++        int contained = 0;
++        for (uint32_t j = 0; j < completion->written_count; ++j)
++            contained |= range_contains(completion->written[j], part.interval.range);
++        if (!contained) return RC_REGISTRY_INVALID;
++        for (uint32_t j = 0; j < i; ++j)
++            if (rc_range_overlap(definite[j].interval.range, part.interval.range)) return RC_REGISTRY_INVALID;
++    }
++    lock_registry(r);
++    Writer *w = writer_of(r, completion->ticket);
++    RcRegistryResult result = RC_REGISTRY_STALE;
++    if (w && w->state == WRITE_SUBMITTED && w->guard && w->kind == RC_REGISTRY_BUFFER &&
++        w->diagnostic_guard_reason == RC_REGISTRY_GUARD_GPA_PROJECTION &&
++        rc_registry_position_valid(w->position) && rc_registry_position_compare(w->position, r->handed) <= 0) {
++        Writer provenance;
++        result = complete_extents_locked(r, completion, &provenance, 1, 1, 1, definite, count);
++    }
++    unlock_registry(r);
+     return result;
+ }
+ RcRegistryResult rc_registry_write_complete_ranges(RcRegistry *r, RcRegistryWrite ticket,

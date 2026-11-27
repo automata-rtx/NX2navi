@@ -1,0 +1,194 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -568,6 +568,8 @@
+ int vk_mem_span_import_writer_candidate(uint64_t address, const VkMemSpan *);
+ RcRegistryResult vk_mem_span_import_writer_plan(const VkMemSpan *, const struct MemBackingCapturePlan *,
+                                                 VkMemImportInputPlan *);
++void vk_mem_span_trace_import_blocker(const VkMemSpan *, const struct MemBackingCapturePlan *,
++                                      RcRegistryPosition, uint64_t address, uint64_t bytes);
+ RcRegistryResult vk_mem_span_import_input_capture(const VkMemImportInputPlan *, const struct MemBackingCapturePlan *,
+                                                    VkMemSpanCapture **);
+ uint32_t vk_mem_span_import_input_ranges(const VkMemSpanCapture *, const RcInterval **);
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -5867,6 +5867,130 @@
+     }
+     return cursor == pool->import_hi;
+ }
++static int mirror_trace_overlap(uint64_t a, uint64_t na, uint64_t b, uint64_t nb) {
++    return na && nb && (a < b ? b - a < na : a - b < nb);
++}
++
++static void mirror_trace_tail(const char *kind, const PoolRec *pool, uint64_t offset, uint64_t bytes,
++                              const MemBackingCapturePlan *binding, uint64_t word, uint64_t word_bytes) {
++    uint64_t address = pool->import_lo + offset;
++    rt_log("vk: selected SSBO mirror blocker %s guest %#llx+%#llx native offset %#llx descriptor-overlap %d may-access-overlap %d",
++           kind, (unsigned long long)address, (unsigned long long)bytes, (unsigned long long)offset,
++           mirror_trace_overlap(address, bytes, binding->address, binding->size),
++           mirror_trace_overlap(address, bytes, word, word_bytes));
++}
++
++static RcRegistryResult mirror_trace_registry(RcSourceRange range, RcRegistryPosition read, const char *kind) {
++    RcRegistry *registry = rc_registry_runtime();
++    RcRegistryResult result = rc_registry_read_range_at(registry, range, read);
++    if (result == RC_REGISTRY_OK) return result;
++    RcRegistryReadBlocker blocker = {0};
++    int found = rc_registry_diagnose_read_blocker(registry, range, read, &blocker);
++    const RcRegistryDiagnosticSample *sample = &blocker.sample;
++    rt_log("vk: selected SSBO mirror blocker %s requested backing %llu off %#llx bytes %#llx status %d "
++           "blocker %s guard %u ticket %llu state %u effect %#llx+%#llx at %llu/%llu",
++           kind, (unsigned long long)range.backing, (unsigned long long)range.offset,
++           (unsigned long long)range.size, result, found ? rc_registry_diagnostic_name(blocker.reason) : "uncategorized",
++           blocker.guard_reason, (unsigned long long)sample->writer.id, sample->state,
++           (unsigned long long)sample->range.offset, (unsigned long long)sample->range.size,
++           (unsigned long long)sample->position.scene, (unsigned long long)sample->position.ordinal);
++    return result;
++}
++
++void vk_mem_span_trace_import_blocker(const VkMemSpan *span, const MemBackingCapturePlan *binding,
++                                      RcRegistryPosition read, uint64_t word, uint64_t word_bytes) {
++    // Same ordered recorder and lock as the refused plan. No capture, synchronization, or CPU byte read.
++    if (!span || !binding || vk_exec_shared()) return;
++    plat_mutex_lock_shared(&pool_lock);
++    const PoolRec *pool = snapshot_import_window(span, binding);
++    if (!pool) {
++        plat_mutex_unlock_shared(&pool_lock);
++        rt_log("vk: selected SSBO mirror blocker original retained import window unavailable");
++        return;
++    }
++    VkMemImportInputPlan native = {0};
++    PoolRec *window = NULL;
++    RcRegistryResult native_result = native_import_plan_locked(span, binding, 0, &native, &window);
++    rt_log("vk: selected SSBO mirror blocker retained-input plan %d exact window %d buffer %#llx offset %#llx room %#llx "
++           "publication %llu incarnation %llu import scene %llu authority epoch %llu",
++           native_result, window == pool, (unsigned long long)(uintptr_t)native.selected.buffer,
++           (unsigned long long)native.selected.offset, (unsigned long long)native.selected.avail,
++           (unsigned long long)native.publication, (unsigned long long)native.mirror_incarnation,
++           (unsigned long long)native.import_scene, (unsigned long long)rc_registry_authority_epoch(rc_registry_runtime()));
++    uint64_t bytes = pool->import_hi > pool->import_lo ? pool->import_hi - pool->import_lo : 0;
++    int mapping_current = bytes && pool->host_backing && mem_backing_current_range(pool->host_backing, pool->import_lo, bytes);
++    int word_current = word_bytes && pool->host_backing && mem_backing_current_range(pool->host_backing, word, word_bytes);
++    uint64_t done = vk_sync_fence_done();
++    int gpa_safe = vk_sync_mirror_publication_safe(read.scene);
++    rt_log("vk: selected SSBO mirror blocker provider publication %llu mirror incarnation %llu "
++           "import buffer %#llx mirror buffer %#llx selected offset %#llx window %#llx+%#llx "
++           "mapping cutoff %llu candidate mapping %llu/%u whole current %d word current %d "
++           "host backing %d mirror allocation %d coherent %d kept %d wb fence %llu done %llu "
++           "GPA record %d publication safe %d",
++           (unsigned long long)pool->publication, (unsigned long long)pool->mirror_incarnation,
++           (unsigned long long)(uintptr_t)pool->buf, (unsigned long long)(uintptr_t)pool->mbuf,
++           (unsigned long long)span->offset, (unsigned long long)pool->import_lo, (unsigned long long)bytes,
++           (unsigned long long)pool->host_mapping_cutoff, (unsigned long long)binding->latest_mapping, binding->count,
++           mapping_current, word_current, pool->host_backing != NULL, pool->malloc_ != NULL,
++           pool->gpa_host_coherent, pool->wb_kept, (unsigned long long)pool->wb_fence, (unsigned long long)done,
++           pool->gpa_rec != NULL, gpa_safe);
++    enum { MAX_TRACE_RANGES = 32 };
++    rt_log("vk: selected SSBO mirror allocation %p host import %p window runtime offset %#llx "
++           "mirror scene %llu and effective affined bound size %#llx",
++           (void *)pool->malloc_, (void *)pool->alloc, (unsigned long long)native.selected.offset,
++           (unsigned long long)mirror_scene(), (unsigned long long)native.selected.avail);
++    int plain = 0, merge = 0, lazy = 0;
++    for (int i = 0; i < nwbl; ++i) if (wbl[i].r == pool) {
++        plain++;
++        if (plain <= MAX_TRACE_RANGES)
++            mirror_trace_tail("plain writeback", pool, wbl[i].off, wbl[i].size, binding, word, word_bytes);
++    }
++    for (int i = 0; i < nsnl; ++i) if (snl[i].r == pool) {
++        merge++;
++        if (merge <= MAX_TRACE_RANGES) {
++            mirror_trace_tail("merge snapshot", pool, snl[i].off, snl[i].size, binding, word, word_bytes);
++            const int ci = snl[i].chunk;
++            rt_log("vk: selected SSBO mirror SNL entry %d copied %d stage-slot %d buffer %p alloc %p offset %#llx",
++                i, i < snl_copied, ci, ci >= 0 && ci < nchunks ? (void *)chunks[ci].buf : NULL,
++                ci >= 0 && ci < nchunks ? (void *)chunks[ci].alloc : NULL, (unsigned long long)snl[i].soff);
++        }
++    }
++    for (int i = 0; i < lz_nskip; ++i) if (lz_skip[i].sp.pool == pool) {
++        lazy++;
++        if (lazy <= MAX_TRACE_RANGES)
++            mirror_trace_tail("lazy skip", pool, lz_skip[i].sp.offset, lz_skip[i].size, binding, word, word_bytes);
++    }
++    int guest = bytes ? mirror_trace_registry((RcSourceRange){RC_GUEST_COMPATIBILITY_BACKING, pool->import_lo, bytes},
++                                               read, "whole guest range") : RC_REGISTRY_INVALID;
++    int guest_word = word_bytes ? mirror_trace_registry((RcSourceRange){RC_GUEST_COMPATIBILITY_BACKING, word, word_bytes},
++                                                        read, "may-access guest range") : RC_REGISTRY_INVALID;
++    uint32_t count = 0;
++    const RcInterval *parts = pool->host_backing ? mem_backing_intervals(pool->host_backing, &count) : NULL;
++    uint64_t cursor = pool->import_lo, covered_word = 0;
++    uint32_t bad_map = 0, blocked = 0, blocked_word = 0;
++    for (uint32_t i = 0; i < count; ++i) {
++        const RcInterval *part = &parts[i];
++        if (!part->mapping || part->address != cursor || part->range.backing == RC_GUEST_COMPATIBILITY_BACKING)
++            bad_map++;
++        cursor = part->address + part->range.size;
++        blocked += mirror_trace_registry(part->range, read, "whole canonical slice") != RC_REGISTRY_OK;
++        if (!mirror_trace_overlap(part->address, part->range.size, word, word_bytes)) continue;
++        uint64_t lo = part->address > word ? part->address : word, end = cursor < word + word_bytes ? cursor : word + word_bytes;
++        RcSourceRange slice = {part->range.backing, part->range.offset + lo - part->address, end - lo};
++        covered_word += slice.size;
++        rt_log("vk: selected SSBO mirror may-access canonical address %#llx mapping %llu backing %llu offset %#llx size %#llx",
++               (unsigned long long)lo, (unsigned long long)part->mapping, (unsigned long long)slice.backing,
++               (unsigned long long)slice.offset, (unsigned long long)slice.size);
++        blocked_word += mirror_trace_registry(slice, read, "may-access canonical slice") != RC_REGISTRY_OK;
++    }
++    rt_log("vk: selected SSBO mirror blocker summary plain %d merge %d lazy %d whole guest %d whole canonical blocked %u "
++           "mapping anomalies %u mapping reaches end %d word guest %d may-access canonical blocked %u word covered %llu",
++           plain, merge, lazy, guest, blocked, bad_map, cursor == pool->import_hi, guest_word, blocked_word,
++           (unsigned long long)covered_word);
++    plat_mutex_unlock_shared(&pool_lock);
++}
++
++
+ void vk_mem_gpu_wrote(const VkMemSpan *sp, uint64_t size) {
+     int lk = vk_exec_shared();
+     if (lk) plat_mutex_lock(&use_lock);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4507,7 +4507,46 @@
+     if (selected == RC_REGISTRY_OK && existing_mirror && !plan->native.mirror_incarnation)
+         return -2;
+     if (selected == RC_REGISTRY_STALE) return -2;
+-    if (selected == RC_REGISTRY_BLOCKED) return -3;
++    if (selected == RC_REGISTRY_BLOCKED) {
++        if (cfg_bool("NX2NAVI_SSBO_MIRROR_TRACE")) {
++            static unsigned reports;
++            if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 16) {
++                const RcRegistryPosition read = vk_exec_resource_position();
++                const uint32_t dimensions[3] = {0};
++                uint8_t c0[VK_C0_BYTES];
++                uint32_t row[4] = {0};
++                int uniform = 0;
++                const int slot = ssbo_slot(r, stage, &uniform);
++                const int base = c0_ssbo_base(stage);
++                const int cbyte = base >= 0 && slot >= 0 && slot < 16 ? base + slot * 16 : -1;
++                const int c0_active = c0_on();
++                if (c0_active && cbyte >= 0 && (unsigned)cbyte <= VK_C0_BYTES - sizeof row) {
++                    vk_c0_fill(c0, stage, ex->ssbo[stage], ex->ubo[stage], dimensions, 0);
++                    memcpy(row, c0 + cbyte, sizeof row);
++                }
++                rt_log("vk: selected SSBO refused read %llu/%llu program %llu gfx-stage %u NVN-stage %d "
++                       "set/binding %u/%u storage-table slot %d cbuf %d/%u flags %#x ptr %u "
++                       "raw stage/index %d/%d raw guest %#llx size %#llx redirect %#llx "
++                       "C0 enabled %d byte %#x row %08x:%08x:%08x:%08x "
++                       "rounded %#llx+%#llx lead %#llx authority %#llx "
++                       "limit %#llx input room %#llx policy/device align %llu/%llu provider mode %d mirror-route %d "
++                       "affine %d definite %d mesh-word %#llx command-buffer %p in-rendering %u",
++                    (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                    (unsigned long long)(ex->prog ? ex->prog->serial : 0), pipe->stage, stage, pipe->set, pipe->binding,
++                    slot, r->cbuf_slot, r->handle, r->flags, !!r->ptr, binding.stage, binding.index,
++                    (unsigned long long)binding.addr, (unsigned long long)binding.size,
++                    (unsigned long long)(pointer ? pointer->value : 0), c0_active, cbyte, row[0],row[1],row[2],row[3],
++                    (unsigned long long)address, (unsigned long long)range, (unsigned long long)lead,
++                    (unsigned long long)authority, (unsigned long long)LIM.sbo_max, (unsigned long long)span.avail,
++                    (unsigned long long)translation, (unsigned long long)LIM.sbo_align, import, existing_mirror,
++                    affine, definite_mirror, (unsigned long long)plan->rmw_word,(void *)ex->cb, ex->in_pass);
++                // For invocation-dependent storage addresses this is the conservatively indexed descriptor span.
++                // It is not a claim that the failed draw executed or that any particular word was modified.
++                vk_mem_span_trace_import_blocker(&span, &plan->mapping, read, address, range);
++            }
++        }
++        return -3;
++    }
+     if (selected != RC_REGISTRY_OK) return -1;
+     plan->range = range;
+     plan->binding = binding;

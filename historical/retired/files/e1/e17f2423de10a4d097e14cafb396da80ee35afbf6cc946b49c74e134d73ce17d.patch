@@ -1,0 +1,68 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -7966,6 +7966,25 @@
+     if (!ok) zero_rows(&g, dst);
+ }
+ 
++// Diagnostic read of the already-selected native image, without acquiring new bytes or changing authority.
++int vk_texture_probe_selected_read(const tex_t *t, const NVNcopyRegion *r, uint8_t *dst,
++                                   uint64_t row, uint64_t plane) {
++    Region g;
++    if (!region_of(t, NULL, r, row, plane, &g)) return 0;
++    lock();
++    TexKey key;
++    make_key(t, &key);
++    Tex *e = nvn_hm_get(&by_key, &key);
++    int exact = e && e->t.serial == t->serial && e->pub.image;
++    if (exact)
++        rt_log("probe target: image %p serial %llu mirrored %d gpu_owned %d dirty %d last writer %llu",
++               (void *)e->pub.image, (unsigned long long)e->t.serial, e->pub.mirrored, e->pub.gpu_owned,
++               e->gpu_dirty, (unsigned long long)e->wr_fence);
++    int read = exact && image_texels(e, &g, r, dst, 0);
++    unlock();
++    return read;
++}
++
+ // WriteTexels: a mirrored texture gets the texels in its pool bytes (and in its image once the GPU owns it); every
+ // other texture in its image.
+ void vk_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, const uint8_t *src, uint64_t row, uint64_t img) {
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -226,6 +226,15 @@
+     NVNcopyRegion r = {0, 0, 0, TEX_W, TEX_H, 1};
+     b->read_texels(&color, NULL, &r, (uint8_t *)px, TEX_W * 4, TEX_W * TEX_H * 4);
+     b->read_texels(&depth, NULL, &r, (uint8_t *)dpx, TEX_W * 4, TEX_W * TEX_H * 4);
++    extern int vk_texture_probe_selected_read(const tex_t *, const NVNcopyRegion *, uint8_t *, uint64_t, uint64_t);
++    static uint32_t gpu_px[TEX_W * TEX_H];
++    static float gpu_depth[TEX_W * TEX_H];
++    int exact_color = vk_texture_probe_selected_read(&color, &r, (uint8_t *)gpu_px, TEX_W * 4, sizeof gpu_px);
++    int exact_depth = vk_texture_probe_selected_read(&depth, &r, (uint8_t *)gpu_depth, TEX_W * 4, sizeof gpu_depth);
++    int inner = SC_Y * TEX_W + SC_X;
++    printf("native clear compare: color exact %d public %08x/%08x native %08x/%08x; depth exact %d public %g/%g native %g/%g\n",
++           exact_color, px[0], px[inner], gpu_px[0], gpu_px[inner], exact_depth,
++           dpx[0], dpx[inner], gpu_depth[0], gpu_depth[inner]);
+     const uint8_t out_b[4] = {to_byte(0.2f), to_byte(0.4f), to_byte(0.6f), 255}, in_b[4] = {255, 0, 0, 255};
+     uint32_t out_v, in_v;
+     memcpy(&out_v, out_b, 4), memcpy(&in_v, in_b, 4);
+@@ -1097,6 +1106,21 @@
+     int w = 0, h = 0, inside = 0, xfer_bytes = 0;
+     int bad = test_sync(b, guest, &first, &last) || test_present(b, guest, &w, &h);
+     int sync_bad = bad;
++    const char *lane = cfg_get("NX2NAVI_NATIVE_PROBE_LANE");
++    if (lane && !strcmp(lane, "pinned")) {
++        if (!bad) bad = test_pinned_clear(b, guest);
++        printf("native pinned compare: fixed draw resources ready %d\n", vk_exec_draw_fixed_ready());
++        int fixed_zero = 0;
++        if (!bad) bad = test_c0() || test_zero(b, guest, &fixed_zero);
++        if (!bad) printf("native fixed/c0: %d zero texture bytes with live native fixed resources\n", fixed_zero);
++        b->finish();
++        vk_pipeline_shutdown();
++        vk_exec_draw_shutdown();
++        vk_exec_xfer_shutdown();
++        vk_backend_shutdown();
++        printf("native pinned/fixed diagnostic %s\n", bad ? "failed" : "passed");
++        return bad;
++    }
+     if (!bad) bad = test_clear(b, guest, &inside);
+     int draw_bad = 0, drawn = 0, tries = 0, dispatched = 0;
+     if (!bad) bad = draw_bad = vk_pipeline_selftest() || test_draw(b, guest, &drawn, &tries, &dispatched);

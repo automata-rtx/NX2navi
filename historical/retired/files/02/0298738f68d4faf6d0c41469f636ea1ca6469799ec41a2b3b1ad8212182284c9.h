@@ -1,0 +1,85 @@
+// Exact backing coordinates for an independently placed native image plane.
+#pragma once
+
+typedef struct {
+    RcInterval interval;
+    RcRegistryWrite owner;
+    VkTexImage recipe;
+    uint64_t birth, topology;
+    int authored_format;
+    RcRegistryPosition output;
+    uint64_t batch;
+    RcRegistryNativeImageOrder initialization;
+    int completed;
+} VkImagePlane;
+
+typedef struct {
+    VkImagePlane plane;
+    VkNativeImageHold *native;
+    RcRegistryPosition output;
+    uint64_t batch;
+    int preserves;
+} VkImagePlaneWrite;
+
+typedef struct {
+    const char *reason;
+    RcInterval current;
+    RcRegistryNativeImageFailure failure;
+    view_t authored_view;
+    int has_view, authored_format;
+    VkFormat actual_format;
+    VkImageAspectFlags actual_aspect;
+    VkImageViewType actual_type;
+    uint32_t actual_level, actual_layer, actual_layers, actual_samples;
+    RcRegistryNativeRecording recording;
+} VkPlaneLoadDiagnosis;
+
+int vk_native_plane_acquire(VkNativeImageHold *, const tex_t *, const VkTexImage *, VkImagePlane *);
+int vk_native_plane_find(const VkNativeMapping *, int authored_format, RcRegistryPosition, VkImagePlane *);
+int vk_native_plane_find_checked(const VkNativeMapping *, int authored_format, RcRegistryPosition,
+                                 RcRegistryNativeRecording, VkImagePlane *, RcRegistryNativeImageFailure *);
+int vk_native_plane_dependency(const VkNativeMapping *, int authored_format, RcRegistryPosition, VkImagePlane *);
+uint64_t vk_native_plane_dependency_epoch(void);
+int vk_texture_plane_read_locked(int id, RcRegistryPosition, uint64_t fence, VkImagePlane *,
+                                 view_t *, int *has_view);
+int vk_native_plane_read_possible(void);
+int vk_texture_plane_source_locked(int id);
+int vk_texture_plane_dependency_locked(int id, RcRegistryPosition, VkImagePlane *);
+const VkTexImage *vk_native_plane_recipe(VkNativeImageHold *, const VkImagePlane *);
+const VkTexImage *vk_texture_plane_load(const tex_t *, const view_t *, int has_view, VkImageUsageFlags,
+                                        RcRegistryPosition, uint64_t fence, VkImage expected, VkImagePlane *recorded,
+                                        VkPlaneLoadDiagnosis *);
+int vk_texture_plane_preserve_prepare(const tex_t *, const VkTexImage *, VkImageSubresourceRange,
+                                      uint64_t fence, VkImagePlaneWrite *);
+int vk_native_plane_has_recipe(const VkTexImage *);
+typedef enum { VK_PLANE_LOAD_UNAVAILABLE, VK_PLANE_LOAD_CACHED, VK_PLANE_LOAD_PRESELECTED } VkPlaneLoadHint;
+VkPlaneLoadHint vk_native_plane_load_hint(const VkTexImage *);
+void vk_native_plane_load_issued(const VkImagePlane *, VkImageView, VkImageLayout, RcRegistryPosition, int cached);
+int vk_native_plane_bounds(void);
+int vk_texture_plane_storage_prepare(int id, VkImage image, VkImageSubresourceRange, uint64_t fence,
+                                     VkImagePlaneWrite *);
+int vk_native_plane_write(const VkImagePlaneWrite *);
+int vk_texture_plane_copy_prepare(const tex_t *, const VkTexImage *, VkImageSubresourceRange,
+    const VkImagePlane *source, int source_projected, int whole, uint64_t fence, VkImagePlaneWrite *, int *projected);
+int vk_native_plane_copy_issued(const VkImagePlaneWrite *);
+void vk_native_plane_revoke(VkImage);
+int vk_native_plane_attachment_read(VkNativeImageHold *, const VkTexImage *, RcRegistryPosition,
+                                   RcRegistryNativeRecording, VkImagePlane *, RcRegistryNativeAttachment *);
+void vk_native_plane_attachment_update(VkImage, RcRegistryPosition, RcRegistryNativeRecording);
+void vk_native_plane_attachment_discard(VkImage);
+const VkTexImage *vk_texture_attachment_load(const tex_t *, const VkTexImage *, RcRegistryPosition,
+    uint64_t fence, VkImagePlane *, RcRegistryNativeAttachment *, uint64_t *read_part);
+void vk_texture_attachment_written(VkImage, uint64_t fence, int retained);
+void vk_texture_attachment_storage_written(VkImage, uint64_t address);
+void vk_native_plane_attachment_load_issued(const VkImagePlane *, const RcRegistryNativeAttachment *,
+    VkImageView, VkImageLayout, RcRegistryPosition, uint64_t batch);
+void vk_native_plane_finish(VkNativeImageHold *, uint64_t batch, int handed);
+int vk_texture_plane_clear_prepare(const tex_t *, const VkTexImage *, VkImageSubresourceRange,
+                                   uint64_t fence, VkImagePlaneWrite *);
+int vk_texture_plane_issued(const VkImagePlaneWrite *, unsigned opcode);
+uint64_t vk_texture_retain_effect_part(uint64_t fence);
+void vk_native_plane_watch_seed(const VkImagePlaneWrite *, unsigned opcode);
+unsigned vk_native_plane_watch_target(uint64_t address, VkImage image, RcRegistryPosition);
+void vk_native_plane_watch_load(unsigned, RcRegistryPosition, uint64_t serial, VkImage image, VkImageView,
+                                const VkPlaneLoadDiagnosis *);
+void vk_native_plane_watch_finish(void);

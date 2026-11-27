@@ -1,0 +1,554 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -33,6 +33,7 @@
+ #endif
+ #include "vk_exec.h"
+ #include "vk_native_custody.h"
++#include "vk_gpu_output_observer.h"
+ #include "vk_native_effects.h"
+ #include "vk_bind_recipe.h"
+ #include "vk_pool_retry.h"
+@@ -5550,6 +5551,7 @@
+ 
+ #include "vk_cpu_sample_draw.inc"
+ #include "vk_native_custody_draw.inc"
++#include "vk_gpu_output_observer_draw.inc"
+ 
+ // Writes the pipeline's sets from the bound state: set 0, and set 1 with independent layouts. Each is pushed into the
+ // command buffer, or allocated, written and bound. Prepared packets can retain allocated sets through interleaved
+@@ -5563,6 +5565,7 @@
+     cpu_sample_draw_begin(ex);
+     cx->cpu_sample_canceled = 0;
+     cx->n_custody = 0;
++    if (vk_gpu_output_observer_on()) gpu_output_draw.exec = NULL;
+     if (native_opcode == OP_DISPATCH) memset(cx->native_selected, 0, sizeof cx->native_selected);
+ 
+     int cpu_sample = cpu_sample_draw_candidate(ex, info);
+@@ -5806,6 +5809,7 @@
+     // packet/pool completion owner, then capture this actual recording segment, including split submissions.
+     binding_images_publish(ex, nd);
+     if (native_opcode) native_dispatch_capture(ex, info, d, native_opcode);
++    if (vk_gpu_output_observer_on()) gpu_output_capture(ex, info, d, native_opcode);
+     cx->prepared_last = prepared;
+     uint64_t prep_packet_start = PC_NOW(cx);
+     uint64_t push_t0 = bt_now();
+@@ -8271,6 +8275,7 @@
+     storage_images_written(ex);
+     ex->recorded++;
+     if (ex->tonemap_extent.width) ex->tonemap_drawn = 1;
++    if (vk_gpu_output_observer_on()) gpu_output_issued(ex, OP_DRAW_IDX, ex->dc->B.st.fs);
+     if (RT_V111) shield_capture(ex,d);
+     if (d->itype != NVN_INDEX_TYPE_UNSIGNED_BYTE) mvobj_draw(ex, d, sp.buffer, sp.offset);
+ }
+@@ -8810,6 +8815,7 @@
+     vkCmdDispatch(ex->cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
+     native_dispatch_issued(ex, OP_DISPATCH);
+     storage_images_written(ex);
++    if (vk_gpu_output_observer_on()) gpu_output_issued(ex, OP_DISPATCH, cs);
+     vk_pass_mark_end(ex->cb, m);
+     ex->recorded++;
+     if (vk_dump_armed) vk_dump_dispatch(ex, cs, p, info, d);
+--- a/runtime/vk_exec_xfer.c
++++ b/runtime/vk_exec_xfer.c
+@@ -43,6 +43,7 @@
+ #include "vk.h"
+ #include "vk_exec.h"
+ #include "vk_native_custody.h"
++#include "vk_gpu_output_observer.h"
+ #include "vk_dlaa.h"
+ #include "resource_core_registry.h"
+ #include "resource_image_write.h"
+@@ -985,6 +986,13 @@
+     return 1;
+ }
+ 
++static void gpu_output_copy_destination(const Sub *s, unsigned full) {
++    if (s->img->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32) return;
++    const int whole = s->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !s->level && !s->layer0 &&
++        !s->x && !s->y && !s->z && s->nz == 1 && s->w == s->img->width && s->h == s->img->height;
++    vk_gpu_output_note(s->img->image, whole ? full : GPU_OUTPUT_PARTIAL_COPY, 0);
++}
++
+ static void native_copy_destination(VkExec *ex, const Sub *s, VkNativeImageInit kind) {
+     if (s->img->format != VK_FORMAT_R8G8B8A8_UNORM || s->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+         s->level || s->layer0 || s->x || s->y || s->z || s->nz != 1 ||
+@@ -1017,6 +1025,7 @@
+         native_copy_destination(ex, &s, VK_NATIVE_INIT_BUFFER_COPY);
+         resource_image_written((uint64_t)(uintptr_t)s.img->image, s.img->addr);
+         vk_texture_gpu_written(p->tex);
++        gpu_output_copy_destination(&s, GPU_OUTPUT_COPY_BUFFER);
+     }
+     else vk_mem_gpu_wrote(&m, size), end_gpu_write(ex, write);
+ }
+@@ -1062,6 +1071,7 @@
+     native_copy_destination(ex, &d, VK_NATIVE_INIT_IMAGE_COPY);
+     resource_image_written((uint64_t)(uintptr_t)d.img->image, d.img->addr);
+     vk_texture_gpu_written(p->dst);
++    gpu_output_copy_destination(&d, GPU_OUTPUT_COPY_IMAGE);
+     static int lg = -1;
+     if (lg < 0) lg = rt_knob("LOG_RCOND", "0");
+     if (lg == 2 && (d.img->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && d.w >= 1600)
+@@ -1205,6 +1215,10 @@
+     ex->recorded++;
+     resource_image_written((uint64_t)(uintptr_t)img->image, img->addr);
+     vk_texture_gpu_written(t);
++    if (img->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && img->type == VK_IMAGE_TYPE_2D &&
++        img->aspect == VK_IMAGE_ASPECT_COLOR_BIT && img->levels == 1 && img->layers == 1 &&
++        img->samples == 1 && !rng.baseMipLevel && !rng.baseArrayLayer && rng.layerCount == 1)
++        vk_gpu_output_note(img->image, GPU_OUTPUT_CLEAR, 0);
+     if (img->format == VK_FORMAT_R8G8B8A8_UNORM && img->type == VK_IMAGE_TYPE_2D &&
+         img->aspect == VK_IMAGE_ASPECT_COLOR_BIT && img->levels == 1 && img->layers == 1 &&
+         img->samples == 1 && !rng.baseMipLevel && !rng.baseArrayLayer && rng.layerCount == 1)
+--- /dev/null
++++ b/runtime/vk_gpu_output_observer.h
+@@ -0,0 +1,27 @@
++#pragma once
++
++enum { GPU_OUTPUT_NONE, GPU_OUTPUT_DISCARD, GPU_OUTPUT_INIT_CLEAR, GPU_OUTPUT_CLEAR,
++       GPU_OUTPUT_COPY_BUFFER, GPU_OUTPUT_COPY_IMAGE, GPU_OUTPUT_PARTIAL_COPY,
++       GPU_OUTPUT_DISPATCH, GPU_OUTPUT_UNKNOWN };
++enum { GPU_OUTPUT_BATCH_UNKNOWN, GPU_OUTPUT_BATCH_RECORDING, GPU_OUTPUT_BATCH_SEALED,
++       GPU_OUTPUT_BATCH_HANDED, GPU_OUTPUT_BATCH_ABANDONED };
++
++typedef struct {
++    RcRegistryPosition position;
++    uint64_t batch, fence, upload, revision;
++    unsigned kind;
++} VkGpuOutputEffect;
++
++typedef struct {
++    VkImage image;
++    uint64_t birth, birth_mapping, batch, revision, registration, requested_serial, selected_serial;
++    uint32_t requested_format, selected_format, requested_view;
++    int mapping_still_birth;
++    VkNativeMapping requested, selected;
++    VkGpuOutputEffect seed, previous;
++} VkGpuOutputObservation;
++
++int vk_gpu_output_observer_on(void);
++int vk_gpu_output_selection_locked(int slot, VkImage image, VkGpuOutputObservation *);
++void vk_gpu_output_note(VkImage, unsigned kind, uint64_t upload);
++int vk_gpu_output_batch_fate(uint64_t id);
+--- /dev/null
++++ b/runtime/vk_gpu_output_observer_batch.inc
+@@ -0,0 +1,30 @@
++// Only the small number of observed exact recording batches enter this table.
++static uint64_t gpu_output_batch_log[64];
++
++static void gpu_output_batch_note(uint64_t id, unsigned state) {
++    if (!id || id > UINT64_MAX >> 3) return;
++    uint64_t *entry = &gpu_output_batch_log[id % (sizeof gpu_output_batch_log / sizeof *gpu_output_batch_log)];
++    uint64_t value = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
++    while ((value >> 3) <= id && !__atomic_compare_exchange_n(entry, &value, (id << 3) | state, 1,
++                                                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
++}
++
++static uint64_t gpu_output_batch_track_locked(uint64_t fence) {
++    TextureUseBatch *batch = texture_use_active(fence, 0);
++    if (!batch) return 0;
++    gpu_output_batch_note(batch->id, GPU_OUTPUT_BATCH_RECORDING);
++    return batch->id;
++}
++
++static void gpu_output_batch_transition(uint64_t id, unsigned state) {
++    uint64_t *entry = &gpu_output_batch_log[id % (sizeof gpu_output_batch_log / sizeof *gpu_output_batch_log)];
++    uint64_t value = __atomic_load_n(entry, __ATOMIC_ACQUIRE);
++    while ((value >> 3) == id && !__atomic_compare_exchange_n(entry, &value, (id << 3) | state, 1,
++                                                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
++}
++
++int vk_gpu_output_batch_fate(uint64_t id) {
++    uint64_t value = __atomic_load_n(&gpu_output_batch_log[id % (sizeof gpu_output_batch_log / sizeof *gpu_output_batch_log)],
++                                     __ATOMIC_ACQUIRE);
++    return id && (value >> 3) == id ? (int)(value & 7) : GPU_OUTPUT_BATCH_UNKNOWN;
++}
+--- /dev/null
++++ b/runtime/vk_gpu_output_observer_draw.inc
+@@ -0,0 +1,191 @@
++int vk_gpu_output_observer_on(void) {
++    static int mode;
++    int value = __atomic_load_n(&mode, __ATOMIC_RELAXED);
++    if (!value) {
++        value = rt_knob("GPU_OUTPUT_OBS", "0") == 1 ? 2 : 1;
++        __atomic_store_n(&mode, value, __ATOMIC_RELAXED);
++    }
++    return value == 2;
++}
++
++typedef struct {
++    const VkExec *exec;
++    RcRegistryPosition position;
++    VkGpuOutputObservation source;
++    VkImageView view;
++    uint64_t fence, handle;
++    unsigned opcode;
++} GpuOutputDraw;
++
++typedef struct {
++    GpuOutputDraw draw;
++    VkGpuOutputEffect issued;
++    uint64_t program;
++} GpuOutputWriter;
++
++static _Thread_local GpuOutputDraw gpu_output_draw;
++static PlatMutex gpu_output_issue_lock = PLAT_MUTEX_INIT;
++static GpuOutputWriter gpu_output_writers[16];
++static unsigned gpu_output_samples[2][6];
++static uintptr_t gpu_output_seen_images[8];
++
++static void gpu_output_capture(VkExec *ex, const VkPipeInfo *info, const VkDescSlot *slots, unsigned opcode) {
++    int write = opcode == OP_DISPATCH;
++    if ((!write && opcode) || !ex->prog ||
++        info->bind_point != (write ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS)) return;
++    const RcRegistryPosition position = vk_exec_resource_position();
++    if (!rc_registry_position_valid(position)) return;
++    for (unsigned i = 0, at = 0; i < info->n_bindings; ++i) {
++        const VkPipeBinding *binding = &info->bindings[i];
++        const GfxShaderRes *res = binding->res;
++        const unsigned index = at;
++        at += binding->count ? binding->count : 1;
++        if (!res || res->pool || res->type != 3 || (binding->count && binding->count != 1) ||
++            binding->stage != (write ? GFX_STAGE_CS : GFX_STAGE_FS) ||
++            binding->set != (write ? 0 : 1) || binding->binding != (write ? 3 : 5) ||
++            binding->kind != (write ? GFX_RES_IMG : GFX_RES_TEX) || res->slot < 0 ||
++            res->slot >= (write ? 32 : 128)) continue;
++        if (write && (!(res->flags & 4) || binding->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)) continue;
++        if (!write && binding->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
++            binding->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
++        VkImage image = ex->dc->bind_images[index];
++        const VkDescriptorImageInfo *actual = &slots[index].image;
++        if (!image || !actual->imageView) continue;
++        if (!write) {
++            unsigned seen = 0;
++            const unsigned limit = sizeof gpu_output_seen_images / sizeof *gpu_output_seen_images;
++            while (seen < limit && __atomic_load_n(&gpu_output_seen_images[seen], __ATOMIC_RELAXED) != (uintptr_t)image)
++                ++seen;
++            if (seen == limit) continue;
++        }
++        if (write) {
++            unsigned w = 0;
++            while (w < ex->dc->n_storage_writes && ex->dc->storage_writes[w].image != image) ++w;
++            if (w == ex->dc->n_storage_writes) continue;
++        }
++        uint64_t handle = write ? ex->img[NVN_STAGE_CS][res->slot] : ex->tex[NVN_STAGE_FS][res->slot];
++        if (!handle) continue;
++        GpuOutputDraw candidate = {.exec = ex, .position = position, .view = actual->imageView,
++                                    .fence = ex->fence, .handle = handle, .opcode = write ? OP_DISPATCH : OP_DRAW_IDX};
++        vk_texture_lock();
++        int found = vk_gpu_output_selection_locked(NVN_HANDLE_TEX(handle), image, &candidate.source);
++        const ViewNode *view = found && views_by_image.klen ? nvn_hm_get(&views_by_image, &image) : NULL;
++        while (view && view->view != actual->imageView) view = view->next;
++        int exact = view && view->k.format == (write ? VK_FORMAT_R32_UINT : VK_FORMAT_B10G11R11_UFLOAT_PACK32) &&
++            view->k.type == VK_IMAGE_VIEW_TYPE_2D && view->k.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
++            !view->k.level0 && view->k.levels == 1 && !view->k.layer0 && view->k.layers == 1;
++        vk_texture_unlock();
++        if (!exact || (write && (candidate.source.requested_format != NVN_FORMAT_RGB9E5F ||
++                                 candidate.source.requested_view != NVN_FORMAT_R32UI))) continue;
++        gpu_output_draw = candidate;
++        return;
++    }
++}
++
++static const char *gpu_output_effect_name(unsigned kind) {
++    static const char *const names[] = {"none", "discard", "compat-zero-clear", "full-guest-clear",
++        "full-buffer-copy-dst", "full-image-copy-dst", "partial-copy-dst", "dispatch-coverage-unknown",
++        "unobserved-effect"};
++    return names[kind < sizeof names / sizeof *names ? kind : GPU_OUTPUT_UNKNOWN];
++}
++
++static const char *gpu_output_fate(VkGpuOutputEffect effect) {
++    if (effect.upload) return "upload-recorded";
++    static const char *const names[] = {"unknown", "recording", "sealed", "handed", "abandoned"};
++    return names[vk_gpu_output_batch_fate(effect.batch)];
++}
++
++static void gpu_output_issued(VkExec *ex, unsigned opcode, const GfxShader *shader) {
++    GpuOutputDraw draw = gpu_output_draw;
++    if (draw.exec != ex || draw.opcode != opcode || draw.fence != ex->fence ||
++        rc_registry_position_compare(draw.position, vk_exec_resource_position())) return;
++    gpu_output_draw.exec = NULL;
++    const VkGpuOutputObservation *source = &draw.source;
++    const int writer = opcode == OP_DISPATCH;
++    VkGpuOutputObservation result;
++    if (writer) {
++        vk_gpu_output_note(source->image, GPU_OUTPUT_DISPATCH, 0);
++        vk_texture_lock();
++        int found = vk_gpu_output_selection_locked(NVN_HANDLE_TEX(draw.handle), source->image, &result);
++        vk_texture_unlock();
++        if (!found || result.birth != source->birth || result.previous.kind != GPU_OUTPUT_DISPATCH ||
++            rc_registry_position_compare(result.previous.position, draw.position)) return;
++    }
++    const int64_t world = frame_step_world_us();
++    const uint64_t window = world < 0 ? 0 : (uint64_t)world / 15000000 + 1;
++    const uint64_t program = ex->prog->serial;
++    GpuOutputWriter previous;
++    int log = 0;
++    plat_mutex_lock(&gpu_output_issue_lock);
++    GpuOutputWriter *entry = &gpu_output_writers[source->birth % (sizeof gpu_output_writers / sizeof *gpu_output_writers)];
++    previous = *entry;
++    if (writer && (entry->draw.source.birth != source->birth ||
++                   rc_registry_position_compare(entry->draw.position, draw.position) < 0))
++        *entry = (GpuOutputWriter){draw, result.previous, program};
++    if (writer) {
++        const unsigned index = source->birth % (sizeof gpu_output_seen_images / sizeof *gpu_output_seen_images);
++        __atomic_store_n(&gpu_output_seen_images[index], (uintptr_t)source->image, __ATOMIC_RELAXED);
++    }
++    if (window < sizeof gpu_output_samples[0] / sizeof *gpu_output_samples[0] &&
++        (writer || (previous.draw.source.birth == source->birth &&
++                    rc_registry_position_compare(previous.draw.position, draw.position) < 0)) &&
++        gpu_output_samples[writer][window] < (window ? 1u : 3u)) {
++        ++gpu_output_samples[writer][window];
++        log = 1;
++    }
++    plat_mutex_unlock(&gpu_output_issue_lock);
++    if (!log) return;
++    char digest[65] = "unknown";
++    const uint8_t *input = shader ? gfx_shader_input_id(shader) : NULL;
++    if (input) {
++        static const char hex[] = "0123456789abcdef";
++        for (unsigned i = 0; i < 32; ++i) {
++            digest[2*i] = hex[input[i] >> 4];
++            digest[2*i+1] = hex[input[i] & 15];
++        }
++        digest[64] = 0;
++    }
++    const VkGpuOutputObservation *original = writer ? source : &previous.draw.source;
++    const VkGpuOutputEffect seed = original->seed, prior = original->previous;
++    const VkGpuOutputEffect producer = writer ? result.previous : previous.issued;
++    const int owner_current = producer.kind == GPU_OUTPUT_DISPATCH && producer.revision == source->revision &&
++        source->previous.kind == GPU_OUTPUT_DISPATCH &&
++        !rc_registry_position_compare(producer.position, source->previous.position);
++    const VkNativeMapping *selected = &source->selected;
++    const VkNativeMapping *requested = &source->requested;
++    rt_log("resource-core gpu-output observed role=%s world_us=%lld program=%llu shader_input=%s "
++           "opcode=%u set=%u binding=%u scene=%llu ordinal=%llu fence=%llu batch=%llu image=%#llx birth=%llu view=%#llx "
++           "format=%u registration=%llu requested_serial=%llu requested_format=%u requested_view=%u "
++           "selected_serial=%llu selected_format=%u requested_mapping=%llu mapping=%llu birth_mapping=%llu "
++           "canonical_match=%d mapping_still_birth=%d "
++           "backing=%llu offset=%#llx bytes=%#llx prior=%s prior_scene=%llu prior_ordinal=%llu prior_fate=%s "
++           "seed=%s seed_scene=%llu seed_ordinal=%llu seed_fate=%s seed_upload=%llu "
++           "producer_program=%llu producer_view=%#llx producer_scene=%llu producer_ordinal=%llu producer_batch=%llu "
++           "producer_fence=%llu producer_fate=%s producer_registration=%llu producer_requested_serial=%llu "
++           "producer_requested_format=%u producer_requested_view=%u producer_selected_serial=%llu "
++           "producer_mapping=%llu completed=%llu owner_revision=%llu owner_current=%d "
++           "canonical_intervening=unknown coverage=unknown groups=%u,%u,%u",
++           writer ? "storage-write" : "fragment-read", (long long)world, (unsigned long long)program, digest,
++           opcode, writer ? 0u : 1u, writer ? 3u : 5u, (unsigned long long)draw.position.scene,
++           (unsigned long long)draw.position.ordinal, (unsigned long long)draw.fence, (unsigned long long)source->batch,
++           (unsigned long long)(uintptr_t)source->image, (unsigned long long)source->birth,
++           (unsigned long long)(uintptr_t)draw.view, writer ? VK_FORMAT_R32_UINT : VK_FORMAT_B10G11R11_UFLOAT_PACK32,
++           (unsigned long long)source->registration, (unsigned long long)source->requested_serial,
++           source->requested_format, source->requested_view, (unsigned long long)source->selected_serial, source->selected_format,
++           (unsigned long long)requested->interval.mapping, (unsigned long long)selected->interval.mapping,
++           (unsigned long long)source->birth_mapping, vk_native_mapping_equal(requested, selected),
++           source->mapping_still_birth, (unsigned long long)selected->interval.range.backing,
++           (unsigned long long)selected->interval.range.offset, (unsigned long long)selected->interval.range.size,
++           gpu_output_effect_name(prior.kind), (unsigned long long)prior.position.scene,
++           (unsigned long long)prior.position.ordinal, gpu_output_fate(prior), gpu_output_effect_name(seed.kind),
++           (unsigned long long)seed.position.scene, (unsigned long long)seed.position.ordinal, gpu_output_fate(seed),
++           (unsigned long long)seed.upload, (unsigned long long)(writer ? program : previous.program),
++           (unsigned long long)(uintptr_t)(writer ? draw.view : previous.draw.view),
++           (unsigned long long)producer.position.scene, (unsigned long long)producer.position.ordinal,
++           (unsigned long long)producer.batch, (unsigned long long)producer.fence, gpu_output_fate(producer),
++           (unsigned long long)original->registration, (unsigned long long)original->requested_serial,
++           original->requested_format, original->requested_view, (unsigned long long)original->selected_serial,
++           (unsigned long long)original->selected.interval.mapping,
++           (unsigned long long)vk_sync_fence_done(), (unsigned long long)source->revision, !writer && owner_current,
++           writer ? ex->dc->c0_dim[0] : 0, writer ? ex->dc->c0_dim[1] : 0, writer ? ex->dc->c0_dim[2] : 0);
++}
+--- /dev/null
++++ b/runtime/vk_gpu_output_observer_texture.inc
+@@ -0,0 +1,90 @@
++// Read diagnostic facts under the texture lock, without taking a native/material hold or resolving a slot.
++typedef struct {
++    const Tex *owner;
++    VkImage image;
++    uint64_t birth;
++    VkNativeMapping original;
++    VkGpuOutputEffect seed, previous;
++} GpuOutputPlane;
++
++static GpuOutputPlane gpu_output_planes[8];
++static uint64_t gpu_output_birth;
++
++static GpuOutputPlane *gpu_output_plane(VkImage image) {
++    for (unsigned i = 0; image && i < sizeof gpu_output_planes / sizeof *gpu_output_planes; ++i)
++        if (gpu_output_planes[i].image == image) return &gpu_output_planes[i];
++    return NULL;
++}
++
++static int gpu_output_shape(const Tex *e) {
++    const VkTexImage *image = &e->pub;
++    return image->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
++        image->type == VK_IMAGE_TYPE_2D && image->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
++        image->levels == 1 && image->layers == 1 && image->samples == 1 &&
++        image->width == 2580 && image->height == 1080 && nvn_gpu_only(e->key.addr) &&
++        e->t.L.size == UINT64_C(0xb64000);
++}
++
++static void gpu_output_replaced(const Tex *e, VkImage old, VkImage next) {
++    if (!vk_gpu_output_observer_on()) return;
++    GpuOutputPlane *plane = gpu_output_plane(old);
++    if (plane && plane->owner == e) *plane = (GpuOutputPlane){0};
++    if (!next || !gpu_output_shape(e) || gpu_output_birth == UINT64_MAX) return;
++    for (unsigned i = 0; i < sizeof gpu_output_planes / sizeof *gpu_output_planes; ++i) {
++        if (gpu_output_planes[i].image) continue;
++        GpuOutputPlane *entry = &gpu_output_planes[i];
++        *entry = (GpuOutputPlane){.owner = e, .image = next, .birth = ++gpu_output_birth};
++        vk_native_mapping_probe(&e->t, &entry->original);
++        return;
++    }
++}
++
++static void gpu_output_record_locked(GpuOutputPlane *plane, unsigned kind, uint64_t upload) {
++    const uint64_t fence = vk_exec_recording_fence();
++    VkGpuOutputEffect effect = {.position = vk_exec_resource_position(), .fence = fence, .kind = kind,
++        .upload = upload, .revision = plane->owner->content_revision};
++    if (!upload) effect.batch = gpu_output_batch_track_locked(fence);
++    plane->previous = effect;
++    switch (kind) {
++    case GPU_OUTPUT_DISCARD:
++        plane->seed = (VkGpuOutputEffect){0};
++        break;
++    case GPU_OUTPUT_INIT_CLEAR: case GPU_OUTPUT_CLEAR:
++    case GPU_OUTPUT_COPY_BUFFER: case GPU_OUTPUT_COPY_IMAGE:
++        plane->seed = effect;
++        break;
++    default:
++        break;
++    }
++}
++
++void vk_gpu_output_note(VkImage image, unsigned kind, uint64_t upload) {
++    if (!vk_gpu_output_observer_on()) return;
++    lock();
++    GpuOutputPlane *plane = gpu_output_plane(image);
++    if (plane) gpu_output_record_locked(plane, kind, upload);
++    unlock();
++}
++
++int vk_gpu_output_selection_locked(int id, VkImage image, VkGpuOutputObservation *observed) {
++    const GpuOutputPlane *plane = gpu_output_plane(image);
++    if (!plane || id < 0 || id >= ntslots || !tslots[id].used) return 0;
++    const TexSlot *slot = &tslots[id];
++    const Tex *effective = plane->owner;
++    if (effective->pub.image != image || !effective->alloc || effective->bound_to || effective->pub.gone)
++        return 0;
++    TextureUseBatch *batch = texture_use_active(vk_exec_recording_fence(), 0);
++    *observed = (VkGpuOutputObservation){.image = image, .birth = plane->birth,
++        .birth_mapping = plane->original.interval.mapping, .batch = batch ? batch->id : 0,
++        .revision = effective->content_revision, .registration = sinfo[id] >> 16,
++        .requested_serial = slot->t.serial, .selected_serial = effective->t.serial,
++        .requested_format = slot->t.d.format, .selected_format = effective->t.d.format,
++        .requested_view = slot->has_view && slot->v.set_format ? slot->v.format : 0,
++        .seed = plane->seed, .previous = plane->previous};
++    if (observed->previous.revision != observed->revision)
++        observed->previous = (VkGpuOutputEffect){.kind = GPU_OUTPUT_UNKNOWN};
++    vk_native_mapping_probe(&slot->t, &observed->requested);
++    vk_native_mapping_probe(&effective->t, &observed->selected);
++    observed->mapping_still_birth = vk_native_mapping_equal(&plane->original, &observed->selected);
++    return observed->registration && observed->requested_serial && observed->selected_serial;
++}
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -32,6 +32,7 @@
+ #include "vk_dlaa.h"
+ #include "vk_exec.h"
+ #include "vk_native_custody.h"
++#include "vk_gpu_output_observer.h"
+ #include "vk_native_effects.h"
+ #include "prof.h"
+ #include "replay_work_trace.h"
+@@ -852,7 +853,9 @@
+ static int source_permission_at(Tex *e, RcRegistryPosition position, RcRegistryReadObservation *out);
+ static int source_permission_current(Tex *e);
+ static uint64_t texture_owned_bytes(const Tex *e) { return e->material ? e->material->resident.bytes : e->bytes; }
++static void gpu_output_replaced(const Tex *, VkImage old, VkImage next);
+ static void image_owner_replaced(Tex *e, VkImage next) {
++    if (e->pub.image != next) gpu_output_replaced(e, e->pub.image, next);
+     // Range authority can outlive a particular allocation. Revoke its typed association before replacement,
+     // including a detach to NULL, so later Vulkan handle recycling cannot resurrect the old physical identity.
+     if (e->pub.image != next && e->image_authority.id)
+@@ -1066,6 +1069,8 @@
+ static void init_image(Tex *e, VkCommandBuffer cb) {
+     int custody = native_custody_shape(e);
+     if (custody) vk_native_image_begin(e->pub.image);
++    if (e->pub.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
++        vk_gpu_output_note(e->pub.image, GPU_OUTPUT_DISCARD, vk_upload_recording_sequence(cb));
+     if (e->uploaded || e->material) content_image_forget(e);
+     e->upload_mapping = 0;
+     VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+@@ -1090,6 +1095,8 @@
+         VkClearColorValue zero = {0};
+         VkImageSubresourceRange rg = {e->pub.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+         vkCmdClearColorImage(cb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rg);
++        if (e->pub.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
++            vk_gpu_output_note(e->pub.image, GPU_OUTPUT_INIT_CLEAR, vk_upload_recording_sequence(cb));
+         if (custody) vk_native_image_init(e->pub.image, VK_NATIVE_INIT_ZERO_CLEAR, vk_exec_resource_position(),
+                                          vk_exec_recording_fence(), vk_upload_recording_sequence(cb));
+         barrier(cb, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
+@@ -2385,6 +2392,7 @@
+ static void retire_remove(Tex *e);
+ 
+ static void destroy_tex(Tex *e) {
++    gpu_output_replaced(e, e->pub.image, VK_NULL_HANDLE);
+     if (e->retiring) retire_remove(e);
+     pool_unlist(e);
+     pool_forget(e);
+@@ -4191,6 +4199,7 @@
+ 
+ #include "vk_texture_content.h"
+ #include "vk_texture_uses.h"
++#include "vk_gpu_output_observer_texture.inc"
+ 
+ static void upload(Tex *e, const VkDirtyPages *dirty, int tracked, const TextureSourceObservation *observed);
+ 
+--- a/runtime/vk_texture_uses.h
++++ b/runtime/vk_texture_uses.h
+@@ -123,6 +123,8 @@
+     texture_uses.batches++;
+     return batch;
+ }
++#include "vk_gpu_output_observer_batch.inc"
++
+ static void texture_use_active_remove(TextureUseBatch *batch) {
+     TextureUseBatch **link = &texture_uses.active[texture_use_hash(batch->fence, TEXTURE_USE_BUCKETS - 1)];
+     while (*link && *link != batch) link = &(*link)->active_next;
+@@ -453,6 +455,7 @@
+                 rt_fatal("vk: scene material upload was not submitted before its consumer");
+         batch->upload_submitted = upload_submitted;
+         __atomic_store_n(&batch->handover, TEXTURE_BATCH_SEALED, __ATOMIC_RELEASE);
++        if (vk_gpu_output_observer_on()) gpu_output_batch_transition(batch->id, GPU_OUTPUT_BATCH_SEALED);
+         if (texture_uses.sealed_tail) texture_uses.sealed_tail->next = batch;
+         else texture_uses.sealed_head = batch;
+         texture_uses.sealed_tail = batch;
+@@ -467,18 +470,21 @@
+     uint32_t expected = TEXTURE_BATCH_SEALED;
+     if (!__atomic_compare_exchange_n(&batch->handover, &expected, TEXTURE_BATCH_HANDED, 0,
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED)) abort();
++    if (vk_gpu_output_observer_on()) gpu_output_batch_transition(batch->id, GPU_OUTPUT_BATCH_HANDED);
+ }
+ void vk_texture_uses_abandon(TextureUseBatch *batch) {
+     if (!batch) return;
+     uint32_t expected = TEXTURE_BATCH_SEALED;
+     if (!__atomic_compare_exchange_n(&batch->handover, &expected, TEXTURE_BATCH_ABANDONED, 0,
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED)) abort();
++    if (vk_gpu_output_observer_on()) gpu_output_batch_transition(batch->id, GPU_OUTPUT_BATCH_ABANDONED);
+ }
+ void vk_texture_uses_cancel(uint64_t fence) {
+     lock();
+     TextureUseBatch *batch = texture_use_active(fence, 0);
+     if (batch) {
+         texture_use_active_remove(batch);
++        if (vk_gpu_output_observer_on()) gpu_output_batch_transition(batch->id, GPU_OUTPUT_BATCH_ABANDONED);
+         texture_use_nodes_cancel(batch->head);
+         texture_native_uses_release(batch); free(batch); texture_uses.batches--;
+     }
+@@ -535,6 +541,7 @@
+             TextureUseBatch *batch = *link;
+             if (batch->fence <= last_handed) { link = &batch->active_next; continue; }
+             *link = batch->active_next;
++            if (vk_gpu_output_observer_on()) gpu_output_batch_transition(batch->id, GPU_OUTPUT_BATCH_ABANDONED);
+             texture_use_nodes_cancel(batch->head);
+             texture_native_uses_release(batch); free(batch); texture_uses.batches--;
+         }

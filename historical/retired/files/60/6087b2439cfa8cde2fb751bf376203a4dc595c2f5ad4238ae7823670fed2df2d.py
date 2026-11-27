@@ -1,0 +1,83 @@
+"""The published image identity must describe the descriptor's actual view, including stand-ins."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+from bind_recipe_check import function
+
+ROOT = Path(__file__).resolve().parents[1]
+CC = Path(os.environ["CC"])
+source = (ROOT / "runtime/vk_exec_draw.c").read_text()
+prefix = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint64_t VkImage, VkImageView, VkSampler;
+typedef int VkImageLayout;
+#define VK_NULL_HANDLE 0
+#define VK_IMAGE_LAYOUT_GENERAL 1
+#define VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT 2
+#define VK_IMAGE_ASPECT_DEPTH_BIT 1
+#define VK_IMAGE_ASPECT_STENCIL_BIT 2
+typedef struct {VkSampler sampler;VkImageView imageView;VkImageLayout imageLayout;} VkDescriptorImageInfo;
+typedef struct {uint16_t type;int flags,exact,format;} GfxShaderRes;
+typedef struct {int dummy;} view_t;
+typedef struct {VkImage image;int skip,aspect;} VkTexImage;
+typedef struct {int nfbl;} VkExec;
+static struct {struct {VkImageView view;} img[1];VkSampler samp_shadow,samp;} Z={{{9}},5,6};
+static VkTexImage texture={7,2,0};
+static int available=1,view_available=1;
+static VkImage selected_image=7;
+static int flat3d_pool_consuming;
+static const VkTexImage *sampled_resource(VkExec *e,const GfxShaderRes *r,uint64_t h,int s,view_t *v,int *hv){
+    (void)e;(void)r;(void)h;(void)s;*v=(view_t){0};*hv=0;return available?&texture:NULL;
+}
+static const VkTexImage *vk_texture_by_id_locked(int id,view_t *v,int *hv){return sampled_resource(NULL,NULL,id,0,v,hv);}
+static const VkTexImage *vk_texture_exact_by_id_locked(int id,view_t *v,int *hv){return vk_texture_by_id_locked(id,v,hv);}
+static const VkTexImage *vk_texture_writable_locked(const VkTexImage *i){return i;}
+static VkImageView get_view_actual(VkExec *e,const VkTexImage *i,const view_t *v,int hv,uint16_t type,int storage,VkImage *actual,int required){
+    (void)e;(void)i;(void)v;(void)hv;(void)type;(void)storage;(void)required;*actual=selected_image;return view_available?8:0;
+}
+static int in_fbl(VkExec *e,VkImage i){(void)e;return i==7;}
+static int vk_exec_view_aspect(const VkTexImage *i,const view_t *v,int hv){(void)i;(void)v;(void)hv;return 0;}
+static VkSampler vk_sampler_point_by_id_locked(int id){(void)id;return 3;}
+static VkSampler vk_sampler_compare_by_id_locked(int id){(void)id;return 3;}
+static VkSampler vk_sampler_detail_by_id_locked(int id,int skip){(void)id;(void)skip;return 3;}
+static VkSampler vk_sampler_by_id_locked(int id){(void)id;return 3;}
+static int res_view_type(uint16_t type){(void)type;return 0;}
+static int dummy_index(int type,int ms){(void)type;(void)ms;return 0;}
+static VkImageView storage_dummy(int di,int format){(void)di;(void)format;return 10;}
+'''
+main = r'''
+int main(void){
+    VkExec ex={.nfbl=1};GfxShaderRes r={0};VkDescriptorImageInfo descriptor;VkImage image;
+    assert(tex_info_full(&ex,&r,1,0,1,&descriptor,&image,0)==1);
+    assert(image==7 && descriptor.imageView==8 && descriptor.imageLayout==2);
+    view_available=0;
+    assert(!tex_info_full(&ex,&r,1,0,1,&descriptor,&image,0));
+    assert(!image && descriptor.imageView==9 && descriptor.imageLayout==1);
+    assert(!tex_info_full(&ex,&r,1,1,0,&descriptor,&image,1));
+    assert(!image && descriptor.imageView==10 && !descriptor.sampler && descriptor.imageLayout==1);
+    available=0;view_available=1;
+    assert(!tex_info_full(&ex,&r,1,0,0,&descriptor,&image,1));
+    assert(!image && descriptor.imageView==9 && descriptor.imageLayout==1);
+    available=1;
+    assert(tex_info_full(&ex,&r,1,0,1,&descriptor,&image,1)==1);
+    assert(image==7 && descriptor.imageView==8 && descriptor.imageLayout==2);
+    selected_image=17;
+    assert(tex_info_full(&ex,&r,1,0,1,&descriptor,&image,1)==1);
+    assert(image==17 && descriptor.imageView==8 && descriptor.imageLayout==1);
+    puts("descriptor provenance: incompatible/absent views retain only stand-in identity; valid views retain exact image");
+}
+'''
+env = dict(os.environ, PATH=str(CC.parent) + os.pathsep + os.environ.get("PATH", ""))
+work = ROOT / "build/test"
+work.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(prefix="descriptor-provenance-", dir=work) as temporary:
+    path = Path(temporary) / "check.c"
+    definition = source[source.rindex("static int tex_info_full("):]
+    path.write_text(prefix + function(definition, "tex_info_full") + main)
+    exe = path.with_suffix(".exe")
+    subprocess.run([str(CC), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=undefined", "-fsanitize-trap=all", str(path), "-o", str(exe)], env=env, check=True)
+    subprocess.run([str(exe)], env=env, check=True)

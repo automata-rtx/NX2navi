@@ -1,0 +1,198 @@
+"""Stage the verified executable and run frozen save routes with private writable state."""
+import argparse
+import ctypes
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+OUT = Path(__file__).resolve().parent
+REPO = OUT.parents[1]
+PROJECT = REPO.parents[1]
+INSTALL = Path("F:/Games/2X2Navi")
+SAVES = PROJECT / "build/benchmark-saves"
+STAGE = OUT / "diagnostic-stage"
+sys.path[:0] = [str(PROJECT / "tools"), str(REPO / "tools")]
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def write(path, value):
+    path.write_text(json.dumps(value, indent=2) + "\n")
+
+
+def tracked_saves(root):
+    return {p.relative_to(root).as_posix(): digest(p) for p in sorted(root.rglob("*")) if p.is_file()}
+
+def stage_manifest():
+    return OUT / f"{STAGE.name}.json"
+
+def make_stage():
+    STAGE.mkdir()
+    links = {}
+    # The runtime opens game data trees for reads. Everything it can write is private.
+    for path in sorted(INSTALL.iterdir()):
+        if not path.is_dir() or (path.name not in {"exefs", "romfs", "mods"} and
+                                 not path.name.startswith("romfs-patches-")):
+            continue
+        env = dict(os.environ, FOUNDATION_DIAGNOSTIC_LINK=str(STAGE / path.name),
+                   FOUNDATION_DIAGNOSTIC_INPUT=str(path))
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                        "$ErrorActionPreference='Stop'; New-Item -ItemType Junction "
+                        "-Path $env:FOUNDATION_DIAGNOSTIC_LINK -Target $env:FOUNDATION_DIAGNOSTIC_INPUT | Out-Null"],
+                       env=env, check=True)
+        links[path.name] = str(path)
+    files = {}
+    exact = {"nx2navi.ini", "nx2navi_xlate.exe", "nx2navi_xlate.id", "romfs-index.bin", "romfs-check.json",
+             "seed-pipeline-keys.bin", "velocity-pipeline-keys.bin", "compute-used.bin"}
+    for path in sorted(INSTALL.iterdir()):
+        if path.is_file() and (path.suffix == ".dll" or path.name in exact or
+                               path.name.startswith(("pipeline-cache", "pipeline-keys", "shader-answers",
+                                                     "shader-prepared", "shader-programs", "shader-warm-"))):
+            target = STAGE / path.name
+            shutil.copy2(path, target)
+            files[path.name] = digest(target)
+    shutil.copytree(INSTALL / "shader-cache", STAGE / "shader-cache")
+    shader_seed = tracked_saves(STAGE / "shader-cache")
+    write(stage_manifest(), dict(source=str(INSTALL), stage=str(STAGE),
+          asset_links=links, file_sha256=files, shader_cache_seed_sha256=shader_seed))
+    print(f"Private stage prepared, {len(files)} native/config/cache files, {len(shader_seed)} shader-cache entries",
+          flush=True)
+
+
+def run(scene, async_replay):
+    import run_game
+    from benchmark_menu import MenuGate
+    from benchmark_processes import competing
+
+    if ctypes.windll.shell32.IsUserAnAdmin():
+        raise RuntimeError("The game harness requires the standard-user desktop")
+    verified = json.loads((OUT / "verified-build.json").read_text())
+    archive = json.loads((OUT / "checkpoint-verification.json").read_text())
+    exe = OUT / "candidate/ocarina.exe"
+    binary = STAGE / "ocarina.exe"
+    if digest(exe) != verified["sha256"] or archive["exe_sha256"] != verified["sha256"]:
+        raise RuntimeError("Combined executable/checkpoint identity mismatch")
+    if not binary.exists():
+        shutil.copy2(exe, binary)
+    if digest(binary) != verified["sha256"]:
+        raise RuntimeError("Staged executable changed")
+    # Capture both starting save and live-profile hashes to prove that this scope stayed private.
+    source = SAVES / scene
+    route = SAVES / f"{scene}-route.txt"
+    uid = SAVES / "account.uid"
+    save_hashes = tracked_saves(source)
+    player_saves = INSTALL / "profile" / "save"
+    protected_saves = tracked_saves(player_saves)
+    route_hash = digest(route)
+    tag = f"{scene}-{'async' if async_replay else 'sync'}"
+    root = OUT / "diagnostic-runs" / tag
+    root.mkdir(parents=True)
+    profile = root / "profile"
+    profile.mkdir()
+    shutil.copyfile(uid, profile / "account.uid")
+    lo, hi = struct.unpack("<QQ", uid.read_bytes())
+    shutil.copytree(source, profile / "save" / f"{hi:016x}{lo:016x}")
+    pictures = root / "shots"
+    pictures.mkdir()
+    settings = dict(DLAA="1", DLSS="performance", TAA="dlss", FRAMEGEN="off", FPS_LIMIT="unlimited",
+                    FULLSCREEN="1", REPLAY_ASYNC=str(int(async_replay)), REPLAY_PIPE="0", REPLAY_WORKERS="3",
+                    UBO_SNAPSHOT="1", DYN_RES="0", REALTIME="1", VK_PRESENT="immediate",
+                    VK_VALIDATION="1", TRACE="perf", PERF_OVERLAY="off", INPUT="none", ASSUME_FOCUS="1",
+                    SHOTS="w5-70:10" if scene == "field" else "w5-20:5", SHOTS_DIR=str(pictures),
+                    SHOTS_FULL="1", SHADER_CACHE=str(STAGE / "shader-cache"))
+    log = root / "game.log"
+    seconds = 71 if scene == "field" else 21
+    argv = [str(binary), "--profile", str(profile), "--seconds", str(seconds)]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NX2NAVI_")}
+    env.update({"NX2NAVI_" + k: v for k, v in settings.items()})
+    meta = dict(scene=scene, source_head=archive["head"], executable_sha256=verified["sha256"],
+                checkpoint_sha256=archive["archive_sha256"], stage_sha256=digest(stage_manifest()),
+                route_sha256=route_hash, input_save_sha256=save_hashes, account_uid_sha256=digest(uid),
+                settings=settings, arguments=argv, started=datetime.now(timezone.utc).isoformat(),
+                input_cache=f"staged copy ({len(list((OUT / 'diagnostic-runs').iterdir()))-1} prior diagnostic routes)")
+    manifest = root / "run.json"
+    write(manifest, meta)
+    run_game.GPU_LOCK = PROJECT / "build/.gpu-run.lock"
+    lock = run_game.take_gpu_lock(STAGE)
+    gate = None
+    process = None
+    try:
+        others = competing()
+        if others:
+            raise RuntimeError(f"Game or build already running: {others}")
+        gate = MenuGate(route, log)
+        env["NX2NAVI_INPUT_SCRIPT"] = gate.path
+        with log.open("wb") as output:
+            process = subprocess.Popen(argv, cwd=STAGE, env=env, stdout=output, stderr=subprocess.STDOUT)
+            gate.pid = process.pid
+            try:
+                meta["exit_code"] = process.wait(timeout=275)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                process.wait(timeout=20)
+                meta["exit_code"], meta["wall_limit"] = 124, 275
+        meta["menu_gate"] = gate.note
+        meta["other_processes_at_exit"] = competing()
+        lines = log.read_text(errors="replace").splitlines()
+        match = re.compile(r"world clock starts|movement-start|movement-end|NX2NAVI_REPLAY_ASYNC|"
+                           r"VK_LAYER_KHRONOS_validation|Vulkan validation|VUID-|FATAL|lost the GPU|"
+                           r"resource-core: source observations|resource writer census|vk_gpa: [0-9]|vk_usnap:|ubo snap|uniform snap|"
+                           r"read back|shadow writeback|writers pending|save loaded|seconds of game time|"
+                           r"scene: .* (loads|settled)|texture pool: an area load|slow frame .*replay",
+                           flags=re.IGNORECASE)
+        selected = [line for line in lines if match.search(line)]
+        (root / "correctness-lines.log").write_text("\n".join(selected) + "\n", encoding="utf-8")
+        meta["world_loaded"] = any("world clock starts at present" in line for line in lines)
+        meta["capture_sha256"] = tracked_saves(pictures)
+        meta["save_inputs_unchanged"] = tracked_saves(source) == save_hashes and digest(route) == route_hash
+        meta["player_save_unchanged"] = tracked_saves(player_saves) == protected_saves
+        meta["player_ini_unchanged"] = digest(INSTALL / "nx2navi.ini") == json.loads(
+            stage_manifest().read_text())["file_sha256"]["nx2navi.ini"]
+        with log.open("rb") as raw, gzip.open(root / "game.log.gz", "wb") as zipped:
+            shutil.copyfileobj(raw, zipped)
+        with gzip.open(root / "game.log.gz", "rb") as zipped:
+            meta["compressed_log_verified"] = hashlib.file_digest(zipped, "sha256").hexdigest() == digest(log)
+        if meta["compressed_log_verified"]:
+            log.unlink()
+        print(f"{tag}: exit={meta['exit_code']}, world={meta['world_loaded']}, screenshots={len(meta['capture_sha256'])}",
+              flush=True)
+    finally:
+        if gate:
+            gate.cancel.set()
+        run_game.release_gpu_lock(lock)
+        if (process is None or process.poll() is not None) and profile.resolve().parent == root.resolve() and not profile.is_symlink() and not profile.is_junction():
+            if not any(path.is_symlink() or path.is_junction() for path in profile.rglob("*")):
+                shutil.rmtree(profile)
+                meta["private_profile_removed"] = True
+        meta["ended"] = datetime.now(timezone.utc).isoformat()
+        write(manifest, meta)
+    if meta["exit_code"] or not meta["world_loaded"] or not meta["capture_sha256"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["stage", "field", "kokiri"])
+    parser.add_argument("--async-replay", action="store_true")
+    parser.add_argument("--separate-sync-stage", action="store_true")
+    parser.add_argument("--separate-async-stage", action="store_true")
+    args = parser.parse_args()
+    if args.separate_sync_stage:
+        STAGE = OUT / "diagnostic-stage-sync"
+    if args.separate_async_stage:
+        STAGE = OUT / "diagnostic-stage-async"
+    if args.action == "stage":
+        make_stage()
+    else:
+        run(args.action, args.async_replay)

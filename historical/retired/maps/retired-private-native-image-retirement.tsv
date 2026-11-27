@@ -1,0 +1,5 @@
+private-native-image-retirement/native-image-retirement.patch	files/a5/a5f01687d3ff0fa04be02132220e061645a6e8703b9f14cdb43e2565edf5dcd1.patch
+private-native-image-retirement/possible-image-footprint.patch	files/02/0204e1df0ed92db1e47d2317f82ed02b2d203bff0bb6e74bf801519906a7ffcd.patch
+private-native-image-retirement/runtime/resource_core_registry.c	files/ab/ab3aec5f7bc475cf394b8a0ab0162272da6b1097ab864de549efaf94cabba023.c
+private-native-image-retirement/runtime/resource_core_registry.h	files/94/94690dae65ea8a57088f195e529a12ee35d4dd69937d6080ec2e232cb4c8abf7.h
+private-native-image-retirement/stage-pair.py	files/de/deab69e4f22dcdab4f358141527b534e2f6ff6679cda3a9b69df661d50f5ed12.py

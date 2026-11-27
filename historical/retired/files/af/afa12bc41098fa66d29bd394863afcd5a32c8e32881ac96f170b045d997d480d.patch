@@ -1,0 +1,963 @@
+--- a/runtime/resource_command_effects.c
++++ b/runtime/resource_command_effects.c
+@@ -601,10 +601,14 @@
+         if(c->shared) {
+             if(!c->position_resolved)
+                 rc_registry_image_producer_resolve(rc_registry_runtime(),c->shared->ticket,e->position,NULL,!e->emitted && !recorded);
+-            if (!completed) for (EffectActual *a=c->actual;a;a=a->next) {
+-                if (a->recorded && a->owned && rc_registry_image_producer_projection_abandon(rc_registry_runtime(),
+-                        c->shared->ticket,e->position,(RcRegistryImageBinding){a->image,a->hold},may_have_executed) &&
+-                    may_have_executed) a->owned=0;
++            for (EffectActual *a=c->actual;a;a=a->next) {
++                if (!a->recorded || !a->owned) continue;
++                RcRegistryImageBinding image={a->image,a->hold};
++                if (completed) rc_registry_image_producer_native_completed(rc_registry_runtime(),
++                    c->shared->ticket,e->position,image);
++                else if (rc_registry_image_producer_projection_abandon(rc_registry_runtime(),
++                            c->shared->ticket,e->position,image,may_have_executed) &&
++                         may_have_executed) a->owned=0;
+             }
+             shared_image_release(c->shared,c->actual,completed,may_have_executed);
+         }
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -45,6 +45,7 @@
+     uint8_t confirmed;
+     NativeImageSpan spans[];
+ } NativeImageProjection;
++enum { NATIVE_BOUND_RECORDED = 1, NATIVE_BOUND_COMPLETED };
+ typedef struct {
+     Interval interval;
+     uint64_t id, submission, producer_order, foreign_order;
+@@ -57,7 +58,7 @@
+     int native_conflict;
+     NativeImageProjection *native_projection;
+     RcRegistryPosition native_unprojected, native_unprojected_latest;
+-    uint8_t native_projected, native_unordered;
++    uint8_t native_projected, native_unordered, native_bound_whole;
+     ForeignCoverage *foreign_coverage;
+     uint64_t foreign_address;
+     ImageProducer *image_positions;
+@@ -501,6 +502,7 @@
+     if (!rc_registry_position_valid(w->native_output)) return;
+     r->native_image_outputs--;
+     w->native_output = (RcRegistryPosition){0};
++    w->native_bound_whole = 0;
+ }
+ 
+ static uint32_t image_span_room(const RcRegistry *r) {
+@@ -817,6 +819,11 @@
+     unlock_registry(r); return RC_REGISTRY_OK;
+ }
+ 
++static int native_bound_output(const Writer *held, RcRegistryImageBinding binding, RcRegistryPosition output) {
++    return held && held->state == WRITE_HOLD && held->image == binding.image &&
++        !held->image_forgotten && held->native_bound_whole && !rc_registry_position_compare(held->native_output, output);
++}
++
+ static ImageProducer *image_producer_affecting_projection(RcRegistry *r, Writer *writer,
+     RcRegistryPosition output, RcRegistryImageBinding binding) {
+     if (!writer || writer->state != WRITE_PENDING || writer->kind != RC_REGISTRY_IMAGE) return NULL;
+@@ -826,7 +833,8 @@
+     if (producer->unresolved || producer->unknown || !producer->active ||
+         rc_registry_position_compare(producer->position, output) || !image_binding_equal(producer->image, binding)) return NULL;
+     const Writer *held = writer_of(r, producer->image.hold);
+-    return producer->projected || (held && held->native_projected) ? producer : NULL;
++    return producer->projected || (held && held->native_projected) ||
++        native_bound_output(held, binding, output) ? producer : NULL;
+ }
+ 
+ int rc_registry_image_producer_projection_pending(RcRegistry *r, RcRegistryWrite ticket,
+@@ -836,6 +844,20 @@
+     int pending = image_producer_affecting_projection(r, writer_of(r, ticket), output, binding) != NULL;
+     unlock_registry(r);
+     return pending;
++}
++
++void rc_registry_image_producer_native_completed(RcRegistry *r, RcRegistryWrite ticket,
++    RcRegistryPosition output, RcRegistryImageBinding binding) {
++    if (!r) return;
++    lock_registry(r);
++    Writer *held = writer_of(r, binding.hold);
++    Writer *claim = writer_of(r, ticket);
++    if (native_bound_output(held, binding, output) && claim && !claim->image_incomplete &&
++        rc_range_equal(held->interval.range, claim->interval.range) &&
++        rc_registry_position_compare(output, r->handed) <= 0 &&
++        image_producer_affecting_projection(r, claim, output, binding))
++        held->native_bound_whole = NATIVE_BOUND_COMPLETED;
++    unlock_registry(r);
+ }
+ 
+ int rc_registry_image_producer_projection_abandon(RcRegistry *r, RcRegistryWrite ticket,
+@@ -846,6 +868,8 @@
+     ImageProducer *producer = image_producer_affecting_projection(r, writer, output, binding);
+     int found = producer != NULL;
+     if (producer) {
++        Writer *held = writer_of(r, binding.hold);
++        if (native_bound_output(held, binding, output)) native_image_output_clear(r, held);
+         native_projection_drop(r, binding, output);
+         producer->projected = 0;
+         if (may_have_executed) {
+@@ -3375,6 +3399,116 @@
+     return image && native_image_fragments(r, demands, count, read, image, NULL, 0, &fragments) == RC_REGISTRY_OK;
+ }
+ 
++int rc_registry_native_image_whole_written(RcRegistry *r, uint64_t image,
++    const RcRegistryImageWriteExtent *holders, uint32_t count, RcRegistryPosition output) {
++    if (!r || !image || !holders || !count || count > r->capacity.writers ||
++        !rc_registry_position_valid(output) || !(output.ordinal & 1)) return 0;
++    lock_registry(r);
++    int exact = !r->stats.fail_closed && read_position_open(r, output);
++    for (uint32_t i = 0; i < count && exact; ++i) {
++        const RcRegistryImageWriteExtent *owner = &holders[i];
++        Writer *w = writer_of(r, owner->hold);
++        exact = native_projected_interval(owner->interval) &&
++            native_image_hold_exact(r, w, owner->hold, image, &owner->interval) &&
++            !w->native_projected && !w->native_conflict && !rc_registry_position_compare(w->native_output, output);
++    }
++    if (exact) for (uint32_t i = 0; i < count; ++i)
++        writer_of(r, holders[i].hold)->native_bound_whole = NATIVE_BOUND_RECORDED;
++    unlock_registry(r);
++    return exact;
++}
++
++typedef struct {
++    RcRegistryImageBinding old;
++    uint64_t clone;
++    RcRegistryPosition output;
++} NativeImageRelocation;
++
++static int native_image_relocate_producer(RcRegistry *r, uint32_t i, void *data) {
++    const NativeImageRelocation *move = data;
++    Writer *w = &r->writers[i];
++    uint32_t at = image_position_lower(w, move->output);
++    if (at == w->image_count) return 0;
++    ImageProducer *p = &w->image_positions[at];
++    if (rc_registry_position_compare(p->position, move->output) || !p->active || p->unresolved ||
++        p->unknown || !image_binding_equal(p->image, move->old)) return 0;
++    p->image.image = move->clone;
++    p->projected = 1;
++    if (at < w->image_dirty) w->image_dirty = at;
++    return 0;
++}
++
++static int native_image_relocation_witness(RcRegistry *r, uint32_t i, void *data) {
++    const NativeImageRead *source = data;
++    Writer *claim = &r->writers[i];
++    const Writer *held = writer_of(r, source->binding.hold);
++    return !claim->image_incomplete && rc_range_equal(claim->interval.range, held->interval.range) &&
++        image_producer_affecting_projection(r, claim, source->output, source->binding) != NULL;
++}
++
++static RcRegistryResult native_image_relocation_current(RcRegistry *r, uint64_t image,
++    const RcRegistryImageWriteExtent *holders, uint32_t count, RcRegistryPosition output, RcRegistryPosition read) {
++    if (r->stats.fail_closed || !read_position_open(r, read)) return RC_REGISTRY_STALE;
++    if (rc_registry_position_compare(output, r->handed) > 0) return RC_REGISTRY_BLOCKED;
++    for (uint32_t i = 0; i < count; ++i) {
++        const RcRegistryImageWriteExtent *owner = &holders[i];
++        RcInterval interval = owner->interval;
++        Writer *w = writer_of(r, owner->hold);
++        if (!native_projected_interval(interval)) return RC_REGISTRY_INVALID;
++        if (!native_image_hold_exact(r, w, owner->hold, image, &interval) || !w->native_bound_whole || w->native_projected ||
++            rc_registry_position_compare(w->native_output, output)) return RC_REGISTRY_STALE;
++        for (uint32_t j = 0; j < i; ++j)
++            if (rc_range_overlap(holders[j].interval.range, interval.range)) return RC_REGISTRY_INVALID;
++        NativeImageRead state = {output, read, {image, owner->hold}};
++        if (w->native_conflict || authority_overlaps(r, interval.range, native_image_read_blocker, &state) ||
++            (w->native_bound_whole != NATIVE_BOUND_COMPLETED &&
++             !authority_overlaps(r, interval.range, native_image_relocation_witness, &state)))
++            return RC_REGISTRY_BLOCKED;
++    }
++    return RC_REGISTRY_OK;
++}
++
++RcRegistryResult rc_registry_native_image_relocate(RcRegistry *r, uint64_t image, uint64_t clone,
++    const RcRegistryImageWriteExtent *holders, uint32_t count, RcRegistryPosition output, RcRegistryPosition read) {
++    if (!r || !image || !clone || image == clone || !holders || !count || count > r->capacity.writers ||
++        !rc_registry_position_valid(output) || !(output.ordinal & 1) ||
++        !rc_registry_position_valid(read) || (read.ordinal & 1) ||
++        rc_registry_position_compare(output, read) >= 0) return RC_REGISTRY_INVALID;
++
++    lock_registry(r);
++    RcRegistryResult result = native_image_relocation_current(r, image, holders, count, output, read);
++    NativeImageProjection *staged = NULL;
++    if (result == RC_REGISTRY_OK && count > image_span_room(r)) result = RC_REGISTRY_CAPACITY;
++    if (result == RC_REGISTRY_OK) for (uint32_t i = 0; i < count; ++i) {
++        NativeImageProjection *p = malloc(sizeof *p + sizeof *p->spans);
++        if (!p) { result = RC_REGISTRY_CAPACITY; break; }
++        RcSourceRange range = holders[i].interval.range;
++        *p = (NativeImageProjection){.next = staged, .output = output, .count = 1, .capacity = 1, .confirmed = 1};
++        p->spans[0] = (NativeImageSpan){range.offset, range.offset + range.size};
++        staged = p;
++        r->native_projection_spans++;
++    }
++    if (result == RC_REGISTRY_OK) for (uint32_t i = count; i; --i) {
++        const RcRegistryImageWriteExtent *owner = &holders[i - 1];
++        Writer *w = writer_of(r, owner->hold);
++        NativeImageProjection *p = staged;
++        staged = p->next;
++        p->next = NULL;
++        w->native_projection = p;
++        w->native_projected = 1;
++        w->image = clone;
++        native_image_output_clear(r, w);
++        NativeImageRelocation move = {{image, owner->hold}, clone, output};
++        authority_overlaps(r, owner->interval.range, native_image_relocate_producer, &move);
++        // A recorded binding to the original physical image now has to retain it independently.
++        // Guest bytes, mapping and producer order remained unchanged.
++        invalidate_content(r, owner->interval.range, 0);
++    }
++    else while (staged) native_projection_remove(r, &staged);
++    unlock_registry(r);
++    return result;
++}
++
+ typedef struct { RcSourceRange range; RcRegistryPosition read; } NativeImageOverlap;
+ 
+ static int native_projection_overlaps_read(RcRegistry *r, uint32_t i, void *data) {
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -419,6 +419,8 @@
+ // when the persistent image hold already owns the bytes and ordinary effect completion has no work left.
+ int rc_registry_image_producer_projection_pending(RcRegistry *, RcRegistryWrite writer,
+     RcRegistryPosition output, RcRegistryImageBinding);
++void rc_registry_image_producer_native_completed(RcRegistry *, RcRegistryWrite writer,
++    RcRegistryPosition output, RcRegistryImageBinding);
+ int rc_registry_image_producer_projection_abandon(RcRegistry *, RcRegistryWrite writer,
+     RcRegistryPosition output, RcRegistryImageBinding, int may_have_executed);
+ // A recording adapter discovered that its previously resolved claim was incomplete. This never consumes another
+@@ -517,6 +519,16 @@
+ // one of the captured backing ranges. Ordinary source/visibility checks still apply to every selected read.
+ int rc_registry_native_image_has_prior_projection(RcRegistry *, const RcInterval *, uint32_t count,
+                                                    RcRegistryPosition read);
++// Mark only an actually emitted whole native-bound output whose meaningful writes cover every holder byte.
++// This must run before command-effect release, while the original normalized output can settle its true fate.
++int rc_registry_native_image_whole_written(RcRegistry *, uint64_t image,
++    const RcRegistryImageWriteExtent *holders, uint32_t count, RcRegistryPosition output);
++// After copying the proven full contents of a physically bound image into an independent image and
++// completing that native prefix, transfer the same logical holds to the new provider at the original output.
++// Each holder's entire interval must be known written by that output (no untouched texels or padding).
++// The adapter validates actual guest mapping, copy and provider lifetime, and transfers hold cleanup atomically.
++RcRegistryResult rc_registry_native_image_relocate(RcRegistry *, uint64_t image, uint64_t clone,
++    const RcRegistryImageWriteExtent *holders, uint32_t count, RcRegistryPosition output, RcRegistryPosition read);
+ // Retire only the matching image hold set after a readback. Visible spans are sorted nonoverlapping guest byte
+ // ranges actually transferred to the captured destinations. Uncovered parts retain foreign authority.
+ RcRegistryResult rc_registry_image_hold_readback(RcRegistry *, uint64_t image, const RcRegistryImageWriteExtent *,
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -4606,9 +4606,52 @@
+     return -1;
+ }
+ 
++static int bound_relocation_input_changed(void *opaque) {
++    return !vk_texture_bound_relocation_current(opaque);
++}
++
++static int prepare_bound_texture_relocation(VkExec *ex, const p_copy_b2t *op) {
++    VkTextureBoundRelocation *plan = NULL;
++    if (!vk_exec_buffer_to_texture_alias_candidate(ex, op)) return 1;
++    int capture = vk_texture_bound_relocation_capture(op->tex, &plan);
++    if (capture <= 0) return capture == 0;
++    int preserved = 0;
++    uint64_t observed_prior = 0;
++    while (!ex->tonemap_extent.width && !ex->bc_written_mask && !vk_contact_pending() &&
++           rc_registry_provisional_read_current(rc_registry_runtime(), vk_exec_resource_position()) &&
++           vk_texture_bound_relocation_current(plan)) {
++        RcVmaDependency dependency = {0};
++        VkResult allocated = vk_texture_bound_relocation_allocate(plan, &dependency);
++        if (allocated == VK_ERROR_DEVICE_LOST) vk_device_lost_check(allocated, "preserving an earlier bound image");
++        if (allocated != VK_SUCCESS) {
++            if (vk_exec_texture_capacity(ex, &dependency, allocated, bound_relocation_input_changed,
++                                         plan, &observed_prior) == VK_SYNC_PROGRESS_COMPLETE) continue;
++            break;
++        }
++        vk_exec_barrier(ex);
++        if (vk_texture_bound_relocation_current(plan)) {
++            vk_texture_bound_relocation_record(plan, ex->cb, ex->fence);
++            ex->recorded++;
++            if (vk_exec_graphics_pool_progress(ex, 0) == VK_SYNC_PROGRESS_COMPLETE)
++                preserved = vk_texture_bound_relocation_commit(plan);
++        }
++        break;
++    }
++    vk_texture_bound_relocation_cancel(plan);
++    return preserved;
++}
++
+ static int prepare_ordered_buffer_to_texture(VkExec *ex, const p_copy_b2t *op, VkExecBufferToTexture *copy) {
+     if (vk_sync_stopping() || vk_device_is_lost()) return -1;
+     image_write_input_position(ex);
++    if (!prepare_bound_texture_relocation(ex, op)) {
++        ex->resource_op = 0;
++        if (!vk_sync_stopping() && !vk_device_is_lost()) {
++            rt_log("vk: required earlier bound image cannot preserve current bytes before CopyBufferToTexture");
++            __atomic_store_n(&recording_failed, RECORDING_RESOURCE_UNAVAILABLE, __ATOMIC_RELEASE);
++        }
++        return -1;
++    }
+     int handled = vk_exec_buffer_to_texture_capture(ex, op, copy);
+     ex->resource_op = 0;
+     if (handled >= 0 && !copy->target) return handled;
+@@ -5914,9 +5957,21 @@
+     *readback = NULL;
+ }
+ 
++// Only the in-order phase split below can move this unopened, post-barrier receipt to a new recorder.
++static int graphics_pass_adopt_task_tail(VkExec *ex, VkExecGraphicsPass *pass, VkCommandBuffer prefix,
++                                         VkCommandBuffer tail) {
++    if (!tail || tail == prefix || ex->cb != tail || pass->barrier_cb != prefix ||
++        pass->hook_cb || pass->shape.in_pass || ex->in_pass) return 0;
++    pass->barrier_cb = tail;
++    if (vk_exec_graphics_pass_current(ex, pass)) return 1;
++    pass->barrier_cb = prefix;
++    return 0;
++}
++
+ VkSyncProgressResult vk_exec_read_device_pointer_phase(VkExec *ex, VkExecPointerReadback **staging,
+     const VkMemSpan *span, VkMemSpanCapture *capture, const RcInterval *input, uint32_t input_count,
+-    const RcRegistryBufferPhaseExtent *task, uint32_t count, RcRegistryPosition read, uint64_t *value) {
++    const RcRegistryBufferPhaseExtent *task, uint32_t count, RcRegistryPosition read, uint64_t *value,
++    VkExecGraphicsPass *pass) {
+     if (vk_sync_stopping() || vk_device_is_lost()) return VK_SYNC_PROGRESS_STOPPED;
+     if (!ex || x_cur != ex || rw_chunk || !staging || !*staging || !span || !capture || !span->alloc ||
+         !input || !input_count || !task || !count || !value || span->cls != VK_MCLS_DEVICE || (span->offset & 3) ||
+@@ -5924,8 +5979,10 @@
+         return VK_SYNC_PROGRESS_UNAVAILABLE;
+     group_drain(ex, PW_SPLIT);
+     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
+-    if (!device_pointer_current(span, capture, input, input_count, read) || !vk_mem_span_record_input(capture, span))
+-        return VK_SYNC_PROGRESS_UNAVAILABLE;
++    const VkCommandBuffer prefix = ex->cb;
++    if (!pass || !prefix || pass->barrier_cb != prefix || pass->hook_cb || pass->shape.in_pass ||
++        !vk_exec_graphics_pass_current(ex, pass) || !device_pointer_current(span, capture, input, input_count, read) ||
++        !vk_mem_span_record_input(capture, span)) return VK_SYNC_PROGRESS_UNAVAILABLE;
+     VkExecPointerReadback *readback = *staging;
+     *staging = NULL;
+     device_pointer_record_copy(ex, span, capture, readback);
+@@ -5941,8 +5998,11 @@
+     if (result == VK_SYNC_PROGRESS_COMPLETE) {
+         VkResult visible = vmaInvalidateAllocation(vk_ctx()->vma, readback->stage.allocation, 0, sizeof *value);
+         if (visible != VK_SUCCESS) vk_device_lost_check(visible, "invalidating completed task pointer readback");
++        // Keep the exact target loans/feedback shape. Activation records fresh attachment barriers and LOAD
++        // on this tail; no pass was started there as part of this pointer copy.
+         if (visible == VK_SUCCESS && device_pointer_current(span, capture, input, input_count, read) &&
+-            rc_registry_read_device_buffer_phase(rc_registry_runtime(), input, input_count, task, count, read) == RC_REGISTRY_OK)
++            rc_registry_read_device_buffer_phase(rc_registry_runtime(), input, input_count, task, count, read) == RC_REGISTRY_OK &&
++            graphics_pass_adopt_task_tail(ex, pass, prefix, tail))
+             memcpy(value, readback->stage.map, sizeof *value);
+         else result = VK_SYNC_PROGRESS_UNAVAILABLE;
+         // The private semaphore is the staging lifetime proof even if the operation's tail cannot issue.
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -534,7 +534,7 @@
+ void vk_exec_pointer_phase_cancel(VkExecPointerReadback **);
+ VkSyncProgressResult vk_exec_read_device_pointer_phase(VkExec *, VkExecPointerReadback **,
+     const VkMemSpan *, VkMemSpanCapture *, const RcInterval *, uint32_t,
+-    const RcRegistryBufferPhaseExtent *, uint32_t, RcRegistryPosition, uint64_t *);
++    const RcRegistryBufferPhaseExtent *, uint32_t, RcRegistryPosition, uint64_t *, VkExecGraphicsPass *);
+ typedef void (*VkExecNativeInputCopyRecord)(uint64_t fence, void *context);
+ enum { VK_EXEC_NATIVE_INPUT_COPY_LIMIT = 16, VK_EXEC_NATIVE_INPUT_WORD_LIMIT = 16 };
+ typedef struct {
+@@ -771,6 +771,7 @@
+ } VkExecBufferToTexture;
+ // Negative is a refused exact input, zero is compatibility, positive is a prepared copy or a checked no-op.
+ int vk_exec_buffer_to_texture_capture(VkExec *, const p_copy_b2t *, VkExecBufferToTexture *);
++int vk_exec_buffer_to_texture_alias_candidate(const VkExec *, const p_copy_b2t *);
+ int vk_exec_buffer_to_texture_source_current(const VkExecBufferToTexture *);
+ int vk_exec_buffer_to_texture_prepare_source(const VkExecBufferToTexture *);
+ void vk_exec_buffer_to_texture_commit(VkExec *, VkExecBufferToTexture *);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -13952,7 +13952,7 @@
+         !mfb_task_table_covers(&mfb->task_buffer, pointer)) return 0;
+     VkSyncProgressResult result = vk_exec_read_device_pointer_phase(ex, &mfb->task_readback, &pointer->span,
+         pointer->capture, pointer->ranges, pointer->count, mfb->task_effects, mfb->task_buffer.mapped_count,
+-        pointer->read, &pointer->value);
++        pointer->read, &pointer->value, draw->pass);
+     if (result != VK_SYNC_PROGRESS_COMPLETE || !pointer->value ||
+         (pointer->value & (LIM.sbo_align - 1)) || !effect_storage_capture_span(pointer->resource,
+         pointer->value, 0, VK_MEM_MIRROR_EXISTING, &pointer->output)) return 0;
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -584,6 +584,7 @@
+ VkExecHostInputResult vk_exec_host_pointer_read(uint64_t address, RcRegistryPosition, uint64_t *value);
+ // Texture lock held. Bind and retain the exact physical pool provider selected by the span.
+ int vk_mem_bind_image_alias(VkImage image, uint64_t addr, uint64_t size, const VkMemSpan *selected);
++int vk_mem_image_alias_overlaps(const VkMemSpan *, uint64_t size, VkImage *, uint32_t capacity);
+ int vk_mem_image_alias_current(VkImage image, uint64_t addr, uint64_t size, VmaAllocation allocation,
+                                const RcInterval *intervals, uint32_t count);
+ typedef struct VkMemoryImageHold VkMemoryImageHold;
+@@ -784,6 +785,13 @@
+ void vk_texture_alias_read_record(VkTextureAliasRead *, VkCommandBuffer, uint64_t);
+ const VkTexImage *vk_texture_alias_read_upload(VkTextureAliasRead *, VkCommandBuffer, uint64_t);
+ void vk_texture_alias_read_cancel(VkTextureAliasRead *);
++typedef struct VkTextureBoundRelocation VkTextureBoundRelocation;
++int vk_texture_bound_relocation_capture(const tex_t *destination, VkTextureBoundRelocation **);
++int vk_texture_bound_relocation_current(VkTextureBoundRelocation *);
++VkResult vk_texture_bound_relocation_allocate(VkTextureBoundRelocation *, struct RcVmaDependency *);
++void vk_texture_bound_relocation_record(VkTextureBoundRelocation *, VkCommandBuffer, uint64_t fence);
++int vk_texture_bound_relocation_commit(VkTextureBoundRelocation *);
++void vk_texture_bound_relocation_cancel(VkTextureBoundRelocation *);
+ int vk_texture_alias_target_capture(const tex_t *, const view_t *, VkTextureAliasRead **, int ordered);
+ int vk_texture_alias_target_current(VkTextureAliasRead *, VkImage);
+ void vk_texture_alias_target_cancel(VkTextureAliasRead *);
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2448,6 +2448,7 @@
+ 
+ 
+ void vk_texture_alias_probe_counts(uint64_t *producers, uint64_t *assembled);
++uint64_t vk_texture_alias_probe_relocations(void);
+ uint64_t vk_texture_alias_probe_load_cancels(void);
+ 
+ static int test_current_alias_sample(const GfxBackend *b, pool_t *output_pool, tex_t *source,
+@@ -2547,7 +2548,7 @@
+ 
+ static int test_current_image_alias(const GfxBackend *b, uint8_t *guest, int mode) {
+     int canceled_load = mode == 9;
+-    int mixed_load = mode == 8 || canceled_load;
++    int mixed_load = mode == 8 || canceled_load, migrate = mode == 10;
+     int partial = mode == 2 || mixed_load, rendered = mode == 6 || mode == 7, raster = mode == 7;
+     enum { DRAW_X = 65, DRAW_Y = 32, DRAW_W = 31, DRAW_H = 19, DRAW_VALUE = 83,
+            LOAD_WIDTH = 64, LOAD_HEIGHT = 64, LOAD_BYTES = LOAD_WIDTH * LOAD_HEIGHT,
+@@ -2571,6 +2572,16 @@
+     nvn_tex_layout(&newer.d, &newer.L);
+     CHECK(old.mem == newer.mem && newer.L.size < old.L.size && old.L.size <= 0x10000,
+           "different real native formats share guest bytes with a strict partial overwrite");
++    const uint64_t prior_moves = vk_texture_alias_probe_relocations();
++    VkImage original_bound = VK_NULL_HANDLE;
++    VkTexturePresentSource *retained_bound = NULL;
++    if (migrate) {
++        const VkTexImage *warm = vk_texture_get(&old);
++        CHECK(warm && warm->image && warm->bound, "pre-clobber probe genuinely starts in a shared Vulkan physical placement");
++        original_bound = warm->image;
++        retained_bound = vk_texture_present_retain_image(warm, original_bound);
++        CHECK(retained_bound, "earlier recorded native descriptor owner retains the original VkImage");
++    }
+     uint8_t *previous = imported.mem + 0x20000, *patch = imported.mem + 0x30000;
+     uint8_t *before = imported.mem + 0x40000, *after = imported.mem + 0x50000;
+     uint8_t expected[OLD_BYTES];
+@@ -2694,7 +2705,7 @@
+     CHECK(xf_submit(b, stream, next), "ordered native current-byte alias copy completed");
+     uint64_t written_after, combined_after;
+     vk_texture_alias_probe_counts(&written_after, &combined_after);
+-    CHECK(written_after == writes + 2 + (unsigned)(raster || mode == 8) &&
++    CHECK(written_after == writes + 2 - (unsigned)migrate + (unsigned)(raster || mode == 8) &&
+           combined_after == combined + 1 + (unsigned)canceled_load,
+           "actual staged renderer producers and one real composed output (actual %llu / %llu)",
+           (unsigned long long)(written_after - writes), (unsigned long long)(combined_after - combined));
+@@ -2709,6 +2720,14 @@
+     const VkTexImage *a = vk_texture_get(&old), *c = vk_texture_get(&newer);
+     CHECK(a && c && a->image && c->image && a->image != c->image && !a->bound && !c->bound,
+           "two actually separate native image placements at the same guest address");
++    if (migrate) {
++        CHECK(a->image != original_bound && vk_texture_alias_probe_relocations() == prior_moves + 1,
++              "actual earlier compatible pool image was cloned and re-owned without a guest write");
++        printf("probe-vkexec: current image alias mode 10 old physical bound image %p retained, clone %p, "
++               "later %p; 8192 earlier and 8192 current native pixels verified after the real prefix\n",
++               (void *)original_bound, (void *)a->image, (void *)c->image);
++        vk_texture_present_release(retained_bound);
++    }
+     if (mode >= 3 && mode <= 5) {
+         int bad = test_current_alias_sample(b, &imported, &old, expected, mode);
+         if (bad) return bad;
+@@ -2782,7 +2801,7 @@
+     const char *alias_setting = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS");
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+-    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 9);
++    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 10);
+     if (current_alias_only) {
+         bad = test_current_image_alias(b, guest, (int)current_alias);
+     } else if (segmented_only) {
+--- a/runtime/vk_exec_xfer.c
++++ b/runtime/vk_exec_xfer.c
+@@ -1206,6 +1206,17 @@
+         copy_selected_buffer_image(ex, p, &source, to_image, NULL);
+ }
+ 
++int vk_exec_buffer_to_texture_alias_candidate(const VkExec *ex, const p_copy_b2t *op) {
++    if (!vk_texture_alias_region_transfer(op->tex, op->has_view ? &op->view : NULL, &op->r)) return 0;
++    const VkTexImage image = {.type = VK_IMAGE_TYPE_2D};
++    Sub box = {.img = &image, .aspect = VK_IMAGE_ASPECT_COLOR_BIT, .x = op->r.xoffset, .y = op->r.yoffset,
++               .w = (uint32_t)op->r.width, .h = (uint32_t)op->r.height, .nz = 1};
++    VkBufferImageCopy layout;
++    uint64_t bytes;
++    VkMemSpan source;
++    return sub_format(op->tex, &box) && buffer_side(ex, &box, op->src, &bytes, &layout, &source, 1);
++}
++
+ int vk_exec_buffer_to_texture_capture(VkExec *ex, const p_copy_b2t *op, VkExecBufferToTexture *copy) {
+     // These prior native hooks can still change an image when the transfer closes rendering.
+     if (ex->tonemap_extent.width || ex->bc_written_mask || vk_contact_pending()) return 0;
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -6117,6 +6117,27 @@
+     return bound;
+ }
+ 
++int vk_mem_image_alias_overlaps(const VkMemSpan *span, uint64_t size, VkImage *images, uint32_t capacity) {
++    if (!span->alloc || !size || size > span->avail) return 0;
++    VmaAllocationInfo allocation;
++    vmaGetAllocationInfo(vk_ctx()->vma, span->alloc, &allocation);
++    VkDeviceSize start = span->alloc_offset;
++    if (!allocation.deviceMemory || start > allocation.size || size > allocation.size - start ||
++        start > UINT64_MAX - allocation.offset || size > UINT64_MAX - (allocation.offset + start)) return -1;
++    start += allocation.offset;
++    plat_once(&cmd_once, cmd_init, NULL);
++    plat_rmutex_lock(&cmd_lock);
++    uint32_t count = 0;
++    const VkMemoryImageHold *hold = nvn_hm_get(&image_placements, &allocation.deviceMemory);
++    for (; hold && hold->pool_begin < start + size; hold = hold->placement_next) {
++        if (hold->pool_end <= start || hold->detached) continue;
++        if (hold->binding_pending || count == capacity) { plat_rmutex_unlock(&cmd_lock); return -1; }
++        images[count++] = hold->image;
++    }
++    plat_rmutex_unlock(&cmd_lock);
++    return (int)count;
++}
++
+ int vk_mem_image_alias_current(VkImage image, uint64_t addr, uint64_t size, VmaAllocation allocation,
+                                const RcInterval *intervals, uint32_t count) {
+     if (!image || !size || !allocation || !intervals || !count) return 0;
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -136,7 +136,7 @@
+     uint32_t image_private_mapping_count;
+     RcInterval *alias_full_demand;
+     uint32_t alias_full_count;
+-    uint8_t alias_fragment_owner;
++    uint8_t alias_fragment_owner, bound_alias_whole;
+     TextureSourceAuthority source_authority;
+     TextureSourceStamp source_authority_stamp;
+     uint8_t source_blocked;       // Mixed/unknown GPU authority uses the compatibility renderer, never a CPU proof.
+@@ -917,11 +917,20 @@
+ }
+ static uint64_t texture_owned_bytes(const Tex *e) { return e->material ? e->material->resident.bytes : e->bytes; }
+ static nvn_hmap alias_fragment_owners = {.klen = sizeof(VkImage)};
++static nvn_hmap bound_alias_owners = {.klen = sizeof(VkImage)};
++
++static void bound_alias_forget(Tex *e) {
++    if (!e->bound_alias_whole) return;
++    if (nvn_hm_del(&bound_alias_owners, &e->pub.image) != e)
++        rt_fatal("vk: live bound texture owner changed");
++    e->bound_alias_whole = 0;
++}
+ 
+ static void alias_fragment_forget(Tex *e) {
+     free(e->alias_full_demand);
+     e->alias_full_demand = NULL;
+     e->alias_full_count = 0;
++    bound_alias_forget(e);
+     if (!e->alias_fragment_owner) return;
+     if (nvn_hm_del(&alias_fragment_owners, &e->pub.image) != e)
+         rt_fatal("vk: native alias fragment owner changed");
+@@ -6972,6 +6981,7 @@
+ static void gpu_written_prepared(Tex *e) {
+     texture_registration_source_clear(e);
+     e->native_write = vk_exec_resource_position();
++    bound_alias_forget(e);
+     if (!++e->content_revision) rt_fatal("vk: texture content revision exhausted");
+     resource_image_written((uint64_t)(uintptr_t)e->pub.image, e->pub.addr);
+     vk_exec_frame_written(&e->t);
+@@ -7513,12 +7523,16 @@
+     *assembled = __atomic_load_n(&alias_native_reconstructions, __ATOMIC_ACQUIRE);
+ }
+ 
+-static int image_alias_material_layout(const Tex *e, VkTextureAliasLayout *layout) {
+-    return e && e->pub.image && e->alloc && !e->bound_to && !e->pub.gone && !e->pub.skip &&
++static int image_alias_exact_layout(const Tex *e, VkTextureAliasLayout *layout) {
++    return e && e->pub.image && !e->pub.gone && !e->pub.skip &&
+         e->pub.scale <= 1 && e->pub.samples == 1 && e->pub.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+         e->f.vk == e->f.ideal && !e->f.expand_rgb && !e->f.astc_bw && !e->f.astc_bc &&
+         !e->pub.block_views && (e->pub.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+         e->t.L.size && e->t.L.size <= VK_TEXTURE_ALIAS_MAX_BYTES && texture_alias_layout(&e->t.d, &e->pub, layout);
++}
++
++static int image_alias_material_layout(const Tex *e, VkTextureAliasLayout *layout) {
++    return e && e->alloc && !e->bound_to && image_alias_exact_layout(e, layout);
+ }
+ 
+ static int image_alias_note_written(Tex *e, const NVNcopyRegion *box, uint32_t pixel_bytes, RcRegistryPosition output) {
+@@ -7583,6 +7597,42 @@
+     free(ranges);
+     free(box_coverage);
+     return result;
++}
++
++static void bound_alias_whole_written(Tex *e, RcRegistryPosition output) {
++    const uint32_t count = e->image_device_count;
++    if (!count || count != e->image_mapped_hold_count || e->image_device_size != e->t.L.size) return;
++    if (!e->alias_full_demand) {
++        VkTextureAliasLayout layout;
++        if (!image_alias_exact_layout(e, &layout)) return;
++        RcInterval *demands = calloc(count, sizeof *demands);
++        uint32_t produced = 0;
++        int exact = demands && texture_alias_demand(&e->t.d, &layout, e->image_device_intervals, count,
++            e->pub.addr, e->t.L.size, demands, count, &produced) && count == produced;
++        for (uint32_t i = 0; exact && i < count; ++i) {
++            const RcInterval *actual = &e->image_device_intervals[i], *demand = &demands[i];
++            exact = actual->address == demand->address && actual->mapping == demand->mapping &&
++                rc_range_equal(actual->range, demand->range);
++        }
++        if (!exact) { free(demands); return; }
++        e->alias_full_demand = demands;
++        e->alias_full_count = count;
++    }
++    RcRegistryImageWriteExtent *owners = malloc(count * sizeof *owners);
++    if (!owners) return;
++    int exact = count == e->alias_full_count;
++    for (uint32_t i = 0; exact && i < count; ++i) {
++        const RcInterval *demand = &e->alias_full_demand[i], *actual = &e->image_device_intervals[i];
++        exact = actual->address == demand->address && actual->mapping == demand->mapping &&
++            rc_range_equal(actual->range, demand->range);
++        owners[i] = (RcRegistryImageWriteExtent){*actual, e->image_mapped_holds[i]};
++    }
++    if (exact && rc_registry_native_image_whole_written(rc_registry_runtime(), (uint64_t)(uintptr_t)e->pub.image,
++                                                        owners, count, output)) {
++        e->bound_alias_whole = 1;
++        if (nvn_hm_put(&bound_alias_owners, &e->pub.image, e)) rt_fatal("vk: duplicate live bound texture owner");
++    }
++    free(owners);
+ }
+ 
+ void vk_texture_alias_transfer_written(const tex_t *t, VkImage image, const view_t *view,
+@@ -7604,8 +7654,14 @@
+         make_key(t, &key);
+         e = nvn_hm_get(&by_key, &key);
+     }
+-    if (e && e->t.serial == t->serial && e->pub.image == image)
+-        image_alias_note_written(e, region, (uint32_t)pixel, output);
++    if (e && e->t.serial == t->serial && e->pub.image == image) {
++        if (e->bound_to) {
++            if (!region->xoffset && !region->yoffset && region->width == t->d.width && region->height == t->d.height) {
++                bound_alias_forget(e);
++                bound_alias_whole_written(e, output);
++            }
++        } else image_alias_note_written(e, region, (uint32_t)pixel, output);
++    }
+     unlock();
+ }
+ 
+@@ -8050,15 +8106,293 @@
+         vk_texture_alias_read_current(alias);
+ }
+ 
++enum { MAX_BOUND_RELOCATIONS = 8 };
++typedef struct {
++    const tex_t *texture;
++    TexKey key;
++    VkTexImage source;
++    ImgKey placement;
++    VmaAllocation source_allocation;
++    VkMemoryImageHold *source_hold;
++    RcRegistryPosition output;
++    RcRegistryImageWriteExtent *extents;
++    RcInterval *demands;
++    VkTextureAliasLayout layout;
++    VkImage clone;
++    VmaAllocation clone_allocation;
++    uint64_t clone_bytes;
++    uint32_t extent_count;
++} BoundRelocation;
++
++struct VkTextureBoundRelocation {
++    RcRegistryPosition read;
++    uint64_t destination, destination_size;
++    RcInterval *destination_intervals;
++    uint32_t destination_count, count, owners;
++    BoundRelocation images[MAX_BOUND_RELOCATIONS];
++};
++
++static uint64_t alias_relocated_images;
++uint64_t vk_texture_alias_probe_relocations(void) {
++    return __atomic_load_n(&alias_relocated_images, __ATOMIC_ACQUIRE);
++}
++
++static void bound_relocation_drop_allocations(VkTextureBoundRelocation *plan);
++
++static void bound_relocation_release(void *opaque) {
++    VkTextureBoundRelocation *plan = opaque;
++    if (__atomic_sub_fetch(&plan->owners, 1, __ATOMIC_ACQ_REL)) return;
++    bound_relocation_drop_allocations(plan);
++    for (uint32_t i = 0; i < plan->count; ++i) {
++        BoundRelocation *entry = &plan->images[i];
++        if (entry->source_hold) vk_mem_image_release(entry->source_hold);
++        nvn_texture_pin_release(entry->texture);
++        free(entry->extents);
++        free(entry->demands);
++    }
++    free(plan->destination_intervals);
++    free(plan);
++}
++
++static void bound_relocation_canceled(void *opaque, int may_have_executed) {
++    (void)may_have_executed;
++    bound_relocation_release(opaque);
++}
++
++void vk_texture_bound_relocation_cancel(VkTextureBoundRelocation *plan) {
++    if (plan) bound_relocation_release(plan);
++}
++
++static int bound_relocation_capture_one(BoundRelocation *entry, const Tex *e) {
++    const uint32_t count = e->image_device_count;
++    if (!count || count != e->image_mapped_hold_count || count != e->alias_full_count ||
++        !image_alias_exact_layout(e, &entry->layout) || !(e->pub.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return 0;
++    entry->texture = nvn_texture_pin_acquire(&e->t);
++    entry->key = e->key;
++    entry->source = e->pub;
++    entry->source_hold = vk_mem_image_hold(e->pub.image);
++    entry->source_allocation = e->bound_to;
++    entry->placement = e->ik;
++    entry->output = e->native_write;
++    entry->output.ordinal |= 1;
++    entry->extent_count = count;
++    entry->extents = calloc(count, sizeof *entry->extents);
++    entry->demands = calloc(count, sizeof *entry->demands);
++    if (!entry->texture || !entry->extents || !entry->demands) return 0;
++    memcpy(entry->demands, e->alias_full_demand, count * sizeof *entry->demands);
++    for (uint32_t i = 0; i < count; ++i) {
++        const RcInterval *owner = &e->image_device_intervals[i], *demand = &entry->demands[i];
++        if (owner->address != demand->address || owner->mapping != demand->mapping ||
++            !rc_range_equal(owner->range, demand->range)) return 0;
++        entry->extents[i] = (RcRegistryImageWriteExtent){*owner, e->image_mapped_holds[i]};
++    }
++    return 1;
++}
++
++static int bound_relocation_current_locked(const VkTextureBoundRelocation *plan) {
++    if (rc_registry_position_compare(plan->read, vk_exec_resource_position()) ||
++        !image_alias_guest_mapping_current(plan->destination, plan->destination_size,
++                                           plan->destination_intervals, plan->destination_count)) return 0;
++    for (uint32_t i = 0; i < plan->count; ++i) {
++        const BoundRelocation *entry = &plan->images[i];
++        const Tex *e = nvn_hm_get(&by_key, &entry->key);
++        if (!e || e->t.serial != entry->texture->serial || !e->bound_alias_whole ||
++            e->pub.image != entry->source.image || e->bound_to != entry->source_allocation ||
++            e->image_device_count != entry->extent_count || e->image_mapped_hold_count != entry->extent_count ||
++            vk_mem_image_hold_retired(entry->source_hold) ||
++            !vk_mem_image_alias_current(e->pub.image, e->pub.addr, e->image_device_size, e->bound_to,
++                                        e->image_device_intervals, e->image_device_count) ||
++            !rc_registry_native_image_read_current(rc_registry_runtime(), (uint64_t)(uintptr_t)e->pub.image,
++                entry->demands, e->image_mapped_holds, entry->extent_count, entry->output, plan->read)) return 0;
++        for (uint32_t j = 0; j < entry->extent_count; ++j)
++            if (entry->extents[j].hold.id != e->image_mapped_holds[j].id ||
++                entry->extents[j].hold.index != e->image_mapped_holds[j].index) return 0;
++    }
++    return 1;
++}
++
++int vk_texture_bound_relocation_capture(const tex_t *destination, VkTextureBoundRelocation **out) {
++    const RcRegistryPosition read = vk_exec_resource_position();
++    if (!destination || !nvn_gpu_only((uintptr_t)destination->mem) || !destination->L.size ||
++        !rc_registry_position_valid(read)) return 0;
++    lock();
++    if (!bound_alias_owners.n) { unlock(); return 0; }
++    VkMemSpan span;
++    const uint64_t address = (uintptr_t)destination->mem;
++    VkImage overlapping[MAX_BOUND_RELOCATIONS];
++    int count = vk_mem_lookup(address, destination->L.size, &span) ?
++        vk_mem_image_alias_overlaps(&span, destination->L.size, overlapping, MAX_BOUND_RELOCATIONS) : 0;
++    if (count <= 0) { unlock(); return count; }
++    VkTextureBoundRelocation *plan = calloc(1, sizeof *plan);
++    if (!plan) { unlock(); return -1; }
++    plan->read = read;
++    plan->destination = address;
++    plan->destination_size = destination->L.size;
++    plan->owners = 1;
++    plan->destination_count = vk_mem_device_intervals(&span, address, destination->L.size, &plan->destination_intervals);
++    int exact = plan->destination_count != 0;
++    for (int i = 0; exact && i < count; ++i) {
++        const Tex *older = nvn_hm_get(&bound_alias_owners, &overlapping[i]);
++        if (!older || older->t.serial == destination->serial) continue;
++        exact = bound_relocation_capture_one(&plan->images[plan->count++], older);
++    }
++    if (exact && plan->count) exact = bound_relocation_current_locked(plan);
++    unlock();
++    if (!exact || !plan->count) {
++        bound_relocation_release(plan);
++        return exact ? 0 : -1;
++    }
++    *out = plan;
++    return 1;
++}
++
++int vk_texture_bound_relocation_current(VkTextureBoundRelocation *plan) {
++    lock();
++    int current = bound_relocation_current_locked(plan);
++    unlock();
++    return current;
++}
++
++static void bound_relocation_drop_allocations(VkTextureBoundRelocation *plan) {
++    for (uint32_t i = 0; i < plan->count; ++i) {
++        BoundRelocation *entry = &plan->images[i];
++        if (entry->clone) resource_core_vma_destroy_image(vk_ctx()->vma, entry->clone, entry->clone_allocation);
++        entry->clone = VK_NULL_HANDLE;
++        entry->clone_allocation = NULL;
++        entry->clone_bytes = 0;
++    }
++}
++
++VkResult vk_texture_bound_relocation_allocate(VkTextureBoundRelocation *plan, RcVmaDependency *dependency) {
++    VmaAllocationCreateInfo preferred = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
++    VmaAllocationCreateInfo placements[MAX_BOUND_RELOCATIONS];
++    VkImageCreateInfo images[MAX_BOUND_RELOCATIONS];
++    RcAdmissionVector combined = {0};
++    RcVmaRequest request = {.producer = RC_BUDGET_TEXTURE, .required = 1, .dependency = dependency};
++    for (uint32_t i = 0; i < plan->count; ++i) {
++        const ImgKey *key = &plan->images[i].placement;
++        images[i] = (VkImageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++            .flags = key->flags & ~VK_IMAGE_CREATE_ALIAS_BIT, .imageType = (VkImageType)key->type,
++            .format = (VkFormat)key->format, .extent = {key->w, key->h, key->d},
++            .mipLevels = key->levels, .arrayLayers = key->layers, .samples = (VkSampleCountFlagBits)key->samples,
++            .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = key->usage, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
++        RcAdmissionVector required;
++        VkResult result = resource_core_vma_image_peak(&request, &images[i], &preferred, &placements[i], &required);
++        if (result != VK_SUCCESS) return result;
++        if (!restore_peak_add(&combined, &required)) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    }
++    dependency->peak = combined;
++    if (plan->count > 1) dependency->can_reuse = dependency->reuse_unattempted = 0;
++    RcBudgetTicket peak = {0};
++    RcAdmissionStatus admitted = resource_core_budget_reserve(RC_BUDGET_TEXTURE, 1, &combined, &peak);
++    if (admitted != RC_ADMISSION_OK) {
++        if (admitted == RC_ADMISSION_NO_RECORDS) dependency->owner_full = (int)plan->count;
++        return admitted == RC_ADMISSION_REFUSED || admitted == RC_ADMISSION_NO_RECORDS ? VK_NOT_READY : VK_ERROR_OUT_OF_HOST_MEMORY;
++    }
++    request.dependency = NULL;
++    request.peak_ticket = &peak;
++    VkResult result = VK_SUCCESS;
++    for (uint32_t i = 0; i < plan->count; ++i) {
++        BoundRelocation *entry = &plan->images[i];
++        VmaAllocationInfo actual;
++        result = resource_core_vma_create_image(&request, vk_ctx()->vma, &images[i], &placements[i],
++                                               &entry->clone, &entry->clone_allocation, &actual, NULL);
++        if (result != VK_SUCCESS) break;
++        entry->clone_bytes = actual.size;
++    }
++    if (peak.token.ledger) resource_core_budget_cancel(&peak);
++    if (result != VK_SUCCESS) {
++        bound_relocation_drop_allocations(plan);
++        resource_core_vma_dependency_rebase(dependency, 1);
++    }
++    return result;
++}
++
++void vk_texture_bound_relocation_record(VkTextureBoundRelocation *plan, VkCommandBuffer cb, uint64_t fence) {
++    __atomic_add_fetch(&plan->owners, 1, __ATOMIC_RELAXED);
++    vk_completion_add_owned(fence, bound_relocation_release, bound_relocation_canceled, plan);
++    barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
++    for (uint32_t i = 0; i < plan->count; ++i) {
++        const BoundRelocation *entry = &plan->images[i];
++        VkImageMemoryBarrier2 initialize = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
++            .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
++            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = entry->clone, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS,
++                                                       0, VK_REMAINING_ARRAY_LAYERS}};
++        VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++            .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &initialize};
++        vkCmdPipelineBarrier2(cb, &dependency);
++        VkImageCopy copies[VK_TEXTURE_ALIAS_MAX_PLANES];
++        for (uint32_t j = 0; j < entry->layout.count; ++j) {
++            const VkBufferImageCopy *plane = &entry->layout.planes[j].copy;
++            copies[j] = (VkImageCopy){.srcSubresource = plane->imageSubresource,
++                                    .dstSubresource = plane->imageSubresource, .extent = plane->imageExtent};
++        }
++        vkCmdCopyImage(cb, entry->source.image, VK_IMAGE_LAYOUT_GENERAL, entry->clone, VK_IMAGE_LAYOUT_GENERAL,
++                       entry->layout.count, copies);
++    }
++    barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
++}
++
++int vk_texture_bound_relocation_commit(VkTextureBoundRelocation *plan) {
++    lock();
++    int current = bound_relocation_current_locked(plan);
++    for (uint32_t i = 0; current && i < plan->count; ++i) {
++        BoundRelocation *entry = &plan->images[i];
++        Tex *e = nvn_hm_get(&by_key, &entry->key);
++        current = rc_registry_native_image_relocate(rc_registry_runtime(), (uint64_t)(uintptr_t)entry->source.image,
++            (uint64_t)(uintptr_t)entry->clone, entry->extents, entry->extent_count, entry->output, plan->read) == RC_REGISTRY_OK;
++        if (!current) break;
++        bound_alias_forget(e);
++        texture_registration_source_clear(e);
++        compatibility_invalidate(e);
++        // The logical native writer keeps its original held extents. Only its physical placement moves.
++        // Older retained descriptor/command owners release the previous image on their own fences.
++        e->pub.image = entry->clone;
++        e->pub.bound = 0;
++        e->ik.flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
++        e->alloc = entry->clone_allocation;
++        e->bytes = entry->clone_bytes;
++        e->bound_to = NULL;
++        e->image_device_size = 0;
++        e->image_private_mapping = e->image_device_intervals;
++        e->image_private_mapping_count = e->image_device_count;
++        e->image_device_intervals = NULL;
++        e->image_device_count = 0;
++        e->alias_fragment_owner = 1;
++        entry->clone = VK_NULL_HANDLE;
++        entry->clone_allocation = NULL;
++        if (nvn_hm_put(&alias_fragment_owners, &e->pub.image, e))
++            rt_fatal("vk: duplicate independently relocated native image");
++        tex_gen_bump(e->key.addr);
++        vk_exec_image_gone(entry->source.image);
++        vk_defer_image(entry->source.image, NULL);
++        __atomic_fetch_add(&alias_relocated_images, 1, __ATOMIC_RELAXED);
++    }
++    unlock();
++    return current;
++}
++
+ int vk_texture_render_target_load_current(VkImage image, uint64_t addr) {
+     if (!image) return 0;
+     const RcRegistryPosition read = vk_exec_resource_position();
+     lock();
+     int current = 0;
+     for (const Tex *e = nvn_hm_get(&by_addr, &addr); e; e = e->next_at) {
+-        if (e->pub.image != image || !e->alias_full_count || !image_alias_source_current(e)) continue;
+-        current = rc_registry_native_image_covers(rc_registry_runtime(), (uint64_t)(uintptr_t)image,
+-                                                   e->alias_full_demand, e->alias_full_count, read);
++        if (e->pub.image != image || !e->alias_full_count) continue;
++        if (image_alias_source_current(e))
++            current = rc_registry_native_image_covers(rc_registry_runtime(), (uint64_t)(uintptr_t)image,
++                                                       e->alias_full_demand, e->alias_full_count, read);
++        else if (e->bound_alias_whole && !e->pub.gone && e->image_device_count == e->alias_full_count &&
++                 e->image_mapped_hold_count == e->alias_full_count &&
++                 vk_mem_image_alias_current(image, addr, e->image_device_size, e->bound_to,
++                                             e->image_device_intervals, e->image_device_count)) {
++            RcRegistryPosition output = e->native_write;
++            output.ordinal |= 1;
++            current = rc_registry_native_image_read_current(rc_registry_runtime(), (uint64_t)(uintptr_t)image,
++                e->alias_full_demand, e->image_mapped_holds, e->alias_full_count, output, read);
++        }
+         break;
+     }
+     unlock();
+@@ -8079,11 +8413,12 @@
+                 e->alias_full_count = seed->demand_count;
+             }
+         }
+-        if (loaded && e->alias_full_count && image_alias_placement_current(e)) {
++        if (loaded && e->alias_full_count) {
+             RcRegistryPosition output = vk_exec_resource_position();
+             if (rc_registry_position_valid(output) && output.ordinal < UINT64_MAX) {
+                 output.ordinal |= 1;
+-                image_alias_note_written(e, NULL, 0, output);
++                if (e->bound_to) bound_alias_whole_written(e, output);
++                else if (image_alias_placement_current(e)) image_alias_note_written(e, NULL, 0, output);
+             }
+         }
+         unlock();
+@@ -11783,6 +12118,9 @@
+     if (alias_fragment_owners.n) rt_fatal("vk: native alias producers remain at texture shutdown");
+     free(alias_fragment_owners.keys), free(alias_fragment_owners.vals);
+     alias_fragment_owners = (nvn_hmap){.klen = sizeof(VkImage)};
++    if (bound_alias_owners.n) rt_fatal("vk: native bound texture owners remain at shutdown");
++    free(bound_alias_owners.keys), free(bound_alias_owners.vals);
++    bound_alias_owners = (nvn_hmap){.klen = sizeof(VkImage)};
+     for (uint32_t i = 0; i < samplers.cap; i++)
+         if (samplers.vals[i] && c) vkDestroySampler(c->device, (VkSampler)samplers.vals[i], NULL);
+     free(by_key.keys), free(by_key.vals), free(by_addr.keys), free(by_addr.vals), free(samplers.keys), free(samplers.vals);

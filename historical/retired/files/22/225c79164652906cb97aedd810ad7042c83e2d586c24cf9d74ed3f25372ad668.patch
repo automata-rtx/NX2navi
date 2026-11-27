@@ -1,0 +1,317 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -3150,6 +3150,276 @@
+ }
+ 
+ 
++// Probe-only mode 32. Use the old texture independently of the guest address that used to find it.
++int vk_texture_alias_probe_detach(const tex_t *, VkImage);
++int vk_texture_alias_probe_retained(VkImage);
++void vk_texture_alias_probe_retirements(uint64_t *, uint64_t *);
++int vk_texture_alias_probe_detached_footprint(VkImage, RcBackingId *, RcRegistryWrite *, RcSourceRange *);
++
++enum { RECLAIM_PAGE = 0x10000, RECLAIM_W = 32, RECLAIM_H = 31, RECLAIM_IMAGE = 0x4000,
++       RECLAIM_RAW = 0x300, RECLAIM_BYTES = 128, RECLAIM_GUARD = 16 };
++
++typedef struct {
++    VkImage image;
++    VkMemoryImageHold *hold;
++    VkBuffer staging;
++    int deferred, recorded;
++} PhysicalReclaimRead;
++
++static void record_physical_reclaim_read(VkExec *ex, void *context) {
++    PhysicalReclaimRead *read = context;
++    VkMemoryImageHold *held = vk_mem_image_hold_retain_exact(read->hold, read->image);
++    if (!held) return;
++    if (vk_mem_image_hold_retired(held) == read->deferred) {
++        vk_exec_barrier(ex);
++        const VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++            .imageExtent = {RECLAIM_W, RECLAIM_H, 1}};
++        vkCmdCopyImageToBuffer(ex->cb, read->image, VK_IMAGE_LAYOUT_GENERAL, read->staging, 1, &copy);
++        const VkMemoryBarrier2 visible = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
++            .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
++        const VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++            .memoryBarrierCount = 1, .pMemoryBarriers = &visible};
++        vkCmdPipelineBarrier2(ex->cb, &dependency);
++        ex->recorded += 2;
++        read->recorded = 1;
++    }
++    // The fixture's original exact hold stays live until the submitted read fence completes.
++    vk_mem_image_release(held);
++}
++
++static int physical_reclaim_read(const GfxBackend *b, VkImage image, VkMemoryImageHold *hold,
++                                  int deferred, uint32_t expected) {
++    const size_t bytes = RECLAIM_W * RECLAIM_H * sizeof(uint32_t);
++    VkPreparedStaging staging = {0};
++    RcAdmissionVector peak;
++    CHECK(vk_staging_prepare_plan(bytes, &staging, &peak) == VK_SUCCESS &&
++          vk_staging_prepare_allocate(&staging, NULL, 1) == VK_SUCCESS, "prepare readback storage for the exact VkImage");
++    memset(staging.map, 0xec, bytes);
++    VmaAllocator allocator = vk_ctx()->vma;
++    CHECK(vmaFlushAllocation(allocator, staging.allocation, 0, bytes) == VK_SUCCESS, "flush poison in the native readback destination");
++    PhysicalReclaimRead read = {.image = image, .hold = hold, .staging = staging.buffer, .deferred = deferred};
++    vk_exec_probe_pass_arm(record_physical_reclaim_read, &read);
++    _Alignas(8) uint8_t stream[64];
++    CHECK(xf_submit(b, stream, put(stream, OP_BEGIN, NULL, 0)) && read.recorded,
++          "complete the actual read of the %s native image", deferred ? "retired" : "current");
++    CHECK(vmaInvalidateAllocation(allocator, staging.allocation, 0, bytes) == VK_SUCCESS, "invalidate completed native image readback");
++    const uint32_t *actual = (const uint32_t *)(const void *)staging.map;
++    for (size_t i = 0; i < bytes / 4; ++i)
++        CHECK(actual[i] == expected, "%s image pixel %llu got %08x expected %08x",
++              deferred ? "retired" : "current", (unsigned long long)i, actual[i], expected);
++    vk_staging_prepare_cancel(&staging);
++    return 0;
++}
++
++static int physical_reclaim_capture(uint64_t address, uint64_t bytes, VkMemSpanCapture **hold, RcInterval *interval) {
++    VkMemSpan span;
++    if (vk_mem_span_native_input(address, bytes, 0, &span, hold) != RC_REGISTRY_OK) return 0;
++    RcInterval *intervals = NULL;
++    const uint32_t count = vk_mem_span_input_intervals(*hold, address, bytes, &intervals);
++    if (count == 1) *interval = intervals[0];
++    free(intervals);
++    return count == 1 && span.cls == VK_MCLS_DEVICE && span.alloc && interval->mapping &&
++        interval->range.backing > RC_GUEST_COMPATIBILITY_BACKING && interval->range.size == bytes;
++}
++
++static void physical_reclaim_texture(tex_t *texture, pool_t *pool) {
++    init_tex(texture, pool, RECLAIM_IMAGE, NVN_FORMAT_R11G11B10F);
++    texture->serial = nvn_new_serial();
++    texture->d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
++    texture->d.width = RECLAIM_W;
++    texture->d.height = RECLAIM_H;
++    nvn_tex_layout(&texture->d, &texture->L);
++}
++
++static int physical_reclaim_seed(const GfxBackend *b, tex_t *texture, uint8_t *cpu, int replacement) {
++    const size_t bytes = RECLAIM_BYTES + 2 * RECLAIM_GUARD;
++    memset(cpu, replacement ? 0x75 : 0x68, texture->L.size);
++    for (size_t i = 0; i < bytes; ++i) cpu[0x2000 + i] = (uint8_t)((replacement ? 0x91u : 0x41u) + i * 37u % 104u);
++    b->guest_written((uintptr_t)cpu, texture->L.size);
++    b->guest_written((uintptr_t)cpu + 0x2000, bytes);
++    const p_copy_b2b seed_image = {(uintptr_t)cpu, (uintptr_t)texture->mem, texture->L.size};
++    const p_copy_b2b seed_raw = {(uintptr_t)cpu + 0x2000, (uintptr_t)texture->mem - RECLAIM_IMAGE + RECLAIM_RAW, bytes};
++    _Alignas(8) uint8_t stream[512];
++    uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_COPY_B2B, &seed_image, sizeof seed_image);
++    next = put(next, OP_COPY_B2B, &seed_raw, sizeof seed_raw);
++    CHECK(xf_submit(b, stream, next), "GPU-only physical raw initialization completed before independent placement");
++    const p_clear_tex clear = {.tex = texture, .has_view = 1,
++        .view = {.set_levels = 1, .nlevels = 1, .set_layers = 1, .nlayers = 1,
++                 .set_format = 1, .format = NVN_FORMAT_R11G11B10F, .set_target = 1, .target = NVN_TEXTURE_TARGET_2D},
++        .r = {0, 0, 0, RECLAIM_W, RECLAIM_H, 1}, .mask = 0xf,
++        .c.f = {replacement ? 1.0f : 0.5f, replacement ? 0.5f : 1.0f, replacement ? 0.25f : 2.0f, 1.0f}};
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_CLEAR_TEX, &clear, sizeof clear);
++    CHECK(xf_submit(b, stream, next), "complete an ordinary ClearTexture with a distinct native producer");
++    return 0;
++}
++
++static int physical_reclaim_raw(const GfxBackend *b, const pool_t *window, uint8_t *cpu) {
++    const size_t bytes = RECLAIM_BYTES + 2 * RECLAIM_GUARD;
++    memset(cpu, 0x39, bytes);
++    b->guest_written((uintptr_t)cpu, bytes);
++    const p_copy_b2b read = {(uintptr_t)window->mem + RECLAIM_RAW, (uintptr_t)cpu, bytes};
++    _Alignas(8) uint8_t stream[128];
++    uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_COPY_B2B, &read, sizeof read);
++    CHECK(xf_submit(b, stream, next), "transfer current remapped raw bytes into independent readback storage");
++    b->guest_read((uintptr_t)cpu, bytes);
++    for (size_t i = 0; i < bytes; ++i)
++        CHECK(cpu[i] == (uint8_t)(0x91u + i * 37u % 104u), "current raw or guard byte %llu got %02x",
++              (unsigned long long)i, cpu[i]);
++    return 0;
++}
++
++static int physical_reclaim_tick(const GfxBackend *b) {
++    _Alignas(8) uint8_t stream[64];
++    if (!xf_submit(b, stream, put(stream, OP_BEGIN, NULL, 0))) return 0;
++    vk_upload_flush(1);
++    vk_mem_collect();
++    return 1;
++}
++
++static int test_native_physical_reclaim(const GfxBackend *b, uint8_t *guest) {
++    pool_t original = {.magic = NVN_POOL_MAGIC, .flags = 0x189, .size = RECLAIM_PAGE,
++        .mem = (uint8_t *)(uintptr_t)RT_GPU_VA_BASE, .game_mem = guest + 0xa00000};
++    pool_t other = {.magic = NVN_POOL_MAGIC, .flags = 0x189, .size = RECLAIM_PAGE,
++        .mem = (uint8_t *)(uintptr_t)(RT_GPU_VA_BASE + RECLAIM_PAGE), .game_mem = guest + 0xa10000};
++    pool_t window = {.magic = NVN_POOL_MAGIC, .flags = 0x2a1, .size = RECLAIM_PAGE, .span = RECLAIM_PAGE,
++        .mem = (uint8_t *)(uintptr_t)(RT_GPU_VA_BASE + 2 * RECLAIM_PAGE)};
++    pool_t staging = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .size = RECLAIM_PAGE,
++        .mem = guest + 0xc00000, .game_mem = guest + 0xc00000};
++    CHECK(b->pool_init(&original, &original) && b->pool_init(&other, &other) &&
++          b->pool_init(&window, &window) && b->pool_init(&staging, &staging), "initialize original, replacement, virtual and staging pools");
++    if (vk_mirror_on) CHECK(vk_mem_mirror_probe((uintptr_t)staging.mem), "install working staging mirror before native buffer transfers");
++    nvn_mapping_t map = {.physical_pool = (const NVNmemoryPool *)(const void *)&original, .size = RECLAIM_PAGE};
++    CHECK(b->pool_map_virtual(&window, 1, &map), "map physical donor to the original GPU-only window");
++    tex_t old, current;
++    physical_reclaim_texture(&old, &window);
++    physical_reclaim_texture(&current, &window);
++    CHECK(old.mem == current.mem && old.serial != current.serial && old.L.size == 4096,
++          "same guest texture address will select distinct native versions");
++    CHECK(!physical_reclaim_seed(b, &old, staging.mem, 0), "complete original color and raw bytes");
++    const VkImage old_image = vk_texture_alias_probe_receiver_image(&old);
++    CHECK(old_image, "the original real GPU texture was acquired");
++    VkMemoryImageHold *old_reader = vk_mem_image_hold(old_image);
++    VkMemSpanCapture *old_backing_reader = NULL;
++    RcInterval raw_original = {0};
++    const uint64_t raw_address = (uintptr_t)window.mem + RECLAIM_RAW;
++    CHECK(physical_reclaim_capture(raw_address, RECLAIM_BYTES + 2 * RECLAIM_GUARD, &old_backing_reader, &raw_original),
++          "retain the real original physical PoolRec through its last buffer capture");
++    uint64_t detached_before, destroyed_before, detached, destroyed;
++    vk_texture_alias_probe_retirements(&detached_before, &destroyed_before);
++    b->texture_release(&old);
++    CHECK(vk_texture_alias_probe_detach(&old, old_image), "detach the independently allocated original image through production cache retirement");
++    RcBackingId original_backing = {0};
++    RcRegistryWrite original_projection = {0};
++    RcSourceRange original_range = {0};
++    RcRegistry *registry = rc_registry_runtime();
++    CHECK(vk_texture_alias_probe_detached_footprint(old_image, &original_backing, &original_projection, &original_range) &&
++          original_backing.id == raw_original.range.backing && original_range.backing == original_backing.id &&
++          original_range.offset == RECLAIM_IMAGE && original_range.size == old.L.size &&
++          rc_registry_image_hold_covers(registry, original_projection, original_range) &&
++          !vk_mem_device_backing_reclaimed(&original_backing) && original_backing.slot,
++          "capture original image footprint while its exact physical backing is known alive");
++    CHECK(!vk_mem_image_hold_retired(old_reader), "cache detach has kept native authority and the active image loan");
++
++    map.physical_pool = (const NVNmemoryPool *)(const void *)&other;
++    CHECK(b->pool_map_virtual(&window, 1, &map), "remap the same virtual guest address to another physical backing");
++    CHECK(!physical_reclaim_seed(b, &current, staging.mem, 1), "complete distinct current color and raw bytes");
++    const VkImage new_image = vk_texture_alias_probe_receiver_image(&current);
++    CHECK(new_image && new_image != old_image, "remapped current texture has a distinct native image");
++    VkMemoryImageHold *new_reader = vk_mem_image_hold(new_image);
++    VkMemSpanCapture *new_backing_reader = NULL;
++    RcInterval raw_current = {0};
++    CHECK(physical_reclaim_capture(raw_address, RECLAIM_BYTES + 2 * RECLAIM_GUARD, &new_backing_reader, &raw_current) &&
++          raw_current.address == raw_original.address && raw_current.mapping != raw_original.mapping &&
++          raw_current.range.backing != raw_original.range.backing && raw_current.range.offset == raw_original.range.offset,
++          "the current raw capture names a different backing and mapping at the same guest address");
++    vk_mem_span_capture_release(&new_backing_reader);
++    b->pool_fini(&original);
++    for (unsigned i = 0; i < 2; ++i) CHECK(physical_reclaim_tick(b), "complete prior issued work after logical pool finalization");
++    CHECK(!vk_mem_device_backing_reclaimed(&original_backing) && vk_texture_alias_probe_retained(old_image) &&
++          rc_registry_image_hold_covers(registry, original_projection, original_range),
++          "finalization and remap retain the old projection while an independent buffer owner lives");
++    printf("probe-vkexec: mode32 finalized original backing %llu slot %u remained retained, projection %llu still usable\n",
++        (unsigned long long)original_backing.id, original_backing.slot, (unsigned long long)original_projection.id);
++    fflush(stdout);
++
++    vk_mem_span_capture_release(&old_backing_reader);
++    int backing_reclaimed = 0;
++    for (unsigned i = 0; i < 6; ++i) {
++        CHECK(physical_reclaim_tick(b), "complete ordered native retirement work");
++        backing_reclaimed = vk_mem_device_backing_reclaimed(&original_backing);
++        if (backing_reclaimed && !vk_texture_alias_probe_retained(old_image)) break;
++    }
++    vk_texture_alias_probe_retirements(&detached, &destroyed);
++    int failed = 1;
++    const int detached_owner_absent = !vk_texture_alias_probe_retained(old_image);
++    const int projection_absent = !rc_registry_image_hold_covers(registry, original_projection, original_range);
++    const int old_reader_detached = vk_mem_image_hold_retired(old_reader);
++    VkMemoryImageHold *revalidated = vk_mem_image_hold_retain_exact(old_reader, old_image);
++    const int old_reader_exact = revalidated != NULL;
++    if (revalidated) vk_mem_image_release(revalidated);
++    const int detach_once = detached == detached_before + 1;
++    const int no_destroy = destroyed == destroyed_before;
++    printf("probe-vkexec: mode32 retire predicates reclaimed=%d detached-owner-absent=%d projection-absent=%d "
++           "reader-detached=%d reader-exact=%d detach-once=%d no-destroy=%d\n",
++        backing_reclaimed, detached_owner_absent, projection_absent, old_reader_detached, old_reader_exact,
++        detach_once, no_destroy);
++    if (!(backing_reclaimed && detached_owner_absent && projection_absent && old_reader_detached && old_reader_exact &&
++          detach_once && no_destroy)) goto release_readers;
++    printf("probe-vkexec: mode32 physical backing %llu reclaimed, current backing %llu survived, projection %llu retired, exact image still held\n",
++        (unsigned long long)original_backing.id, (unsigned long long)raw_current.range.backing,
++        (unsigned long long)original_projection.id);
++    fflush(stdout);
++    if (physical_reclaim_read(b, old_image, old_reader, 1, UINT32_C(0x801e0380))) goto release_readers;
++    if (!physical_reclaim_tick(b)) {
++        printf("probe-vkexec: mode32 could not settle the exact old-image read\n");
++        goto release_readers;
++    }
++    vk_texture_alias_probe_retirements(&detached, &destroyed);
++    revalidated = vk_mem_image_hold_retain_exact(old_reader, old_image);
++    if (!revalidated || destroyed != destroyed_before) {
++        printf("probe-vkexec: mode32 reader failed after native read exact=%d destroyed=%llu expected=%llu\n",
++            revalidated != NULL, (unsigned long long)destroyed, (unsigned long long)destroyed_before);
++        if (revalidated) vk_mem_image_release(revalidated);
++        goto release_readers;
++    }
++    vk_mem_image_release(revalidated);
++    vk_mem_image_release(old_reader);
++    old_reader = NULL;
++    for (unsigned i = 0; i < 4 && destroyed == destroyed_before; ++i) {
++        if (!physical_reclaim_tick(b)) {
++            printf("probe-vkexec: mode32 final detached reader collection failed\n");
++            goto release_readers;
++        }
++        vk_texture_alias_probe_retirements(&detached, &destroyed);
++    }
++    const int current_exact = vk_texture_alias_probe_receiver_image(&current) == new_image;
++    const int destroyed_once = destroyed == destroyed_before + 1;
++    if (!destroyed_once || !current_exact) {
++        printf("probe-vkexec: mode32 final predicates destruction-once=%d current-image-exact=%d\n",
++            destroyed_once, current_exact);
++        goto release_readers;
++    }
++    if (physical_reclaim_read(b, new_image, new_reader, 0, UINT32_C(0x681c03c0)) ||
++        physical_reclaim_raw(b, &window, staging.mem + 0x6000)) goto release_readers;
++    printf("probe-vkexec: mode32 original VkImage destroyed once after last reader; %u held old pixels, %u distinct current pixels, and %u raw/guard bytes verified\n",
++        RECLAIM_W * RECLAIM_H, RECLAIM_W * RECLAIM_H, RECLAIM_BYTES + 2 * RECLAIM_GUARD);
++    failed = 0;
++
++release_readers:
++    if (old_reader) vk_mem_image_release(old_reader);
++    if (new_reader) vk_mem_image_release(new_reader);
++    b->texture_release(&current);
++    b->pool_fini(&window);
++    b->pool_fini(&other);
++    b->pool_fini(&staging);
++    return failed;
++}
++
++
+ int probe_vkexec(void) {
+     vk_hdr_off();   // the present checks read 8-bit swapchain pixels
+     layouts_equal = 0;
+@@ -3194,8 +3464,10 @@
+     const char *alias_setting = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS");
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+-    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 22);
+-    if (current_alias_only && current_alias == 20) {
++    const int current_alias_only = alias_end && !*alias_end && ((current_alias >= 1 && current_alias <= 22) || current_alias == 32);
++    if (current_alias_only && current_alias == 32) {
++        bad = test_native_physical_reclaim(b, guest);
++    } else if (current_alias_only && current_alias == 20) {
+         bad = test_current_bound_d32_alias(b, guest);
+     } else if (current_alias_only) {
+         bad = current_alias == 17 ? test_current_image_ordered_prior_writer(b, guest) :
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -9781,6 +9781,22 @@
+     const int retained = owner && !owner->entry && owner->allocation && owner->holds;
+     unlock();
+     return retained;
++}
++
++// Probe-only snapshot of the actual detached authority. Copies identities without retaining the backing.
++int vk_texture_alias_probe_detached_footprint(VkImage image, RcBackingId *backing,
++                                              RcRegistryWrite *hold, RcSourceRange *range) {
++    lock();
++    const NativeTextureOutput *owner = nvn_hm_get(&alias_fragment_owners, &image);
++    const int exact = owner && !owner->entry && owner->allocation && owner->holds && owner->mapping &&
++        owner->backing.id > RC_GUEST_COMPATIBILITY_BACKING && owner->hold_count == 1 && owner->mapping_count == 1;
++    if (exact) {
++        *backing = owner->backing;
++        *hold = owner->holds[0];
++        *range = owner->mapping[0].range;
++    }
++    unlock();
++    return exact;
+ }
+ 
+ void vk_texture_alias_probe_retirements(uint64_t *detached, uint64_t *destroyed) {

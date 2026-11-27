@@ -1,0 +1,31 @@
+--- a/runtime/vk_texture_pool_names.h
++++ b/runtime/vk_texture_pool_names.h
+@@ -29,9 +29,17 @@
+ 
+ int vk_texture_pool_slot_locked(uint64_t owner, int logical) {
+     if (logical < 0 || logical >= 1 << 20) return -1;
+-    if (logical < VK_POOL_TEX && vk_texture_pool_primary(owner)) return logical;
+-    TexturePoolNames *names = nvn_hm_get(&texture_pool_names, &owner);
+-    return names ? (int)(intptr_t)nvn_hm_get(&names->extra_slots, &logical) - 1 : -1;
++    int id = logical;
++    if (logical >= VK_POOL_TEX || !vk_texture_pool_primary(owner)) {
++        TexturePoolNames *names = nvn_hm_get(&texture_pool_names, &owner);
++        if (!names) return -1;
++        id = (int)(intptr_t)nvn_hm_get(&names->extra_slots, &logical) - 1;
++    }
++    // A primary selector has an arithmetic address even before its TexSlot is allocated or published.
++    // Readers look up published slots only; claim reserves the address independently below.
++    if (id < 0 || id >= ntslots) return -1;
++    const TexSlot *slot = &tslots[id];
++    return slot->used && slot->pool_owner == owner && slot->logical_id == logical ? id : -1;
+ }
+ 
+ int vk_texture_pool_count_locked(uint64_t owner) {
+@@ -48,6 +56,7 @@
+ static int texture_pool_claim(uint64_t owner, int logical) {
+     TexturePoolNames *names = texture_pool_open(owner);
+     if (logical >= names->count) names->count = logical + 1;
++    if (logical < VK_POOL_TEX && vk_texture_pool_primary(owner)) return logical;
+     int slot = vk_texture_pool_slot_locked(owner, logical);
+     if (slot >= 0) return slot;
+     if (texture_free_extra_slot >= 0) {

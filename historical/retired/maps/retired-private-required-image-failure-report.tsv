@@ -1,0 +1,9 @@
+private-required-image-failure-report/edited/runtime/texture_resource.h	files/22/2224b2d3eeac8cfec6d9de887300d85fe5dfa33ac9d9276af6fcee7658bb7f48.h
+private-required-image-failure-report/edited/runtime/vk_exec.c	files/c4/c49517e4d9040f943fb71217072c3af62520e1f5ee33c8e7cdf03396e23dc24a.c
+private-required-image-failure-report/edited/runtime/vk_exec.h	files/21/21f8d54098282c3c58ddf5166538a66dbc80f3050c5cf95cabf396d6220f6176.h
+private-required-image-failure-report/edited/runtime/vk_texture.c	files/73/73169fe267611eb96d060074512d80e1ff60fc3fc4ce366de95402dd19b1ac39.c
+private-required-image-failure-report/required-image-failure-report.patch	files/4a/4aa882e0796566fdb3f82543686ace31c1ea5974d6c7e8f330aed2e93e3beb7f.patch
+private-required-image-failure-report/run-test.py	files/da/da58ea77b5ee43329d8a310d381f7295ee6df27e8b8136260901a86696a9c0f4.py
+private-required-image-failure-report/stage.py	files/a3/a36baefaa4a3401af41b9c39d5d97ad0ac2908023d7d0757c62cb73aa6b9aaa7.py
+private-required-image-failure-report/syntax.py	files/da/daa09ab0756178e0119f11c65b2de205585082000f0836ba06bfcf5931d8dd46.py
+private-required-image-failure-report/verify.py	files/87/878a7d5620bae06d60257fafc3631dac4f205d4dd6a3d49fdf76db038b005e97.py

@@ -1,0 +1,586 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -1107,6 +1107,22 @@
+ // out is a value snapshot, never a Tex pointer. Its image is held through this recording scene's real completion.
+ int vk_texture_effect_image(int id, int exact, VkTexImage *out, view_t *view, int *has_view, uint64_t *source_size,
+                             VkPinnedTextureWrite *capture);
++// The selected compute replacement carries the actual image through command recording and into HUD/FG
++// if used. Possible whole-plane projection is optional and requires the same declared physical mapping.
++enum { VK_TEXTURE_COLOR_BLIT_MAPPINGS = 8 };
++typedef struct {
++    VkImage image;
++    VkMemoryImageHold *hold;
++    RcRegistryPosition read;
++    uint64_t address, bytes, serial;
++    VkFormat format;
++    VkExtent2D extent;
++    uint32_t mapping_count;
++    RcInterval mapping[VK_TEXTURE_COLOR_BLIT_MAPPINGS];
++} VkTextureColorBlitSource;
++int vk_texture_effect_color_blit(int id, VkTexImage *, view_t *, int *has_view, uint64_t *source_size,
++                                VkTextureColorBlitSource *);
++void vk_texture_storage_blit_written(const VkTextureColorBlitSource *, const VkImageBlit *);
+ // Read only from a current registration's already-selected committed pin. No resolver/upload/COW enters preflight.
+  // Capture the resolved sampled instance in the active scene, without writable conversion or a CPU-source claim.
+ // -1: ordered preparation deferred, 0: unavailable/absent, 1: exact image/view metadata retained through completion.
+--- a/runtime/vk_dlaa.h
++++ b/runtime/vk_dlaa.h
+@@ -112,7 +112,7 @@
+ // The forward scene's compute upscaler. Returns 1 when temporal reconstruction filled its output.
+ struct VkDlaaSceneEffects;
+ int vk_dlaa_scene_upscale(VkExec *ex, uint32_t sw, uint32_t sh, const VkTexImage *dst,
+-                         const struct VkDlaaSceneEffects *effects);
++                         const struct VkDlaaSceneEffects *effects, const VkTextureColorBlitSource *output);
+ void vk_dlaa_frame(void);
+ int vk_dlaa_temporal_hook_needs_recorder(void);
+ void vk_dlaa_swap_use(VkExec *ex);
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -11756,8 +11756,28 @@
+     return *hold != NULL;
+ }
+ 
+-int vk_texture_effect_image(int id, int exact, VkTexImage *out, view_t *view, int *has_view,
+-                            uint64_t *source_size, VkPinnedTextureWrite *capture) {
++static void texture_color_blit_capture(const Tex *e, const view_t *view, int has_view, VkTextureColorBlitSource *out) {
++    *out = (VkTextureColorBlitSource){.image = e->pub.image, .hold = vk_mem_image_hold(e->pub.image),
++        .read = vk_exec_resource_position(), .address = e->pub.addr, .bytes = e->t.L.size, .serial = e->t.serial,
++        .format = e->pub.format, .extent = {e->pub.width, e->pub.height}};
++    VkTextureAliasLayout layout;
++    const uint32_t count = e->image_private_mapping_count;
++    if (!nvn_gpu_only(e->pub.addr) || e->pub.type != VK_IMAGE_TYPE_2D || e->pub.aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
++        e->pub.levels != 1 || e->pub.layers != 1 || e->pub.skip || e->t.d.target != NVN_TEXTURE_TARGET_2D ||
++        e->t.d.width != e->pub.width || e->t.d.height != e->pub.height ||
++        !count || count > VK_TEXTURE_COLOR_BLIT_MAPPINGS || !image_alias_material_layout(e, &layout) ||
++        !rc_registry_position_valid(out->read) ||
++        (has_view && ((view->set_format && view->format != e->t.d.format) ||
++                     (view->set_levels && (view->base_level || view->nlevels != 1)) ||
++                     (view->set_layers && (view->min_layer || view->nlayers != 1)) ||
++                     (view->set_target && view->target != e->t.d.target) || view->set_swizzle || view->set_dsmode)))
++        return;
++    out->mapping_count = count;
++    memcpy(out->mapping, e->image_private_mapping, count * sizeof *out->mapping);
++}
++
++static int texture_effect_image(int id, int exact, VkTexImage *out, view_t *view, int *has_view,
++                                uint64_t *source_size, VkPinnedTextureWrite *capture, VkTextureColorBlitSource *color) {
+     *out = (VkTexImage){0}; *view = (view_t){0}; *has_view = 0; *source_size = 0;
+     lock();
+     if (vk_texture_registration_expected_locked(id, NULL) != VK_TEXTURE_REGISTRATION_CURRENT) {
+@@ -11777,9 +11797,21 @@
+         // Material captures use the explicit scene batch. Nonordinary writable images retain the backend's
+         // actual recording-fence deferral; no worker may substitute a newer descriptor under this old range proof.
+         if (!pinned) vk_texture_use_images(&img->image, 1);
++        if (color) texture_color_blit_capture(e, view, *has_view, color);
+     }
+     unlock();
+     return result;
++}
++
++int vk_texture_effect_image(int id, int exact, VkTexImage *out, view_t *view, int *has_view,
++                            uint64_t *source_size, VkPinnedTextureWrite *capture) {
++    return texture_effect_image(id, exact, out, view, has_view, source_size, capture, NULL);
++}
++
++int vk_texture_effect_color_blit(int id, VkTexImage *out, view_t *view, int *has_view, uint64_t *source_size,
++                                VkTextureColorBlitSource *color) {
++    *color = (VkTextureColorBlitSource){0};
++    return texture_effect_image(id, 0, out, view, has_view, source_size, NULL, color);
+ }
+ 
+ // Metadata only: declaring an image writer must not allocate or refresh the image it will later bind.
+@@ -12923,15 +12955,47 @@
+ 
+ // A draw retains only value identifiers while preparing other bindings. A pool can retire its texture meanwhile;
+ // never dereference a saved Tex pointer or transfer the old command's authority to a replacement at that address.
+-void vk_texture_storage_written(VkImage image, uint64_t addr) {
++static int texture_color_blit_complete(const Tex *e, const VkTextureColorBlitSource *source, const VkImageBlit *blit) {
++    if (!source->hold || !source->mapping_count || e->pub.gone || e->pub.image != source->image ||
++        e->pub.addr != source->address || e->t.serial != source->serial || e->t.L.size != source->bytes ||
++        e->pub.format != source->format || e->pub.width != source->extent.width || e->pub.height != source->extent.height ||
++        e->image_private_mapping_count != source->mapping_count || e->image_mapped_hold_count != source->mapping_count ||
++        rc_registry_position_compare(source->read, vk_exec_resource_position())) return 0;
++    VkImageSubresourceLayers subresource = blit->dstSubresource;
++    if (subresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || subresource.mipLevel || subresource.baseArrayLayer ||
++        subresource.layerCount != 1 || blit->dstOffsets[0].x || blit->dstOffsets[0].y || blit->dstOffsets[0].z ||
++        blit->dstOffsets[1].x != (int32_t)source->extent.width ||
++        blit->dstOffsets[1].y != (int32_t)source->extent.height || blit->dstOffsets[1].z != 1) return 0;
++    for (uint32_t i = 0; i < source->mapping_count; ++i) {
++        const RcInterval expected = source->mapping[i], current = e->image_private_mapping[i];
++        if (expected.address != current.address || expected.mapping != current.mapping ||
++            !rc_range_equal(expected.range, current.range)) return 0;
++    }
++    return 1;
++}
++
++static void texture_storage_written(VkImage image, uint64_t addr,
++                                    const VkTextureColorBlitSource *output, const VkImageBlit *blit) {
+     if (!image) return;
+     lock();
+     for (Tex *e = nvn_hm_get(&by_addr, &addr); e; e = e->next_at) {
+         if (e->pub.image != image) continue;
+         vk_texture_storage_bound_locked(&e->pub);
++        if (output && texture_color_blit_complete(e, output, blit)) {
++            const VkImageSubresourceRange color = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++            image_alias_clear_written_locked(e, &color);
++        }
+         break;
+     }
+     unlock();
++}
++
++void vk_texture_storage_written(VkImage image, uint64_t addr) {
++    texture_storage_written(image, addr, NULL, NULL);
++}
++
++void vk_texture_storage_blit_written(const VkTextureColorBlitSource *output, const VkImageBlit *blit) {
++    texture_storage_written(output->image, output->address, output, blit);
+ }
+ 
+ int vk_texture_image_effect(VkImage image, uint64_t addr, RcSourceRange *range, RcRegistryImageBinding *owner) {
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -3545,6 +3545,7 @@
+     VkTexImage output;
+     uint64_t size;
+     VkDlaaSceneEffects scene;
++    VkTextureColorBlitSource blit;
+ } EffectFallbackCapture;
+ struct EffectDeclaration {
+     ComputeSamples *compute_samples;
+@@ -17689,6 +17690,7 @@
+     if(captured && (effect_current->program!=ex->prog || !ex->prog ||
+         effect_current->program_serial!=ex->prog->serial))return;
+     VkTexImage captured_output={0};
++    VkTextureColorBlitSource legacy_output={0};
+     vk_texture_lock();
+     if(captured) {
+         captured_output=captured->output;
+@@ -17756,14 +17758,19 @@
+     }
+     uint32_t sw = src ? src->width : 0, sh = src ? src->height : 0, dw = dst ? dst->width : 0, dh = dst ? dst->height : 0;
+     VkFormat df = dst ? dst->format : VK_FORMAT_UNDEFINED;
++    if (packed_scene && !captured && si && di && !vk_texture_deferred()) {
++        captured_output = *dst;
++        legacy_output = (VkTextureColorBlitSource){.image = di, .address = dst_addr, .hold = vk_mem_image_hold(di)};
++    }
+     vk_texture_unlock();
+-    if (vk_texture_deferred() || !si || !di) return;
+-    if (packed_scene && vk_dlaa_scene_upscale(ex, sw, sh, dst, captured?&captured->scene:NULL)) {
+-        resource_effects_emitted();
+-        resource_image_written((uint64_t)(uintptr_t)di, dst_addr);
+-        vk_texture_storage_written(di, dst_addr);
++    if (vk_texture_deferred() || !si || !di) {
++        vk_mem_image_release(legacy_output.hold);
+         return;
+     }
++    int reconstructed = packed_scene && vk_dlaa_scene_upscale(ex, sw, sh, &captured_output,
++        captured ? &captured->scene : NULL, captured ? &captured->blit : &legacy_output);
++    vk_mem_image_release(legacy_output.hold);
++    if (reconstructed) return;
+     if (vk_exec_recording_failed()) return;
+     static int logged;
+     if (!logged++) rt_log("vk_exec: untranslated compute dispatch: its output image (%ux%u) gets a linear blit of its "
+@@ -20458,13 +20465,19 @@
+     int slot=-1,has_view=0;view_t view={0};
+     const VkTexImage *selected=fallback_destination_locked(ex,&slot);
+     int valid=selected && !vk_texture_deferred() && slot>=0 &&
+-        vk_texture_effect_image(NVN_HANDLE_TEX(ex->img[NVN_STAGE_CS][slot]),0,
+-            &candidate.output,&view,&has_view,&candidate.size,NULL)>0;
++        vk_texture_effect_color_blit(NVN_HANDLE_TEX(ex->img[NVN_STAGE_CS][slot]),
++            &candidate.output,&view,&has_view,&candidate.size,&candidate.blit)>0;
+     valid=valid && candidate.output.image && candidate.size && candidate.output.addr<=UINT64_MAX-candidate.size;
+     vk_texture_unlock();
+-    if(!valid || !vk_dlaa_scene_effects(&candidate.scene))return 0;
+-    EffectFallbackCapture *capture=malloc(sizeof *capture);
+-    if(!capture)return 0;
++    if (!valid || !vk_dlaa_scene_effects(&candidate.scene)) {
++        vk_mem_image_release(candidate.blit.hold);
++        return 0;
++    }
++    EffectFallbackCapture *capture = malloc(sizeof *capture);
++    if (!capture) {
++        vk_mem_image_release(candidate.blit.hold);
++        return 0;
++    }
+     *capture=candidate;d->fallback=capture;
+     effect_emit(d,candidate.output.addr,candidate.size,RC_REGISTRY_IMAGE);
+     for(unsigned i=0;i<2;i++)if(candidate.scene.ranges[i].size)
+@@ -21944,6 +21957,7 @@
+     effect_images_truncate(d,0);
+     free(d->write_plan.targets);
+     free(d->index_mapping);
++    if (d->fallback) vk_mem_image_release(d->fallback->blit.hold);
+     free(d->gpa_effects);free(d->images);free(d->fallback);
+     if(d->gpa && d->gpa_recorded)vk_completion_add_owned(d->position.scene,effect_gpa_completed,effect_gpa_canceled,d);
+     else {if(d->gpa)vk_gpa_write_cancel(d->gpa);free(d);}
+--- a/runtime/vk_dlaa.c
++++ b/runtime/vk_dlaa.c
+@@ -34,6 +34,7 @@
+ #include "vk_dlssg.h"
+ #include "vk_exec.h"
+ #include "resource_core_vma.h"
++#include "resource_command_effects.h"
+ #include "resource_image_write.h"
+ #include "texture_resource.h"
+ #include "vk_ffx.h"
+@@ -2839,7 +2840,8 @@
+ 
+ // dst: the target DLSS's picture goes to, NULL for the light target itself (DLAA in place).
+ static void hudless(VkExec *ex, VkImage source, VkImage target, const VkTexImage *texture,
+-                    struct Size *reconstruction, uint32_t w, uint32_t h);
++                    struct Size *reconstruction, const VkTextureColorBlitSource *compute_output,
++                    uint32_t w, uint32_t h);
+ 
+ // Another light target than last frame's. The game draws its scene into one of a few pooled targets of the same size
+ // and moves to another whenever its pass list changes, in the middle of play with the camera and the scene carrying
+@@ -3063,7 +3065,15 @@
+     return 1;
+ }
+ 
+-static int evaluate(VkExec *ex, const VkExecTarget *dst, const VkDlaaSceneEffects *effects, int early) {
++static void dlaa_compute_blit_written(const VkTextureColorBlitSource *output, const VkImageBlit *blit) {
++    // Seal the actual guest copy before HUD preparation may hand off a native prefix.
++    resource_effects_emitted();
++    resource_image_written((uint64_t)(uintptr_t)output->image, output->address);
++    vk_texture_storage_blit_written(output, blit);
++}
++
++static int evaluate(VkExec *ex, const VkExecTarget *dst, const VkDlaaSceneEffects *effects, int early,
++                    const VkTextureColorBlitSource *compute_output) {
+     const VkExecTarget *t = &D.color, *z = &D.depth;
+     if (!dlaa_targets_armed()) return 0;
+     const DlaaTargetOwner *destination = !dst ? frame_targets[DLAA_TARGET_COLOR] : NULL;
+@@ -3223,7 +3233,8 @@
+     if (output.size) vk_texture_image_write_prepare(dst->image, output.offset, output.size);
+     vkCmdBlitImage(cb, shown, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &b,
+                    D.early && ow != w ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+-    if (output.size) {
++    if (compute_output) dlaa_compute_blit_written(compute_output, &b);
++    else if (output.size) {
+         resource_image_written((uint64_t)(uintptr_t)dst->image, output.offset);
+         vk_texture_storage_written(dst->image, output.offset);
+     }
+@@ -3234,15 +3245,15 @@
+         vk_dlaa_swap_view = e->out_view;
+         vk_dlaa_swap_output = e->out;   // the scaling draw reads DLSS's picture
+     }
++    ex->recorded += 4;
+     // Frame generation needs the tonemapped scene. The early forward resolve takes
+     // that copy in vk_dlaa_scene_upscale after the game composites bloom.
+     if (!D.early && vk_dlaa_hudless_wanted && (!vk_dlssg_active() || (D.cam_size == OCAM_BLOCK && !D.gbuf))) {
+         if (!dst->level && !dst->base_layer)
+-            hudless(ex, dst->image, dst->image, dst->img, NULL, dst->width, dst->height);
++            hudless(ex, dst->image, dst->image, dst->img, NULL, compute_output, dst->width, dst->height);
+         else
+-            hudless(ex, e->out, VK_NULL_HANDLE, NULL, e, ow, oh);
+-    }
+-    ex->recorded += 4;
++            hudless(ex, e->out, VK_NULL_HANDLE, NULL, e, NULL, ow, oh);
++    }
+     vk_exec_draw_new_cb();   // NGX bound pipelines and descriptor sets of its own: the next draw binds everything again
+     D.jdepth = z->image, D.jw = z->width, D.jh = z->height;
+     __atomic_store_n(&hud_sources.forward_pending, D.early && vk_dlaa_hudless_wanted, __ATOMIC_RELEASE);
+@@ -3598,7 +3609,8 @@
+ }
+ 
+ static void hudless(VkExec *ex, VkImage source, VkImage target, const VkTexImage *texture,
+-                    struct Size *reconstruction, uint32_t w, uint32_t h) {
++                    struct Size *reconstruction, const VkTextureColorBlitSource *compute_output,
++                    uint32_t w, uint32_t h) {
+     hud_sources.open = NULL;
+     if (!source || vk_hdr_native()) return;
+     // Hold the actual source before preparation can park the recorder. The
+@@ -3609,7 +3621,10 @@
+         if (!texture || target != source) return;
+         target_format = texture->format;
+         const DlaaTargetOwner *owner = frame_targets[DLAA_TARGET_COLOR];
+-        target_owner = owner && texture == &owner->image ? dlaa_present_target(owner, target) :
++        if (compute_output) {
++            if (compute_output->image != target) return;
++            target_owner = vk_texture_present_retain_held_image(compute_output->hold, target);
++        } else target_owner = owner && texture == &owner->image ? dlaa_present_target(owner, target) :
+             vk_texture_present_retain_image(texture, target);
+         if (!target_owner) return;
+     } else {
+@@ -3700,13 +3715,15 @@
+            (D.early ? ex->tonemap_extent.width != 0 : ex->pass_w > vk_dlaa_swap_img->width + 1);
+ }
+ 
+-static void blit_scene(VkCommandBuffer cb, VkImage src, uint32_t sw, uint32_t sh, VkImage dst, uint32_t dw, uint32_t dh) {
++static VkImageBlit blit_scene(VkCommandBuffer cb, VkImage src, uint32_t sw, uint32_t sh,
++                              VkImage dst, uint32_t dw, uint32_t dh) {
+     VkImageBlit region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                           .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                           .srcOffsets = {{0, 0, 0}, {(int32_t)sw, (int32_t)sh, 1}},
+                           .dstOffsets = {{0, 0, 0}, {(int32_t)dw, (int32_t)dh, 1}}};
+     vkCmdBlitImage(cb, src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, 1, &region,
+                    sw == dw && sh == dh ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
++    return region;
+ }
+ 
+ static int dlaa_tonemap_targets(const VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth,
+@@ -3797,8 +3814,8 @@
+     return 1;
+ }
+ int vk_dlaa_scene_upscale(VkExec *ex, uint32_t sw, uint32_t sh, const VkTexImage *dst,
+-                         const VkDlaaSceneEffects *effects) {
+-    if (!dl_active()) return 0;
++                         const VkDlaaSceneEffects *effects, const VkTextureColorBlitSource *output) {
++    if (!dl_active() || !output || !output->hold || output->image != dst->image || output->address != dst->addr) return 0;
+     vk_exec_hooks_wait();
+     if (!dlaa_targets_armed() || D.gbuf || (D.done && !D.early) || sw != D.color.width || sh != D.color.height ||
+         dst->image == D.color.image || dst->width < sw || dst->height < sh)
+@@ -3815,13 +3832,14 @@
+         vk_exec_barrier(ex);
+         VkImage src = promoted ? images->member[POST_COLOR].image : D.composite;
+         uint32_t width = promoted ? images->size.width : sw, height = promoted ? images->size.height : sh;
+-        blit_scene(ex->cb, src, width, height, dst->image, dst->width, dst->height);
++        VkImageBlit blit = blit_scene(ex->cb, src, width, height, dst->image, dst->width, dst->height);
++        dlaa_compute_blit_written(output, &blit);
+         full_barrier(ex->cb);
++        ex->recorded += 2;
+         if (vk_dlaa_hudless_wanted)
+-            hudless(ex, dst->image, dst->image, dst, NULL, dst->width, dst->height);
++            hudless(ex, dst->image, dst->image, dst, NULL, output, dst->width, dst->height);
+         __atomic_store_n(&hud_sources.forward_pending, 0, __ATOMIC_RELEASE);
+         D.up = 1;
+-        ex->recorded += 2;
+         D.early_outputs++;
+         if (promoted || (sw == dst->width && sh == dst->height)) D.full_size_outputs++;
+         if (D.early_outputs == 1 || D.early_outputs == 300 || D.early_outputs % 3600 == 0)
+@@ -3831,7 +3849,7 @@
+         return 1;
+     }
+     VkExecTarget out = {.image = dst->image, .format = dst->format, .width = dst->width, .height = dst->height, .img = dst};
+-    if (!evaluate(ex, &out, effects, 0)) return 0;
++    if (!evaluate(ex, &out, effects, 0, output)) return 0;
+     D.ended = D.done = D.up = 1;
+     static int told;
+     if (!told++) rt_log("dlaa: resolved the scene at its compute upscale (%ux%u -> %ux%u)", sw, sh, dst->width, dst->height);
+@@ -4114,7 +4132,7 @@
+     }
+     case DLAA_PASS_BLOOM:
+         vk_exec_hook_turn();
+-        if (evaluate(ex, NULL, NULL, 1)) D.done = D.ended = 1;
++        if (evaluate(ex, NULL, NULL, 1, NULL)) D.done = D.ended = 1;
+         else D.early = 0;
+         return 1;
+     case DLAA_PASS_NATIVE_OUTPUT: {
+@@ -4133,10 +4151,10 @@
+         return 1;
+     }
+     if (decision.action == DLAA_PASS_ENCODE) {
+-        if (evaluate(ex, NULL, NULL, 0)) D.ended = D.done = 1;
++        if (evaluate(ex, NULL, NULL, 0, NULL)) D.ended = D.done = 1;
+         return 1;
+     }
+-    if (evaluate(ex, c, NULL, 0)) {
++    if (evaluate(ex, c, NULL, 0, NULL)) {
+         D.done = D.up = 1;
+         if (decision.action != DLAA_PASS_DEFER_OUTPUT) D.ended = 1;
+     }
+--- a/tests/tensor_effect_outputs_check.py
++++ b/tests/tensor_effect_outputs_check.py
+@@ -34,17 +34,50 @@
+ #define NVN_STAGE_CS 0
+ #define NVN_HANDLE_TEX(h) ((int)(h))
+ #define RESOURCE_IMAGE_SCOPE(name,fence) (void)(fence)
+-typedef struct {int unused;} view_t;
+-typedef struct {VkImage image;uint64_t addr;unsigned width,height,aspect,type,samples,format,gone;} VkTexImage;
++typedef struct {
++    unsigned set_format,format,set_levels,base_level,nlevels,set_layers,min_layer,nlayers,set_target,target,set_swizzle,set_dsmode;
++} view_t;
++typedef struct {VkImage image;uint64_t addr;unsigned width,height,aspect,type,samples,format,gone,levels,layers,skip;} VkTexImage;
++typedef struct {uint32_t width,height;} VkExtent2D;
++typedef Subresource VkImageSubresourceLayers;
++typedef struct {Subresource srcSubresource,dstSubresource; VkOffset3D srcOffsets[2],dstOffsets[2];} VkImageBlit;
++#define NVN_TEXTURE_TARGET_2D 2
++#define VK_TEXTURE_COLOR_BLIT_MAPPINGS 8
++typedef struct {
++    VkImage image;
++    void *hold;
++    RcRegistryPosition read;
++    uint64_t address,bytes,serial;
++    uint32_t format;
++    VkExtent2D extent;
++    uint32_t mapping_count;
++    RcInterval mapping[VK_TEXTURE_COLOR_BLIT_MAPPINGS];
++} VkTextureColorBlitSource;
+ typedef struct {void *mem;struct {uint64_t size;} L;} tex_t;
+ typedef struct {const tex_t *pin;VkImage image;} VkPinnedTextureWrite;
+ typedef struct {VkImage image;unsigned width,height,level,base_layer,format;const tex_t *tex;const VkTexImage *img;} VkExecTarget;
+ typedef struct VkDlaaSceneEffects {VkImage images[2];uint64_t addresses[2];RcSourceRange ranges[2];RcRegistryImageBinding owners[2];int complete;} VkDlaaSceneEffects;
+-typedef struct {VkTexImage output;uint64_t size;VkDlaaSceneEffects scene;} EffectFallbackCapture;
++typedef struct {VkTexImage output;uint64_t size;VkDlaaSceneEffects scene;VkTextureColorBlitSource blit;} EffectFallbackCapture;
+ typedef struct {uint64_t serial;} Program;
+ typedef struct {void *dc;Program *prog;uint64_t img[8][32],fence;VkCommandBuffer cb;unsigned recorded;} VkExec;
+ typedef struct {void *commands;EffectFallbackCapture *fallback;Program *program;uint64_t program_serial;} EffectDeclaration;
+-typedef struct Tex {VkTexImage pub;struct {struct {uint64_t size;} L;} t;RcRegistryWrite image_authority;struct Tex *next_at;} Tex;
++typedef struct Tex {
++    VkTexImage pub;
++    struct {struct {uint64_t size;} L;uint64_t serial;struct {unsigned width,height,target,format;} d;} t;
++    RcRegistryWrite image_authority;
++    struct Tex *next_at;
++    const RcInterval *image_private_mapping;
++    uint32_t image_private_mapping_count,image_mapped_hold_count;
++    int independent;
++} Tex;
++typedef struct { int unused; } VkTextureAliasLayout;
++static int image_alias_material_layout(const Tex *e,VkTextureAliasLayout *layout){assert(layout);return e->independent;}
++static unsigned color_holds;
++static void *vk_mem_image_hold(VkImage image){assert(image);color_holds++;return (void*)(uintptr_t)image;}
++static void vk_mem_image_release(void *hold){if(hold){assert(color_holds);color_holds--;}}
++static RcRegistryPosition read_position={1,2};
++static RcRegistryPosition vk_exec_resource_position(void){return read_position;}
++static void texture_color_blit_capture(const Tex *,const view_t *,int,VkTextureColorBlitSource *);
+ static RcRegistry *registry;
+ #define rc_registry_runtime() registry
+ static Tex *owners, *slots[32];
+@@ -61,7 +94,11 @@
+ static int find_stage(void *a,Program*b,int st,const uint8_t **ctl,const uint8_t **code,uint32_t *len){(void)a;(void)b;(void)st;*ctl=control;*code=NULL;*len=0;return 1;}
+ static int ctl_nvn2(const uint8_t *p){return p==control;}
+ static const VkTexImage *vk_texture_current_registration_locked(int id,view_t*v,int*hv){assert(locks);(void)v;*hv=0;return id>0&&id<32&&slots[id]?&slots[id]->pub:NULL;}
+-static int vk_texture_effect_image(int id,int exact,VkTexImage*out,view_t*v,int*hv,uint64_t*size,VkPinnedTextureWrite*pin){assert(locks&&!exact&&!pin);(void)v;prepared++;if(!capture_ok||id<=0||id>=32||!slots[id])return 0;Tex *e=slots[id];*out=e->pub;*size=e->t.L.size;*hv=0;touch(e);vk_texture_use_images(&out->image,1);return 1;}
++static int vk_texture_effect_color_blit(int id,VkTexImage*out,view_t*v,int*hv,uint64_t*size,VkTextureColorBlitSource *color) {
++    assert(locks);prepared++;if(!capture_ok||id<=0||id>=32||!slots[id])return 0;
++    Tex *e=slots[id];*out=e->pub;*size=e->t.L.size;*hv=0;touch(e);
++    vk_texture_use_images(&out->image,1);texture_color_blit_capture(e,v,*hv,color);return 1;
++}
+ static int vk_texture_deferred(void){return deferred;}
+ static int vk_texture_image_live_locked(const VkTexImage *image){assert(locks);for(Tex*e=owners;e;e=e->next_at)if(e->pub.image==image->image&&e->pub.addr==image->addr&&!e->pub.gone)return 1;return 0;}
+ static const VkTexImage *vk_texture_writable_locked(const VkTexImage*i){return i;}
+@@ -102,21 +139,46 @@
+ static void vk_exec_hooks_wait(void){}
+ static void vk_exec_hook_turn(void){if(mutate_hook)D.color.image++;}
+ static void vk_exec_barrier(VkExec*e){assert(e);}
+-static void blit_scene(VkCommandBuffer cb,VkImage s,unsigned sw,unsigned sh,VkImage d,unsigned dw,unsigned dh){assert(cb&&s&&d&&sw&&sh&&dw&&dh);blits++;}
++static VkImageBlit blit_scene(VkCommandBuffer cb,VkImage s,unsigned sw,unsigned sh,VkImage d,unsigned dw,unsigned dh) {
++    assert(cb&&s&&d&&sw&&sh&&dw&&dh);blits++;events[event_count++]=6;
++    return (VkImageBlit){.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.dstOffsets={{0,0,0},{dw,dh,1}}};
++}
+ static int vk_dlaa_hudless_wanted;
+-static void hudless(VkExec *ex,VkImage s,VkImage d,const VkTexImage *texture,void *reconstruction,unsigned w,unsigned h)
+-{(void)reconstruction;(void)ex;(void)s;(void)d;(void)texture;(void)w;(void)h;}
++static void hudless(VkExec *ex,VkImage s,VkImage d,const VkTexImage *texture,void *reconstruction,
++                    const VkTextureColorBlitSource *output,unsigned w,unsigned h) {
++    (void)reconstruction;assert(ex&&s==d&&texture&&output&&output->image==d&&output->hold&&w&&h);
++    assert(event_count>=4 && events[event_count-1]==8);
++    events[event_count++]=9;
++}
++static void resource_effects_emitted(void){events[event_count++]=7;}
++static void vk_texture_storage_blit_written(const VkTextureColorBlitSource *output,const VkImageBlit *region) {
++    assert(output->image&&output->address&&output->hold&&region->dstSubresource.aspectMask==VK_IMAGE_ASPECT_COLOR_BIT);
++    assert(event_count>=3&&events[event_count-3]==6&&events[event_count-2]==7&&events[event_count-1]==3);
++    events[event_count++]=8;
++}
+ static struct { int forward_pending; } hud_sources;
+ '''
+ 
+ body = function(texture, 'vk_texture_image_effect')
++body += function(texture, 'texture_color_blit_capture') + function(texture, 'texture_color_blit_complete')
++body += function(dlaa, 'dlaa_compute_blit_written')
++evaluate_body = function(dlaa, 'evaluate')
++assert evaluate_body.index("vkCmdBlitImage(cb, shown") < evaluate_body.index("dlaa_compute_blit_written(") < evaluate_body.index("hudless(")
+ body += function(dlaa, 'dlaa_guest_target')
+ body += function(dlaa, 'scene_effects_current') + function(dlaa, 'vk_dlaa_scene_effects')
+ body += function(draw, 'fallback_destination_locked') + function(draw, 'effect_emit') + function(draw, 'effect_tensor_outputs')
+ body += function(dlaa, 'edge_fill')
+ body += r'''
+ static int dlaa_targets_armed(void){return D.armed;}
+-static int evaluate(VkExec*ex,const VkExecTarget*out,const VkDlaaSceneEffects*effects,int early){assert(out->image&&!early);evaluate_count++;edge_fill(ex->cb,&D.color,&D.depth,-0.25f,-0.25f,effects);return evaluate_result;}
++static int evaluate(VkExec*ex,const VkExecTarget*out,const VkDlaaSceneEffects*effects,int early,
++                    const VkTextureColorBlitSource *output) {
++    assert(out->image&&!early);evaluate_count++;edge_fill(ex->cb,&D.color,&D.depth,-0.25f,-0.25f,effects);
++    if(evaluate_result) {
++        VkImageBlit region=blit_scene(ex->cb,99,64,64,out->image,out->width,out->height);
++        dlaa_compute_blit_written(output,&region);
++    }
++    return evaluate_result;
++}
+ '''
+ body += function(dlaa, 'vk_dlaa_scene_upscale')
+ # The actual destination-selection branch must keep consuming the captured physical image after registration changes.
+@@ -124,7 +186,7 @@
+ end = draw.index('    out = dst;', start)
+ body += 'static EffectDeclaration *effect_current;\nstatic VkTexImage used;\nstatic void use_destination(VkExec *ex){const VkTexImage *dst=NULL;\n'
+ body += draw[start:end]
+-body += 'if(dst)used=*dst;vk_texture_unlock();}\n'
++body += '(void)legacy_output;if(dst)used=*dst;vk_texture_unlock();}\n'
+ 
+ tests = r'''
+ static RcRegistryHandle source(uint64_t a){RcRegistryHandle h;assert(rc_registry_source(registry,a,(RcSourceRange){1,a,64},&h)==RC_REGISTRY_OK);return h;}
+@@ -158,19 +220,45 @@
+  D.color.image=999;assert(!vk_dlaa_scene_effects(&scene)&&!scene.complete);D.color.image=21;
+  assert(vk_dlaa_scene_effects(&scene));event_count=0;prepare_count=0;scene.owners[0]=(RcRegistryImageBinding){21,{.id=1}};
+  // evaluate may fail after border copies. Every actual copy is reported before the ordinary dst-only fallback.
+- assert(!vk_dlaa_scene_upscale(&ex,64,64,&d.fallback->output,&scene));
++ assert(!vk_dlaa_scene_upscale(&ex,64,64,&d.fallback->output,&scene,&d.fallback->blit));
+  assert(evaluate_count==1&&copy_count==4&&prepare_count==4&&write_count==4&&owned_count==2&&storage_count==4&&barriers==2&&!blits);
+  for(unsigned i=0;i<event_count;){assert(events[i++]==1&&events[i++]==2&&events[i++]==3);if(events[i]==4)i++;assert(events[i++]==5);}
+  // A prior hook selecting another physical image refuses before any edge write; caller may blit captured dst only.
+- unsigned before=copy_count;mutate_hook=1;assert(!vk_dlaa_scene_upscale(&ex,64,64,&d.fallback->output,&scene));assert(copy_count==before&&evaluate_count==1);mutate_hook=0;D.color.image=21;
+- tex_t moved={(void*)(uintptr_t)0x3010};D.color.tex=&moved;assert(!vk_dlaa_scene_upscale(&ex,64,64,&d.fallback->output,&scene)&&copy_count==before);D.color.tex=&ct;
++ unsigned before=copy_count;mutate_hook=1;assert(!vk_dlaa_scene_upscale(&ex,64,64,&d.fallback->output,&scene,&d.fallback->blit));assert(copy_count==before&&evaluate_count==1);mutate_hook=0;D.color.image=21;
++ tex_t moved={(void*)(uintptr_t)0x3010};D.color.tex=&moved;assert(!vk_dlaa_scene_upscale(&ex,64,64,&d.fallback->output,&scene,&d.fallback->blit)&&copy_count==before);D.color.tex=&ct;
+  edge_fill(ex.cb,&D.color,&D.depth,0,0,&scene);assert(copy_count==before);
+- free(d.fallback);d.fallback=NULL;
++ // The real early-composite adapter records the selected guest write immediately, before its HUD handoff.
++ D.early=1;D.composite=93;D.up=0;vk_dlaa_hudless_wanted=1;event_count=0;
++ assert(vk_dlaa_scene_upscale(&ex,64,64,&d.fallback->output,&scene,&d.fallback->blit));
++ assert(event_count==5&&events[0]==6&&events[1]==7&&events[2]==3&&events[3]==8&&events[4]==9);
++ D.early=D.composite=D.up=vk_dlaa_hudless_wanted=0;
++ // Only an exact independently placed logical plane, actual complete box and the original mapping qualify.
++ Tex plane={.pub={.image=11,.addr=UINT64_C(0xf000000000001000),.width=80,.height=80,.aspect=1,.type=2,
++    .samples=1,.format=3,.levels=1,.layers=1},.t={.L.size=25600,.serial=42,.d={80,80,2,63}},
++    .image_private_mapping_count=1,.image_mapped_hold_count=1,.independent=1};
++ RcInterval mapping={.address=plane.pub.addr,.mapping=88,.range={19,0,25600}};
++ plane.image_private_mapping=&mapping;
++ view_t identity={.set_format=1,.format=63};
++ VkTextureColorBlitSource exact;
++ texture_color_blit_capture(&plane,&identity,1,&exact);
++ VkImageBlit exact_box={.dstSubresource={1,0,0,1},.dstOffsets={{0,0,0},{80,80,1}}};
++ assert(texture_color_blit_complete(&plane,&exact,&exact_box));
++ --exact_box.dstOffsets[1].x;assert(!texture_color_blit_complete(&plane,&exact,&exact_box));++exact_box.dstOffsets[1].x;
++ exact_box.dstSubresource.mipLevel=1;
++ assert(!texture_color_blit_complete(&plane,&exact,&exact_box));exact_box.dstSubresource.mipLevel=0;
++ ++mapping.mapping;assert(!texture_color_blit_complete(&plane,&exact,&exact_box));--mapping.mapping;
++ ++read_position.ordinal;assert(!texture_color_blit_complete(&plane,&exact,&exact_box));--read_position.ordinal;
++ ++plane.t.serial;assert(!texture_color_blit_complete(&plane,&exact,&exact_box));--plane.t.serial;
++ vk_mem_image_release(exact.hold);
++ identity.format=62;
++ texture_color_blit_capture(&plane,&identity,1,&exact);
++ assert(!exact.mapping_count&&!texture_color_blit_complete(&plane,&exact,&exact_box));vk_mem_image_release(exact.hold);
++ vk_mem_image_release(d.fallback->blit.hold);free(d.fallback);d.fallback=NULL;
+  // Inactive reconstruction still inventories potential border outputs; changing activation cannot add undeclared writes.
+- active=0;begin(2);assert(effect_tensor_outputs(&d,&ex)&&emitted.count==3);cancel();free(d.fallback);d.fallback=NULL;active=1;
++ active=0;begin(2);assert(effect_tensor_outputs(&d,&ex)&&emitted.count==3);cancel();vk_mem_image_release(d.fallback->blit.hold);free(d.fallback);d.fallback=NULL;active=1;
+  // Descriptor count bounds exclude stale larger images; zero means slot zero, then a real two-entry count selects larger.
+- control[0xb6]=2;begin(3);assert(effect_tensor_outputs(&d,&ex)&&d.fallback->output.image==31);cancel();free(d.fallback);d.fallback=NULL;
+- stale.pub.samples=4;begin(4);assert(effect_tensor_outputs(&d,&ex)&&d.fallback->output.image==11);cancel();free(d.fallback);d.fallback=NULL;stale.pub.samples=1;
++ control[0xb6]=2;begin(3);assert(effect_tensor_outputs(&d,&ex)&&d.fallback->output.image==31);cancel();vk_mem_image_release(d.fallback->blit.hold);free(d.fallback);d.fallback=NULL;
++ stale.pub.samples=4;begin(4);assert(effect_tensor_outputs(&d,&ex)&&d.fallback->output.image==11);cancel();vk_mem_image_release(d.fallback->blit.hold);free(d.fallback);d.fallback=NULL;stale.pub.samples=1;
+  // Missing inventory, deferred capture or another substitution never claim a complete empty write set.
+  D.depth.image=999;begin(5);assert(!effect_tensor_outputs(&d,&ex)&&!emitted.count&&!d.fallback);D.depth.image=22;
+  deferred=1;assert(!effect_tensor_outputs(&d,&ex)&&!emitted.count);deferred=0;
+@@ -178,7 +266,8 @@
+  mode=1;role=1;int oldturns=turns;assert(!effect_tensor_outputs(&d,&ex)&&turns==oldturns);role=0;mode=0;
+  // GPU-only output still has a captured physical lifetime, while no CPU authority exclusion is invented for it.
+  D.color=(VkExecTarget){0};D.depth=(VkExecTarget){0};control[0xb6]=0;target.pub.addr=UINT64_C(0xf000000000001000);begin(6);
+- assert(effect_tensor_outputs(&d,&ex)&&!emitted.count&&d.fallback->output.image==11&&visible(unrelated));free(d.fallback);
++ assert(effect_tensor_outputs(&d,&ex)&&!emitted.count&&d.fallback->output.image==11&&visible(unrelated));vk_mem_image_release(d.fallback->blit.hold);free(d.fallback);
++ assert(!color_holds);
+  rc_registry_destroy(registry);
+  puts("tensor outputs: exact selector, retained destination, complete inventory, partial edge writes, races and cancellation passed");
+ }
+--- a/tests/temporal_size_check.py
++++ b/tests/temporal_size_check.py
+@@ -22,7 +22,7 @@
+     generation = section(source, 'static int size_idle(', 'static void full_barrier(')
+     features = section(source, 'typedef struct {\n    uint64_t required_scene;', '// The scene\'s last column and row')
+     features += section(source, 'static int perf_quality(', '// Every 300 frames')
+-    features += section(source, 'static int ngx_sr_create_opaque(', 'static int evaluate(')
++    features += section(source, 'static int ngx_sr_create_opaque(', 'static void dlaa_compute_blit_written(')
+     evaluate = section(source, 'static int evaluate(', '\nevaluated:')
+     assert evaluate.index('release_kept(ex, e') < evaluate.index('ngx_sr_create_opaque(ex, e')
+     assert evaluate.index('ngx_sr_create_opaque(ex, e') < evaluate.index('size_record_begin(ex, e)') < evaluate.index('edge_fill(cb,')

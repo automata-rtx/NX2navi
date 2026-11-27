@@ -1,0 +1,167 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -10011,6 +10011,155 @@
+                                  draw->mesh, 0, draw->direct_mesh, requirement, draw);
+ }
+ 
++static uint32_t observed_pool_row(uint32_t selector, uint32_t material) {
++    if ((selector & 0xc0000000u) != 0x80000000u) return 0;
++    return ((selector & 0xfffffu) + material) << 5;
++}
++
++static void observed_pool_word(RcRegistryPosition read, unsigned kind, const VkMemSpan *table,
++                               uint64_t table_address, uint64_t table_size, uint32_t offset) {
++    if ((uint64_t)offset + sizeof(uint32_t) > table_size) {
++        rt_log("vk: observed pool index kind %u byte %#x outside chosen table size %#llx", kind, offset,
++               (unsigned long long)table_size);
++        return;
++    }
++    uint64_t address = table_address + offset;
++    VkMemSpan selected;
++    VkMemSpanCapture *capture = NULL;
++    RcRegistryResult selection = vk_mem_span_native_input(address, sizeof(uint32_t), 0, &selected, &capture);
++    if (selection != RC_REGISTRY_OK || selected.buffer != table->buffer || selected.offset != table->offset + offset) {
++        rt_log("vk: observed pool index kind %u byte %#x guest %#llx selection %d exact provider %d",
++               kind, offset, (unsigned long long)address, (int)selection,
++               selection == RC_REGISTRY_OK && selected.buffer == table->buffer && selected.offset == table->offset + offset);
++        vk_mem_span_capture_release(&capture);
++        return;
++    }
++    VkExecHostInputRead host_read = {0};
++    VkExecHostInputResult result = vk_exec_host_input_begin(capture, &selected, address, sizeof(uint32_t), read, &host_read);
++    uint32_t raw = 0;
++    if (result == VK_EXEC_HOST_INPUT_READY) {
++        memcpy(&raw, host_read.bytes, sizeof raw);
++        result = vk_exec_host_input_finish(&host_read);
++    }
++    RcInterval *intervals = NULL;
++    uint32_t count = vk_mem_span_input_intervals(capture, address, sizeof(uint32_t), &intervals);
++    RcRegistryReadBlocker blocker;
++    int blocked = count && rc_registry_diagnose_read_blocker(rc_registry_runtime(), intervals[0].range, read, &blocker);
++    rt_log("vk: observed pool b7 source kind %u byte %#x host proof %d CPU-visible %d current provider %d "
++           "backing %llu:%#llx+%#llx intervals %u authority %llu mapping %llu native generation %llu protection %llu",
++           kind, offset, (int)result, vk_mem_span_input_cpu_visible(capture),
++           vk_mem_span_capture_current(capture, &selected), (unsigned long long)(count ? intervals[0].range.backing : 0),
++           (unsigned long long)(count ? intervals[0].range.offset : 0),
++           (unsigned long long)(count ? intervals[0].range.size : 0), count,
++           (unsigned long long)rc_registry_authority_epoch(rc_registry_runtime()), (unsigned long long)mem_mapping_serial(),
++           (unsigned long long)vk_mem_gen(), (unsigned long long)mem_protection_serial());
++    if (blocked)
++        rt_log("vk: observed pool b7 blocker kind %u byte %#x reason %d guard %u writer kind %d state %d producer %llu/%llu",
++               kind, offset, blocker.reason, blocker.guard_reason, blocker.sample.kind, blocker.sample.state,
++               (unsigned long long)blocker.origin_position.scene, (unsigned long long)blocker.origin_position.ordinal);
++    if (result != VK_EXEC_HOST_INPUT_READY) {
++        rt_log("vk: observed pool index kind %u byte %#x guest %#llx host read refused %d native class %d "
++               "native buffer %p offset %#llx intervals %u first %llu:%#llx+%#llx",
++               kind, offset, (unsigned long long)address, (int)result, selected.cls, (void *)selected.buffer,
++               (unsigned long long)selected.offset, count, (unsigned long long)(count ? intervals[0].range.backing : 0),
++               (unsigned long long)(count ? intervals[0].range.offset : 0),
++               (unsigned long long)(count ? intervals[0].range.size : 0));
++        free(intervals);
++        vk_mem_span_capture_release(&capture);
++        return;
++    }
++    free(intervals);
++    uint32_t index = raw & 0xfffffu;
++    if (index >= VK_POOL_TEX) index = VK_POOL_TEX - 1;
++    uint32_t sampler = raw >> 20;
++    uint32_t descriptor = kind * VK_POOL_TEX + index;
++    plat_mutex_lock(&pool_mt);
++    vk_texture_lock();
++    VkImage expected = VK_NULL_HANDLE;
++    int history = vk_texture_registration_expected_locked((int)index, &expected);
++    VkImage image = PL.image[descriptor];
++    VkImageView view = PL.view[descriptor];
++    uint64_t registration = PL.ps[index].selected.registration;
++    uint64_t token = PL.tok[index];
++    uint32_t kinds = PL.ps[index].selected_kinds;
++    unsigned gone = PL.registration_gone[index];
++    int native = pool_native_slot((int)index);
++    vk_texture_unlock();
++    plat_mutex_unlock(&pool_mt);
++    rt_log("vk: observed pool index scene %llu/%llu kind %u byte %#x raw %#x texture %u sampler %u native slot %d "
++           "registration %llu history %d token %llu selected kinds %#x gone %u installed %p/%p historical image %p",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal, kind, offset, raw, index, sampler, native,
++           (unsigned long long)registration, history, (unsigned long long)token, kinds, gone,
++           (void *)image, (void *)view, (void *)expected);
++    vk_mem_span_capture_release(&capture);
++}
++
++static void observe_required_pool_indices(VkExec *ex, const VkExecGraphicsDraw *draw, VkExecGraphicsResult status) {
++    static const uint8_t selected_key[32] = {0xf0, 0x77, 0x8c, 0x75, 0x7d, 0xf4, 0x27, 0x13, 0xee, 0x92, 0xff, 0xbf, 0x49, 0x5d, 0x08, 0xf1, 0x98, 0x39, 0x4e, 0x15, 0x63, 0x0b, 0xed, 0xc0, 0x39, 0x26, 0x8f, 0xfe, 0xd9, 0xf9, 0x42, 0xd0};
++    static unsigned observed;
++    RcRegistryPosition read = vk_exec_resource_position();
++    const GfxShader *shader = draw->state.fs;
++    if (observed >= 2 || !shader || read.ordinal != 1376 ||
++        memcmp(gfx_shader_key(shader), selected_key, sizeof selected_key)) return;
++    observed++;
++    EffectInputCapture input = {.ex = ex, .shader = shader, .stage = NVN_STAGE_FS, .read_position = read};
++    uint32_t base, a, c, material;
++    int ubos = effect_input_read_impl(&input, 0, 14, 1312, sizeof base, &base) &&
++               effect_input_read_impl(&input, 0, 12, 132, sizeof a, &a) &&
++               effect_input_read_impl(&input, 0, 12, 136, sizeof c, &c) &&
++               effect_input_read_impl(&input, 0, 13, 748, sizeof material, &material);
++    const GfxShaderRes *resources;
++    int count = gfx_shader_resources(shader, GFX_RES_SSBO, &resources);
++    const GfxShaderRes *storage = NULL;
++    for (int i = 0; i < count; i++)
++        if (resources[i].set == 0 && resources[i].binding == 7 && !(resources[i].flags & 1)) {
++            storage = &resources[i];
++            break;
++        }
++    p_bind_buf binding = {0};
++    int resolved = ubos && storage && effect_binding_address(&input, storage, &binding) && effect_input_current(&input);
++    rt_log("vk: observed pool demand scene %llu/%llu program %llu opcode %u grant %d "
++           "uniforms %#x leased %#x exact UBO %d table binding %d "
++           "depth %p format %u %ux%u",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)draw->program_serial,
++           draw->opcode, (int)status, input.uniforms, input.leased, ubos, resolved,
++           (void *)ex->depth.image, ex->depth.format, ex->depth.width, ex->depth.height);
++    if (!resolved) return;
++    int ubo;
++    int resource_slot = ssbo_slot(storage, NVN_STAGE_FS, &ubo);
++    rt_log("vk: observed pool selected FS b7 cbuf slot %d word %d actual SSBO slot %d uniform alias %d "
++           "bound guest %#llx+%#llx c4 guest %#llx+%#llx c5 guest %#llx+%#llx",
++           storage->cbuf_slot, storage->handle, resource_slot, ubo,
++           (unsigned long long)binding.addr, (unsigned long long)binding.size,
++           (unsigned long long)ex->ubo[NVN_STAGE_FS][1].addr, (unsigned long long)ex->ubo[NVN_STAGE_FS][1].size,
++           (unsigned long long)ex->ubo[NVN_STAGE_FS][2].addr, (unsigned long long)ex->ubo[NVN_STAGE_FS][2].size);
++    uint64_t lead = vk_caps.sbuf_align ? binding.addr & (vk_caps.sbuf_align - 1) : 0;
++    uint64_t table_address = binding.addr - lead;
++    VkMemSpan table;
++    if (!vk_mem_lookup(table_address, 1, &table)) {
++        rt_log("vk: observed pool demand b7 selected guest backing missing at %#llx", (unsigned long long)table_address);
++        return;
++    }
++    if (!__atomic_load_n(&LIM.ubo_max, __ATOMIC_ACQUIRE)) limits_init();
++    uint64_t size = table.avail;
++    if (binding.size && binding.size <= UINT64_MAX - lead && size > binding.size + lead) size = binding.size + lead;
++    if (size > LIM.sbo_max) size = LIM.sbo_max;
++    if (table.offset % LIM.sbo_align) {
++        rt_log("vk: observed pool b7 current buffer offset %#llx violates actual alignment %#llx",
++               (unsigned long long)table.offset, (unsigned long long)LIM.sbo_align);
++        return;
++    }
++    uint32_t low = base & 15u;
++    uint32_t row_a = observed_pool_row(a, material), row_c = observed_pool_row(c, material);
++    rt_log("vk: observed pool input words B=%#x A=%#x C=%#x M=%#x b7 %#llx+%#llx low %u rows %#x/%#x "
++           "buffer %p native offset %#llx class %d",
++           base, a, c, material, (unsigned long long)table_address, (unsigned long long)size, low, row_a, row_c,
++           (void *)table.buffer, (unsigned long long)table.offset, table.cls);
++    observed_pool_word(read, 2, &table, table_address, size, (low + row_c + 16u) & ~3u);
++    observed_pool_word(read, 3, &table, table_address, size, (low + row_a + 24u) & ~3u);
++    observed_pool_word(read, 3, &table, table_address, size, (low + row_a + 16u) & ~3u);
++}
++
+ static int prepare_draw_phase(VkExec *ex, int prim, int32_t count, int restart, int mesh, int direct_mesh,
+                               GraphicsCompatibilityPool *prepare) {
+     RWT_CHAIN(work_prepare,RWT_REGION_DRAW_PREPARE);
+@@ -10168,6 +10317,8 @@
+             result = graphics_pool_prepare(ex, draw, 1, prepare != NULL,
+                                            prepare ? prepare->attempted : (RcRegistryPosition){0},
+                                            prepare ? prepare->pending : NULL);
++        if (draw->use.info && draw->use.info->pool)
++            observe_required_pool_indices(ex, draw, result);
+         if (prepare) {
+             if (result != VK_EXEC_GRAPHICS_READY) prepare->result = result;
+             return 0;

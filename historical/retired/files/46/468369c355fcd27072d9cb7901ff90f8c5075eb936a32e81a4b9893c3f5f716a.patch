@@ -1,0 +1,178 @@
+--- a/tests/ordered_dispatch_preparation_check.py
++++ b/tests/ordered_dispatch_preparation_check.py
+@@ -197,8 +197,10 @@
+     return 1;
+ }
+ static uint64_t bt_now(void) { return 9; }
++static void verify_descriptor_binding(VkExec *ex, const VkPipeInfo *info);
+ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
+     assert(ex == active && info == &compute_info && twin_dispatch);
++    verify_descriptor_binding(ex, info);
+     assert(!info->pool || (binding.info == info && binding.grant && binding.grant->held));
+     record(E_RESOURCES);
+     if (native_indirect) assert(twin_indirect && twin_indirect->capture==&captured_span &&
+@@ -308,6 +310,15 @@
+ static VkExec exec,*x_cur=&exec;
+ static VkExecDispatch caller;
+ static VkExecDispatch *dispatch_current=&caller;
++static DrawDescriptorGrant *descriptor_binding_grant;
++static int descriptor_refused;
++static uint32_t descriptor_prepared, descriptor_consumed;
++static void verify_descriptor_binding(VkExec *ex, const VkPipeInfo *info) {
++    if (!descriptor_binding_grant) return;
++    assert(descriptor_binding_grant == &dispatch_current->descriptors && descriptor_binding_grant->info == info &&
++           descriptor_binding_grant->ordinal == ex->resource_op && descriptor_prepared && !descriptor_consumed);
++    if (!deferred_binding) descriptor_consumed++;
++}
+ static RcRegistry registry;
+ static int transaction,split_draws;
+ #define RWT_CHAIN(scope,stage)
+@@ -356,6 +367,30 @@
+ 
+ static void no_effects(void) { assert(!outs&&!declarations&&!emits&&!releases&&!nevents); }
+ static void before_ready(void) { no_effects(); assert(!touches); }
++
++static void draw_descriptor_grant_release(DrawDescriptorGrant *grant) {
++    *grant = (DrawDescriptorGrant){0};
++}
++static int draw_descriptor_grant_current(const VkExec *ex, const VkPipeInfo *info, const DrawDescriptorGrant *grant,
++                                         uint64_t ordinal) {
++    assert(ex == &exec && ordinal == ORDINAL);
++    return grant->info == info && grant->ordinal == ordinal;
++}
++static VkExecGraphicsResult draw_descriptor_grant_prepare(VkExec *ex, const VkPipeInfo *info,
++                                                           DrawDescriptorGrant *grant, int ordered) {
++    before_ready();
++    assert(ex == &exec && info == &compute_info && ordered && ex->fence == SCENE && ex->resource_op == ORDINAL);
++    descriptor_prepared++;
++    assert(!grant->info && !descriptor_consumed);
++    if (descriptor_refused) {
++        grant->refusal = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++        grant->refused_set = 0;
++        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    }
++    grant->info = info;
++    grant->ordinal = ex->resource_op;
++    return VK_EXEC_GRAPHICS_READY;
++}
+ static const void *nvn_op_payload(const op_hdr *op) { return op+1; }
+ static int vk_sync_stopping(void) { return stop; }
+ static int vk_device_is_lost(void) { return loss; }
+@@ -679,6 +714,7 @@
+     deferred_binding=nvn2_mode=missing_indirect=0;
+     stop=loss=failed=parked=stop_wait=stop_handoff=fail_drain=terminal_probe=terminal_build=cache=noop=0;
+     replace_scope_while_waiting=0;
++    descriptor_refused=descriptor_prepared=descriptor_consumed=0;
+     recording_scene=SCENE;submit_locked=1;handoffs=resumes=0;
+     expect_fatal=0;memset(fatal_message,0,sizeof fatal_message);
+ }
+@@ -695,6 +731,7 @@
+         assert(run_selected(&exec,op,i?&step:NULL));
+         assert(selects==1&&probes==1&&parks==1&&handoffs==1&&resumes==1&&drains==1&&waits==2&&builds==3);
+         assert(ins==1&&outs==1&&declarations==1&&emits==1&&releases==1);
++        assert(descriptor_prepared == 1 && descriptor_consumed == 1 && !descriptor_binding_grant);
+         assert(!parked&&!selection.owned&&!selection_cancels&&!exec.resource_op&&exec.resource_next==ORDINAL);
+         assert(dispatch_current==&caller&&visible_shader==&later_shader&&visible_scope!=SCOPE);
+         assert(vk_texture_registration_scope_token()==SCOPE&&vk_texture_registration_publication()==SCOPE);
+@@ -707,6 +744,13 @@
+         assert(exec.recorded==(i?2:1));
+     }
+ }
++static void check_descriptor_refusal(void) {
++    reset(&direct.op);
++    descriptor_refused = 1;
++    assert(!run_selected(&exec, &direct.op, NULL));
++    assert(failed && descriptor_prepared == 1 && !descriptor_consumed && !descriptor_binding_grant);
++    assert(!outs && !declarations && !emits && !releases && !selection.owned);
++}
+ static void check_incompatible_registration(void) {
+     reset(&direct.op);compiler_delays=1;replace_scope_while_waiting=1;
+     assert(!run_selected(&exec,&direct.op,NULL) && failed && warnings==1);
+@@ -760,6 +804,7 @@
+     VkExecDispatch dispatch={0};
+     assert(prepare_ordered_dispatch(&exec,&indirect.op,&dispatch,&gpa_attempted,NULL,NULL)==VK_EXEC_DISPATCH_NATIVE);
+     vk_exec_dispatch_validate(&exec,&dispatch,OP_DISPATCH_IND,&indirect.payload);
++    exec.resource_op = ORDINAL; // The fixture emulates the walker's actual operation assignment.
+     VkExecDispatch *prior=vk_exec_dispatch_enter(&dispatch);
+     deferred_binding=1;
+     op_dispatch_ind(&exec,&indirect.payload);
+@@ -853,6 +898,7 @@
+     assert(prepare_ordered_dispatch(&exec,&indirect.op,&retry,&gpa_attempted,&original,retained)==VK_EXEC_DISPATCH_NATIVE);
+     assert(retry.indirect_hold==retained && native_receipts==1 && !touches && !lookups);
+     vk_exec_dispatch_validate(&exec,&retry,OP_DISPATCH_IND,&indirect.payload);
++    exec.resource_op = ORDINAL;
+     VkExecDispatch *prior=vk_exec_dispatch_enter(&retry);
+     remap_on_bind=1;
+     op_dispatch_ind(&exec,&indirect.payload);
+@@ -865,6 +911,7 @@
+ int main(void) {
+     check_retained();
+     check_incompatible_registration();
++    check_descriptor_refusal();
+     check_cached_and_compat();
+     check_stop();
+     check_terminal();
+--- a/tests/descriptor_grant_check.py
++++ b/tests/descriptor_grant_check.py
+@@ -204,8 +204,8 @@
+     assert(graphics_descriptors_ready(&ex, &draw, 1) == VK_EXEC_GRAPHICS_READY);
+     assert(reserves == 2 && creates == 1 && allocations == 1 && materializes == 1 && waits == 1);
+     assert(draw.descriptors.info == &select && draw.descriptors.owner == &a && draw.descriptors.set[1]);
+-    assert(draw_descriptor_grant_current(&ex, &select, &draw.descriptors));
+-    assert(!draw_descriptor_grant_current(&ex, &different, &draw.descriptors));
++    assert(draw_descriptor_grant_current(&ex, &select, &draw.descriptors, ex.resource_op));
++    assert(!draw_descriptor_grant_current(&ex, &different, &draw.descriptors, ex.resource_op));
+     DrawDescriptorCell *first = draw.descriptors.set[1];
+     draw_descriptor_grant_release(&draw.descriptors); // Unpublished canceled ready lease.
+     assert(graphics_descriptors_ready(&ex, &draw, 0) == VK_EXEC_GRAPHICS_READY && draw.descriptors.set[1] == first);
+@@ -246,6 +246,26 @@
+     assert(failure.owner == VK_EXEC_PREPARATION_DESCRIPTOR && failure.reason == VK_EXEC_PREPARATION_DESCRIPTOR_SET &&
+            failure.detail == VK_ERROR_OUT_OF_DEVICE_MEMORY && failure.role == 4 && failure.slot == 1);
+     draw_descriptor_grant_release(&draw.descriptors);
++
++    const VkPipeInfo compute = {.n_sets = 1, .set_layout = select.set_layout};
++    DrawDescriptorGrant compute_grant = {0};
++    fail_create = 0;
++    uint32_t pre = allocations;
++    assert(draw_descriptor_grant_prepare(&ex, &compute, &compute_grant, 1) == VK_EXEC_GRAPHICS_READY);
++    DrawDescriptorCell *pending = compute_grant.set[0];
++    assert(pending && allocations == pre + 1);
++    assert(!draw_descriptor_grant_current(&ex, &compute, &compute_grant, ex.resource_op + 1));
++    assert(draw_descriptor_grant_prepare(&ex, &compute, &compute_grant, 1) == VK_EXEC_GRAPHICS_READY);
++    assert(compute_grant.set[0] == pending && allocations == pre + 1);
++    descriptor_binding_grant = &compute_grant;
++    has_effect = 1;
++    assert(draw_descriptor_bind_set(&ex, &compute, 0) == pending->set);
++    assert(!draw_descriptor_bind_set(&ex, &compute, 0) && allocations == pre + 1);
++    descriptor_binding_grant = NULL;
++    draw_descriptor_grant_release(&compute_grant);
++    has_effect = 0;
++    assert(!c.unused_descriptors);
++    draw_descriptor_pools_complete(&c);
+     vk_exec_draw_descriptor_shutdown();
+     puts("descriptor grant: selected layout, unused reuse, cancellation, completion and charge passed");
+     return 0;
+@@ -257,9 +277,12 @@
+     text = SOURCE.read_text(encoding='utf-8')
+     declarations = between(text, 'typedef struct DrawDescriptorCell', 'struct CbRes {')
+     allocator = between(text, 'static const VkDescriptorPoolSize draw_descriptor_sizes', 'static void support_in(')
+-    prepare = between(text, 'static int draw_descriptor_service(', 'static VkExecGraphicsResult graphics_draw_select(')
++    header = SOURCE.with_name('vk_exec.h').read_text(encoding='utf-8')
++    grant_type = between(header, 'typedef struct {\n    struct CbRes *owner;', 'typedef struct VkExecDispatch {')
++    prepare = between(text, 'static int draw_descriptor_service(', 'static int graphics_load_pool_members_disjoint(')
+     selected = between(text, 'static VkExecGraphicsResult graphics_draw_select(', '} GraphicsCompatibilityPool;')
+-    assert 'draw_descriptor_grant_current(ex, draw->use.info, &draw->descriptors)' in text
++    assert 'draw_descriptor_grant_current(ex, draw->use.info, &draw->descriptors, ex->resource_op)' in text
++    assert 'draw_descriptor_grant_prepare(ex, dispatch->info, &dispatch->descriptors, 1)' in text
+     actual_bind = between(text, 'static void bind_resources(', '// ---- draws')
+     assert 'return graphics_descriptors_ready(ex, draw, ordered);' in selected
+     assert actual_bind.index('descriptor_binding_grant->info != info') < actual_bind.index('binding_manifest_publish(ex)')
+@@ -268,7 +291,7 @@
+     env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get('PATH', ''))
+     with tempfile.TemporaryDirectory(prefix='draw-descriptor-grant-') as temp:
+         path = Path(temp) / 'check.c'
+-        path.write_text('\n'.join((PREFIX, declarations, CB, allocator, prepare, TEST)), encoding='utf-8')
++        path.write_text('\n'.join((PREFIX, grant_type, declarations, CB, allocator, prepare, TEST)), encoding='utf-8')
+         exe = path.with_suffix('.exe')
+         subprocess.run([str(cc), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
+                         '-fsanitize-trap=undefined', '-I' + str(ROOT / 'runtime'), str(path), '-o', str(exe)],

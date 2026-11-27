@@ -1,0 +1,201 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -7077,7 +7077,7 @@
+     VkTextureRestore *sample_restore;
+     uint64_t restore_handle;
+     uint32_t selected_overlap;
+-    int restore_resource, restore_member;
++    int restore_stage, restore_resource, restore_member;
+     VkGraphicsPipelineUse use;
+     VkGraphicsPipelineWait *wait;
+     VkExecGraphicsScratch *scratch;
+@@ -7420,29 +7420,23 @@
+     return status;
+ }
+ 
+-static VkExecGraphicsResult graphics_feedback_select(VkExec *ex, VkExecGraphicsDraw *draw,
+-    const VkExecGraphicsPassShape *shape, int ordered, RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+-    int mode = vk_ctx()->feedback;
+-    if (!draw->state.fs) return VK_EXEC_GRAPHICS_READY;
+-    if (vk_dlaa_swap_img || shape->tonemap_extent.width)
+-        return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++static VkExecGraphicsResult graphics_stage_samples(VkExec *ex, VkExecGraphicsDraw *draw,
++    const VkExecGraphicsPassShape *shape, const GfxShader *shader, int stage, int nvn_stage, int ordered,
++    RcRegistryPosition attempted, VkExecGpaSampleScope **pending, uint32_t *overlap) {
+     const GfxShaderRes *resources;
+-    int n = gfx_shader_resources(draw->state.fs, GFX_RES_TEX, &resources);
+-    uint32_t overlap = draw->sample_restore ? draw->selected_overlap : 0;
++    int n = gfx_shader_resources(shader, GFX_RES_TEX, &resources);
+     int first_resource = draw->sample_restore ? draw->restore_resource : 0;
+     int first_member = draw->sample_restore ? draw->restore_member : 0;
+     VkExecGraphicsResult outcome = VK_EXEC_GRAPHICS_READY;
+-    vk_texture_lock();
+-    if (!graphics_sample_prefix_current(draw)) outcome = VK_EXEC_GRAPHICS_UNAVAILABLE;
+     for (int r = first_resource; r < n && outcome == VK_EXEC_GRAPHICS_READY; r++) {
+         const GfxShaderRes *resource = &resources[r];
+         if (resource->pool || resource->slot < 0 || resource->slot >= 128) continue;
+         int count = resource->count ? resource->count : 1;
+         if (count > 128 - resource->slot) count = 128 - resource->slot;
+         for (int k = r == first_resource ? first_member : 0; k < count; k++) {
+-            uint64_t handle = ex->tex[NVN_STAGE_FS][resource->slot + k];
++            uint64_t handle = ex->tex[nvn_stage][resource->slot + k];
+             if (draw->sample_restore && (handle != draw->restore_handle ||
+-                r != draw->restore_resource || k != draw->restore_member)) {
++                stage != draw->restore_stage || r != draw->restore_resource || k != draw->restore_member)) {
+                 rt_log("vk: graphics retained staged sample selection changed: bound slot %d, resource %d/%d member %d/%d",
+                        resource->slot + k, draw->restore_resource, r, draw->restore_member, k);
+                 outcome = VK_EXEC_GRAPHICS_UNAVAILABLE;
+@@ -7461,9 +7455,10 @@
+                 draw->sample_restore = vk_texture_sample_restore_capture_locked(logical);
+                 if (draw->sample_restore) {
+                     draw->restore_handle = handle;
++                    draw->restore_stage = stage;
+                     draw->restore_resource = r;
+                     draw->restore_member = k;
+-                    draw->selected_overlap = overlap;
++                    draw->selected_overlap = *overlap;
+                 }
+             }
+             if (draw->sample_restore) {
+@@ -7495,9 +7490,10 @@
+             outcome = graphics_sample_admit(&selected, ordered);
+             if (outcome != VK_EXEC_GRAPHICS_READY) break;
+             ViewKey key;
+-            if (mode != VK_FEEDBACK_OFF && texture_view_key(sample.image, &sample.view, sample.has_view, resource->type, 0, &key)) {
++            if (nvn_stage == NVN_STAGE_FS && vk_ctx()->feedback != VK_FEEDBACK_OFF &&
++                texture_view_key(sample.image, &sample.view, sample.has_view, resource->type, 0, &key)) {
+                 SubRange range = {key.image, key.level0, key.level0 + key.levels, key.layer0, key.layer0 + key.layers};
+-                overlap |= feedback_overlap(shape->color, &shape->depth, shape->pass_ncolor, &range);
++                *overlap |= feedback_overlap(shape->color, &shape->depth, shape->pass_ncolor, &range);
+             }
+             VkTexturePresentSource *hold = sample.historical ? NULL :
+                 vk_texture_present_retain_image(sample.image, sample.image->image);
+@@ -7518,6 +7514,27 @@
+                 draw->sample_restore = NULL;
+             }
+         }
++    }
++    return outcome;
++}
++
++static VkExecGraphicsResult graphics_feedback_select(VkExec *ex, VkExecGraphicsDraw *draw,
++    const VkExecGraphicsPassShape *shape, int ordered, RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
++    int mode = vk_ctx()->feedback;
++    if (vk_dlaa_swap_img || shape->tonemap_extent.width)
++        return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++    const GfxShader *const shaders[] = {draw->state.vs, draw->state.ts, draw->state.fs};
++    const int stages[] = {draw->mesh ? NVN_STAGE_MESH : NVN_STAGE_VS, NVN_STAGE_TASK, NVN_STAGE_FS};
++    uint32_t overlap = draw->sample_restore ? draw->selected_overlap : 0;
++    int first = draw->sample_restore ? draw->restore_stage : 0;
++    if (draw->sample_restore && ((unsigned)first >= 3 || !shaders[first])) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    vk_texture_lock();
++    VkExecGraphicsResult outcome = graphics_sample_prefix_current(draw) ?
++        VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_UNAVAILABLE;
++    for (int stage = first; stage < 3 && outcome == VK_EXEC_GRAPHICS_READY; ++stage) {
++        if (!shaders[stage]) continue;
++        outcome = graphics_stage_samples(ex, draw, shape, shaders[stage], stage, stages[stage], ordered,
++                                         attempted, pending, &overlap);
+     }
+     vk_texture_unlock();
+     if (outcome != VK_EXEC_GRAPHICS_READY) return outcome;
+--- a/tests/ordered_sample_restore_check.py
++++ b/tests/ordered_sample_restore_check.py
+@@ -16,7 +16,8 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+-enum { NVN_STAGE_FS = 1, VK_FEEDBACK_OFF = 0, GFX_RES_TEX, VK_IMAGE_TYPE_2D = 0,
++enum { NVN_STAGE_VS = 0, NVN_STAGE_FS = 1, NVN_STAGE_TASK = 6, NVN_STAGE_MESH = 7,
++       VK_FEEDBACK_OFF = 0, GFX_RES_TEX, VK_IMAGE_TYPE_2D = 0,
+        VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_3D, VK_TEXTURE_REGISTRATION_CURRENT = 0,
+        VK_TEXTURE_REGISTRATION_EXACT = 1, VK_TEXTURE_REGISTRATION_ABSENT = -1 };
+ #define NVN_HANDLE_TEX(h) ((int)(h))
+@@ -27,7 +28,7 @@
+ typedef struct { uint32_t width; } VkExtent2D;
+ typedef struct { int id; } GfxShader;
+ typedef struct { int pool, slot, count, exact, type; } GfxShaderRes;
+-typedef struct { GfxShader *fs; uint8_t feedback; } VkPipeState;
++typedef struct { GfxShader *vs,*ts,*fs; uint8_t feedback; } VkPipeState;
+ typedef struct { VkImage image; } VkExecTarget;
+ typedef struct {
+     VkExecTarget color[8], depth;
+@@ -36,7 +37,7 @@
+     VkExtent2D tonemap_extent;
+ } VkExecGraphicsPassShape;
+ typedef struct { uint32_t sampled, layouts; int restart; } GraphicsFeedback;
+-typedef struct { uint64_t tex[2][3]; } VkExec;
++typedef struct { uint64_t tex[8][3]; } VkExec;
+ typedef struct { uint64_t scene, ordinal; } RcRegistryPosition;
+ typedef struct { unsigned id; } VkExecGpaSampleScope;
+ typedef struct { unsigned image; } VkTexturePresentSource;
+@@ -70,7 +71,7 @@
+     VkTextureRestore *sample_restore;
+     uint64_t restore_handle;
+     uint32_t selected_overlap;
+-    int restore_resource, restore_member;
++    int restore_stage, restore_resource, restore_member, mesh;
+     VkPipeState state;
+     GraphicsFeedback feedback;
+     uint32_t opcode;
+@@ -171,16 +172,32 @@
+ '''
+ 
+ CASES = r'''
+-static void test(VkExecRestoreResult progress,int stale_sibling,int changed_slot) {
+-    static GfxShader shader;
+-    VkExec ex={.tex={{0},{1,2,3}}};
+-    VkExecGraphicsDraw draw={.state.fs=&shader};
++static void test(VkExecRestoreResult progress,int stale_sibling,int changed_slot,int stage) {
++    static GfxShader shader,older;
++    VkExec ex={0};
++    VkExecGraphicsDraw draw={0};
++    int pending_stage;
++    if(stage==NVN_STAGE_TASK){
++        draw.mesh=1;draw.state.vs=&older;draw.state.ts=&shader;
++        ex.tex[NVN_STAGE_MESH][0]=1;
++        pending_stage=1;
++    }else if(stage==NVN_STAGE_FS){
++        draw.state.vs=&older;draw.state.fs=&shader;
++        ex.tex[NVN_STAGE_VS][0]=1;
++        pending_stage=2;
++    }else{
++        draw.state.vs=&shader;
++        ex.tex[NVN_STAGE_VS][0]=1;
++        pending_stage=0;
++    }
++    ex.tex[stage][1]=2;ex.tex[stage][2]=3;
+     VkExecGraphicsPassShape shape={.pass_ncolor=1};
+     sibling_current=1;change_sibling=stale_sibling;remove_restore_slot=0;progress_result=progress;
+     for(int i=0;i<3;i++) queries[i]=keeps[i]=0;
+     captured=prepared=installed=canceled=sibling_checks=0;
+     assert(graphics_feedback_select(&ex,&draw,&shape,0,(RcRegistryPosition){0},NULL)==VK_EXEC_GRAPHICS_NEEDS_ORDERED);
+-    assert(draw.sample_count==1 && draw.sample_restore==&retained && draw.restore_member==1 && draw.restore_handle==2);
++    assert(draw.sample_count==1 && draw.sample_restore==&retained && draw.restore_stage==pending_stage &&
++           draw.restore_member==1 && draw.restore_handle==2);
+     assert(!locked && captured==1 && keeps[0]==1 && queries[0]==1 && !queries[2] && !prepared);
+     remove_restore_slot=changed_slot;
+     VkExecGraphicsResult got=graphics_feedback_select(&ex,&draw,&shape,1,(RcRegistryPosition){0},NULL);
+@@ -198,16 +215,18 @@
+     free(draw.samples);
+ }
+ int main(void) {
+-    test(VK_EXEC_RESTORE_READY,0,0);
+-    test(VK_EXEC_RESTORE_READY,1,0);
+-    test(VK_EXEC_RESTORE_READY,0,1);
+-    test(VK_EXEC_RESTORE_STOPPED,0,0);
++    test(VK_EXEC_RESTORE_READY,0,0,NVN_STAGE_FS);
++    test(VK_EXEC_RESTORE_READY,0,0,NVN_STAGE_VS);
++    test(VK_EXEC_RESTORE_READY,0,0,NVN_STAGE_TASK);
++    test(VK_EXEC_RESTORE_READY,1,0,NVN_STAGE_TASK);
++    test(VK_EXEC_RESTORE_READY,0,1,NVN_STAGE_FS);
++    test(VK_EXEC_RESTORE_STOPPED,0,0,NVN_STAGE_VS);
+     puts("ordered sample restore: exact array member, retained sibling, stale input and stop passed");
+ }
+ '''
+ 
+ names = ("graphics_sample_shape_current", "graphics_sample_admit", "graphics_sample_prefix_current",
+-         "graphics_restore_sample", "graphics_sample_query_locked", "graphics_feedback_select")
++         "graphics_restore_sample", "graphics_sample_query_locked", "graphics_stage_samples", "graphics_feedback_select")
+ source = PREFIX + "\n".join(function(DRAW, name) for name in names) + CASES
+ cc = Path(os.environ["CC"])
+ env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))

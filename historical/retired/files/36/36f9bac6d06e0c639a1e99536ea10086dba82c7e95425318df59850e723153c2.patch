@@ -1,0 +1,111 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2448,6 +2448,7 @@
+ 
+ 
+ void vk_texture_alias_probe_counts(uint64_t *producers, uint64_t *assembled);
++uint64_t vk_texture_alias_probe_load_cancels(void);
+ 
+ static int test_current_alias_sample(const GfxBackend *b, pool_t *output_pool, tex_t *source,
+                                      const uint8_t *expected, int mode) {
+@@ -2545,7 +2546,8 @@
+ }
+ 
+ static int test_current_image_alias(const GfxBackend *b, uint8_t *guest, int mode) {
+-    int mixed_load = mode == 8;
++    int canceled_load = mode == 9;
++    int mixed_load = mode == 8 || canceled_load;
+     int partial = mode == 2 || mixed_load, rendered = mode == 6 || mode == 7, raster = mode == 7;
+     enum { DRAW_X = 65, DRAW_Y = 32, DRAW_W = 31, DRAW_H = 19, DRAW_VALUE = 83,
+            LOAD_WIDTH = 64, LOAD_HEIGHT = 64, LOAD_BYTES = LOAD_WIDTH * LOAD_HEIGHT,
+@@ -2607,10 +2609,11 @@
+     const p_copy_b2t original = {.src = (uintptr_t)before, .tex = &old, .r = old_extent};
+     const p_copy_b2t newer_write = {.src = (uintptr_t)patch, .tex = &newer, .r = new_extent};
+     const NVNcopyRegion load_extent = {0, 0, 0, LOAD_WIDTH, LOAD_HEIGHT, 1};
+-    const p_copy_b2t assembled = {.src = (uintptr_t)after, .tex = mixed_load ? &load : &old,
+-                                  .r = mixed_load ? load_extent : old_extent};
++    const p_copy_b2t assembled = {.src = (uintptr_t)after, .tex = mode == 8 ? &load : &old,
++                                  .r = mode == 8 ? load_extent : old_extent};
+     uint64_t writes, combined;
+     vk_texture_alias_probe_counts(&writes, &combined);
++    const uint64_t canceled = vk_texture_alias_probe_load_cancels();
+     tex_t paint = {0};
+     ProbeSampleProgram pipeline = {0};
+     if (raster || mixed_load) {
+@@ -2678,7 +2681,7 @@
+         viewport.v[0][3] = LOAD_HEIGHT;
+         viewport.v[0][5] = 1.0f;
+         next = put(next, OP_VIEWPORTS, &viewport, sizeof viewport);
+-        const p_scissor scissor = {LOAD_X, LOAD_Y, LOAD_W, LOAD_H};
++        const p_scissor scissor = {LOAD_X, LOAD_Y, canceled_load ? 0 : LOAD_W, LOAD_H};
+         next = put(next, OP_SCISSOR, &scissor, sizeof scissor);
+         const p_bind_program bind = {&pipeline.program, 3};
+         next = put(next, OP_BIND_PROGRAM, &bind, sizeof bind);
+@@ -2691,13 +2694,14 @@
+     CHECK(xf_submit(b, stream, next), "ordered native current-byte alias copy completed");
+     uint64_t written_after, combined_after;
+     vk_texture_alias_probe_counts(&written_after, &combined_after);
+-    CHECK(written_after == writes + 2 + (unsigned)(raster || mixed_load) && combined_after == combined + 1,
++    CHECK(written_after == writes + 2 + (unsigned)(raster || mode == 8) &&
++          combined_after == combined + 1 + (unsigned)canceled_load,
+           "actual staged renderer producers and one real composed output (actual %llu / %llu)",
+           (unsigned long long)(written_after - writes), (unsigned long long)(combined_after - combined));
+     b->guest_read((uintptr_t)before, OLD_BYTES);
+-    b->guest_read((uintptr_t)after, mixed_load ? LOAD_BYTES : OLD_BYTES);
++    b->guest_read((uintptr_t)after, mode == 8 ? LOAD_BYTES : OLD_BYTES);
+     CHECK(!memcmp(before, previous, OLD_BYTES), "original native producer survived independently");
+-    CHECK(!memcmp(after, mixed_load ? load_expected : expected, mixed_load ? LOAD_BYTES : OLD_BYTES),
++    CHECK(!memcmp(after, mode == 8 ? load_expected : expected, mode == 8 ? LOAD_BYTES : OLD_BYTES),
+           "all current receiver pixels match exact retained bytes and actual raster");
+     unsigned changed = 0;
+     for (unsigned i = 0; i < OLD_BYTES; i++) changed += expected[i] != previous[i];
+@@ -2710,7 +2714,12 @@
+         if (bad) return bad;
+     }
+     if (raster || mixed_load) b->texture_release(&paint);
+-    if (mixed_load) {
++    if (canceled_load) {
++        CHECK(vk_texture_alias_probe_load_cancels() == canceled + 1,
++              "the actual newly admitted but skipped native attachment was retired");
++        printf("probe-vkexec: current image alias mode 9 prepared a fresh LOAD, canceled its unissued draw and "
++               "retired the native placement; 2 actual writers and 8192 preserved current pixels\n");
++    } else if (mixed_load) {
+         const VkTexImage *new_target = vk_texture_get(&load);
+         CHECK(new_target && new_target->image && new_target->image != a->image && new_target->image != c->image &&
+               !new_target->bound, "actual new attachment received its independently placed native LOAD contents");
+@@ -2773,7 +2782,7 @@
+     const char *alias_setting = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS");
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+-    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 8);
++    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 9);
+     if (current_alias_only) {
+         bad = test_current_image_alias(b, guest, (int)current_alias);
+     } else if (segmented_only) {
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -7502,7 +7502,11 @@
+ }
+ 
+ enum { IMAGE_ALIAS_MAX_WRITE_FRAGMENTS = 8192 };
+-static uint64_t alias_native_producers, alias_native_reconstructions;
++static uint64_t alias_native_producers, alias_native_reconstructions, alias_canceled_target_placements;
++
++uint64_t vk_texture_alias_probe_load_cancels(void) {
++    return __atomic_load_n(&alias_canceled_target_placements, __ATOMIC_ACQUIRE);
++}
+ 
+ void vk_texture_alias_probe_counts(uint64_t *producers, uint64_t *assembled) {
+     *producers = __atomic_load_n(&alias_native_producers, __ATOMIC_ACQUIRE);
+@@ -8032,7 +8036,10 @@
+         lock();
+         Tex *e = nvn_hm_get(&by_key, &alias->key);
+         if (e && e->t.serial == alias->receiver->serial && e->pub.image == alias->result.image &&
+-            !e->pub.gpu_owned && !e->alias_fragment_owner) drop_tex(e, DROP_REPLACED);
++            !e->pub.gpu_owned && !e->alias_fragment_owner) {
++            drop_tex(e, DROP_REPLACED);
++            __atomic_fetch_add(&alias_canceled_target_placements, 1, __ATOMIC_RELAXED);
++        }
+         unlock();
+     }
+     image_alias_release(alias);

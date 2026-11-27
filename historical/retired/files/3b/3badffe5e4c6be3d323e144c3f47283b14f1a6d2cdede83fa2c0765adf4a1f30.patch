@@ -1,0 +1,122 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -4330,6 +4330,7 @@
+                                              vk_exec_resource_position());
+ }
+ 
++static void texture_source_report_entry_locked(const Tex *e);
+ static void texture_source_report_locked(int logical) {
+     int id = vk_texture_pool_slot_locked(vk_exec_texture_pool(), logical);
+     if (id < 0) return;
+@@ -4341,6 +4342,10 @@
+         e = nvn_hm_get(&by_key, &key);
+         if (!e || e->t.serial != slot->t.serial) return;
+     }
++    texture_source_report_entry_locked(e);
++}
++
++static void texture_source_report_entry_locked(const Tex *e) {
+     if (!e->source_canonical) return;
+     static const char *const stages[] = {"unclassified", "mapping acquisition", "operation effects", "registry authority",
+         "host write tracking", "observation race", "snapshot capacity", "snapshot mapping", "snapshot changed",
+@@ -4349,13 +4354,13 @@
+     RcRegistryPosition position = vk_exec_resource_position();
+     rt_log("vk: refused canonical source stage %s result %u; guest %#llx+%#llx object %llu "
+            "format %#x target %d %ux%u levels %u layers %u stride %u; backing intervals %u "
+-           "recording %llu/%llu; uploaded %u retry %u held image %#llx",
++           "recording %llu/%llu; uploaded %u retry %llu held image %#llx",
+            stages[e->source_refusal], e->source_refusal_result, (unsigned long long)e->pub.addr,
+            (unsigned long long)e->t.L.size, (unsigned long long)e->t.serial, e->t.d.format, e->t.d.target,
+            e->t.d.width, e->t.d.height, e->pub.levels, e->pub.layers,
+            nvn_tex_is_linear(&e->t.d) ? nvn_tex_linear_stride(&e->t.d) : 0,
+            mapping ? mapping->count : 0, (unsigned long long)position.scene, (unsigned long long)position.ordinal,
+-           e->uploaded, e->up_retry, (unsigned long long)e->pub.image);
++           e->uploaded, (unsigned long long)e->up_retry, (unsigned long long)e->pub.image);
+     if (!mapping) return;
+     RcRegistryPosition query = e->source_refusal == SOURCE_REFUSAL_EFFECTS ? (RcRegistryPosition){0} : position;
+     for (uint32_t i = 0; i < mapping->count; i++) {
+@@ -5719,7 +5724,10 @@
+     if (!e) e = entry_of(t);
+     else touch(e);
+     if (e) make_fresh(e);
+-    if (e && e->source_canonical && !e->pub.gpu_owned && (e->source_blocked || !source_permission_current(e))) e=NULL;
++    if (e && e->source_canonical && !e->pub.gpu_owned && (e->source_blocked || !source_permission_current(e))) {
++        texture_source_report_entry_locked(e);
++        e=NULL;
++    }
+     if (tex_deferred) e = NULL;
+     unlock();
+     return e ? &e->pub : NULL;
+@@ -8216,6 +8224,9 @@
+     int ok = 0;
+     if (e) {
+         make_fresh(e);
++        rt_log("vk: probe direct native read serial %llu image %#llx at guest %#llx, level %u layer %u",
++               (unsigned long long)e->t.serial, (unsigned long long)(uintptr_t)e->pub.image,
++               (unsigned long long)e->pub.addr, g.level, g.layer0);
+         ok = image_texels(e, &g, r, dst, 0);
+     }
+     unlock();
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -986,6 +986,19 @@
+ static void pinned_texel_bytes(void *context, uint64_t offset, uint64_t size) {
+     (void)offset;
+     *(uint64_t *)context += size;
++}
++
++static void probe_replacement_native(const char *phase,const tex_t *replacement,const tex_t *old_pin) {
++    const VkTexImage *old_image=vk_texture_get(old_pin);
++    const VkTexImage *new_image=vk_texture_get(replacement);
++    view_t first={.set_levels=1,.nlevels=1,.set_layers=1,.nlayers=1};
++    NVNcopyRegion pixel={0,0,0,1,1,1};
++    uint32_t value=0;
++    int readable=vk_texture_read_image(replacement,&first,&pixel,(uint8_t *)&value,4,4);
++    printf("probe-vkexec: replacement %s old serial %llu native %#llx new serial %llu selected %#llx direct native %d pixel %#x\n",
++           phase, (unsigned long long)old_pin->serial, (unsigned long long)(uintptr_t)(old_image?old_image->image:VK_NULL_HANDLE),
++           (unsigned long long)replacement->serial, (unsigned long long)(uintptr_t)(new_image?new_image->image:VK_NULL_HANDLE),
++           readable, value);
+ }
+ 
+ // Real recorded descriptors provide the same pin identity to the clear and its later read after address replacement.
+@@ -1136,7 +1149,8 @@
+                   (unsigned long long)replacement.serial);
+             CHECK(next->image != image, "replacement serial %llu reused still-held native image %#llx",
+                   (unsigned long long)replacement.serial, (unsigned long long)(uintptr_t)image);
+-        }
++            probe_replacement_native("before historical RT",&replacement,pin);
++        } else if(pass==4) probe_replacement_native("after inherited historical RT",&replacement,pin);
+     }
+     for (unsigned lv = 0; lv < LEVELS; lv++) {
+         unsigned side = SIDE >> lv;
+@@ -1186,6 +1200,22 @@
+     int w = 0, h = 0, inside = 0, xfer_bytes = 0;
+     int bad = test_sync(b, guest, &first, &last) || test_present(b, guest, &w, &h);
+     int sync_bad = bad;
++    int zero_bytes = 0;
++    if (!bad) bad = test_clear(b, guest, &inside);
++    if (!bad) printf("probe-vkexec: scoped public color/depth clears passed (%d scissored texels)\n", inside);
++    if (!bad) bad = test_c0() || test_zero(b, guest, &zero_bytes);
++    if (!bad) printf("probe-vkexec: scoped fixed c0/zero checks passed (%d bytes)\n", zero_bytes);
++    if (!bad) bad = test_pinned_clear(b, guest);
++    b->finish();
++    vk_pipeline_shutdown();
++    vk_exec_draw_shutdown();
++    vk_exec_xfer_shutdown();
++    vk_backend_shutdown();
++    const long errors = vk_validation_errors_total();
++    printf("probe-vkexec: scoped RT/pinned/fixed %s (%ld validation errors)\n",
++           bad || errors ? "FAILED" : "passed", errors);
++    return bad || errors ? 1 : 0;
++#if 0  // shader-census dependent remainder of this entry point
+     if (!bad) bad = test_clear(b, guest, &inside);
+     int draw_bad = 0, drawn = 0, tries = 0, dispatched = 0;
+     if (!bad) bad = draw_bad = vk_pipeline_selftest() || test_draw(b, guest, &drawn, &tries, &dispatched);
+@@ -1249,4 +1279,6 @@
+     printf("probe-vkexec: empty pool part passed (a zero-byte pool at the start of another: no Vulkan objects, lookups "
+            "there find the other pool before and after its Finalize)\n");
+     return 0;
+-}
++
++#endif
++}

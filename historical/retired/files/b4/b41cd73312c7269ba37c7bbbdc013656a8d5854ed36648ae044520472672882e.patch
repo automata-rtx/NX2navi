@@ -1,0 +1,48 @@
+diff --git a/tests/native_image_baseline_fixture.c b/tests/native_image_baseline_fixture.c
+index ae6fff8..3074680 100644
+--- a/tests/native_image_baseline_fixture.c
++++ b/tests/native_image_baseline_fixture.c
+@@ -353,13 +353,8 @@ static void nonaffine_current_same_provider_leaves_image_only(void) {
+ static void mixed_registry_physical_identity(void) {
+     open_origin(0, 131);
+     complete_origin();
+-    read.ordinal = 4;
+-    const RcRegistryPosition write = {7, 3};
+-    assert(rc_registry_declare_through(registry, read) == RC_REGISTRY_OK);
+     VkMemImageAliasBaseline *owner = NULL;
+-    assert(vk_mem_image_alias_baseline_capture(guest, physical.size, mapping, map_count, read, &owner) ==
+-        RC_REGISTRY_OK && owner);
+-
++    assert(capture(&owner) == RC_REGISTRY_OK && owner);
+     uint32_t count, fragments;
+     const RcRegistryBufferSpan *spans = vk_mem_image_alias_baseline_spans(owner, &count);
+     assert(count == 1 && spans[0].native.allocation == physical.publication && !spans[0].native.incarnation);
+@@ -369,14 +364,26 @@ static void mixed_registry_physical_identity(void) {
+         read, output, 3, &fragments, &failure) == RC_REGISTRY_OK);
+     assert(fragments == 1 && output[0].baseline == 0 && output[0].fragment.interval.range.size == 128 &&
+         !rc_registry_position_valid(output[0].fragment.output));
++    vk_mem_image_alias_baseline_release(&owner);
++
++    const RcRegistryPosition write = {7, 3};
++    const RcSourceRange written = {mapping[0].range.backing, 32, 16};
++    RcRegistryWrite ticket;
++    assert(rc_registry_write_begin_at(registry, written, RC_REGISTRY_BUFFER, write, &ticket) == RC_REGISTRY_OK);
++    read.ordinal = 4;
++    assert(rc_registry_declare_through(registry, read) == RC_REGISTRY_OK);
++    assert(vk_mem_image_alias_baseline_capture(guest, physical.size, mapping, map_count, read, &owner) ==
++        RC_REGISTRY_OK && owner);
++    spans = vk_mem_image_alias_baseline_spans(owner, &count);
++    assert(rc_registry_native_image_snapshot_mixed(registry, &spans[0].interval, 1, spans, count,
++        read, output, 3, &fragments, &failure) == RC_REGISTRY_BLOCKED && !fragments && failure.blocker.id == ticket.id);
+ 
+     RcRegistryBufferSpan placed = spans[0];
+     placed.interval.address += 32;
+     placed.interval.range.offset += 32;
+     placed.interval.range.size = 16;
+     placed.native.offset += 32;
+-    RcRegistryWrite ticket;
+-    assert(rc_registry_write_begin_at(registry, placed.interval.range, RC_REGISTRY_BUFFER, write, &ticket) == RC_REGISTRY_OK);
++    assert(rc_range_equal(placed.interval.range, written));
+     assert(rc_registry_buffer_write_record(registry, ticket, placed, write) == RC_REGISTRY_OK);
+     assert(rc_registry_native_image_snapshot_mixed(registry, &spans[0].interval, 1, spans, count,
+         read, output, 3, &fragments, &failure) == RC_REGISTRY_OK);

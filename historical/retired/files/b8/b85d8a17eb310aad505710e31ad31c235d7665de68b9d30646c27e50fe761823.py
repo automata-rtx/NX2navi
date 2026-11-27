@@ -1,0 +1,134 @@
+"""The published image identity must describe the descriptor's actual view, including stand-ins."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+from bind_recipe_check import function
+
+ROOT = Path(__file__).resolve().parents[1]
+CC = Path(os.environ["CC"])
+source = (ROOT / "runtime/vk_exec_draw.c").read_text()
+prefix = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint64_t VkImage, VkImageView, VkSampler;
+typedef int VkImageLayout;
+#define VK_NULL_HANDLE 0
+#define VK_IMAGE_LAYOUT_GENERAL 1
+#define VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT 2
+#define VK_IMAGE_ASPECT_DEPTH_BIT 1
+#define VK_IMAGE_ASPECT_STENCIL_BIT 2
+#define VK_IMAGE_VIEW_TYPE_3D 3
+#define NVN_HANDLE_TEX(handle) ((int)((handle)&0xfffff))
+enum { VK_TEXTURE_REGISTRATION_CURRENT, VK_TEXTURE_REGISTRATION_EXACT,
+       VK_TEXTURE_REGISTRATION_ABSENT=-1, VK_TEXTURE_REGISTRATION_GONE=-2 };
+typedef struct {VkSampler sampler;VkImageView imageView;VkImageLayout imageLayout;} VkDescriptorImageInfo;
+typedef struct {uint16_t type;int flags,exact,format;} GfxShaderRes;
+typedef struct {int dummy;} view_t;
+typedef struct {VkImage image;int skip,aspect;} VkTexImage;
+typedef struct {int mo_ovr_on;} TestDraw;
+typedef struct {int nfbl;TestDraw *dc;} VkExec;
+typedef struct {uint64_t registration;int native_slot;} VkTextureReadKey;
+typedef struct {const VkTexImage *image;view_t view;int has_view,native_slot,historical;uint64_t registration;} VkTextureSample;
+typedef enum {VK_TEXTURE_SAMPLE_READY,VK_TEXTURE_SAMPLE_FALLBACK,VK_TEXTURE_SAMPLE_GONE,
+              VK_TEXTURE_SAMPLE_ABSENT} VkTextureSampleStatus;
+enum {VK_TEXTURE_READ_REQUIRED=1,VK_TEXTURE_READ_FORCE_COMPAT=2};
+static int vk_dlaa_swap_img,twin_dispatch;
+static struct {struct {VkImageView view;} img[1];VkSampler samp_shadow,samp;} Z={{{9}},5,6};
+static VkTexImage texture={7,2,0};
+static const VkTexImage old_texture={18,0,0};
+static int history,raw_lookups,slot_offset,notes,failed,typed_ready;
+static void vk_exec_registration_gone(VkExec *ex,int logical){assert(ex&&logical==1);failed++;}
+static int available=1,view_available=1;
+static VkImage selected_image=7;
+static int flat3d_pool_consuming;
+static VkTextureSampleStatus vk_texture_resolve_sample_locked(int id,unsigned flags,VkTextureSample *out){
+    assert(id==1);(void)flags;
+    *out=(VkTextureSample){.native_slot=1+slot_offset,.historical=history};
+    if(history==VK_TEXTURE_REGISTRATION_EXACT){out->image=&old_texture;return VK_TEXTURE_SAMPLE_READY;}
+    if(history==VK_TEXTURE_REGISTRATION_GONE)return VK_TEXTURE_SAMPLE_GONE;
+    if(history==VK_TEXTURE_REGISTRATION_ABSENT)return VK_TEXTURE_SAMPLE_ABSENT;
+    if(typed_ready){out->image=&texture;out->registration=382;return VK_TEXTURE_SAMPLE_READY;}
+    return VK_TEXTURE_SAMPLE_FALLBACK;
+}
+static int vk_texture_registration_expected_locked(int id,VkImage *image){assert(id==1&&!image);return history;}
+static int registered_slot_locked(int id){return id+slot_offset;}
+static void vk_texture_registration_note_locked(int id,const VkTexImage *image,const view_t *view,int hv){
+    assert(id==1+slot_offset&&image&&view&&!hv);notes++;
+}
+static const VkTexImage *vk_texture_by_id_locked(int id,view_t *v,int *hv){
+    assert(id==1+slot_offset);raw_lookups++;*v=(view_t){0};*hv=0;return available?&texture:NULL;
+}
+static const VkTexImage *vk_texture_exact_by_id_locked(int id,view_t *v,int *hv){return vk_texture_by_id_locked(id,v,hv);}
+static const VkTexImage *vk_texture_writable_locked(const VkTexImage *i){return i;}
+static VkImageView get_view_actual(VkExec *e,const VkTexImage *i,const view_t *v,int hv,uint16_t type,int storage,VkImage *actual,int required){
+    (void)e;(void)v;(void)hv;(void)type;(void)storage;(void)required;*actual=i==&old_texture?i->image:selected_image;return view_available?8:0;
+}
+static int in_fbl(VkExec *e,VkImage i){(void)e;return i==7;}
+static int vk_exec_view_aspect(const VkTexImage *i,const view_t *v,int hv){(void)i;(void)v;(void)hv;return 0;}
+static VkSampler vk_sampler_point_by_id_locked(int id){(void)id;return 3;}
+static VkSampler vk_sampler_compare_by_id_locked(int id){(void)id;return 3;}
+static VkSampler vk_sampler_detail_by_id_locked(int id,int skip){(void)id;(void)skip;return 3;}
+static VkSampler vk_sampler_by_id_locked(int id){(void)id;return 3;}
+static int res_view_type(uint16_t type){(void)type;return 0;}
+static int dummy_index(int type,int ms){(void)type;(void)ms;return 0;}
+static VkImageView storage_dummy(int di,int format){(void)di;(void)format;return 10;}
+'''
+main = r'''
+int main(void){
+    TestDraw dc={0};VkExec ex={.nfbl=1,.dc=&dc};GfxShaderRes r={0};VkDescriptorImageInfo descriptor;VkImage image;
+    assert(tex_info_full(&ex,&r,1,0,1,&descriptor,&image,0,NULL)==1);
+    assert(image==7 && descriptor.imageView==8 && descriptor.imageLayout==2);
+    view_available=0;
+    assert(!tex_info_full(&ex,&r,1,0,1,&descriptor,&image,0,NULL));
+    assert(!image && descriptor.imageView==9 && descriptor.imageLayout==1);
+    assert(!tex_info_full(&ex,&r,1,1,0,&descriptor,&image,1,NULL));
+    assert(!image && descriptor.imageView==10 && !descriptor.sampler && descriptor.imageLayout==1);
+    available=0;view_available=1;
+    assert(!tex_info_full(&ex,&r,1,0,0,&descriptor,&image,1,NULL));
+    assert(!image && descriptor.imageView==9 && descriptor.imageLayout==1);
+    available=1;
+    assert(tex_info_full(&ex,&r,1,0,1,&descriptor,&image,1,NULL)==1);
+    assert(image==7 && descriptor.imageView==8 && descriptor.imageLayout==2);
+    selected_image=17;
+    assert(tex_info_full(&ex,&r,1,0,1,&descriptor,&image,1,NULL)==1);
+    assert(image==17 && descriptor.imageView==8 && descriptor.imageLayout==1);
+    int previous=raw_lookups;history=VK_TEXTURE_REGISTRATION_EXACT;
+    assert(!tex_info_full(&ex,&r,1,0,1,&descriptor,&image,1,NULL));
+    assert(image==18 && descriptor.imageView==8 && raw_lookups==previous);
+    history=VK_TEXTURE_REGISTRATION_ABSENT;
+    assert(!tex_info_full(&ex,&r,1,0,1,&descriptor,&image,1,NULL));
+    assert(!image && descriptor.imageView==9 && raw_lookups==previous);
+    assert(!tex_info_full(&ex,&r,1,1,0,&descriptor,&image,1,NULL));
+    assert(!image && descriptor.imageView==10 && raw_lookups==previous && !failed);
+    history=VK_TEXTURE_REGISTRATION_GONE;
+    descriptor.imageView=31;
+    assert(!tex_info_full(&ex,&r,1,0,1,&descriptor,&image,1,NULL));
+    assert(!image && descriptor.imageView==31 && raw_lookups==previous && failed==1);
+    history=VK_TEXTURE_REGISTRATION_EXACT;
+    assert(!tex_info_full(&ex,&r,1,1,0,&descriptor,&image,1,NULL));
+    assert(!image && descriptor.imageView==31 && raw_lookups==previous && failed==2);
+    history=0;slot_offset=8;selected_image=7;
+    assert(tex_info_full(&ex,&r,1,0,1,&descriptor,&image,0,NULL)==1);
+    assert(image==7&&raw_lookups==previous+1&&notes);
+    typed_ready=1;
+    VkTextureReadKey chosen;
+    for(int demanded=0;demanded<=1;demanded++){
+        assert(tex_info_full(&ex,&r,1,0,1,&descriptor,&image,demanded,&chosen)==1);
+        assert(chosen.registration==382&&chosen.native_slot==9&&image==7&&raw_lookups==previous+1);
+    }
+    puts("descriptor provenance: incompatible/absent views retain only stand-in identity; valid views retain exact image");
+}
+'''
+env = dict(os.environ, PATH=str(CC.parent) + os.pathsep + os.environ.get("PATH", ""))
+work = ROOT / "build/test"
+work.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(prefix="descriptor-provenance-", dir=work) as temporary:
+    path = Path(temporary) / "check.c"
+    definition = source[source.rindex("static int tex_info_full("):]
+    path.write_text(prefix + function(definition, "tex_info_full") + main)
+    exe = path.with_suffix(".exe")
+    subprocess.run([str(CC), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=undefined", "-fsanitize-trap=all", str(path), "-o", str(exe)], env=env, check=True)
+    subprocess.run([str(exe)], env=env, check=True)

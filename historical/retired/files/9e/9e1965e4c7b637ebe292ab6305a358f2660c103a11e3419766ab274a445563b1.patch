@@ -1,0 +1,213 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -12516,6 +12516,88 @@
+     return VK_EXEC_GRAPHICS_READY;
+ }
+ 
++void vk_texture_probe_load_hook_seed(const VkTextureAliasRead *, unsigned slot);
++void vk_texture_probe_seeded_direct_source(int logical, const VkTextureSample *sample);
++
++static void probe_seeded_sample_key(const GfxShader *shader, int role) {
++    if (!shader) return;
++    const uint8_t *key = gfx_shader_key(shader);
++    if (!key) return;
++    char hex[65];
++    for (size_t i = 0; i < 32; i++) snprintf(&hex[i*2], 3, "%02x", key[i]);
++    rt_log("vk: seeded direct shader role %d key %s", role, hex);
++}
++
++static void probe_seeded_direct_sample(const VkExec *ex, const VkExecGraphicsDraw *draw,
++    const VkExecGraphicsPassShape *shape, const GfxShaderRes *resource, int role, unsigned member,
++    const VkTextureSample *sample, uint64_t handle, RcRegistryPosition attempted, int ordered,
++    int initial, int status, int restoring, const char *predicate) {
++    unsigned seeds = 0;
++    for (unsigned i = 0; i < 8; i++) seeds += !!draw->attachment_seeds[i];
++    if (!seeds || !ordered || !cfg_bool("NX2NAVI_GRAPHICS_PREP_TRACE")) return;
++    static unsigned observations;
++    if (__atomic_fetch_add(&observations, 1, __ATOMIC_RELAXED) >= 8) return;
++    const RcRegistryPosition read = vk_exec_resource_position();
++    rt_log("vk: seeded direct refusal program %llu opcode %u read %llu/%llu original %llu/%llu attempted %llu/%llu "
++           "predicate %s role %d member %d slot %u bind %d type %d exact %u logical %u sampler %u "
++           "initial %d ordered %d status %d restoring %d scope %llu publication %llu "
++           "seeds %u retained %u pass-open %u shape-open %u feedback-mode %d feedback-mask %#x "
++           "shape %ux%u colors %u depth %p tonemap %ux%u hud %u",
++           (unsigned long long)draw->program_serial, draw->opcode, (unsigned long long)read.scene,
++           (unsigned long long)read.ordinal, (unsigned long long)draw->read_position.scene,
++           (unsigned long long)draw->read_position.ordinal, (unsigned long long)attempted.scene,
++           (unsigned long long)attempted.ordinal, predicate, role, member, resource->slot, resource->binding,
++           resource->type, resource->exact, NVN_HANDLE_TEX(handle), NVN_HANDLE_SAMP(handle), initial, ordered, status,
++           restoring, (unsigned long long)draw->registration, (unsigned long long)vk_texture_registration_publication(),
++           seeds, draw->sample_count, ex->in_pass, shape->in_pass, vk_ctx()->feedback, shape->fbl_mask,
++           shape->pass_w, shape->pass_h, shape->pass_ncolor, (void *)shape->depth.image,
++           shape->tonemap_extent.width, shape->tonemap_extent.height, shape->hud_alpha_attachment);
++    const GfxShader *stages[] = {draw->state.vs, draw->state.ts, draw->state.fs};
++    const int roles[] = {draw->mesh ? NVN_STAGE_MESH : NVN_STAGE_VS, NVN_STAGE_TASK, NVN_STAGE_FS};
++    unsigned inventory = 0;
++    for (unsigned s = 0; s < 3; ++s) {
++        probe_seeded_sample_key(stages[s], roles[s]);
++        if (!stages[s]) continue;
++        const GfxShaderRes *resources;
++        int count = gfx_shader_resources(stages[s], GFX_RES_TEX, &resources);
++        for (int r = 0; r < count; ++r) {
++            const GfxShaderRes *res = &resources[r];
++            if (res->pool || res->slot < 0 || res->slot >= 128) continue;
++            int slots = res->count ? res->count : 1;
++            if (slots > 128 - res->slot) slots = 128 - res->slot;
++            for (int k = 0; k < slots; ++k) {
++                const uint64_t h = ex->tex[roles[s]][res->slot+k];
++                if (!h) continue;
++                if (inventory++ >= 64) continue;
++                const GraphicsSample *found = NULL;
++                for (unsigned j = 0; j < draw->sample_count; ++j) {
++                    const GraphicsSample *selected = &draw->samples[j];
++                    if (selected->stage == (int)s && selected->resource == res && selected->member == k &&
++                        selected->handle == h) { found = selected; break; }
++                }
++                const int failed = roles[s] == role && res == resource && k == (int)member && h == handle;
++                rt_log("vk: seeded direct member role %d slot %d member %d binding %d kind %d exact %u "
++                       "logical %u fate %s image %p hold %u alias %u addr %#llx format %d mip/layers %u/%u",
++                       roles[s], res->slot, k, res->binding, res->type, res->exact, NVN_HANDLE_TEX(h),
++                       failed ? "refused" : found ? "retained" : "unreached",
++                       (void *)(found ? found->image.image : VK_NULL_HANDLE), !!(found && found->hold),
++                       !!(found && found->alias), (unsigned long long)(found ? found->image.addr : 0),
++                       found ? found->image.format : 0, found ? found->image.levels : 0, found ? found->image.layers : 0);
++            }
++        }
++    }
++    if (inventory > 64) rt_log("vk: seeded direct inventory omitted %u members", inventory - 64);
++    vk_texture_probe_seeded_direct_source(NVN_HANDLE_TEX(handle), sample);
++    for (unsigned i = 0; i < 9; ++i) {
++        const VkExecTarget *peer = i == 8 ? &shape->depth : &shape->color[i];
++        if (peer->image) rt_log("vk: seeded direct peer slot %u image %p guest %#llx format %u aspect %#x "
++            "extent %ux%u level %u layer %u+%u bc %p", i, (void *)peer->image,
++            (unsigned long long)(peer->img ? peer->img->addr : 0), peer->format, peer->aspect,
++            peer->width, peer->height, peer->level, peer->base_layer, peer->layers, (void *)peer->bc_backing);
++        if (i < 8 && draw->attachment_seeds[i]) vk_texture_probe_load_hook_seed(draw->attachment_seeds[i], i);
++    }
++}
++
+ static VkExecGraphicsResult graphics_stage_samples(VkExec *ex, VkExecGraphicsDraw *draw,
+     const VkExecGraphicsPassShape *shape, const GfxShader *shader, int stage, int nvn_stage, int ordered,
+     RcRegistryPosition attempted, VkExecGpaSampleScope **pending, uint32_t *overlap) {
+@@ -12547,6 +12629,7 @@
+                 VkTextureSampleStatus status = restoring ? VK_TEXTURE_SAMPLE_PREPARE :
+                     graphics_select_sample_locked(logical, flags, &sample, &alias, &alias_shape, &alias_failure);
+                 const int historical = sample.historical;
++                const int initial = status;
+                 if (status == VK_TEXTURE_SAMPLE_UNAVAILABLE) {
+                     VkExecGraphicsResult result = ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+                     vk_exec_graphics_failure_set(draw, &(VkExecPreparationFailure){.owner = VK_EXEC_PREPARATION_IMAGE,
+@@ -12611,6 +12694,10 @@
+                         ? VK_EXEC_PREPARATION_ORDER : VK_EXEC_PREPARATION_PLACEMENT;
+                     int detail = status == VK_TEXTURE_SAMPLE_READY
+                         ? (sample.image ? RC_REGISTRY_UNSUPPORTED : RC_REGISTRY_STALE) : (int)status;
++                    probe_seeded_direct_sample(ex, draw, shape, resource, nvn_stage, k, &sample, handle,
++                        attempted, ordered, initial, status, restoring,
++                        status != VK_TEXTURE_SAMPLE_READY ? "resolver-did-not-issue-ready" :
++                        !sample.image ? "ready-image-unavailable" : "selected-view-shape-incompatible");
+                     return graphics_sample_failure(draw, ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED,
+                                                    reason, detail, nvn_stage, logical, (RcInterval){0});
+                 }
+@@ -12641,6 +12728,8 @@
+                     VkExecGraphicsResult refused = ordered
+                         ? (sample.canonical || restoring ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_COMPAT)
+                         : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                    probe_seeded_direct_sample(ex, draw, shape, resource, nvn_stage, k, &sample, handle,
++                        attempted, ordered, initial, status, restoring, "ready-image-retention-refused");
+                     return graphics_sample_failure(draw, refused, VK_EXEC_PREPARATION_PLACEMENT,
+                                                    RC_REGISTRY_STALE, nvn_stage, logical, (RcInterval){0});
+                 }
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -11208,6 +11208,91 @@
+     }
+     out->native_slot = native;
+     return result;
++}
++
++void vk_texture_probe_load_hook_seed(const VkTextureAliasRead *alias, unsigned slot) {
++    const VkTexImage *target = &alias->result;
++    const RcRegistryPosition read = alias->read;
++    rt_log("vk: seeded LOAD receiver read %llu/%llu slot %u target %p predecessor %p serial %llu fmt %u "
++           "extent %ux%ux%u aspect %#x mip-count %u layer-count %u newly-created %u "
++           "native sources %u raw slices %u image fragments %u baseline %u",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, slot,
++        (void *)target->image, (void *)alias->predecessor, (unsigned long long)alias->receiver->serial,
++        target->format, target->width, target->height, target->depth, target->aspect, target->levels, target->layers,
++        alias->target_created, alias->source_count, alias->buffer_count, alias->fragment_count, !!alias->baseline);
++    typedef struct { RcRegistryPosition output; uint64_t image, allocation, bytes; unsigned fragments; } Origin;
++    Origin group[8] = {0};
++    unsigned used = 0, omitted = 0;
++    for (unsigned i = 0; i < alias->fragment_count; ++i) {
++        const RcRegistryNativeImageSnapshotFragment *fragment = &alias->fragments[i];
++        const RcRegistryNativeImageFragment *part = &fragment->fragment;
++        unsigned j = 0;
++        for (; j < used; ++j)
++            if (!rc_registry_position_compare(group[j].output, part->output) && group[j].image == part->binding.image &&
++                group[j].allocation == fragment->native_buffer.allocation) break;
++        if (j == used) {
++            if (used == sizeof group / sizeof *group) { omitted++; continue; }
++            group[used++] = (Origin){.output=part->output, .image=part->binding.image,
++                                    .allocation=fragment->native_buffer.allocation};
++        }
++        group[j].bytes += part->interval.range.size;
++        group[j].fragments++;
++    }
++    for (unsigned i = 0; i < used; ++i)
++        rt_log("vk: seeded LOAD producer slot %u output %llu/%llu image %#llx allocation %llu bytes %#llx fragments %u omitted %u",
++            slot, (unsigned long long)group[i].output.scene, (unsigned long long)group[i].output.ordinal,
++            (unsigned long long)group[i].image, (unsigned long long)group[i].allocation,
++            (unsigned long long)group[i].bytes, group[i].fragments, omitted);
++}
++
++void vk_texture_probe_seeded_direct_source(int logical, const VkTextureSample *sample) {
++    const TextureRegistration *history;
++    int native = -1;
++    const int kind = texture_registration_resolve(logical, &history, &native);
++    const VkTexImage *actual = sample->image;
++    rt_log("vk: seeded direct selected logical %d native %d scope-kind %d sample-native %d registration %llu "
++           "canonical %u historical %u actual %p addr %#llx format %u extent %ux%ux%u type/view %u/%u "
++           "levels/layers %u/%u samples %u scale %u skip %u bound %u gpu-owned %u gone %u preserve %u view %u "
++           "mip %u/%u/%u layer %u/%u/%u",
++           logical, native, kind, sample->native_slot, (unsigned long long)sample->registration, sample->canonical,
++           sample->historical, (void *)(actual ? actual->image : VK_NULL_HANDLE),
++           (unsigned long long)(actual ? actual->addr : 0), actual ? actual->format : 0,
++           actual ? actual->width : 0, actual ? actual->height : 0, actual ? actual->depth : 0,
++           actual ? actual->type : 0, actual ? actual->view_type : 0, actual ? actual->levels : 0,
++           actual ? actual->layers : 0, actual ? actual->samples : 0, actual ? actual->scale : 0,
++           actual ? actual->skip : 0, actual ? actual->bound : 0, actual ? actual->gpu_owned : 0,
++           actual ? actual->gone : 0, actual ? actual->preserve_pool_bytes : 0, sample->has_view,
++           sample->view.set_levels, sample->view.base_level, sample->view.nlevels,
++           sample->view.set_layers, sample->view.min_layer, sample->view.nlayers);
++    if (kind == VK_TEXTURE_REGISTRATION_CURRENT && native >= 0 && native < ntslots) {
++        const TexSlot *slot = &tslots[native];
++        if (!slot->registration) return;
++        const tex_t *descriptor = &slot->registration->descriptor;
++        TexKey key;
++        make_key(descriptor, &key);
++        const Tex *current = texture_binding_entry(slot, native);
++        const Tex *recipe = nvn_hm_get(&by_key, &key);
++        rt_log("vk: seeded direct recipe registration %llu material %llu guest %#llx+%#llx format %u "
++               "extent %dx%dx%d levels %d samples %d cache %p by-key %p bucket generation %u/%u",
++               (unsigned long long)texture_slot_registration(native), (unsigned long long)descriptor->serial,
++               (unsigned long long)(uintptr_t)descriptor->mem, (unsigned long long)descriptor->L.size,
++               descriptor->d.format, descriptor->d.width, descriptor->d.height, descriptor->d.depth,
++               descriptor->d.levels, descriptor->d.samples, (void *)current, (void *)recipe,
++               slot->cgen, agen[sinfo[native] & 0xffff]);
++        unsigned logged = 0;
++        for (const Tex *entry = nvn_hm_get(&by_addr, &key.addr); entry; entry = entry->next_at) {
++            if (logged++ >= 16) break;
++            const VkTexImage *pub = &entry->pub;
++            rt_log("vk: seeded direct provider image %p material %llu format %u extent %ux%ux%u levels/layers %u/%u "
++                   "selected %u recipe %u cache %u released %u superseded %u overwritten %u retiring %u gone %u "
++                   "gpu-owned %u bound %u preserve %u projection %u allocation %p output %llu/%llu",
++                   (void *)pub->image, (unsigned long long)entry->t.serial, pub->format,
++                   pub->width, pub->height, pub->depth, pub->levels, pub->layers, actual == pub, entry == recipe, entry == current,
++                   entry->released, entry->superseded, entry->overwritten, entry->retiring, pub->gone, pub->gpu_owned,
++                   pub->bound, pub->preserve_pool_bytes, entry->alias_fragment_owner, (void *)entry->alloc,
++                   (unsigned long long)entry->native_write.scene, (unsigned long long)entry->native_write.ordinal);
++        }
++    }
+ }
+ 
+ int vk_texture_sample_wait_gpa_locked(VkExec *ex, int logical) {

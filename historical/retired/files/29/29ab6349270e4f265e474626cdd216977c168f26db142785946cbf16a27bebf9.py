@@ -1,0 +1,448 @@
+"""Verify the accepted array checkpoint and relink the converted CPU texture slice."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import file_digest, sha256
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import struct
+import subprocess
+from zipfile import ZIP_DEFLATED, ZipFile
+
+
+OUT = Path(__file__).resolve().parent
+REPO = OUT.parents[1]
+HYBRID = OUT.parent / "compatibility-9e33-current-allocator"
+FEEDBACK = OUT.parent / "resource-core-hybrid-01-feedback"
+SECOND = OUT.parent / "resource-core-hybrid-02"
+PREVIOUS = OUT.parent / "resource-core-hybrid-03"
+CENSUS = Path("D:/NX2NaviPrivateDiagnostics/resource-path-checkpoints/playable-original-access-census")
+SOURCE = Path(os.environ["TEMP"]) / "nx2-gameplay-audit/sampled-corpus/archived-input"
+BASELINE = OUT / "baseline"
+HYBRID_SHA = "7b916239161c4d87943d892858413502b03b781bce78f4f0a95e5e06f3a6a8c9"
+HYBRID_MANIFEST_SHA = "d00769a7653dd23b2db66277ef3190773ca71de07c96200b90f40f04bdd8fd92"
+HYBRID_ARCHIVE_SHA = "2aa37283970fe6fbc70163923396cdff92169dcbba2209868733d552c8de3c8b"
+CENSUS_MANIFEST_SHA = "28cf8ec1319b0d1c55213771984d9eabc432d724b5a115add8df267e370e4d59"
+CENSUS_INPUT_SHA = "8ec4e2d58ba918af9526ca5916b583f8dea8e00f7b96602ddd62c1fda6817918"
+FEEDBACK_SHA = "96278e2b5d344c3e60094c9ee2c37baa7056243db0a5bdec701b3b2d9e3cd44b"
+FEEDBACK_MANIFEST_SHA = "62cea632242267b6a9986c0fdcf65041b511237d16f7ec64c827a3a327d67f0f"
+FEEDBACK_ARCHIVE_SHA = "9cabed777d132dd0cb7ccb124c9a1d0773856224cfcee39f3a10108054dbcc10"
+SECOND_SHA = "8999cb761433c3c9f11f755fb0598ccd275910c581ff9638f88c68386a0757db"
+SECOND_MANIFEST_SHA = "1051a2c581c3487e48f0280565ccf82194410ecaa82c6dec22aa308656c97b47"
+SECOND_ARCHIVE_SHA = "af1419d95c2b54cdadce97593426ef5f10e09bb2917f4b4f56ebc52fda74da44"
+PREVIOUS_SHA = "43bd0dc103ac89e84429e35c95ccc3fadf03adc6d446914e2bb0d6e1b6ad4dea"
+PREVIOUS_MANIFEST_SHA = "118d86cd63e1b0643d605d27ea27f0385fae12be2a25320bf268e587554e1956"
+PREVIOUS_ARCHIVE_SHA = "29d5ad741f2a75e1d832afd9e0650401dfdba4d2b99bb3b59558b6828e66d638"
+CONVERTED_UNITS = {"vk_exec_draw.c", "vk_texture.c"}
+CONVERTED_PRIVATE = {
+    "runtime/vk_texture_content.h", "runtime/vk_cpu_sample.h",
+    "runtime/vk_cpu_sample_source.inc", "runtime/vk_cpu_sample_draw.inc",
+}
+
+
+def read_json(path):
+    return json.loads(path.read_bytes())
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+
+def file_hash(path):
+    with Path(path).open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def check_hash(path, expected):
+    require(Path(path).is_file() and file_hash(path) == expected, f"Input does not match its pin: {path}")
+
+
+def check_hashes(inputs):
+    for path, expected in inputs.items():
+        check_hash(path, expected)
+
+
+def materialize(path, data):
+    if not path.is_file() or path.read_bytes() != data:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
+def read_response(path):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    require(all(re.fullmatch(r'"[^"\r\n]+"', line) for line in lines), f"Unsupported object list: {path}")
+    paths = [Path(line[1:-1]) for line in lines]
+    require(len(paths) == len(set(paths)), f"Duplicate objects: {path}")
+    return paths
+
+
+def verify_hybrid():
+    manifest = HYBRID / "input-manifest.json"
+    check_hash(manifest, HYBRID_MANIFEST_SHA)
+    hybrid = read_json(manifest)
+    check_hash(HYBRID / "ocarina.exe", HYBRID_SHA)
+    check_hash(HYBRID / "source-overlay.zip", HYBRID_ARCHIVE_SHA)
+    check_hash(hybrid["parent_archive"], hybrid["parent_archive_sha256"])
+    check_hash(HYBRID / "link.rsp", hybrid["link_response_sha256"])
+    check_hash(CENSUS / "verified-build.json", CENSUS_MANIFEST_SHA)
+    check_hash(SOURCE.parent / "input-manifest.json", CENSUS_INPUT_SHA)
+
+    census = read_json(CENSUS / "verified-build.json")
+    archived_inputs = read_json(SOURCE.parent / "input-manifest.json")["inputs"]
+    require(census["baseline_link_inputs"] == hybrid["baseline_link_inputs"] and
+            census["external"] == hybrid["generated_or_external_inputs"],
+            "Hybrid and census disagree on archived link inputs")
+    require(len(set(archived_inputs) - set(hybrid["stock_source_inputs"])) == 4 and
+            set(hybrid["stock_source_inputs"]) <= set(archived_inputs), "Unexpected archived source inventory")
+
+    allowed_objects = {Path(path): value for key in ("baseline_link_inputs", "recompiled_objects")
+                       for path, value in hybrid[key].items()}
+    ordered_objects = read_response(HYBRID / "link.rsp")
+    linked = {str(path): allowed_objects[path] for path in ordered_objects}
+    check_hashes(linked)
+    check_hashes(hybrid["generated_or_external_inputs"])
+    return hybrid, archived_inputs, ordered_objects, linked
+
+
+def verify_previous(hybrid, linked, ordered, path, exe_sha, manifest_sha, archive_sha, prior_exe_sha):
+    check_hash(path / "input-manifest.json", manifest_sha)
+    check_hash(path / "source-overlay.zip", archive_sha)
+    check_hash(path / "ocarina.exe", exe_sha)
+    previous = read_json(path / "input-manifest.json")
+    require(previous["baseline_link_inputs"] == linked and previous["parent_exe_sha256"] == prior_exe_sha,
+            f"Checkpoint lineage did not match: {path}")
+    check_hash(path / "link.rsp", previous["link_response_sha256"])
+    previous_order = read_response(path / "link.rsp")
+    recompiled = {Path(name): value for name, value in previous["recompiled_objects"].items()}
+    replacements = {}
+    for name, built in previous["compile"].items():
+        template = hybrid["compile"][name]
+        original = Path(template[template.index("-o") + 1])
+        replacement = Path(built[built.index("-o") + 1])
+        require(replacement.name == original.name and replacement in recompiled,
+                f"Checkpoint object did not replace the same translation unit: {name}")
+        template[template.index("-o") + 1] = str(replacement)
+        replacements[original] = replacement
+    require(previous_order == [replacements.get(path, path) for path in ordered],
+            f"Unexpected checkpoint object order: {path}")
+    selected = {str(path): recompiled[path] if path in recompiled else linked[str(path)] for path in previous_order}
+    check_hashes(selected)
+    return previous, previous_order, selected
+
+
+def stage_effective_baseline(hybrid, archived, previous):
+    overrides = {"runtime/" + name: expected for name, expected in hybrid["source_overlay"].items()}
+    require(overrides.keys() <= archived.keys(), "Hybrid override has no archived source")
+    expected = {**archived, **overrides, **previous["source_overlay"]}
+    require(expected == previous["effective_source_inputs"], "Parent source inventory could not be reconstructed")
+    require(all(name in overrides or archived[name] == stock for name, stock in hybrid["stock_source_inputs"].items()),
+            "Unexplained difference between stock and archived source")
+    for name, digest in archived.items():
+        check_hash(SOURCE / name, digest)
+        if name in overrides:
+            original = HYBRID / "inputs" / PurePosixPath(name).name
+            check_hash(original, overrides[name])
+        else:
+            original = SOURCE / name
+        if name not in previous["source_overlay"]:
+            materialize(BASELINE / name, original.read_bytes())
+            check_hash(BASELINE / name, expected[name])
+    with ZipFile(PREVIOUS / "source-overlay.zip") as archive:
+        for name, digest in previous["source_overlay"].items():
+            data = archive.read(name)
+            require(sha256(data).hexdigest() == digest, f"Parent overlay content has drifted: {name}")
+            materialize(BASELINE / name, data)
+            check_hash(BASELINE / name, expected[name])
+    write_json(OUT / "baseline-inputs.json", {"exe_sha256": PREVIOUS_SHA, "inputs": expected})
+    return previous["source_overlay"], expected
+
+
+def read_lane(hybrid, effective):
+    lane = read_json(OUT / "lane.json")
+    require(lane.get("layout_changes") is False, "A layout change needs an explicit recompile plan")
+    files = lane["files"]
+    require(files and len(files) == len(set(files)), "Expected a nonempty list of unique lane files")
+    actual = {path.relative_to(OUT / "lane").as_posix() for path in (OUT / "lane").rglob("*") if path.is_file()}
+    require(actual == set(files), "Lane inputs differ from the declared list")
+    payloads = {}
+    for name in files:
+        require(re.fullmatch(r"runtime/[A-Za-z0-9_]+\.(?:c|h|inc)", name), f"Unsupported lane file: {name}")
+        filename = PurePosixPath(name).name
+        if name.endswith(".c"):
+            require(filename in CONVERTED_UNITS and name in effective, f"No converted texture compile plan for {name}")
+        else:
+            require(name not in effective or name in CONVERTED_PRIVATE,
+                    f"A shared header change needs an explicit recompile plan: {name}")
+        data = (OUT / "lane" / name).read_bytes()
+        require(sha256(data).hexdigest() != effective.get(name), f"Unchanged lane input: {name}")
+        payloads[name] = data
+    return lane, payloads, sorted(CONVERTED_UNITS)
+
+
+def stage_overlay(baseline_overrides, lane_payloads):
+    inputs = {name: (BASELINE / name).read_bytes() for name in baseline_overrides}
+    inputs.update(lane_payloads)
+    mapping = OUT / "overlay.json"
+    roots = []
+    for name, data in sorted(inputs.items()):
+        path = OUT / "inputs" / name
+        materialize(path, data)
+        roots.append({"type": "file", "name": (SOURCE / name).as_posix(), "external-contents": path.as_posix()})
+    write_json(mapping, {"version": 0, "use-external-names": False, "case-sensitive": False, "roots": roots})
+    return mapping, {name: sha256(data).hexdigest() for name, data in inputs.items()}
+
+
+def compile_units(hybrid, units, mapping, ordered_objects, env):
+    commands = {}
+    replaces = {}
+    objects = OUT / "objects"
+    objects.mkdir(exist_ok=True)
+    for name in units:
+        command = hybrid["compile"][name].copy()
+        overlay_slot = command.index("-ivfsoverlay") + 1
+        output_slot = command.index("-o") + 1
+        pinned_object = Path(command[output_slot])
+        require(pinned_object in ordered_objects, f"The pinned compile output is not in the hybrid link: {pinned_object}")
+        require(Path(command[-1]) == SOURCE / "runtime" / name, f"Unexpected pinned compile source: {command[-1]}")
+        output = objects / pinned_object.name
+        command[overlay_slot] = str(mapping)
+        command[output_slot] = str(output)
+        command[1:1] = ["-MD", "-MF", str(output.with_suffix(".d")), "-MT", "dependencies"]
+        replaces[pinned_object] = output
+        commands[name] = command
+
+    def compile_unit(command):
+        subprocess.run(command, cwd=OUT, env=env, check=True)
+
+    print(f"Compiling {len(commands)} runtime units: {', '.join(commands)}", flush=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(compile_unit, commands.values()))
+    return commands, replaces
+
+
+def read_dependencies(path):
+    text = path.read_text(encoding="utf-8").replace("\\\n", "")
+    require(text.startswith("dependencies:"), f"Unexpected compiler dependency output: {path}")
+    # Clang's Windows depfile uses slash or backslash separators and escapes makefile whitespace.
+    pending = text.removeprefix("dependencies:").strip().replace("$$", "$")
+    for token in re.findall(r"(?:\\[ \t#]|[^\s])+", pending):
+        yield Path(re.sub(r"\\([ \t#])", r"\1", token)).resolve()
+
+
+def traced_links(trace):
+    paths = {Path(line.strip()).resolve() for line in trace.read_text(encoding="utf-8").splitlines() if line.strip()}
+    return {str(path): file_hash(path) for path in sorted(paths)}
+
+
+def link_environment(hybrid):
+    tool_bin = Path(hybrid["link"][0]).parent
+    return dict(os.environ, PATH=str(tool_bin) + os.pathsep + os.environ.get("PATH", ""))
+
+
+def pe_image_hash(path):
+    with path.open("rb") as stream:
+        stream.seek(0x3c)
+        pe = struct.unpack("<I", stream.read(4))[0]
+        require(pe + 24 < 4096, f"Unexpected PE layout: {path}")
+        stream.seek(pe)
+        signature, machine, count, _, _, _, optional_size, _ = struct.unpack("<IHHIIIHH", stream.read(24))
+        require(signature == 0x4550 and machine == 0x8664, f"Expected a Windows x86-64 executable: {path}")
+        stream.seek(pe + 24 + optional_size)
+        exports = None
+        for _ in range(count):
+            name, _, _, _, raw, *_ = struct.unpack("<8sIIIIIIHHI", stream.read(40))
+            if name == b".edata\0\0":
+                exports = raw
+        require(exports is not None and exports > pe, f"Expected an export directory: {path}")
+        digest = sha256()
+        stream.seek(0)
+        position = 0
+        # GNU ld recomputes the PE checksum as well as the COFF and export-directory timestamps.
+        for cutoff in (pe + 8, pe + 24 + 64, exports + 4):
+            remaining = cutoff - position
+            while remaining:
+                part = stream.read(min(remaining, 1024 * 1024))
+                require(part, f"Truncated executable: {path}")
+                digest.update(part)
+                remaining -= len(part)
+            stream.seek(4, os.SEEK_CUR)
+            position = cutoff + 4
+        while part := stream.read(1024 * 1024):
+            digest.update(part)
+        return digest.hexdigest()
+
+
+def link_control(hybrid, ordered):
+    control = OUT / "baseline-control"
+    control.mkdir(exist_ok=True)
+    temp = control / "ocarina.exe"
+    trace = control / "link-trace.log"
+    link_map = control / "ocarina.map"
+    link = hybrid["link"].copy()
+    link[link.index("-o") + 1] = str(temp)
+    link = ["-Wl,-Map," + str(link_map) if arg.startswith("-Wl,-Map,") else arg for arg in link]
+    link += ["-Wl,--no-insert-timestamp", "-Wl,--trace"]
+    try:
+        with trace.open("w", encoding="utf-8") as stream:
+            subprocess.run(link, cwd=OUT, env=link_environment(hybrid), check=True, stdout=stream)
+        normalized = pe_image_hash(temp)
+        require(normalized == pe_image_hash(HYBRID / "ocarina.exe"), "Baseline relink changed the pinned image")
+        selected = {path.resolve() for path in ordered}
+        libraries = {name: digest for name, digest in traced_links(trace).items() if Path(name) not in selected}
+        proof = {"pinned": HYBRID_SHA, "normalized_sha256": normalized, "relinked_sha256": file_hash(temp),
+                 "additional_link_inputs": libraries, "command": link}
+        write_json(OUT / "baseline-link-check.json", proof)
+        print(f"Baseline relink matched apart from PE timestamps and checksum with {len(libraries)} toolchain inputs",
+              flush=True)
+    finally:
+        temp.unlink(missing_ok=True)
+        trace.unlink(missing_ok=True)
+        link_map.unlink(missing_ok=True)
+        control.rmdir()
+
+
+def link_candidate(hybrid, ordered, replaces, env):
+    response = OUT / "link.rsp"
+    selected = [replaces.get(path, path) for path in ordered]
+    response.write_text("\n".join(f'"{path.as_posix()}"' for path in selected) + "\n", encoding="utf-8")
+    staged_exe = OUT / "objects" / "ocarina.exe"
+    link_map = OUT / "ocarina.map"
+    link = hybrid["link"].copy()
+    link[link.index("-o") + 1] = str(staged_exe)
+    link = ["@" + str(response) if item.startswith("@") else item for item in link]
+    link = ["-Wl,-Map," + str(link_map) if item.startswith("-Wl,-Map,") else item for item in link]
+    link += ["-Wl,--no-insert-timestamp", "-Wl,--trace"]
+    print(f"Linking with {len(selected) - len(replaces)} verified hybrid objects", flush=True)
+    with (OUT / "link-trace.log").open("w", encoding="utf-8") as trace:
+        subprocess.run(link, cwd=OUT, env=env, check=True, stdout=trace)
+    linked_map = link_map.read_text(encoding="utf-8", errors="replace").replace("\\", "/").lower()
+    for original, replacement in replaces.items():
+        require(replacement.as_posix().lower() in linked_map, f"Link map omitted rebuilt object: {replacement}")
+        require(original.as_posix().lower() not in linked_map, f"Link map retained superseded object: {original}")
+    traced = traced_links(OUT / "link-trace.log")
+    selected_paths = {path.resolve() for path in selected}
+    require(selected_paths <= set(map(Path, traced)), "Link trace omitted a selected object")
+    return staged_exe, link, link_map, response, {name: value for name, value in traced.items()
+                                                   if Path(name) not in selected_paths}
+
+
+def build(hybrid, archived, ordered, linked, baseline_overrides, effective):
+    lane, payloads, units = read_lane(hybrid, effective)
+    (OUT / "verified-build.json").unlink(missing_ok=True)
+    (OUT / "checkpoint-verification.json").unlink(missing_ok=True)
+    mapping, overlay_hashes = stage_overlay(baseline_overrides, payloads)
+    tool_bin = Path(hybrid["link"][0]).parent
+    env = link_environment(hybrid)
+    control_path = OUT / "baseline-link-check.json"
+    control = read_json(control_path)
+    require(control["pinned"] == HYBRID_SHA and control["normalized_sha256"] == pe_image_hash(HYBRID / "ocarina.exe"),
+            "Link control is for a different baseline")
+    check_hashes(control["additional_link_inputs"])
+    toolchain = {str(path): file_hash(path) for path in
+                 (tool_bin / "clang.exe", tool_bin / "clang++.exe", tool_bin / "ld.exe")}
+    for name in units:
+        if name not in hybrid["compile"]:
+            template = hybrid["compile"]["vk_texture.c"].copy()
+            object_name = "rt_" + Path(name).stem + ".o"
+            outputs = [path for path in ordered if path.name == object_name]
+            require(len(outputs) == 1, f"No unique parent link object for {name}")
+            template[template.index("-o") + 1] = str(outputs[0])
+            template[-1] = str(SOURCE / "runtime" / name)
+            hybrid["compile"][name] = template
+    commands, replaces = compile_units(hybrid, units, mapping, ordered, env)
+    source_view = {(SOURCE / name).resolve(): OUT / "inputs" / name for name in overlay_hashes}
+    deps = {}
+    for obj in replaces.values():
+        dependencies = sorted({source_view.get(path, path) for path in read_dependencies(obj.with_suffix(".d"))})
+        deps[str(obj)] = {str(path): file_hash(path) for path in dependencies}
+    used_inputs = {name for files in deps.values() for name in files}
+    require(all(str(OUT / "inputs" / name) in used_inputs for name in payloads),
+            "A declared lane file did not reach a rebuilt translation unit")
+    recompiled = {str(path): file_hash(path) for path in replaces.values()}
+    staged_exe, link, link_map, response, link_libraries = link_candidate(hybrid, ordered, replaces, env)
+    require(link_libraries == control["additional_link_inputs"], "Candidate link changed toolchain inputs")
+
+    check_hashes(linked)
+    check_hashes(hybrid["generated_or_external_inputs"])
+    check_hashes(recompiled)
+    check_hashes(toolchain)
+    for values in deps.values():
+        check_hashes(values)
+    for name, expected in archived.items():
+        check_hash(SOURCE / name, expected)
+    for name, value in overlay_hashes.items():
+        check_hash(OUT / "inputs" / name, value)
+    for name, payload in payloads.items():
+        check_hash(OUT / "lane" / name, sha256(payload).hexdigest())
+    check_hash(HYBRID / "ocarina.exe", HYBRID_SHA)
+
+    proof = {"variant": OUT.name, "version": hybrid["version"],
+             "base": hybrid["base"], "head": hybrid["head"],
+             "candidate_worktree_head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO,
+                                                                text=True).strip(),
+             "parent_exe_sha256": PREVIOUS_SHA, "artifact_root": str(OUT),
+             "live_game_evidence": None, "exe": str(OUT / "ocarina.exe"), "sha256": file_hash(staged_exe),
+             "hybrid_input_manifest_sha256": HYBRID_MANIFEST_SHA, "parent_input_manifest_sha256": PREVIOUS_MANIFEST_SHA,
+             "archived_source_inputs": archived,
+             "effective_source_inputs": {**effective, **overlay_hashes}, "source_overlay": overlay_hashes,
+             "lane": lane, "lane_inputs": {name: sha256(payload).hexdigest() for name, payload in payloads.items()},
+             "baseline_link_inputs": linked, "generated_or_external_inputs": hybrid["generated_or_external_inputs"],
+             "compile_dependencies": deps, "recompiled_objects": recompiled, "compile": commands, "link": link,
+             "toolchain": toolchain, "additional_link_inputs": link_libraries, "baseline_link_control": control,
+             "link_response_sha256": file_hash(response), "link_map_sha256": file_hash(link_map),
+             "link_trace_sha256": file_hash(OUT / "link-trace.log")}
+    manifest_path = OUT / "input-manifest.json"
+    write_json(manifest_path, proof)
+    archive = OUT / "source-overlay.zip"
+    with ZipFile(archive, "w", compression=ZIP_DEFLATED, compresslevel=5) as bundle:
+        for name in sorted(overlay_hashes):
+            bundle.write(OUT / "inputs" / name, name)
+        for name in ("build_candidate.py", "input-manifest.json", "lane.json"):
+            bundle.write(OUT / name, name)
+    with ZipFile(archive) as bundle:
+        require(bundle.testzip() is None, "Source archive is unreadable")
+        for name, expected in overlay_hashes.items():
+            require(sha256(bundle.read(name)).hexdigest() == expected, f"Source archive mismatch: {name}")
+
+    executable = Path(proof["exe"])
+    staged_exe.replace(executable)
+    check_hash(executable, proof["sha256"])
+    verified = {name: proof[name] for name in ("variant", "version", "head", "base", "parent_exe_sha256",
+                                              "exe", "sha256", "artifact_root", "live_game_evidence")}
+    verified.update(archive=str(archive), archive_sha256=file_hash(archive), exe_sha256=proof["sha256"],
+                    input_manifest_sha256=file_hash(manifest_path))
+    write_json(OUT / "verified-build.json", verified)
+    write_json(OUT / "checkpoint-verification.json", verified)
+    print(f"Verified candidate {proof['sha256']} at {executable}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preflight", action="store_true", help="verify inputs and stage the effective baseline only")
+    parser.add_argument("--link-control", action="store_true", help="independently verify the pinned baseline relink")
+    args = parser.parse_args()
+    hybrid, archived, ordered, linked = verify_hybrid()
+    if args.link_control or not (OUT / "baseline-link-check.json").is_file():
+        link_control(hybrid, ordered)
+    _, ordered, linked = verify_previous(hybrid, linked, ordered, FEEDBACK, FEEDBACK_SHA, FEEDBACK_MANIFEST_SHA,
+                                         FEEDBACK_ARCHIVE_SHA, HYBRID_SHA)
+    _, ordered, linked = verify_previous(hybrid, linked, ordered, SECOND, SECOND_SHA, SECOND_MANIFEST_SHA,
+                                         SECOND_ARCHIVE_SHA, FEEDBACK_SHA)
+    previous, ordered, linked = verify_previous(hybrid, linked, ordered, PREVIOUS, PREVIOUS_SHA, PREVIOUS_MANIFEST_SHA,
+                                                PREVIOUS_ARCHIVE_SHA, SECOND_SHA)
+    overrides, effective = stage_effective_baseline(hybrid, archived, previous)
+    print(f"Verified native-array hybrid {PREVIOUS_SHA[:8]} with {len(effective)} source inputs and "
+          f"{len(ordered)} link objects", flush=True)
+    if not args.preflight and not args.link_control:
+        build(hybrid, archived, ordered, linked, overrides, effective)
+
+
+if __name__ == "__main__":
+    main()

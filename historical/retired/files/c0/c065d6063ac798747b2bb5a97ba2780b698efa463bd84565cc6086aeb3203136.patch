@@ -1,0 +1,120 @@
+--- a/tests/ordered_dispatch_preparation_check.py
++++ b/tests/ordered_dispatch_preparation_check.py
+@@ -54,7 +54,8 @@
+ typedef enum { RC_REGISTRY_OK, RC_REGISTRY_UNSUPPORTED } RcRegistryResult;
+ typedef struct VkExecPoolGrant { int held; } VkExecPoolGrant;
+ typedef struct { const VkPipeInfo *info; VkExecPoolGrant *grant; uint32_t opcode; } VkExecPoolBindScope;
+-typedef struct VkExecGpaSampleScope { int owned; } VkExecGpaSampleScope;
++typedef struct VkExecGpaSampleScope { int owned; struct { int uniform; } prepare; } VkExecGpaSampleScope;
++typedef struct { RcRegistryPosition producer, read; int guard; struct Source { int range; } source; } VkGpaPrefixRequest;
+ typedef enum { VK_EXEC_GRAPHICS_READY, VK_EXEC_GRAPHICS_COMPAT, VK_EXEC_GRAPHICS_NEEDS_ORDERED,
+     VK_EXEC_GRAPHICS_UNAVAILABLE, VK_EXEC_GRAPHICS_STOPPED, VK_EXEC_GRAPHICS_INVALIDATED } VkExecGraphicsResult;
+ static VkExecPoolBindScope binding;
+@@ -112,6 +113,7 @@
+ static VkMemSpanCapture *completed_span;
+ static void (*complete_span)(void *);
+ static int replace_on_settle, prospective, compat_ambient, ambient_bound;
++static int uniform_blocked, uniform_probes, uniform_requests;
+ static unsigned grants, grant_releases, settles, pending_cancels, pool_calls, warnings;
+ static VkExecPoolGrant pool_grant;
+ static int publish_disjoint_output, later_pool_authority;
+@@ -460,10 +462,45 @@
+     *out=&pool_grant; pool_grant.held=1; grants++;
+     return VK_EXEC_GRAPHICS_READY;
+ }
++static int vk_exec_shared(void) { return 0; }
++static int vk_gpa_write_scene_may_need_prefix(uint64_t scene) { assert(scene == SCENE); return uniform_blocked; }
++static int vk_exec_dispatch_uniform_gpa_blocker(VkExec *ex, const VkExecDispatch *dispatch, VkGpaPrefixRequest *request) {
++    before_ready();
++    assert(ex == &exec && dispatch->selection == &selection && dispatch->shader == &old_shader &&
++           dispatch->read_position.scene == SCENE && dispatch->read_position.ordinal == 2 * ORDINAL);
++    uniform_probes++;
++    if (!uniform_blocked) return 0;
++    *request = (VkGpaPrefixRequest){.producer = {SCENE, 5}, .read = dispatch->read_position,
++                                    .guard = 9, .source = {11}};
++    return 1;
++}
++static VkExecGpaSampleScope *vk_exec_gpa_sample_enter(VkExec *ex, RcRegistryPosition attempted) {
++    before_ready();
++    assert(ex == &exec && !attempted.ordinal && !sample_scope.owned && !uniform_requests);
++    sample_scope = (VkExecGpaSampleScope){.owned = 1};
++    return &sample_scope;
++}
++static int vk_exec_request_gpa_prefix(VkExec *ex, int guard, RcRegistryPosition producer,
++                                      RcRegistryPosition read, struct Source source) {
++    before_ready();
++    assert(ex == &exec && guard == 9 && producer.ordinal == 5 && source.range == 11 &&
++           read.scene == SCENE && read.ordinal == 2 * ORDINAL);
++    uniform_requests++;
++    return 1;
++}
++static int vk_exec_gpa_sample_leave(VkExecGpaSampleScope *scope) {
++    assert(scope == &sample_scope && scope->owned && scope->prepare.uniform && uniform_requests == 1);
++    return 1;
++}
++static void vk_gpa_report_write_blocker(int guard, int source) { assert(guard == 9 && source == 11); }
+ static VkSyncProgressResult vk_exec_gpa_sample_settle(VkExecGpaSampleScope *sample,RcRegistryPosition *attempted) {
+     assert(sample==&sample_scope && sample->owned && !exec.resource_op && !declarations && !emits &&
+            !attempted->ordinal && exec.resource_next+1==ORDINAL);
+-    sample->owned=0; settles++;
++    if (sample->prepare.uniform) {
++        assert(uniform_blocked && uniform_requests == 1 && !pool_calls);
++        uniform_blocked = 0;
++    }
++    *sample = (VkExecGpaSampleScope){0}; settles++;
+     *attempted=(RcRegistryPosition){SCENE,ORDINAL*2};
+     if (replace_on_settle) mapping++;
+     return VK_SYNC_PROGRESS_COMPLETE;
+@@ -605,6 +642,7 @@
+     native_receipts=physical_adoptions=0; assert(!references);
+     standins_checked=0;standins_result=VK_SUCCESS;
+     replace_on_settle=prospective=compat_ambient=ambient_bound=0;
++    uniform_blocked=uniform_probes=uniform_requests=0;
+     grants=grant_releases=settles=pending_cancels=pool_calls=warnings=0;
+     gpa_attempted=(RcRegistryPosition){0}; compute_info.pool=0;
+     publish_disjoint_output=later_pool_authority=0;
+@@ -771,6 +809,16 @@
+     expect((const enum Event[]){E_BARRIER,E_PIPE_BIND},2);
+     dispatch_current=&caller;
+ }
++static void check_uniform_prefix_before_dispatch_output(void) {
++    reset(&indirect.op); cache = 1; native_indirect = 1; uniform_blocked = 1;
++    assert(run_selected(&exec, &indirect.op, NULL));
++    assert(uniform_probes == 1 && uniform_requests == 1 && settles == 1 && !uniform_blocked);
++    assert(ins == 1 && outs == 1 && selects == 1 && emits == 1 && physical_adoptions == 1 && !references);
++    assert(gpa_attempted.scene == SCENE && gpa_attempted.ordinal == 2 * ORDINAL);
++    reset(&direct.op); cache = 1; uniform_blocked = 1;
++    assert(run_selected(&exec, &direct.op, NULL));
++    assert(uniform_probes == 1 && uniform_requests == 1 && settles == 1 && emits == 1);
++}
+ static void check_retained_actual_mirror(void) {
+     reset(&indirect.op);cache=1;native_indirect=1;compute_info.pool=1;prospective=1;
+     assert(run_selected(&exec,&indirect.op,NULL));
+@@ -808,6 +856,7 @@
+     check_indirect_retry_and_terminal();
+     check_pool_prefix_and_mapping();
+     check_retained_actual_mirror();
++    check_uniform_prefix_before_dispatch_output();
+     return 0;
+ }
+ '''
+@@ -840,17 +889,8 @@
+         "{ (void)ex; (void)d; return VK_EXEC_GRAPHICS_READY; }\n"
+     ))
+     dispatch_work = between(source, "typedef struct {\n    VkExecDispatch *dispatch;", "} OrderedDispatchWork;")
+-    # The GPA fixture uses actual projection and uniform capture authority. These selected
+-    # dispatches have no bound host uniform range that can request a prefix.
+-    helpers = r'''
+-static VkExecGpaSampleScope *prepare_dispatch_uniform_gpa(VkExec *ex, const VkExecDispatch *dispatch,
+-                                                        RcRegistryPosition read, RcRegistryPosition attempted) {
+-    assert(ex == &exec && dispatch->selection && read.scene == SCENE && read.ordinal == 2 * ORDINAL);
+-    (void)attempted;
+-    return NULL;
+-}
+-''' + dispatch_work + "} OrderedDispatchWork;\n" + "\n".join(
+-        function(source, name) for name in ("prepare_dispatch_parked", "prepare_dispatch_inputs", "prepare_ordered_dispatch"))
++    helpers = dispatch_work + "} OrderedDispatchWork;\n" + "\n".join(function(source, name) for name in
++        ("prepare_dispatch_parked", "prepare_dispatch_uniform_gpa", "prepare_dispatch_inputs", "prepare_ordered_dispatch"))
+     helpers = helpers.replace("&recording_failed", "&failed")
+     sync_helpers = "\n".join(function(sync, name) for name in
+                             ("recorder_park", "recorder_resume", "progress_stopped", "vk_sync_progress_prepare_pipeline"))

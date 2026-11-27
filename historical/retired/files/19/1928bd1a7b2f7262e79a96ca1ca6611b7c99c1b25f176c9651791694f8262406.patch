@@ -1,0 +1,42 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -3420,8 +3420,11 @@
+     VkExecGraphicsResult result = vk_exec_graphics_draw_prepare(ex, op->op, nvn_op_payload(op), ordered,
+                                                                attempted, sample_pending, draw);
+     if (result == VK_EXEC_GRAPHICS_READY &&
+-        (!*draw || !vk_exec_graphics_draw_current(ex, op->op, nvn_op_payload(op), *draw)))
++        (!*draw || !vk_exec_graphics_draw_current(ex, op->op, nvn_op_payload(op), *draw))) {
++        vk_exec_required_graphics_unavailable(ex, op->op, *draw ? "prepared draw inputs changed before declaration" :
++                                                                       "readiness returned without an owned draw");
+         result = VK_EXEC_GRAPHICS_UNAVAILABLE;
++    }
+     ex->resource_op = 0;
+     return result;
+ }
+@@ -3432,7 +3435,8 @@
+         return 0;
+     }
+     if (result == VK_EXEC_GRAPHICS_UNAVAILABLE || result == VK_EXEC_GRAPHICS_NEEDS_ORDERED) {
+-        vk_exec_required_graphics_unavailable(ex, op->op, "no valid prepared manifest");
++        vk_exec_required_graphics_unavailable(ex, op->op, result == VK_EXEC_GRAPHICS_NEEDS_ORDERED ?
++            "ordered draw dependency has no progress receipt" : "no valid prepared manifest");
+         return 0;
+     }
+     return 1;
+@@ -3455,11 +3459,15 @@
+     VkSyncProgressResult progress = vk_exec_gpa_sample_settle(pending, &attempted);
+     if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
+         return VK_EXEC_GRAPHICS_STOPPED;
+-    if (progress != VK_SYNC_PROGRESS_COMPLETE) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (progress != VK_SYNC_PROGRESS_COMPLETE) {
++        vk_exec_required_graphics_unavailable(ex, op->op, "sampled producer has no usable prefix proof");
++        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    }
+     pending = NULL;
+     result = graphics_input(ex, op, 1, attempted, &pending, draw);
+     if (pending) {
+         vk_exec_gpa_sample_cancel(pending);
++        vk_exec_required_graphics_unavailable(ex, op->op, "sampled input remained pending after its exact prefix retry");
+         return VK_EXEC_GRAPHICS_UNAVAILABLE;
+     }
+     return result;

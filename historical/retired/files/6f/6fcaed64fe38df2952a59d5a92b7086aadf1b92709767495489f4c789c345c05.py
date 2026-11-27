@@ -1,0 +1,121 @@
+"""Exercise the recorder's actual GPA-input park, handoff and retry boundaries."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "runtime/vk_exec.c").read_text()
+begin = SOURCE.index("typedef struct {\n    VkExec *ex;\n    const void *effect;")
+end = SOURCE.index("static int prepare_ordered_scratch(", begin)
+walk = SOURCE[SOURCE.index("static const op_hdr *walk(", end):]
+cancel = walk.index("vk_exec_effects_release(effect);")
+resume = walk.index("prepare_ordered_gpa_source(ex, &gpa_prepare)")
+assert cancel < resume < walk.index("gpa_attempted = gpa_prepare.request.read;")
+assert "gpa_attempted = gpa_prepare.request.read;\n                continue;" in walk
+assert "|| vk_gpa_write_scene_may_need_prefix(ex->fence))" in SOURCE
+
+prefix = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <vulkan/vulkan.h>
+#include "resource_core_backing.h"
+#include "resource_core_registry.h"
+typedef struct {RcRegistryWrite guard;RcRegistryPosition producer,read;RcInterval source;} VkGpaPrefixRequest;
+typedef struct {VkImage image;} VkTexImage;
+typedef struct {VkImage image;const VkTexImage *img;} VkExecTarget;
+typedef struct {
+    uint64_t fence,resource_op,resource_next,recorded;
+    VkCommandBuffer cb;
+    VkExtent2D tonemap_extent;
+    unsigned hud_alpha_attachment,pass_ncolor;
+    VkExecTarget color[8];
+} VkExec;
+typedef enum {VK_SYNC_PROGRESS_UNAVAILABLE,VK_SYNC_PROGRESS_COMPLETE,VK_SYNC_PROGRESS_STOPPED,
+    VK_SYNC_PROGRESS_STOPPED_AFTER_CUT} VkSyncProgressResult;
+typedef struct {RcInterval extent;} MemBackingCapture;
+static VkExec *x_cur;
+static struct {uint64_t drained,out;} Q;
+static int recording_failed, shared, stopped, lost, recorded_effect, rewinds, barriers, cuts, settled, canceled;
+static VkSyncProgressResult cut_result;
+static RcRegistryResult reopen_result;
+static uint64_t publication=77;
+static MemBackingCapture captured={.extent={0x20000,13,{14,0x7000,16}}};
+static const RcRegistryPosition producer={400,41},read={400,134};
+static int vk_exec_shared(void){return shared;}
+static int vk_sync_stopping(void){return stopped;}
+static int vk_device_is_lost(void){return lost;}
+static int vk_exec_recording_failed(void){return recording_failed;}
+static RcRegistryPosition vk_exec_resource_position(void){return (RcRegistryPosition){x_cur->fence,x_cur->resource_op*2};}
+static int vk_exec_effects_unrecorded(const void *e){return e && !recorded_effect;}
+static int vk_gpa_write_prefix_ready(const VkGpaPrefixRequest *r){
+    return r->guard.id==10 && !rc_registry_position_compare(r->producer,producer) &&
+           !rc_registry_position_compare(r->read,read);
+}
+static uint64_t vk_texture_registration_publication(void){return publication;}
+static RcBackingResult mem_backing_capture(uint64_t a,uint64_t bytes,MemBackingCapture **out){
+    assert(a==0x20000 && bytes==16);*out=&captured;return RC_BACKING_OK;
+}
+static const RcInterval *mem_backing_intervals(const MemBackingCapture *c,uint32_t *n){*n=1;return &c->extent;}
+static int mem_backing_current(const MemBackingCapture *c){return c==&captured;}
+static void mem_backing_release(MemBackingCapture **c){*c=NULL;}
+static void vk_exec_draw_cancel_unrecorded(VkExec *ex){assert(ex->resource_next==67);canceled++;}
+RcRegistry *rc_registry_runtime(void){return NULL;}
+RcRegistryResult rc_registry_reopen_unemitted(RcRegistry *r,RcRegistryPosition position){
+    assert(!r && !rc_registry_position_compare(position,read));rewinds++;return reopen_result;
+}
+static void vk_exec_barrier(VkExec *ex){assert(ex==x_cur && ex->resource_next==66);}
+VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(VkCommandBuffer cb,const VkDependencyInfo *dep){
+    assert(cb==x_cur->cb && dep->memoryBarrierCount==1);
+    const VkMemoryBarrier2 *mb=dep->pMemoryBarriers;
+    assert(mb->srcStageMask==VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT && mb->srcAccessMask==VK_ACCESS_2_MEMORY_WRITE_BIT);
+    assert(mb->dstStageMask==VK_PIPELINE_STAGE_2_HOST_BIT && mb->dstAccessMask==VK_ACCESS_2_HOST_READ_BIT);
+    barriers++;
+}
+static VkSyncProgressResult vk_sync_progress_split(VkExec *ex,VkCommandBuffer *tail,int empty){
+    assert(!empty && ex==x_cur && ex->resource_next*2+1==read.ordinal-1 && barriers>cuts);
+    cuts++;*tail=(VkCommandBuffer)(uintptr_t)9;return cut_result;
+}
+static void progress_adopt_tail(VkExec *ex,VkCommandBuffer cb){ex->cb=cb;}
+static int vk_gpa_write_prefix_complete(const VkGpaPrefixRequest *r){
+    assert(cut_result==VK_SYNC_PROGRESS_COMPLETE && cuts && vk_gpa_write_prefix_ready(r));settled++;return 1;
+}
+static void rt_log(const char *format,...){assert(format);}
+'''
+
+cases = r'''
+int main(void){
+    VkExec ex={.fence=400,.resource_op=67,.resource_next=67,.cb=(VkCommandBuffer)(uintptr_t)7};x_cur=&ex;
+    GpaReadPreparation work={.ex=&ex,.effect=&ex};gpa_read_preparation=&work;
+    RcRegistryWrite guard={10,1};RcInterval range=captured.extent;
+    shared=1;assert(!vk_exec_request_gpa_prefix(&ex,guard,producer,read,range));shared=0;
+    Q.out=1;assert(!vk_exec_request_gpa_prefix(&ex,guard,producer,read,range));Q.drained=1;
+    recorded_effect=1;assert(!vk_exec_request_gpa_prefix(&ex,guard,producer,read,range));recorded_effect=0;
+    work.attempted=read;assert(!vk_exec_request_gpa_prefix(&ex,guard,producer,read,range));
+    work.attempted=(RcRegistryPosition){0};
+    assert(vk_exec_request_gpa_prefix(&ex,guard,producer,read,range) && !cuts && work.registration==77);
+    reopen_result=RC_REGISTRY_BUSY;
+    assert(!prepare_ordered_gpa_source(&ex,&work) && !cuts && !settled && recording_failed && ex.resource_next==67);
+    recording_failed=0;reopen_result=RC_REGISTRY_OK;
+    cut_result=VK_SYNC_PROGRESS_COMPLETE;
+    assert(prepare_ordered_gpa_source(&ex,&work) && cuts==1 && settled==1 && ex.resource_next==66);
+    assert(ex.cb==(VkCommandBuffer)(uintptr_t)9); // actual begun tail, previous read can be assigned again
+    ex.resource_next=67;cut_result=VK_SYNC_PROGRESS_STOPPED_AFTER_CUT;
+    assert(!prepare_ordered_gpa_source(&ex,&work) && cuts==2 && settled==1 && !recording_failed);
+    ex.resource_next=67;cut_result=VK_SYNC_PROGRESS_COMPLETE;captured.extent.mapping++;
+    assert(!prepare_ordered_gpa_source(&ex,&work) && cuts==3 && settled==2 && recording_failed);
+    assert(rewinds==4 && canceled==4 && barriers==3);
+    puts("ordered GPA source: real prefix position, host barrier, stop, remap and one retry passed");
+    return 0;
+}
+'''
+
+cc = Path(os.environ["CC"])
+env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))
+with tempfile.TemporaryDirectory(prefix="ordered-gpa-") as temporary:
+    source = Path(temporary) / "gpa.c"
+    source.write_text(prefix + SOURCE[begin:end] + cases)
+    exe = source.with_suffix(".exe")
+    subprocess.run([str(cc), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
+                    "-fsanitize-trap=all", "-I" + str(ROOT / "runtime"), str(source), "-o", str(exe)], env=env, check=True)
+    subprocess.run([str(exe)], env=env, check=True)

@@ -1,0 +1,56 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4690,6 +4690,45 @@
+     }
+     return 1;
+ }
++// Some members can only renew their exact binding after the selected descriptor set has caught up.
++static void pool_order_renew_installed(RcRegistryPosition read) {
++    const TextureImagePublication *images = pool_member_installed_images();
++    if (!images || !pool_frontier.count || pool_frontier.deadline[pool_frontier.ids[0]] > read.ordinal) return;
++    unsigned pending = 0;
++    // This is a second proof pass at the same read, with the installed owner now known. A failed
++    // certificate stays due, and no validation result can enqueue itself into this bounded pass.
++    while (pool_frontier.count) {
++        uint32_t id = pool_frontier.ids[0];
++        if (pool_frontier.deadline[id] > read.ordinal) break;
++        pool_frontier_work[pending++] = id;
++        vk_pool_frontier_remove(&pool_frontier, id);
++    }
++    for (unsigned i = 0; i < pending; ++i) {
++        uint32_t id = pool_frontier_work[i];
++        uint64_t token = pool_slot_token(id);
++        int installed = token == PL.tok[id] && !PL.registration_gone[id];
++        uint32_t bad_kind = UINT32_MAX;
++        for (uint32_t k = 0; installed && k < VK_POOL_KINDS; ++k) if (PL.kinds >> k & 1) {
++            uint32_t descriptor = k * VK_POOL_TEX + id;
++            VkImage image = PL.image[descriptor];
++            if (image && !vk_texture_publication_contains_image_locked(images, descriptor, image)) {
++                installed = 0;
++                bad_kind = k;
++            }
++        }
++        if (installed && pool_slot_binding_receipt(id, PL.kinds, NULL)) pool_member_schedule(id);
++        else vk_pool_frontier_set(&pool_frontier, id, 0);
++        if (i == 0)
++            rt_log("vk: required bindless installed proof %llu/%llu member %u of %u refreshed %d owned %d kind %u "
++                   "token %llu/%llu scope %llu publication %llu canonical %u native %d",
++                   (unsigned long long)read.scene, (unsigned long long)read.ordinal, id, pending,
++                   !pool_frontier.at[id] || pool_frontier.deadline[id] > read.ordinal, installed, bad_kind,
++                   (unsigned long long)PL.tok[id], (unsigned long long)token,
++                   (unsigned long long)PL.registration_scope, (unsigned long long)PL.registration_publication,
++                   PL.ps[id].selected.canonical, PL.ps[id].selected.native_slot);
++    }
++}
++
+ static void pool_order_publish(void) {
+     RWT_REGION(work_publish, RWT_REGION_POOL_ORDER_PUBLISH);
+     RcRegistryPosition position=vk_exec_resource_position(),next={0};
+@@ -4708,6 +4747,7 @@
+         valid=pool_frontier_prepare(PL.kinds,count);
+         pool_order_probe.frontier=pool_frontier_reason_probe;
+     }
++    if (valid && graphics_pool_restore) pool_order_renew_installed(position);
+     if(valid && pool_frontier.count) {
+         uint32_t first=pool_frontier.ids[0];
+         uint64_t edge=pool_frontier.deadline[first];

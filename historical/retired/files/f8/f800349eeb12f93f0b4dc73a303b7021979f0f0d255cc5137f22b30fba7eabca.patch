@@ -1,0 +1,207 @@
+diff --git a/tests/ordered_uniform_merge_check.py b/tests/ordered_uniform_merge_check.py
+index 88d162c..e4923cb 100644
+--- a/tests/ordered_uniform_merge_check.py
++++ b/tests/ordered_uniform_merge_check.py
+@@ -1006,6 +1006,191 @@ static void native_merge(enum NativeWriter writer, enum Retirement retirement) {
+     end();
+ }
+ 
++
++static const uint8_t gpa_first[] = {0xf1, 0xf2, 0xf3, 0xf4};
++static const uint8_t gpa_second[] = {0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8};
++static const struct { uint64_t offset, bytes; const uint8_t *data; } gpa_stores[] = {
++    {8, sizeof gpa_first, gpa_first}, {44, sizeof gpa_second, gpa_second},
++};
++
++static RcRegistryBufferSpan gpa_store_span(unsigned index) {
++    const uint64_t offset = gpa_stores[index].offset;
++    return (RcRegistryBufferSpan){
++        {input.address + offset, live_mapping, {BACKING, input.offset + offset, gpa_stores[index].bytes}},
++        {providers[NATIVE].publication, live_mapping, input.offset + offset},
++    };
++}
++
++static void gpa_store_tickets(RcRegistryPosition output, RcRegistryWrite tickets[2]) {
++    for (unsigned i = 0; i < 2; ++i)
++        tickets[i] = declare(gpa_stores[i].offset, gpa_stores[i].bytes, output.ordinal);
++    OK(rc_registry_declare_through(registry, output));
++}
++
++static RcRegistryResult gpa_native_winners(RcRegistryBufferFragment *fragments, uint32_t capacity, uint32_t *count) {
++    VkMemSpan span;
++    VkMemSpanCapture *hold = NULL;
++    OK(vk_mem_span_native_input(input.address, input.size, 0, &span, &hold));
++    RcRegistryResult result = vk_usnap_buffer_fragments(hold, &span, input.address, input.size,
++        vk_exec_resource_position(), NULL, 0, fragments, capacity, count);
++    vk_mem_span_capture_release(&hold);
++    return result;
++}
++
++static void expect_snapshot_bytes(VkDescriptorBufferInfo descriptor) {
++    const uint8_t *bytes = descriptor_bytes(descriptor);
++    for (uint64_t i = 0; i < input.size; ++i) assert(bytes[i] == original_byte(i));
++}
++
++static void gpa_store_merge(void) {
++    begin(small_range(64));
++    VkDescriptorBufferInfo original = {0};
++    assert(bind_uniform(3, 1, &original, NULL) && original.buffer == SNAPSHOT);
++    expect_snapshot_bytes(original);
++    const RcRegistryPosition output = {recorder.fence, recorder.resource_op * 2 + 1};
++    RcRegistryWrite tickets[2];
++    gpa_store_tickets(output, tickets);
++
++    // Model the canonical boundary after exact mandatory GPA stores actually emit.
++    // One native completion publishes two independent pieces at the dispatch's output.
++    for (unsigned i = 0; i < 2; ++i) {
++        RcRegistryBufferSpan span = gpa_store_span(i);
++        assert(rc_registry_buffer_write_record(registry, tickets[i], span, (RcRegistryPosition){output.scene, 1}) ==
++               RC_REGISTRY_STALE);
++        memcpy(buffers[NATIVE] + OUT_OFFSET + gpa_stores[i].offset, gpa_stores[i].data, gpa_stores[i].bytes);
++        OK(rc_registry_buffer_write_record(registry, tickets[i], span, output));
++    }
++    OK(rc_registry_handoff_through(registry, output));
++    for (unsigned i = 0; i < 2; ++i) {
++        OK(rc_registry_write_submit(registry, tickets[i], recorder.fence));
++        OK(rc_registry_write_complete(registry, tickets[i], 1));
++    }
++
++    RcRegistryStats settled = rc_registry_stats(registry);
++    assert(!settled.writer_pending && !settled.writer_submitted && !settled.writer_foreign);
++
++    // Neither current guest bytes nor arbitrary bytes adjacent to the native
++    // outputs belong to this queued read. The unchanged gaps use the old arena.
++    memset(guest + 12, 0x19, 32);
++    memset(buffers[NATIVE] + OUT_OFFSET + 12, 0xf7, 32);
++    advance(input.read_op);
++    const RcRegistryPosition read = vk_exec_resource_position();
++    assert(!UPD.n && vk_usnap_resolve_at(input.address, input.size, ALIGN, read, NULL, NULL) ==
++           VK_USNAP_RESOLVE_SOURCE_ADVANCED);
++    RcRegistryBufferFragment winners[2];
++    uint32_t count = 99;
++    OK(gpa_native_winners(winners, 2, &count));
++    assert(count == 2);
++    for (unsigned i = 0; i < 2; ++i) {
++        const RcInterval part = winners[i].interval;
++        assert(!rc_registry_position_compare(winners[i].output, output));
++        assert(part.address == input.address + gpa_stores[i].offset && part.mapping == live_mapping);
++        assert(part.range.backing == BACKING && part.range.offset == input.offset + gpa_stores[i].offset &&
++               part.range.size == gpa_stores[i].bytes);
++    }
++
++    // Same logical backing through a different native mirror supplies no exact fragment.
++    selected = OTHER_MIRROR;
++    assert(gpa_native_winners(winners, 2, &count) == RC_REGISTRY_BLOCKED && !count && !native_holds);
++    VkExecGraphicsScratch wrong = plan_merge();
++    assert(!wrong.ubo_merge_count && !native_holds);
++    VkDescriptorBufferInfo refused_descriptor = {0};
++    assert(!bind_uniform(3, 0, &refused_descriptor, NULL) && !refused_descriptor.buffer && !recording_failed);
++    graphics_ubo_merges_release(&wrong);
++    selected = NATIVE;
++
++    // Matching allocation and canonical coverage still cannot excuse the wrong native offset or incarnation.
++    RcRegistryBufferSpan demand = {mapping.interval, {providers[NATIVE].publication, live_mapping, input.offset + 4}};
++    assert(rc_registry_gpu_capture_buffer_fragments(registry, U.producer.read, &demand, 1, read,
++                                                    winners, 2, &count) == RC_REGISTRY_BLOCKED && !count);
++    demand.native.offset = input.offset;
++    demand.native.incarnation++;
++    assert(rc_registry_gpu_capture_buffer_fragments(registry, U.producer.read, &demand, 1, read,
++                                                    winners, 2, &count) == RC_REGISTRY_BLOCKED && !count);
++
++    VkExecGraphicsScratch stale = plan_merge();
++    GraphicsUboMerge *merge = graphics_ubo_merge_find(&stale, NVN_STAGE_VS, 3, input.address, input.size);
++    assert(merge && native_holds == 1);
++    live_mapping++;
++    assert(!graphics_ubo_merge_current(&recorder, merge));
++    assert(vk_usnap_resolve_at(input.address, input.size, ALIGN, read, NULL, NULL) == VK_USNAP_RESOLVE_MAPPING_STALE);
++    graphics_payload_bound = &stale;
++    assert(!bind_uniform(3, 0, &refused_descriptor, NULL) && !refused_descriptor.buffer && !recording_failed);
++    graphics_payload_bound = NULL;
++    graphics_ubo_merges_release(&stale);
++    assert(!native_holds);
++    live_mapping--;
++
++    VkExecGraphicsScratch plan = plan_merge(), *grant = NULL;
++    merge = graphics_ubo_merge_find(&plan, NVN_STAGE_VS, 3, input.address, input.size);
++    assert(merge && merge->native_count == 2 && merge->fragment_count == 2 && merge->gap_count == 3);
++    for (unsigned i = 0; i < 2; ++i) {
++        const uint64_t offset = gpa_stores[i].offset;
++        assert(merge->fragments[i].offset == offset && merge->fragments[i].bytes == gpa_stores[i].bytes &&
++               merge->fragments[i].source_offset == input.offset + offset &&
++               !rc_registry_position_compare(merge->fragments[i].output, output));
++        expected_copies[i] = (VkBufferCopy){input.offset + offset, OUT_OFFSET + offset, gpa_stores[i].bytes};
++    }
++    expected_copy_count = 2;
++    RcVmaDependency dependency = {0};
++    assert(graphics_scratch_claim(&recorder, plan, 0, 1, &grant, &dependency) == VK_SUCCESS && grant);
++    assert(last_cpu_bytes == input.size - sizeof gpa_first - sizeof gpa_second);
++    recorder.in_pass = 0;
++    assert(graphics_ubo_merge_record_native(&recorder, grant) && merge_copy_calls == 2 && merge_barriers == 2);
++    graphics_payload_bound = grant;
++    Publication merged = {.owner = &scratch_owner};
++    const uint8_t *cpu_bytes = buffers[MERGED];
++    assert(bind_uniform(3, 1, &merged.descriptor, &cpu_bytes) && !cpu_bytes && merged.descriptor.buffer == MERGED);
++    assert(merged.descriptor.offset == OUT_OFFSET && merged.descriptor.range == input.size);
++    const uint8_t *actual = descriptor_bytes(merged.descriptor);
++    for (uint64_t i = 0; i < input.size; ++i) {
++        uint8_t expected = original_byte(i);
++        for (unsigned j = 0; j < 2; ++j)
++            if (i >= gpa_stores[j].offset && i - gpa_stores[j].offset < gpa_stores[j].bytes)
++                expected = gpa_stores[j].data[i - gpa_stores[j].offset];
++        assert(actual[i] == expected);
++    }
++    assert(guest[12] == 0x19 && buffers[NATIVE][OUT_OFFSET + 12] == 0xf7 && actual[12] == original_byte(12));
++    expect_snapshot_bytes(original);
++    graphics_payload_bound = NULL;
++    vk_exec_draw_graphics_scratch_finish(&grant);
++    assert(!grant && !native_holds && providers[NATIVE].pins == 1);
++    Pending owner = {recorder.fence, complete, cancel, &merged};
++    finish(&owner, 0, recorder.fence, 0);
++    assert(owner.fence && providers[NATIVE].pins == 1);
++    finish(&owner, recorder.fence, recorder.fence, 0);
++    assert(!owner.fence && !providers[NATIVE].pins);
++    end();
++}
++
++static void gpa_store_canceled(int recorded) {
++    begin(small_range(64));
++    const RcRegistryPosition output = {recorder.fence, recorder.resource_op * 2 + 1};
++    RcRegistryWrite tickets[2];
++    gpa_store_tickets(output, tickets);
++    // The recorded variant models a command queued for native execution
++    // whose submission is subsequently canceled.
++    if (recorded)
++        for (unsigned i = 0; i < 2; ++i)
++            OK(rc_registry_buffer_write_record(registry, tickets[i], gpa_store_span(i), output));
++
++    advance(input.read_op);
++    RcRegistryBufferFragment winners[2];
++    uint32_t count = 99;
++    RcRegistryResult result = gpa_native_winners(winners, 2, &count);
++    if (recorded) assert(result == RC_REGISTRY_OK && count == 2);
++    else assert(result == RC_REGISTRY_BLOCKED && !count);
++    for (unsigned i = 0; i < 2; ++i) OK(rc_registry_write_cancel(registry, tickets[i]));
++    OK(gpa_native_winners(winners, 2, &count));
++    assert(!count && !native_holds && !merge_copy_calls && !providers[NATIVE].pins);
++    VkExecGraphicsScratch no_merge = plan_merge();
++    assert(!no_merge.ubo_merge_count && !no_merge.ubo_merges);
++    VkDescriptorBufferInfo original = {0};
++    assert(bind_uniform(3, 1, &original, NULL) && original.buffer == SNAPSHOT);
++    expect_snapshot_bytes(original);
++    end();
++}
++
+ int main(void) {
+     inline_merge(small_range(32), 1);
+     inline_merge(small_range(64), 0);
+@@ -1022,6 +1207,10 @@ int main(void) {
+     assert(scratch_creates == 14 && scratch_releases == 14 && refused == 3 && merge_copies == 11);
+     assert(budget_refusals == 6 && readiness_queries == 6 && device_queries == 8);
+     puts("ordered UBO: exact inline and native fragments, mixed copy/clear bytes, capacity rollback and pinned retirement passed");
++    gpa_store_merge();
++    gpa_store_canceled(0);
++    gpa_store_canceled(1);
++    puts("GPA to USnap: two settled exact stores, immutable gaps, donor identity and unissued cancellation passed");
+     return 0;
+ }
+ '''

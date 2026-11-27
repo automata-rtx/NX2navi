@@ -1,0 +1,197 @@
+--- 
+
++++ 
+
+@@ -130,6 +130,7 @@
+
+     uint64_t commands,shader_known,shader_unknown,effect_complete,effect_unknown,input_refused,gpa_known,gpa_unknown;
+     uint64_t evaluation_calls,evaluation_ns,capture_skipped,readonly_stages,memo_hits,memo_misses,opaque_stages;
+     uint64_t shader_pending,shader_answers_deferred,shader_failed,unknown_gpa_commands,revoked_inputs,tensor_fallbacks;
++    uint64_t tensor_precise,tensor_broad;
+ } effect_stats;
+ static uint64_t effect_metadata_unavailable;
+ 
+@@ -2048,6 +2049,11 @@
+
+     VkTexImage image;
+     VkDescriptorImageInfo descriptor;
+ } EffectImageCapture;
++typedef struct {
++    VkTexImage output;
++    uint64_t size;
++    VkDlaaSceneEffects scene;
++} EffectFallbackCapture;
+ struct EffectDeclaration {
+     ResourceCommandEffects *commands;
+     RcRegistryPosition position;
+@@ -2060,6 +2066,7 @@
+
+     const GfxShader *shader[8];
+     EffectInputCapture *capture[8];
+     EffectImageCapture *images;
++    EffectFallbackCapture *fallback;
+     uint32_t image_count;
+     VkGpaWriteScope *gpa;
+     VkGpaEffectRange *gpa_effects;
+@@ -8363,6 +8370,25 @@
+
+     return ok;
+ }
+ 
++// Both declaration and execution use this selector. Capturing only the winning writable image avoids making
++// every bound output mutable, and its full owner range includes any representation followed by slot resolution.
++static const VkTexImage *fallback_destination_locked(VkExec *ex,int *selected_slot) {
++    int nimg=32;
++    const uint8_t *ctl,*code;uint32_t len;
++    if (ex->prog && find_stage(ex->dc,ex->prog,NVN_STAGE_CS,&ctl,&code,&len) && ctl_nvn2(ctl))
++        nimg=ctl[0xb6]?ctl[0xb6]:1;
++    if(nimg>32)nimg=32;
++    const VkTexImage *dst=NULL;
++    *selected_slot=-1;
++    for(int i=0;i<nimg;i++) {
++        uint64_t h=ex->img[NVN_STAGE_CS][i];view_t v;int hv=0;
++        const VkTexImage *t=h?vk_texture_by_id_locked(NVN_HANDLE_TEX(h),&v,&hv):NULL;
++        if(t && t->aspect==VK_IMAGE_ASPECT_COLOR_BIT && t->type==VK_IMAGE_TYPE_2D && t->samples==1 &&
++           (!dst || (uint64_t)t->width*t->height>(uint64_t)dst->width*dst->height))dst=t,*selected_slot=i;
++    }
++    return dst;
++}
++
+ static void untranslated_dispatch_fallback(VkExec *ex) {
+     static int on = -1;
+     if (on < 0) on = rt_knob("CS_FALLBACK", "1");
+@@ -8383,23 +8409,22 @@
+
+     // picture the scene upscaler leaves its 3840x2160 RGB9E5 target in slot 2, the largest image bound to the movie
+     // network's last pass, and that pass's real output (2560x1440, slot 1, which the frame's last passes enlarge) kept
+     // stale bits for the whole movie: the Triforce movie after Gohma showed as frozen coloured stripes.
+-    int nimg = 32;
+-    const uint8_t *ctl, *code;
+-    uint32_t len;
+-    if (ex->prog && find_stage(ex->dc, ex->prog, NVN_STAGE_CS, &ctl, &code, &len) && ctl_nvn2(ctl)) nimg = ctl[0xb6] ? ctl[0xb6] : 1;
+-    if (nimg > 32) nimg = 32;
++    EffectFallbackCapture *captured=effect_current?effect_current->fallback:NULL;
++    if(captured && (effect_current->program!=ex->prog || !ex->prog ||
++        effect_current->program_serial!=ex->prog->serial))return;
++    VkTexImage captured_output={0};
+     vk_texture_lock();
+-    for (int i = 0; i < nimg; i++) {
+-        uint64_t h = ex->img[NVN_STAGE_CS][i];
+-        view_t v; int hv = 0;
+-        const VkTexImage *t = h ? vk_texture_by_id_locked(NVN_HANDLE_TEX(h), &v, &hv) : NULL;
+-        if (t && t->aspect == VK_IMAGE_ASPECT_COLOR_BIT && t->type == VK_IMAGE_TYPE_2D && t->samples == 1 &&
+-            (!dst || (uint64_t)t->width * t->height > (uint64_t)dst->width * dst->height))
+-            dst = t;
+-    }
+-    // Distinct logical textures may share immutable contents. Detach the destination before physical-image
+-    // comparisons, otherwise equal contents could be mistaken for an in-place dispatch and skipped entirely.
+-    if (dst) dst = vk_texture_writable_locked(dst);
++    if(captured) {
++        captured_output=captured->output;
++        if(!vk_texture_image_live_locked(&captured_output))captured_output.gone=1;
++        dst=&captured_output;
++        resource_image_prepare((uint64_t)(uintptr_t)dst->image,dst->addr,captured->size);
++    } else {
++        int selected_slot;
++        dst=fallback_destination_locked(ex,&selected_slot);
++        // Distinct logical textures may share immutable contents. Detach before physical-image comparisons.
++        if(dst)dst=vk_texture_writable_locked(dst);
++    }
+     out = dst;
+     for (int i = 0; dst && i < 128; i++) {   // an in-place pass (its output also sampled) is left alone
+         uint64_t h = ex->tex[NVN_STAGE_CS][i];
+@@ -8457,7 +8482,7 @@
+
+     VkFormat df = dst ? dst->format : VK_FORMAT_UNDEFINED;
+     vk_texture_unlock();
+     if (vk_texture_deferred() || !si || !di) return;
+-    if (packed_scene && vk_dlaa_scene_upscale(ex, sw, sh, dst)) {
++    if (packed_scene && vk_dlaa_scene_upscale(ex, sw, sh, dst, captured?&captured->scene:NULL)) {
+         resource_effects_emitted();
+         resource_image_written((uint64_t)(uintptr_t)di, dst_addr);
+         vk_texture_storage_written(di, dst_addr);
+@@ -9013,6 +9038,35 @@
+
+ static void effect_texture(EffectDeclaration *d,const tex_t *t) {
+     if(t) effect_emit(d,(uint64_t)(uintptr_t)t->mem,t->L.size,RC_REGISTRY_IMAGE);
+ }
++static int effect_tensor_outputs(EffectDeclaration *d,VkExec *ex) {
++    // Other AA substitutions have their own output selection. Keep their conservative declaration until that
++    // path also supplies an exact capture. Settings and program replacement retain their existing replay guards.
++    if(!rt_knob("CS_FALLBACK","1") ||
++       (vk_aa_mode()!=VK_AA_GAME && vk_aa_role(cs_guest_hash(ex->prog))!=VK_AA_ROLE_NONE))return 0;
++    // Native replacement already waits for earlier hooks/recording before modifying scene outputs. Establish
++    // that order before selecting the immutable output inventory, without holding texture or pool locks.
++    vk_exec_turn();
++    EffectFallbackCapture candidate={0};
++    RESOURCE_IMAGE_SCOPE(preparation,ex->fence);
++    vk_texture_lock();
++    int slot=-1,has_view=0;view_t view={0};
++    const VkTexImage *selected=fallback_destination_locked(ex,&slot);
++    int valid=selected && !vk_texture_deferred() && slot>=0 &&
++        vk_texture_effect_image(NVN_HANDLE_TEX(ex->img[NVN_STAGE_CS][slot]),0,
++            &candidate.output,&view,&has_view,&candidate.size)>0;
++    valid=valid && candidate.output.image && candidate.size && candidate.output.addr<=UINT64_MAX-candidate.size;
++    vk_texture_unlock();
++    if(!valid || !vk_dlaa_scene_effects(&candidate.scene))return 0;
++    EffectFallbackCapture *capture=malloc(sizeof *capture);
++    if(!capture)return 0;
++    *capture=candidate;d->fallback=capture;
++    effect_emit(d,candidate.output.addr,candidate.size,RC_REGISTRY_IMAGE);
++    for(unsigned i=0;i<2;i++)if(candidate.scene.ranges[i].size)
++        effect_emit(d,candidate.scene.ranges[i].offset,candidate.scene.ranges[i].size,RC_REGISTRY_IMAGE);
++    // The replacement's buffers, scratch images, motion fields and reconstruction outputs are backend-private.
++    // Only this destination and the captured scene borders can write guest resource storage.
++    return 1;
++}
+ static void effect_gpa_append(EffectDeclaration *d,uint64_t addr,uint64_t size) {
+     if(!size || size>UINT64_MAX-addr) {d->gpa_unknown=1;return;}
+     void *p=realloc(d->gpa_effects,(size_t)(d->gpa_count+1)*sizeof *d->gpa_effects);
+@@ -9390,7 +9444,14 @@
+
+     if(ex->prog && (graphics || compute)) {
+         if(compute) {
+             if(native_tensor(ex))effect_stage(d,ex,NVN_STAGE_CS,opcode,payload);
+-            else {effect_stats.tensor_fallbacks++;effect_emit(d,0,UINT64_MAX,RC_REGISTRY_IMAGE);effect_emit(d,0,UINT64_MAX,RC_REGISTRY_BUFFER);}
++            else {
++                effect_stats.tensor_fallbacks++;
++                if(effect_tensor_outputs(d,ex))effect_stats.tensor_precise++;
++                else {
++                    effect_stats.tensor_broad++;
++                    effect_emit(d,0,UINT64_MAX,RC_REGISTRY_IMAGE);effect_emit(d,0,UINT64_MAX,RC_REGISTRY_BUFFER);
++                }
++            }
+         } else {
+             if(opcode==OP_DRAW_MESH || opcode==OP_DRAW_MESH_IND) {
+                 effect_stage(d,ex,NVN_STAGE_TASK,opcode,payload);effect_stage(d,ex,NVN_STAGE_MESH,opcode,payload);
+@@ -9437,7 +9498,7 @@
+
+     EffectDeclaration *d=declaration;if(!d)return;
+     resource_effects_release(d->commands);
+     for(int st=0;st<8;st++)if(d->capture[st]) {free(d->capture[st]->storage);free(d->capture[st]);}
+-    free(d->gpa_effects);free(d->images);
++    free(d->gpa_effects);free(d->images);free(d->fallback);
+     if(d->gpa && d->gpa_recorded)vk_completion_add_owned(d->position.scene,effect_gpa_completed,effect_gpa_canceled,d);
+     else {if(d->gpa)vk_gpa_write_cancel(d->gpa);free(d);}
+ }
+@@ -9526,7 +9587,7 @@
+
+     if(rt_trace&RT_TRACE_PERF)rt_log("resource effects: frame %llu commands %llu shader_known %llu shader_unknown %llu "
+         "complete %llu unknown %llu input_reads_refused %llu gpa_known %llu gpa_unknown %llu "
+         "evaluation_calls %llu evaluation_ns %llu capture_cs_skipped %llu readonly_stages %llu memo_hits %llu memo_misses %llu opaque_stages %llu "
+-        "shader_pending %llu shader_answers_deferred %llu shader_failed %llu metadata_unavailable %llu unknown_gpa_commands %llu revoked_inputs %llu tensor_fallbacks %llu",
++        "shader_pending %llu shader_answers_deferred %llu shader_failed %llu metadata_unavailable %llu unknown_gpa_commands %llu revoked_inputs %llu tensor_fallbacks %llu tensor_precise %llu tensor_broad %llu",
+         (unsigned long long)frame,(unsigned long long)effect_stats.commands,(unsigned long long)effect_stats.shader_known,
+         (unsigned long long)effect_stats.shader_unknown,(unsigned long long)effect_stats.effect_complete,
+         (unsigned long long)effect_stats.effect_unknown,(unsigned long long)effect_stats.input_refused,
+@@ -9536,7 +9597,8 @@
+
+         (unsigned long long)effect_stats.memo_hits,(unsigned long long)effect_stats.memo_misses,(unsigned long long)effect_stats.opaque_stages,
+         (unsigned long long)effect_stats.shader_pending,(unsigned long long)effect_stats.shader_answers_deferred,
+         (unsigned long long)effect_stats.shader_failed,(unsigned long long)__atomic_exchange_n(&effect_metadata_unavailable,0,__ATOMIC_RELAXED),(unsigned long long)effect_stats.unknown_gpa_commands,
+-        (unsigned long long)effect_stats.revoked_inputs,(unsigned long long)effect_stats.tensor_fallbacks);
++        (unsigned long long)effect_stats.revoked_inputs,(unsigned long long)effect_stats.tensor_fallbacks,
++        (unsigned long long)effect_stats.tensor_precise,(unsigned long long)effect_stats.tensor_broad);
+     if(rt_trace&RT_TRACE_PERF) {
+         vk_gpa_effects_report(frame);resource_effects_report(frame);
+         plat_mutex_lock(&pool_mt);

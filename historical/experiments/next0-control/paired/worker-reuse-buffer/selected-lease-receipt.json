@@ -1,0 +1,55 @@
+{
+  "sources": {
+    "vk_usnap.c": {
+      "base_sha256": "c3ca45d4d51c3162975876e32827db60f82a2a3b1bc2bd9a3ab39ee7df4bda1e",
+      "candidate_sha256": "d34def671d1ac96435af82ee9dbdb50816b35ce3a3b8aef623077c45f967a49c"
+    },
+    "vk_mixed_uniform_snapshot.h": {
+      "base_sha256": "1790096471dfdd60edbc0277ff02eeb4aaa7500959ad020400792453cb0c19e0",
+      "candidate_sha256": "b915625cc2914350d92977659dba8d245ce611a9b3d3e9e3cad589c81d6e082f"
+    },
+    "vk_regular_buffer_draw.inc": {
+      "base_sha256": "e0ae2ece1b7552d2a87828f934b121a25717bbaefd9c871316270f3185648289",
+      "candidate_sha256": "61ca9e4625b08e0e2ed5bdbf5510a99c0b36c4cb3e74a6ab09afe44dfc0b2292"
+    }
+  },
+  "production_units": [
+    "vk_usnap.c",
+    "vk_exec_draw.c"
+  ],
+  "passed_sanitized_differential": true,
+  "validator_median_ns": {
+    "before": 5.147,
+    "selected": 3.863
+  },
+  "trials_ns": [
+    [
+      3.994,
+      3.115
+    ],
+    [
+      6.891,
+      3.341
+    ],
+    [
+      5.147,
+      4.328
+    ],
+    [
+      5.017,
+      4.236
+    ],
+    [
+      6.509,
+      3.918
+    ],
+    [
+      5.464,
+      3.659
+    ],
+    [
+      4.481,
+      3.863
+    ]
+  ]
+}

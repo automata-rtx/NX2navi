@@ -1,0 +1,190 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -7186,10 +7186,19 @@
+     if (pending) {
+         if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+         VkSyncProgressResult progressed = vk_exec_graphics_progress_prepare(ex, graphics_stage_parked, &stage);
+-        if (progressed != VK_SYNC_PROGRESS_COMPLETE)
++        if (progressed != VK_SYNC_PROGRESS_COMPLETE) {
++            if (progressed == VK_SYNC_PROGRESS_UNAVAILABLE)
++                rt_log("vk: required graphics shader cannot park: stage %d program %llu submission %llu operation %llu",
++                       st, (unsigned long long)ex->prog->serial, (unsigned long long)ex->fence,
++                       (unsigned long long)ex->resource_op);
+             return progressed == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED;
++        }
+     }
+     *out = stage.shader;
++    if (!stage.shader)
++        rt_log("vk: required graphics shader unavailable: stage %d program %llu submission %llu operation %llu",
++               st, (unsigned long long)ex->prog->serial, (unsigned long long)ex->fence,
++               (unsigned long long)ex->resource_op);
+     return stage.shader ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_UNAVAILABLE;
+ }
+ 
+@@ -7201,6 +7210,34 @@
+         draw->texture_pool == ex->tex_pool && draw->sampler_pool == ex->samp_pool;
+ }
+ 
++static void graphics_log_identity(const VkExec *ex, uint32_t opcode, const void *payload,
++                                  const VkExecGraphicsDraw *draw) {
++    if (!draw) {
++        rt_log("vk: graphics op %u has no retained input at submission %llu operation %llu", opcode,
++               (unsigned long long)ex->fence, (unsigned long long)ex->resource_op);
++        return;
++    }
++    rt_log("vk: graphics input identity changed: op %u/%u payload same %d, scene %llu/%llu, program %llu/%llu, "
++           "registration %llu/%llu, texture binding serial %u/%u, same texture/sampler pool %d/%d, disabled %d",
++           draw->opcode, opcode, draw->payload == payload, (unsigned long long)draw->scene,
++           (unsigned long long)ex->fence, (unsigned long long)draw->program_serial,
++           (unsigned long long)(ex->prog ? ex->prog->serial : 0), (unsigned long long)draw->registration,
++           (unsigned long long)vk_texture_registration_publication(), draw->tex_serial, ex->tex_serial,
++           draw->texture_pool == ex->tex_pool, draw->sampler_pool == ex->samp_pool, ex->render_disabled);
++}
++
++static void graphics_log_pass(const VkExec *ex, const VkExecGraphicsDraw *draw, const char *phase) {
++    const VkExecGraphicsPassShape *shape = draw->pass ? vk_exec_graphics_pass_shape(draw->pass) : NULL;
++    rt_log("vk: graphics %s failed: submission %llu operation %llu op %u program %llu, "
++           "retained pass/revision %d/%d, target %ux%u samples %u colors %u open %d feedback %#x, "
++           "recorder %ux%u samples %u colors %u open %d feedback %#x",
++           phase, (unsigned long long)ex->fence, (unsigned long long)ex->resource_op, draw->opcode,
++           (unsigned long long)draw->program_serial, shape != NULL, draw->use.revision != NULL,
++           shape ? shape->pass_w : 0, shape ? shape->pass_h : 0, shape ? shape->pass_samples : 0,
++           shape ? shape->pass_ncolor : 0, shape ? shape->in_pass : 0, shape ? shape->fbl_mask : 0,
++           ex->pass_w, ex->pass_h, ex->pass_samples, ex->pass_ncolor, ex->in_pass, ex->fbl_mask);
++}
++
+ static int graphics_sample_shape_current(const GraphicsSample *sample) {
+     if (sample->sample.registration) {
+         VkTextureReadKey key = {.registration = sample->sample.registration, .native_slot = sample->sample.native_slot,
+@@ -7215,17 +7252,41 @@
+         VK_TEXTURE_REGISTRATION_EXACT && exact == sample->image.image;
+ }
+ 
++static int graphics_sample_prefix_current(const VkExecGraphicsDraw *draw) {
++    for (uint32_t i = 0; i < draw->sample_count; ++i) {
++        const GraphicsSample *sample = &draw->samples[i];
++        if (graphics_sample_shape_current(sample)) continue;
++        rt_log("vk: graphics sample revalidation failed: op %u submission %llu, "
++               "logical slot %d native slot %d registration %llu canonical %d historical %d token %llu",
++               draw->opcode, (unsigned long long)draw->scene, NVN_HANDLE_TEX(sample->handle),
++               sample->sample.native_slot, (unsigned long long)sample->sample.registration,
++               sample->sample.canonical, sample->sample.historical, (unsigned long long)sample->token);
++        return 0;
++    }
++    return 1;
++}
++
+ int vk_exec_graphics_draw_current(const VkExec *ex, uint32_t opcode, const void *payload,
+                                   const VkExecGraphicsDraw *draw) {
+-    if (!graphics_inputs_match(ex, opcode, payload, draw)) return 0;
++    if (!graphics_inputs_match(ex, opcode, payload, draw)) {
++        graphics_log_identity(ex, opcode, payload, draw);
++        return 0;
++    }
+     if (draw->compatibility) return 1;
+-    if (!draw->pass || !draw->use.revision || !vk_exec_graphics_pass_current(ex, draw->pass)) return 0;
+-    if ((draw->index_hold && !vk_mem_span_capture_current(draw->index_hold, &draw->index)) ||
+-        (draw->indirect_hold && !vk_mem_span_capture_current(draw->indirect_hold, &draw->indirect))) return 0;
+-    int current = 1;
++    if (!draw->pass || !draw->use.revision || !vk_exec_graphics_pass_current(ex, draw->pass)) {
++        graphics_log_pass(ex, draw, "Ready pass revalidation");
++        return 0;
++    }
++    int index_current = !draw->index_hold || vk_mem_span_capture_current(draw->index_hold, &draw->index);
++    int indirect_current = !draw->indirect_hold || vk_mem_span_capture_current(draw->indirect_hold, &draw->indirect);
++    if (!index_current || !indirect_current) {
++        rt_log("vk: graphics Ready argument revalidation failed: op %u submission %llu operation %llu, "
++               "index current %d indirect current %d", opcode, (unsigned long long)ex->fence,
++               (unsigned long long)ex->resource_op, index_current, indirect_current);
++        return 0;
++    }
+     if (draw->sample_count) vk_texture_lock();
+-    for (uint32_t i = 0; current && i < draw->sample_count; i++)
+-        current = graphics_sample_shape_current(&draw->samples[i]);
++    int current = graphics_sample_prefix_current(draw);
+     if (draw->sample_count) vk_texture_unlock();
+     return current;
+ }
+@@ -7367,8 +7428,12 @@
+     if (compiler.result == VK_GRAPHICS_PENDING) {
+         if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+         VkSyncProgressResult progress = vk_exec_graphics_progress_prepare(ex, graphics_pipeline_parked, &compiler);
+-        if (progress != VK_SYNC_PROGRESS_COMPLETE)
++        if (progress != VK_SYNC_PROGRESS_COMPLETE) {
++            if (progress == VK_SYNC_PROGRESS_UNAVAILABLE)
++                rt_log("vk: required graphics pipeline cannot park: op %u program %llu", draw->opcode,
++                       (unsigned long long)draw->program_serial);
+             return progress == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED;
++        }
+     }
+     if (compiler.result == VK_GRAPHICS_READY)
+         return draw->use.info->pool && !pool_on() ? VK_EXEC_GRAPHICS_NOOP : VK_EXEC_GRAPHICS_READY;
+@@ -7391,9 +7456,18 @@
+         if (result == VK_ERROR_DEVICE_LOST) vk_device_lost_check(result, "preparing graphics binding scratch");
+         if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_GRAPHICS_STOPPED;
+         if (result == VK_SUCCESS) return VK_EXEC_GRAPHICS_READY;
+-        if (result != VK_NOT_READY) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (result != VK_NOT_READY) {
++            rt_log("vk: required graphics scratch refused: op %u program %llu, status %d, %llu bytes, selected %d",
++                   draw->opcode, (unsigned long long)draw->program_serial, result,
++                   (unsigned long long)wait.bytes, dependency.selected);
++            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        }
+         if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-        if (!dependency.selected) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (!dependency.selected) {
++            rt_log("vk: required graphics scratch has no ordered capacity dependency: op %u program %llu, %llu bytes",
++                   draw->opcode, (unsigned long long)draw->program_serial, (unsigned long long)wait.bytes);
++            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        }
+         RcBudgetReadiness now;
+         resource_core_budget_readiness(1, &now);
+         uint64_t older = vk_exec_draw_graphics_scratch_prior_useful(ex, wait.bytes, &dependency, &now);
+@@ -7410,7 +7484,11 @@
+         }
+         if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
+             return VK_EXEC_GRAPHICS_STOPPED;
+-        if (progress != VK_SYNC_PROGRESS_COMPLETE) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (progress != VK_SYNC_PROGRESS_COMPLETE) {
++            rt_log("vk: required graphics scratch capacity made no progress: op %u program %llu, %llu bytes",
++                   draw->opcode, (unsigned long long)draw->program_serial, (unsigned long long)wait.bytes);
++            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        }
+     }
+ }
+ 
+@@ -7423,7 +7501,9 @@
+         case VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED: return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+         case VK_EXEC_GRAPHICS_PASS_COMPAT: return VK_EXEC_GRAPHICS_COMPAT;
+         case VK_EXEC_GRAPHICS_PASS_STOPPED: return VK_EXEC_GRAPHICS_STOPPED;
+-        case VK_EXEC_GRAPHICS_PASS_UNAVAILABLE: return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        case VK_EXEC_GRAPHICS_PASS_UNAVAILABLE:
++            graphics_log_pass(ex, draw, "pass capture");
++            return VK_EXEC_GRAPHICS_UNAVAILABLE;
+         case VK_EXEC_GRAPHICS_PASS_READY: break;
+         }
+     }
+@@ -7436,8 +7516,10 @@
+     }
+     if (draw->opcode == OP_DRAW_MESH_IND && !ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+     if (draw->opcode == OP_DRAW_MESH_IND && shape->in_pass) return VK_EXEC_GRAPHICS_COMPAT;
+-    if (!vk_exec_graphics_pass_current(ex, draw->pass))
++    if (!vk_exec_graphics_pass_current(ex, draw->pass)) {
++        if (ordered) graphics_log_pass(ex, draw, "ordered pass selection");
+         return ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++    }
+     if (!draw->state.vs) {
+         VkPipeState state = ex->pipe;
+         memcpy(state.color_fmt, shape->pipe_color_fmt, sizeof state.color_fmt);
+@@ -7489,7 +7571,10 @@
+             .registration = vk_texture_registration_publication(), .scene = ex->fence, .opcode = opcode, .payload = payload,
+             .tex_serial = ex->tex_serial, .texture_pool = ex->tex_pool, .sampler_pool = ex->samp_pool};
+     }
+-    if (!graphics_inputs_match(ex, opcode, payload, draw)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (!graphics_inputs_match(ex, opcode, payload, draw)) {
++        graphics_log_identity(ex, opcode, payload, draw);
++        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    }
+     VkExecGraphicsResult result = graphics_draw_select(ex, draw, ordered, attempted, pending);
+     if (result == VK_EXEC_GRAPHICS_COMPAT) {
+         if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;

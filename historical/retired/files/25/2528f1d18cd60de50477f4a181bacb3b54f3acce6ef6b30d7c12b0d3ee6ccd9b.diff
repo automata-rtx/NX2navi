@@ -1,0 +1,27 @@
+--- tests\texture_descriptor_provenance_check.py
++++ build\flat3d-resource-owner\tests\texture_descriptor_provenance_check.py
+@@ -80,8 +80,13 @@
+ }
+ static const VkTexImage *vk_texture_exact_by_id_locked(int id,view_t *v,int *hv){return vk_texture_by_id_locked(id,v,hv);}
+ static const VkTexImage *vk_texture_writable_locked(const VkTexImage *i){return i;}
+-static VkImageView get_view_actual(VkExec *e,const VkTexImage *i,const view_t *v,int hv,uint16_t type,int storage,VkImage *actual,int required){
++static VkImageView get_view_actual(VkExec *e,const VkTexImage *i,const view_t *v,int hv,uint16_t type,int storage,VkImage *actual,int required,VkTextureReadKey key){
++    (void)key;
+     (void)e;(void)v;(void)hv;(void)type;(void)storage;(void)required;*actual=i==&old_texture?i->image:selected_image;return view_available?8:0;
++}
++static int exact_child;
++static int vk_texture_flat3d_selected_current_locked(VkTextureReadKey key,VkImage image){
++    return exact_child&&key.registration&&image==17;
+ }
+ static int in_fbl(VkExec *e,VkImage i){(void)e;return i==7;}
+ static int vk_exec_view_aspect(const VkTexImage *i,const view_t *v,int hv){(void)i;(void)v;(void)hv;return 0;}
+@@ -145,6 +150,9 @@
+     r.type=3;selected_image=17;
+     assert(tex_info_full_sample(&ex,&r,1,0,1,&descriptor,&image,0,&chosen,&cache)==1);
+     assert(selections==before+2&&!cache.canonical&&!chosen.registration&&image==17);
++    exact_child=1;
++    assert(tex_info_full_sample(&ex,&r,1,0,1,&descriptor,&image,0,&chosen,&cache)==1);
++    assert(selections==before+3&&!cache.canonical&&chosen.registration==382&&chosen.canonical&&image==17);
+     r.type=0;selected_image=7;
+     typed_refused=1;
+     assert(!tex_info_full(&ex,&r,1,0,1,&descriptor,&image,0,&chosen));

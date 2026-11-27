@@ -1,0 +1,191 @@
+{
+  "base_lane": "replay-suite",
+  "base_executable_sha256": "2430819e2e0f078df7c34d2e0df0890ba1ed7ec09f26b3ad60687b04f3b0a114",
+  "verified_executable_sha256": "7d0295a4a3ac897f03dec25c4daccf2f1680990ba65638b725656a6b57b4d324",
+  "files": {
+    "runtime/fresh_deps.c": {
+      "base": "4313a9a62905a27ff66e5e8a6596e61d5e4069915c671192c1cb92e82353ede8",
+      "verified": "a7bf98bfb9318a9c7c79f429553973af6433e983daf43c0bbc98d51742450005"
+    },
+    "runtime/fresh_deps.h": {
+      "base": "31b456654d0f0e9b630548764fafe7146aeb356bb206a822ec3e08aa4fc22474",
+      "verified": "6d4fc33091697f3f93c8e39e2d3c2bb94d1706b1e4f09a292026123012dc5f6a"
+    },
+    "runtime/memory.c": {
+      "base": "aaac5e00326b3283238d66c00a8cfe5262c9bcfd58c8000ab667b055536e693e",
+      "verified": "5a8712c620eb781a2cf34c772dbfe2e7d660710bddb6e7894fdaa100e10c6d29"
+    },
+    "runtime/perf.c": {
+      "base": "01565f55079410feaf95c7677eab87b3ea0335c44e8d9266d2ca6448ffbde959",
+      "verified": "17dd29f20111a15f730c689897cebd7c9a263d8ada82db0f5cde43cc1b816208"
+    },
+    "runtime/resource_command_effects.c": {
+      "base": "532523d60be2aca7674e62bde7188111e9f9df08b912e87e94bf6275b7ffd032",
+      "verified": "5e7ade623ba6817cd07dc9f485db297dbd545ee9c5ac957b3607ad143471df01"
+    },
+    "runtime/resource_core_registry.c": {
+      "base": "ae87d5f82b81a444006f07adde6c0f9b58f153a9c317a850937f264ea8a30108",
+      "verified": "f63a0356a49051260a71ecd0a14fbc11f89c1b8a74599c45dccd4b2637363f4d"
+    },
+    "runtime/resource_core_registry.h": {
+      "base": "2e6733e3ec64e8422587e697338d534ecc989fb11a7a6051e481459e1722ad97",
+      "verified": "7e37f39dbf4ba0bb783a44e28c51816403a05bd39fe1a1c777b3c49c691fd063"
+    },
+    "runtime/vk.h": {
+      "base": "5803cf983eb5441c4c157c33efd7e23a8f8f631f1ce08384192d0c4f1431a38e",
+      "verified": "fed1b78b33344644fc3369f2fc94ce4bf1c8b55fa41fc6ac0a0236ec97a66e7b"
+    },
+    "runtime/vk_backend.c": {
+      "base": "ee11ef2934ff32c17174aa6c79de891eb7138ba2c9d1ca136600b66d08607e88",
+      "verified": "167d89b5fda0baaf4a6f7b1a4113fa0d50210aa447d93cb51cb1588563e7b74a"
+    },
+    "runtime/vk_bind_recipe.c": {
+      "base": "b72f35efa00c7121a5d5f0b995172a3495c158a64773a3eb9dd80131670fb954",
+      "verified": "c95bca0de9083aa2f1bd15b28d6ffbe60ea9096ef4a2835f4fea1226840d0619"
+    },
+    "runtime/vk_bind_recipe.h": {
+      "base": "a967417f5ebdd6b9a0611bfbd70d99e19f1924b2d020e8b235c707bedc66fb78",
+      "verified": "1d1546a980e85f2a5fdaa9920e40f3e322609bf311b961b9774982b25c3f0768"
+    },
+    "runtime/vk_dlaa.c": {
+      "base": "42cea239bb4cf543af8914ed46e86719ab96f577e762906c39bc00db011b2af1",
+      "verified": "5a2a8fac7b987bf2dc7f8126877dfa7094a0d63f55cb86a7fe69c688a99c7fd7"
+    },
+    "runtime/vk_exec.c": {
+      "base": "58ab812f43644608b279d568e6f73324a604520b9e2eac729da5e2672ab99eef",
+      "verified": "12bb7b55fd0a3aa89495d060fb5eea9b34583e40959c89574d6498a52a497d8e"
+    },
+    "runtime/vk_exec_draw.c": {
+      "base": "f249c74f50b532fb40d8d619cafc781df015beb640ea326b2c982c24f9d34cff",
+      "verified": "441f6797d660dcd9458fbe52e3c8ae9b2f41c843fcd22dc2491c692aabf00aae"
+    },
+    "runtime/vk_exec_xfer.c": {
+      "base": "0f49c35d048ce0a34ad0d58c52bafaef1404d63b1ee6dff027e74d8520aed832",
+      "verified": "2d25e5988180be9e675af4244469712f5f4bb41bc9d3c2bf1be681613d19a176"
+    },
+    "runtime/vk_memory.c": {
+      "base": "7292b709ac97258667be14674ebaff57ec116b053e54cfde6a3bd1312ed37c07",
+      "verified": "6f0e03c05a391944501ca9a8a03ddc4263d8b129f3b28fe04c8c5b8b39d2fa87"
+    },
+    "runtime/vk_texture.c": {
+      "base": "64ae6ecc9a9e8fdbc8695bb8db0acb129e02fe756e1bdb55726dd95ad4858bf7",
+      "verified": "3d523f6d6bc8e3f8eedff0c688aeed99c5589097c6a11f8e9c61f2311d570819"
+    },
+    "runtime/vk_texture_lifetime.h": {
+      "base": "a9ee2132969c249a4575eea177ea67b1fb12e3cf982fe8ac2522d4217cdad123",
+      "verified": "ab10e471826170d72a889e60b0b0b95e8a8d17c28408327d0bd2debf61c9d904"
+    },
+    "runtime/vk_texture_material.h": {
+      "base": "7388cb602f76d7d3e82193c87aaabca6ee7bb7bfcfc04c33b4e9f7626ce6254b",
+      "verified": "808aa5415f292976cb4db1d5c6af208d4201a5b6b23468fc020bd2020bcf4c84"
+    },
+    "runtime/vk_texture_uses.h": {
+      "base": "c5915e84a652f2b52abe25b67af1129ee79b66eb56ccc9d70875728d2885e410",
+      "verified": "6dfac8f193f9f675d48f7570990d3a86980d5c73b72dc94f41aa616bbea19fec"
+    },
+    "runtime/vk_usnap.c": {
+      "base": "2142d3d9ea6ecd36aeeb113e26064d54feb53ffd6aa6728fec73c56ac388361f",
+      "verified": "c3ca45d4d51c3162975876e32827db60f82a2a3b1bc2bd9a3ab39ee7df4bda1e"
+    },
+    "runtime/vk_cpu_sample.h": {
+      "base": "3ac8b633081ad5e4d20de1f839534bad2787b27dbecf8243720f4fbbea37e14a",
+      "verified": "9b978125d8816aea009fc17ecdc9f8afa42cd585d8a02b78772077d211630d3e"
+    },
+    "runtime/vk_cpu_sample_source.inc": {
+      "base": "75dacc61cd5944d96261682014670100a49916ec1d744aa7fd4122339d19e367",
+      "verified": "82b9313125d515b793bc2756305cc353d9ecf952f8e4e5a4c39695c6db9ba938"
+    },
+    "runtime/vk_cpu_sample_draw.inc": {
+      "base": "1d2737ad43078eed3e3bbc1605a2835f80e3f0d5197c1c92bcc6a8e20d3d693d",
+      "verified": "37116e9520f5817555a4e7eed64ae58f1bdbaee5a2a6ca6b7232a1664257364f"
+    },
+    "runtime/vk_native_custody.h": {
+      "base": "3ccc7873df198b2e8d959becf9f1b0652dca7168bcd94d6c766f7661d43d6457",
+      "verified": "0507de845a14bdd5cad332d8ff979e47cca6cac6ce865fc44881b7e733a7f3b9"
+    },
+    "runtime/vk_native_custody_memory.inc": {
+      "base": "040a24a3e69b39adeca5dca5bd40f8bb4d4b7c03555fcd34cc5aa5f83a565217",
+      "verified": "96f34a33e349e7c2899d26b3a1a56b9543a4d4c466b660e8cef362219a9faca2"
+    },
+    "runtime/vk_native_output_read.inc": {
+      "base": "ddd569eeccfad6412255a66802ee2c7cdeb2c6140a9994d7e8330bc823b227e9",
+      "verified": "f1de481f8e252af3d38497a9abe3c03f56a121bc2bd5757ff4905451985fa17b"
+    },
+    "runtime/vk_regular_buffer_draw.inc": {
+      "base": "9c578d9ad8186067000a0c31fa69721ebc1a2eeb6f1aaa911563c43281ba5384",
+      "verified": "e0ae2ece1b7552d2a87828f934b121a25717bbaefd9c871316270f3185648289"
+    },
+    "runtime/vk_native_image_plane_memory.inc": {
+      "base": "e0154b675bcfd8c9e3b222f592270feb831edf72828f6f535584626772b3c293",
+      "verified": "a6ddd34ef57d4d45c80a14d5747a5d13c7ff25f4fbd6708c3ff25008f3723381"
+    },
+    "runtime/texture_table_draw.inc": {
+      "base": "6abbb7be6048da14148e3e6bba51ac60fb30191b1a96380577289310f4269071",
+      "verified": "7e862784fe45ba28d2942a277e071d77994e7e48a0ab78b65cecca2ff67e3712"
+    },
+    "runtime/texture_table_members.inc": {
+      "base": "088e70f592daf5e805146a1ef2dfffbfc65b127378ff3a8684fb8ca1c12ff8c8",
+      "verified": "ae8baa213ccec8a349b1de6f88d7a0d4ab63199fc9da83fef175dc4e1f83283a"
+    },
+    "runtime/texture_table_sample.inc": {
+      "base": "9a334b4da17f06cf8b942118d96d2b562961f4229162bbb0f23cd6a34581310a",
+      "verified": "5db841279ca96bce8e593f0ea95551e8c50d8532788f63ba6a2392cc382a95ea"
+    },
+    "runtime/texture_table_watch.h": {
+      "base": "6c637e7fbcda7028648b3d03d96858ee2e36c0ce42a57cf033d468c516e3f8ec",
+      "verified": "ce34f4a03cc50895ed74f16002eee148562d05dc588f0529335c788583b41c1f"
+    },
+    "runtime/vk_texture_table.h": {
+      "base": "b69ad570b1f73bf31018177b94a1589c7963f4cd22905ae179bc880905a4fb16",
+      "verified": "a77c9e0c9d4e5ddff7e318bc27752b57a167d2cb68344a47730b395399f31e4b"
+    },
+    "runtime/mem_import_backing.inc": {
+      "base": "20d7ff33d6607db89887de0b9fe577079206e10222d277ff2f3f7d092c81e04b",
+      "verified": "ea1f81242d3d5bfbc14a6d67ed80be7aa7e368b338bf3016a1b3353ad7160521"
+    },
+    "runtime/route_cadence.h": {
+      "base": "1a169bea0d652626c4b927adff99f413a28ff334bc014470f20ab621dcf2f7c9",
+      "verified": "f565971b0195b65b2c4dfd617ff66496ff0f7f18b6085d6c165adf58b43bba44"
+    },
+    "runtime/route_cadence.inc": {
+      "base": "9aff3bb5579b17ad77f6a6c876a0c838fc6b7e33c51848525230e8aa4987b839",
+      "verified": "84b94c545653780f67277b328430816441abf5991618d117b4232e66df00065f"
+    },
+    "runtime/texture_table_direct.h": {
+      "base": "a41c4dea5edb4f0af0723cb22aed1035837516cf136f9da92d2ee6b87b3c6a8f",
+      "verified": "4b7603da6c0e7b8cfa854de0397f8b99edc8a2c6cd06d9f17ded8b53a0018b59"
+    },
+    "runtime/texture_table_address_census.h": {
+      "base": null,
+      "verified": "ae20e5d07a384e665210e1e86ffdae89a85a9ec14458c62bc211b03827b6f8ac"
+    },
+    "runtime/texture_table_groups.inc": {
+      "base": null,
+      "verified": "64df0e3c15f804fbc3552e330107967283d68ff6b75e176d304bf892e3cc8ad6"
+    },
+    "runtime/ubo_capture_shadow.inc": {
+      "base": null,
+      "verified": "06e0ca2e9f65477a6b04d032f3ea2a711575a63cae92cd1556844fd01e1962b4"
+    },
+    "runtime/vk_mixed_uniform_snapshot.h": {
+      "base": null,
+      "verified": "1790096471dfdd60edbc0277ff02eeb4aaa7500959ad020400792453cb0c19e0"
+    },
+    "runtime/vk_ordered_draw_preflight.h": {
+      "base": null,
+      "verified": "e58383d463c2bafa90883b366c72b95de11163070aa4d7db76db9578bb036f19"
+    },
+    "runtime/vk_ordered_draw_preflight.inc": {
+      "base": null,
+      "verified": "e12695390a1c0b9eca2a35db399931819fdf15bcd25d521460e252f1406bea31"
+    },
+    "runtime/texture_table_cost.inc": {
+      "base": null,
+      "verified": "70fb31733b86c5095bbe3611b966c37ab7c59f56a22ae65a286b38729b1be8b9"
+    },
+    "runtime/vk_named_record_schedule.h": {
+      "base": null,
+      "verified": "f493661d699dd6c309fe7ad9578e0aad8ceb096988f6aaf96afef70a53d65150"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+--- a/tools/build_shaders.py
++++ b/tools/build_shaders.py
+@@ -41,7 +41,7 @@
+ ASM_TARGET = 'vulkan1.3'
+ # header name -> the script beside this one that assembles it; the script's HEADER is the header's text
+ ASSEMBLED = {'dlaa_mask': 'make_dlaa_mask.py', 'mvobj_fs': 'make_mvobj_fs.py',
+-             'sample_restore_probe': 'make_sample_restore_probe.py'}
++             'sample_restore_probe': 'make_sample_restore_probe.py', 'pool_restore_probe': 'make_pool_restore_probe.py'}
+ # a file below runtime/ the runtime embeds -> the header of its bytes, below runtime/ too (git ignores it)
+ EMBEDDED = {'ui/fonts/Roboto-Medium.ttf': 'ui/roboto_ttf.h',
+             'third_party/smaa/AreaTex.bin': 'smaa_area_tex.h', 'third_party/smaa/SearchTex.bin': 'smaa_search_tex.h'}

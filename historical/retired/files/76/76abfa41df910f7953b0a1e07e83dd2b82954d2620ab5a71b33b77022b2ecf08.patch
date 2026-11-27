@@ -1,0 +1,232 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -567,6 +567,8 @@
+ int vk_mem_span_import_writer_candidate(uint64_t address, const VkMemSpan *);
+ RcRegistryResult vk_mem_span_import_writer_plan(const VkMemSpan *, const struct MemBackingCapturePlan *,
+                                                 VkMemImportInputPlan *);
++void vk_mem_span_trace_import_blocker(const VkMemSpan *, const struct MemBackingCapturePlan *,
++                                      RcRegistryPosition, uint64_t word, uint64_t word_bytes);
+ RcRegistryResult vk_mem_span_import_input_capture(const VkMemImportInputPlan *, const struct MemBackingCapturePlan *,
+                                                    VkMemSpanCapture **);
+ uint32_t vk_mem_span_import_input_ranges(const VkMemSpanCapture *, const RcInterval **);
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -5280,6 +5280,117 @@
+     }
+     return cursor == pool->import_hi;
+ }
++
++static int mirror_trace_overlap(uint64_t a, uint64_t na, uint64_t b, uint64_t nb) {
++    return na && nb && (a < b ? b - a < na : a - b < nb);
++}
++
++static void mirror_trace_tail(const char *kind, const PoolRec *pool, uint64_t offset, uint64_t bytes,
++                              const MemBackingCapturePlan *binding, uint64_t word, uint64_t word_bytes) {
++    uint64_t address = pool->import_lo + offset;
++    rt_log("vk: mesh mirror blocker %s guest %#llx+%#llx native offset %#llx descriptor-overlap %d word-overlap %d",
++           kind, (unsigned long long)address, (unsigned long long)bytes, (unsigned long long)offset,
++           mirror_trace_overlap(address, bytes, binding->address, binding->size),
++           mirror_trace_overlap(address, bytes, word, word_bytes));
++}
++
++static RcRegistryResult mirror_trace_registry(RcSourceRange range, RcRegistryPosition read, const char *kind) {
++    RcRegistry *registry = rc_registry_runtime();
++    RcRegistryResult result = rc_registry_read_range_at(registry, range, read);
++    if (result == RC_REGISTRY_OK) return result;
++    RcRegistryReadBlocker blocker = {0};
++    int found = rc_registry_diagnose_read_blocker(registry, range, read, &blocker);
++    const RcRegistryDiagnosticSample *sample = &blocker.sample;
++    rt_log("vk: mesh mirror blocker %s requested backing %llu off %#llx bytes %#llx status %d "
++           "blocker %s guard %u ticket %llu state %u effect %#llx+%#llx at %llu/%llu",
++           kind, (unsigned long long)range.backing, (unsigned long long)range.offset,
++           (unsigned long long)range.size, result, found ? rc_registry_diagnostic_name(blocker.reason) : "uncategorized",
++           blocker.guard_reason, (unsigned long long)sample->writer.id, sample->state,
++           (unsigned long long)sample->range.offset, (unsigned long long)sample->range.size,
++           (unsigned long long)sample->position.scene, (unsigned long long)sample->position.ordinal);
++    return result;
++}
++
++void vk_mem_span_trace_import_blocker(const VkMemSpan *span, const MemBackingCapturePlan *binding,
++                                      RcRegistryPosition read, uint64_t word, uint64_t word_bytes) {
++    // Same ordered recorder and lock as the refused plan. No capture, synchronization, or CPU byte read.
++    if (!span || !binding || vk_exec_shared()) return;
++    plat_mutex_lock_shared(&pool_lock);
++    const PoolRec *pool = snapshot_import_window(span, binding);
++    if (!pool) {
++        plat_mutex_unlock_shared(&pool_lock);
++        rt_log("vk: mesh mirror blocker original retained import window unavailable");
++        return;
++    }
++    VkMemImportInputPlan native = {0};
++    PoolRec *window = NULL;
++    RcRegistryResult native_result = native_import_plan_locked(span, binding, 0, &native, &window);
++    rt_log("vk: mesh mirror blocker retained-input plan %d exact window %d buffer %#llx offset %#llx room %#llx "
++           "publication %llu incarnation %llu import scene %llu authority epoch %llu",
++           native_result, window == pool, (unsigned long long)(uintptr_t)native.selected.buffer,
++           (unsigned long long)native.selected.offset, (unsigned long long)native.selected.avail,
++           (unsigned long long)native.publication, (unsigned long long)native.mirror_incarnation,
++           (unsigned long long)native.import_scene, (unsigned long long)rc_registry_authority_epoch(rc_registry_runtime()));
++    uint64_t bytes = pool->import_hi > pool->import_lo ? pool->import_hi - pool->import_lo : 0;
++    int mapping_current = bytes && pool->host_backing && mem_backing_current_range(pool->host_backing, pool->import_lo, bytes);
++    int word_current = word_bytes && pool->host_backing && mem_backing_current_range(pool->host_backing, word, word_bytes);
++    uint64_t done = vk_sync_fence_done();
++    int gpa_safe = vk_sync_mirror_publication_safe(read.scene);
++    rt_log("vk: mesh mirror blocker provider publication %llu mirror incarnation %llu "
++           "import buffer %#llx mirror buffer %#llx selected offset %#llx window %#llx+%#llx "
++           "mapping cutoff %llu candidate mapping %llu/%u whole current %d word current %d "
++           "host backing %d mirror allocation %d coherent %d kept %d wb fence %llu done %llu "
++           "GPA record %d publication safe %d",
++           (unsigned long long)pool->publication, (unsigned long long)pool->mirror_incarnation,
++           (unsigned long long)(uintptr_t)pool->buf, (unsigned long long)(uintptr_t)pool->mbuf,
++           (unsigned long long)span->offset, (unsigned long long)pool->import_lo, (unsigned long long)bytes,
++           (unsigned long long)pool->host_mapping_cutoff, (unsigned long long)binding->latest_mapping, binding->count,
++           mapping_current, word_current, pool->host_backing != NULL, pool->malloc_ != NULL,
++           pool->gpa_host_coherent, pool->wb_kept, (unsigned long long)pool->wb_fence, (unsigned long long)done,
++           pool->gpa_rec != NULL, gpa_safe);
++    int plain = 0, merge = 0, lazy = 0;
++    for (int i = 0; i < nwbl; ++i) if (wbl[i].r == pool) {
++        plain++;
++        mirror_trace_tail("plain writeback", pool, wbl[i].off, wbl[i].size, binding, word, word_bytes);
++    }
++    for (int i = 0; i < nsnl; ++i) if (snl[i].r == pool) {
++        merge++;
++        mirror_trace_tail("merge snapshot", pool, snl[i].off, snl[i].size, binding, word, word_bytes);
++    }
++    for (int i = 0; i < lz_nskip; ++i) if (lz_skip[i].sp.pool == pool) {
++        lazy++;
++        mirror_trace_tail("lazy skip", pool, lz_skip[i].sp.offset, lz_skip[i].size, binding, word, word_bytes);
++    }
++    int guest = bytes ? mirror_trace_registry((RcSourceRange){RC_GUEST_COMPATIBILITY_BACKING, pool->import_lo, bytes},
++                                               read, "whole guest range") : RC_REGISTRY_INVALID;
++    int guest_word = word_bytes ? mirror_trace_registry((RcSourceRange){RC_GUEST_COMPATIBILITY_BACKING, word, word_bytes},
++                                                        read, "word guest range") : RC_REGISTRY_INVALID;
++    uint32_t count = 0;
++    const RcInterval *parts = pool->host_backing ? mem_backing_intervals(pool->host_backing, &count) : NULL;
++    uint64_t cursor = pool->import_lo, covered_word = 0;
++    uint32_t bad_map = 0, blocked = 0, blocked_word = 0;
++    for (uint32_t i = 0; i < count; ++i) {
++        const RcInterval *part = &parts[i];
++        if (!part->mapping || part->address != cursor || part->range.backing == RC_GUEST_COMPATIBILITY_BACKING)
++            bad_map++;
++        cursor = part->address + part->range.size;
++        blocked += mirror_trace_registry(part->range, read, "whole canonical slice") != RC_REGISTRY_OK;
++        if (!mirror_trace_overlap(part->address, part->range.size, word, word_bytes)) continue;
++        uint64_t lo = part->address > word ? part->address : word, end = cursor < word + word_bytes ? cursor : word + word_bytes;
++        RcSourceRange slice = {part->range.backing, part->range.offset + lo - part->address, end - lo};
++        covered_word += slice.size;
++        rt_log("vk: mesh mirror word canonical address %#llx mapping %llu backing %llu offset %#llx size %#llx",
++               (unsigned long long)lo, (unsigned long long)part->mapping, (unsigned long long)slice.backing,
++               (unsigned long long)slice.offset, (unsigned long long)slice.size);
++        blocked_word += mirror_trace_registry(slice, read, "word canonical slice") != RC_REGISTRY_OK;
++    }
++    rt_log("vk: mesh mirror blocker summary plain %d merge %d lazy %d whole guest %d whole canonical blocked %u "
++           "mapping anomalies %u mapping reaches end %d word guest %d word canonical blocked %u word covered %llu",
++           plain, merge, lazy, guest, blocked, bad_map, cursor == pool->import_hi, guest_word, blocked_word,
++           (unsigned long long)covered_word);
++    plat_mutex_unlock_shared(&pool_lock);
++}
++
+ void vk_mem_gpu_wrote(const VkMemSpan *sp, uint64_t size) {
+     int lk = vk_exec_shared();
+     if (lk) plat_mutex_lock(&use_lock);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4471,7 +4471,7 @@
+ } SelectedStoragePlan;
+ 
+ static int selected_storage_plan(VkExec *ex, const VkPipeBinding *pipe, SelectedStoragePlan *plan,
+-                                 int ordered, int definite_mirror, int affine) {
++                                 int ordered, int definite_mirror, int affine, const GfxShader *trace_shader) {
+     const GfxShaderRes *r = pipe->res;
+     if (pipe->kind != GFX_RES_SSBO || pipe->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+         !(r->flags & 1) || r->cbuf_slot >= VK_GPA_CB_SLOT) return vk_exec_graphics_trace_result("selected_storage_plan", 4401, (0), 0);
+@@ -4518,7 +4518,40 @@
+     if (selected == RC_REGISTRY_OK && existing_mirror && !plan->native.mirror_incarnation)
+         return vk_exec_graphics_trace_result("selected_storage_plan", 4443, (-2), 0);
+     if (selected == RC_REGISTRY_STALE) return vk_exec_graphics_trace_result("selected_storage_plan", 4444, (-2), 0);
+-    if (selected == RC_REGISTRY_BLOCKED) return vk_exec_graphics_trace_result("selected_storage_plan", 4445, (-3), 0);
++    if (selected == RC_REGISTRY_BLOCKED) {
++        if (graphics_trace_enabled() && stage == NVN_STAGE_MESH) {
++            uint64_t word = 0, word_bytes = 0;
++            // The reviewed module and translation determine this diagnostic-only candidate word.
++            static const uint8_t reviewed_mesh_key[32] = {
++                0xf5,0x2e,0xe3,0x8c,0x5a,0x67,0xf1,0x9f,0x40,0x44,0x98,0xcd,0xe0,0xf3,0xc9,0x28,
++                0x96,0xe9,0x30,0x3c,0xdf,0xc9,0x78,0x2a,0x7d,0x43,0xc4,0xeb,0xb4,0x03,0x02,0x07,
++            };
++            int c0_uniform = 0;
++            int nv_slot = ssbo_slot(r, stage, &c0_uniform);
++            const uint8_t *key = trace_shader ? gfx_shader_key(trace_shader) : NULL;
++            if (key && !memcmp(key, reviewed_mesh_key, sizeof reviewed_mesh_key) &&
++                !r->ptr && !c0_uniform && nv_slot == 1 && r->cbuf_slot == 0 && r->handle == 480 && r->set == 0 && r->binding == 5 &&
++                translation == 16 && range >= 36 + ((binding.addr & 15) & ~UINT64_C(3))) {
++                word = address + 32 + ((binding.addr & 15) & ~UINT64_C(3));
++                word_bytes = sizeof(uint32_t);
++            }
++            RcRegistryPosition read = vk_exec_resource_position();
++            rt_log("vk: mesh import blocked read %llu/%llu stage %d set/binding %u/%u resource slot %d cbuf %d/%u "
++                   "C0 binding %#llx size %#llx descriptor %#llx+%#llx authority %#llx "
++                   "selected word %#llx+%#llx; no memory read",
++                   (unsigned long long)read.scene, (unsigned long long)read.ordinal, stage, r->set, r->binding,
++                   r->slot, r->cbuf_slot, r->handle, (unsigned long long)binding.addr, (unsigned long long)binding.size,
++                   (unsigned long long)address, (unsigned long long)range, (unsigned long long)authority,
++                   (unsigned long long)word, (unsigned long long)word_bytes);
++            rt_log("vk: mesh import blocked actual NVN slot %d CBUF byte %#x word %u low32 %#x residue %#x "
++                   "translation alignment %llu Vulkan alignment %llu storage writer alignment %llu span offset %#llx",
++                   nv_slot, r->handle * 4u, r->handle, (uint32_t)binding.addr, (unsigned)(binding.addr & 15),
++                   (unsigned long long)translation, (unsigned long long)LIM.sbo_align,
++                   (unsigned long long)alignment, (unsigned long long)span.offset);
++            vk_mem_span_trace_import_blocker(&span, &plan->mapping, read, word, word_bytes);
++        }
++        return vk_exec_graphics_trace_result("selected_storage_plan", 4445, (-3), 0);
++    }
+     if (selected != RC_REGISTRY_OK) return vk_exec_graphics_trace_result("selected_storage_plan", 4446, (-1), 0);
+     plan->range = range;
+     plan->binding = binding;
+@@ -4565,7 +4598,8 @@
+ }
+ 
+ static VkExecGraphicsResult selected_storage_writers_prepare(VkExec *ex, const VkPipeInfo *info, int ordered,
+-    const GfxShader *shader, const RcEffectProgram *definite, const p_dispatch *dispatch, SelectedStorageWriters **out) {
++    const GfxShader *shader, const RcEffectProgram *definite, const p_dispatch *dispatch, SelectedStorageWriters **out,
++    const GfxShader *trace_shader) {
+     const uint64_t translation = vk_caps.sbuf_align;
+     if (translation <= 1 && !vk_mirror_on) return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4494, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     const RcRegistryPosition read = vk_exec_resource_position();
+@@ -4591,7 +4625,7 @@
+     }
+     for (uint32_t i = 0; i < info->n_bindings; ++i) {
+         SelectedStoragePlan candidate = {0};
+-        int match = selected_storage_plan(ex, &info->bindings[i], &candidate, ordered, definite_mirror, affine);
++        int match = selected_storage_plan(ex, &info->bindings[i], &candidate, ordered, definite_mirror, affine, trace_shader);
+         if (match) vk_exec_graphics_trace_note("storage writer classification", (uint64_t)(int64_t)match,
+             ((uint64_t)info->bindings[i].stage << 32) | info->bindings[i].binding,
+             candidate.mapping.address, candidate.native.mirror_incarnation);
+@@ -13698,7 +13732,8 @@
+     }
+     result = graphics_pipeline_ready(ex, draw, ordered);
+     if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 13404, (result), VK_EXEC_GRAPHICS_READY);
+-    result = selected_storage_writers_prepare(ex, draw->use.info, ordered, NULL, NULL, NULL, &draw->selected_writers);
++    result = selected_storage_writers_prepare(ex, draw->use.info, ordered, NULL, NULL, NULL, &draw->selected_writers,
++                                                      draw->mesh ? draw->state.vs : NULL);
+     if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 13406, (result), VK_EXEC_GRAPHICS_READY);
+     result = graphics_device_pointers_prepare(ex, draw, ordered);
+     if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 13408, (result), VK_EXEC_GRAPHICS_READY);
+@@ -14201,7 +14236,8 @@
+         draw->state = s;
+         VkExecGraphicsResult result = graphics_pipeline_ready(ex, draw, 1);
+         if (result == VK_EXEC_GRAPHICS_READY && prepare)
+-            result = selected_storage_writers_prepare(ex, draw->use.info, 1, NULL, NULL, NULL, &draw->selected_writers);
++            result = selected_storage_writers_prepare(ex, draw->use.info, 1, NULL, NULL, NULL, &draw->selected_writers,
++                                                      draw->mesh ? draw->state.vs : NULL);
+         const char *component = "compatibility pipeline";
+         if (result == VK_EXEC_GRAPHICS_READY && !flat_needed) {
+             component = "compatibility pool";
+@@ -18455,7 +18491,7 @@
+     VkExecGraphicsResult result = compute_samples_select(ex, dispatch, attempted, pending);
+     if (result == VK_EXEC_GRAPHICS_READY)
+         result = selected_storage_writers_prepare(ex, dispatch->info, 1, shader, program, direct,
+-                                                   &dispatch->selection->selected_writers);
++                                                   &dispatch->selection->selected_writers, NULL);
+     if (result == VK_EXEC_GRAPHICS_READY) result = dispatch_device_pointers_prepare(ex, dispatch);
+     if (result == VK_EXEC_GRAPHICS_READY && dispatch->info->pool)
+         result = vk_exec_pool_prepare_info(ex, vk_exec_pool_shader_kinds(dispatch->shader), &dispatch->pool_grant,

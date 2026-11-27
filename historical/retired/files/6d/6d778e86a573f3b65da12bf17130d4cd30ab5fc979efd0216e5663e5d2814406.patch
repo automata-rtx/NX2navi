@@ -1,0 +1,32 @@
+--- a/tests/usnap_lease_check.c
++++ b/tests/usnap_lease_check.c
+@@ -1231,7 +1231,29 @@
+     assert(vk_usnap_resolve_at(addr, binding.size, 256, read, &info, NULL) == VK_USNAP_RESOLVE_ORDERED_PRODUCER);
+     assert(vk_usnap_resolve_at(addr, mapped[count - 1].address - addr, 256, read, &info, NULL) ==
+            VK_USNAP_RESOLVE_READY);
++    VkGpaPrefixRequest request = {0};
++    assert(!vk_usnap_gpa_blocker(addr, binding.size, 256, read, &request));
+     assert(rc_registry_write_cancel(registry, producer) == RC_REGISTRY_OK && budget_reservations == reserves);
++    write.ordinal = 5; read.ordinal = 6;
++    assert(rc_registry_write_guard_begin_reason_at(registry, RC_REGISTRY_BUFFER, write,
++           RC_REGISTRY_GUARD_GPA_PROJECTION, &producer) == RC_REGISTRY_OK);
++    assert(rc_registry_declare_through(registry, read) == RC_REGISTRY_OK);
++    assert(vk_usnap_gpa_blocker(addr + 256, 16, 256, read, &request));
++    assert(request.guard.id == producer.id && request.guard.index == producer.index &&
++           !rc_registry_position_compare(request.producer, write) && !rc_registry_position_compare(request.read, read));
++    assert(request.source.address == addr + 256 && request.source.mapping == mapping_id &&
++           rc_range_equal(request.source.range, (RcSourceRange){2, 20480 + 256, 16}));
++    assert(!vk_usnap_gpa_blocker(addr + 257, 16, 256, read, &request));
++    assert(!vk_usnap_gpa_blocker(addr + 256, binding.size, 256, read, &request));
++    assert(!vk_usnap_gpa_blocker(addr, binding.size, 256, (RcRegistryPosition){fence, 4}, &request));
++    assert(!vk_usnap_gpa_blocker(addr, binding.size, 256, (RcRegistryPosition){fence + 1, 6}, &request));
++    mapping_id++;
++    assert(!vk_usnap_gpa_blocker(addr, binding.size, 256, read, &request));
++    mapping_id--;
++    assert(rc_registry_write_cancel(registry, producer) == RC_REGISTRY_OK);
++    assert(!vk_usnap_gpa_blocker(addr, binding.size, 256, read, &request));
++    assert(vk_usnap_resolve_at(addr, binding.size, 256, read, &info, NULL) == VK_USNAP_RESOLVE_READY);
++    assert(budget_reservations == reserves);
+     end_completed_snapshot(fence);
+     assert(!U.permission_ranges && !U.permission_capacity && !mappings_live && !imports_live);
+     budget.domain[RC_BUDGET_RAM].limit = UINT64_MAX;

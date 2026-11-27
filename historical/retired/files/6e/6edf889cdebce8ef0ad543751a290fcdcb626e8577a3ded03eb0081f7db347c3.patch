@@ -1,0 +1,65 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -91,6 +91,7 @@
+     TextureSourceAuthority *observed, *next, *copied;
+     uint64_t native_generation;
+     uint32_t count, sample_count;
++    uint8_t native_check;
+ } TextureSourceMapping;
+ 
+ enum {
+@@ -134,6 +135,7 @@
+     TextureSourceStamp source_authority_stamp;
+     uint8_t source_blocked;       // Mixed/unknown GPU authority uses the compatibility renderer, never a CPU proof.
+     uint8_t source_refusal, source_refusal_result, source_snapshot_mismatch;
++    uint8_t source_observe_race;
+     RcRegistryPosition source_refusal_position;
+     TextureSourceSpan *source_spans;
+     uint32_t source_count;
+@@ -4360,8 +4362,9 @@
+     if (!mapped) return 0;
+     uint64_t generation = vk_mem_gen();
+     if (mapped->native_generation == generation) return 1;
+-    if (vk_mem_canonical_source_qualify(mapped->lease, e->pub.addr, e->t.L.size) != RC_REGISTRY_OK ||
+-        vk_mem_gen() != generation) return 0;
++    RcRegistryResult qualification = vk_mem_canonical_source_qualify(mapped->lease, e->pub.addr, e->t.L.size);
++    if (qualification != RC_REGISTRY_OK) { mapped->native_check = (uint8_t)qualification; return 0; }
++    if (vk_mem_gen() != generation) { mapped->native_check = UINT8_MAX; return 0; }
+     mapped->native_generation = generation;
+     return 1;
+ }
+@@ -4520,9 +4523,13 @@
+     }
+     int state = vk_mem_observe_subresources(e->pub.addr, e->t.L.size, prior, submit_epoch,
+                                             e->source_spans, e->source_count, out);
+-    int current=mapped?mem_backing_current(mapped->lease) && source_mapping_domain_current(e) &&
+-        rc_registry_source_proofs_current(r,mapped->next,mapped->count,position):texture_authority_current(r,&authority,position);
+-    if (!current) {
++    int race = 0;
++    if (mapped && !mem_backing_current(mapped->lease)) race = 1;
++    else if (mapped && !source_mapping_domain_current(e)) race = 2;
++    else if (mapped ? !rc_registry_source_proofs_current(r,mapped->next,mapped->count,position) :
++                      !texture_authority_current(r,&authority,position)) race = 3;
++    if (race) {
++        e->source_observe_race = (uint8_t)race;
+         source_note_refusal(e, SOURCE_REFUSAL_RACE, RC_REGISTRY_STALE);
+         resource_bridge.raced++;
+         e->source_blocked = 1;
+@@ -4629,6 +4636,17 @@
+         rt_log("vk: snapshot verification mismatch bits %#x (host/authority/mapping/protection/lineage/provider)",
+                e->source_snapshot_mismatch);
+     if (!mapping) return;
++    if (e->source_refusal == SOURCE_REFUSAL_RACE) {
++        const RcRegistryReadObservation *attempt = &mapping->next[0].ordered;
++        rt_log("vk: source observation cutoff miss phase %u (host mapping/native domain/registry), native check %u "
++               "(255 means unrelated or overlapping native generation change during qualification), "
++               "origin %llu/%llu seal %llu/%llu registry id %llu revision %llu content %llu guard %llu",
++               e->source_observe_race, e->source_observe_race == 2 ? mapping->native_check : 0,
++               (unsigned long long)attempt->position.scene, (unsigned long long)attempt->position.ordinal,
++               (unsigned long long)attempt->sealed_through.scene, (unsigned long long)attempt->sealed_through.ordinal,
++               (unsigned long long)attempt->handle.id, (unsigned long long)attempt->revision,
++               (unsigned long long)attempt->content_revision, (unsigned long long)attempt->guard);
++    }
+     RcRegistryPosition query = e->source_refusal == SOURCE_REFUSAL_EFFECTS ? (RcRegistryPosition){0} : position;
+     for (uint32_t i = 0; i < mapping->count; i++) {
+         const RcInterval *interval = &mapping->intervals[i];

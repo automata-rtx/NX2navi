@@ -1,0 +1,175 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -21,6 +21,7 @@
+ #include "platform/platform.h"
+ #include "hdr_fullscreen_spv.h"
+ #include "sample_restore_probe_spv.h"
++#include "pool_restore_probe_spv.h"
+ 
+ #define SUBMITS 100
+ #define TAIL 10
+@@ -1487,6 +1488,131 @@
+     return 0;
+ }
+ 
++VkImage vk_exec_pool_probe_member(uint32_t kind, uint32_t logical, int release_activity);
++
++typedef struct {
++    uint8_t control[2][0x880], code[2][0x80];
++    prog_t program;
++} ProbeSampleProgram;
++
++static void probe_sample_program(ProbeSampleProgram *definition, const GfxShader *vs, const GfxShader *fs) {
++    definition->program = (prog_t){.magic = NVN_PROG_MAGIC, .serial = nvn_new_serial(), .nstage = 2};
++    for (uint32_t stage = 0; stage < 2; stage++) {
++        uint8_t *control = definition->control[stage];
++        uint32_t size = sizeof definition->code[stage];
++        memcpy(control + 0x704, &size, sizeof size);
++        memcpy(control + 0x714, &stage, sizeof stage);
++        definition->program.sd[stage] = (NVNshaderData){.data = (uintptr_t)definition->code[stage], .control = control};
++        vk_exec_probe_shader(control, stage ? fs : vs);
++    }
++}
++
++static int probe_sample_draw(const GfxBackend *b, const prog_t *program, tex_t *target, uint64_t bound_handle) {
++    _Alignas(8) uint8_t stream[4096];
++    uint32_t side = target->d.width;
++    uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
++    const p_set_rt attachments = {.n = 1, .color = {target}};
++    next = put(next, OP_SET_RT, &attachments, sizeof attachments);
++    const p_clear_color clear = {0, 0xf, {0, 0, 0, 1}};
++    next = put(next, OP_CLEAR_COLOR, &clear, sizeof clear);
++    p_viewports viewport = {.n = 1};
++    viewport.v[0][2] = viewport.v[0][3] = (float)side;
++    viewport.v[0][5] = 1.0f;
++    next = put(next, OP_VIEWPORTS, &viewport, sizeof viewport);
++    const p_scissor scissor = {0, 0, side, side};
++    next = put(next, OP_SCISSOR, &scissor, sizeof scissor);
++    const p_bind_program bind = {program, 3};
++    next = put(next, OP_BIND_PROGRAM, &bind, sizeof bind);
++    if (bound_handle) {
++        const p_bind_handles sample = {.stage = NVN_STAGE_FS, .n = 1, .h = {bound_handle}};
++        next = put(next, OP_BIND_TEX, &sample, sizeof sample);
++    }
++    const p_draw draw = {NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 0, 0};
++    next = put(next, OP_DRAW, &draw, sizeof draw);
++    put(next, OP_END, NULL, 0);
++    uint64_t handle = (uint64_t)(uintptr_t)stream;
++    return b->fence_wait(b->submit(&handle, 1), UINT64_C(5000000000));
++}
++
++static int test_pool_restore(const GfxBackend *b, uint8_t *guest) {
++    enum { SIDE = 32, LEFT_SLOT = 17, RIGHT_SLOT = 18, SAMP_SLOT = 3, KIND_2D = 2 };
++    const uint32_t left = 0xff285010, right = 0xff705020, replacement = 0xff2840db;
++    const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv, sizeof hdr_fullscreen_spv / sizeof *hdr_fullscreen_spv,
++        "{\"key\":\"pool-restore-vs\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
++    const GfxShader *pooled = gfx_shader_own(pool_restore_probe_spv, sizeof pool_restore_probe_spv / sizeof *pool_restore_probe_spv,
++        "{\"key\":\"pool-restore-fs\",\"stage\":\"ps\",\"cbufs\":[],\"sbufs\":[],\"images\":[],\"textures\":["
++        "{\"binding\":1,\"type\":3,\"array\":32768,\"pool\":1,\"separate\":true},"
++        "{\"binding\":2,\"array\":4096,\"pool\":2,\"separate\":true}]}");
++    const GfxShader *direct = gfx_shader_own(sample_restore_probe_spv, sizeof sample_restore_probe_spv / sizeof *sample_restore_probe_spv,
++        "{\"key\":\"pool-restore-direct-fs\",\"stage\":\"ps\",\"cbufs\":[],\"sbufs\":[],\"images\":[],"
++        "\"textures\":[{\"binding\":1,\"cbuf_slot\":2,\"handle\":8,\"type\":3}]}");
++    CHECK(vs && pooled && direct, "owned fullscreen and real dynamically indexed shaders");
++    ProbeSampleProgram pool_program = {0}, direct_program = {0};
++    probe_sample_program(&pool_program, vs, pooled);
++    probe_sample_program(&direct_program, vs, direct);
++
++    pool_t pool = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0xC00000,
++                   .size = 0x100000, .game_mem = guest + 0xC00000};
++    CHECK(b->pool_init(&pool, &pool), "imported source and output pool");
++    tex_t textures[3];
++    for (unsigned i = 0; i < 3; i++) {
++        init_tex(&textures[i], &pool, i * 0x10000, NVN_FORMAT_RGBA8);
++        textures[i].serial = nvn_new_serial();
++        textures[i].d.width = textures[i].d.height = SIDE;
++        nvn_tex_layout(&textures[i].d, &textures[i].L);
++    }
++    uint32_t pixels[SIDE * SIDE];
++    for (unsigned i = 0; i < 2; i++) {
++        for (unsigned p = 0; p < SIDE * SIDE; p++) pixels[p] = i ? right : left;
++        CHECK(!nvn_swizzle(&textures[i].d, 0, 0, pixels, SIDE * 4, textures[i].mem), "initialize sampled source %u", i);
++        b->guest_written((uintptr_t)textures[i].mem, textures[i].L.size);
++        vk_texture_register(LEFT_SLOT + i, &textures[i], NULL);
++    }
++    const samp_par sampler = {.minf = NVN_MIN_FILTER_NEAREST, .magf = NVN_MAG_FILTER_NEAREST,
++        .ws = NVN_WRAP_MODE_REPEAT, .wt = NVN_WRAP_MODE_REPEAT, .wr = NVN_WRAP_MODE_REPEAT, .lod_max = 1};
++    vk_sampler_register(SAMP_SLOT, &sampler);
++    const NVNcopyRegion full = {0, 0, 0, SIDE, SIDE, 1};
++    CHECK(probe_sample_draw(b, &pool_program.program, &textures[2], 0), "first actual bindless draw completed");
++    b->read_texels(&textures[2], NULL, &full, (uint8_t *)pixels, SIDE * 4, sizeof pixels);
++    for (unsigned i = 0; i < SIDE * SIDE; i++) {
++        uint32_t expected = i % SIDE < SIDE / 2 ? left : right;
++        CHECK(pixels[i] == expected, "warm pool pixel %u was %08x, expected %08x", i, pixels[i], expected);
++    }
++    VkImage old_left = vk_exec_pool_probe_member(KIND_2D, LEFT_SLOT, 1);
++    VkImage old_right = vk_exec_pool_probe_member(KIND_2D, RIGHT_SLOT, 1);
++    CHECK(old_left && old_right && old_left != old_right, "outgoing set holds both exact native images");
++
++    // Overwrite only RIGHT_SLOT's backing and materialize its current immutable source outside the bindless set.
++    for (unsigned i = 0; i < SIDE * SIDE; i++) pixels[i] = replacement;
++    b->write_texels(&textures[1], NULL, &full, (const uint8_t *)pixels, SIDE * 4, sizeof pixels);
++    uint64_t right_handle = RIGHT_SLOT | ((uint64_t)SAMP_SLOT << 20);
++    CHECK(probe_sample_draw(b, &direct_program.program, &textures[2], right_handle), "new right source completed an exact direct draw");
++    b->read_texels(&textures[2], NULL, &full, (uint8_t *)pixels, SIDE * 4, sizeof pixels);
++    for (unsigned i = 0; i < SIDE * SIDE; i++)
++        CHECK(pixels[i] == replacement, "updated right source pixel %u was %08x, expected %08x", i, pixels[i], replacement);
++
++    const op_hdr empty[2] = {{OP_BEGIN, sizeof(op_hdr)}, {OP_END, sizeof(op_hdr)}};
++    uint64_t advance = (uint64_t)(uintptr_t)empty;
++    CHECK(b->fence_wait(b->submit(&advance, 1), UINT64_C(5000000000)), "advance past both actual uses before detaching residency");
++    CHECK(vk_texture_restore_probe_evict(&textures[0]), "detach left residency while outgoing set owns the old native image");
++    CHECK(vk_texture_restore_probe_evict(&textures[1]), "evict unpublished replacement right residency");
++    uint64_t before = vk_texture_restore_probe_count();
++    CHECK(probe_sample_draw(b, &pool_program.program, &textures[2], 0), "required bindless draw completed after detaching both sources");
++    CHECK(vk_texture_restore_probe_count() == before + 1, "exactly one staged restoration for the newly required right member");
++    CHECK(vk_exec_pool_probe_member(KIND_2D, LEFT_SLOT, 0) == old_left &&
++          vk_exec_pool_probe_member(KIND_2D, RIGHT_SLOT, 0) != old_right, "incoming set carries the old left image and new right version");
++    b->read_texels(&textures[2], NULL, &full, (uint8_t *)pixels, SIDE * 4, sizeof pixels);
++    for (unsigned i = 0; i < SIDE * SIDE; i++) {
++        uint32_t expected = i % SIDE < SIDE / 2 ? left : replacement;
++        CHECK(pixels[i] == expected, "restored pool pixel %u was %08x, expected %08x", i, pixels[i], expected);
++    }
++    for (unsigned i = 0; i < 3; i++) b->texture_release(&textures[i]);
++    b->pool_fini(&pool);
++    printf("probe-vkexec: dynamic sampled pool carried the same left VkImage and restored the updated right member once (%u exact pixels per draw)\n",
++           SIDE * SIDE);
++    return 0;
++}
++
+ int probe_vkexec(void) {
+     vk_hdr_off();   // the present checks read 8-bit swapchain pixels
+     layouts_equal = 0;
+@@ -1501,11 +1627,15 @@
+     int bc_only = bc_probe && !strcmp(bc_probe, "1");
+     const char *sample_probe = cfg_get("NX2NAVI_PROBE_SAMPLE_RESTORE");
+     int sample_only = sample_probe && !strcmp(sample_probe, "1");
++    const char *pool_probe = cfg_get("NX2NAVI_PROBE_POOL_RESTORE");
++    int pool_only = pool_probe && !strcmp(pool_probe, "1");
+     uint64_t first = 0, last = 0;
+     int w = 0, h = 0, inside = 0, xfer_bytes = 0;
+     int bad, sync_bad = 0, draw_bad = 0, drawn = 0, tries = 0, dispatched = 0;
+     int zero_bytes = 0, nvnx_bytes = 0, mirror_bytes = 0;
+-    if (sample_only) {
++    if (pool_only) {
++        bad = test_pool_restore(b, guest);
++    } else if (sample_only) {
+         bad = test_sample_restore(b, guest);
+     } else if (bc_only) {
+         bad = test_bc_pass(b, guest);
+@@ -1524,11 +1654,16 @@
+         if (!bad) bad = test_pinned_clear(b, guest);
+     }
+     b->finish();
+     vk_pipeline_shutdown();   // the pipelines and the draw part's stand-ins go before the device
+     vk_exec_draw_shutdown();
+     vk_exec_xfer_shutdown();
+     vk_backend_shutdown();
+     long errors = vk_validation_errors_total();
++    if (pool_only) {
++        printf("probe-vkexec: ordered pool restore %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
++        return bad || errors;
++    }
+     if (sample_only) {
+         printf("probe-vkexec: ordered sample restore %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;

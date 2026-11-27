@@ -1,0 +1,7 @@
+diagnostic-next7-actual-lazy-borrow/archive-overlay/runtime/memory.c	files/3a/3a3185674a1d57261b963d7d4915567114f17aeac74298764e114d09c5068e76.c
+diagnostic-next7-actual-lazy-borrow/archive-overlay/runtime/resource_core_registry.c	files/43/43629f548213fd53de790a4d2a2a3ca06ec78000207bb12a8c8c45f85113654d.c
+diagnostic-next7-actual-lazy-borrow/archive-overlay/runtime/vk_memory.c	files/ec/ecaa8dc2bacb68349aa1e49d2393adacf59a0ca434abd7c18fb0d0ca5dafa595.c
+diagnostic-next7-actual-lazy-borrow/fg_companion.py	files/37/3790314a0e885f4b4eab38b22c7f2ec991a372518248b0aede6c1e3db235a749.py
+diagnostic-next7-actual-lazy-borrow/probe-only.patch	files/e8/e8a3c087eb0d648a31cebc5f420a08bdc7fe36bb729fe52e56d843deed81d208.patch
+diagnostic-next7-actual-lazy-borrow/run_correctness.py	files/76/7622c8454884ff750cda9cdf41945db8af7cd179059d3cd0c8fd291e9b93cff9.py
+diagnostic-next7-actual-lazy-borrow/terminal_report.py	files/35/35685c077783b48a6b086d9de917e02c3b6d542e22ac1877b7be9e5d78eeea93.py

@@ -1,0 +1,324 @@
+--- a/tests/resource_core_native_image_check.c
++++ b/tests/resource_core_native_image_check.c
+@@ -910,7 +910,57 @@
+     rc_registry_destroy(r);
+ }
+ 
++static void retired_independent_image_preserves_exact_padding(void) {
++    for (unsigned disposition = 0; disposition < 4; ++disposition) {
++        RcRegistry *r = rc_registry_create((RcRegistryConfig){32, 16, 4});
++        assert(r);
++        const RcInterval placement = interval(9, 0, 64, 0x1000, 17);
++        const RcInterval padding = interval(9, 16, 8, 0x3010, 74);
++        const RcInterval uncertain = interval(9, 28, 8, 0x301c, 74);
++        const RcRegistryBufferSpan baseline = {interval(9, 0, 64, 0x3000, 74), {100, 0, 512}};
++        const RcSourceRange possible[] = {{9, 0, 16}, {9, 24, 16}};
++        const RcRegistryImageWriteExtent image = hold(r, 100, placement);
++        const RcRegistryNativeImageWrite shape = {image, possible, 2};
++        const RcRegistryWrite claim = declare_image(r, placement, at(3));
++        OK(rc_registry_declare_through(r, at(12)));
++        if (disposition != 2) {
++            OK(rc_registry_native_image_possible(r, 100, &shape, 1));
++            const unsigned spans = r->foreign_span_count;
++            OK(rc_registry_native_image_possible(r, 100, &shape, 1));
++            assert(r->foreign_span_count == spans);
++        }
++        const RcRegistryImageBinding binding = {100, image.hold};
++        if (disposition == 1 || disposition == 3)
++            assert(rc_registry_image_hold_recorded(r, claim, binding, at(3), 1));
++        if (disposition != 1)
++            publish(r, 100, image, possible, 1, at(3));
++        record(r, claim, 100, image, at(3));
++        OK(rc_registry_handoff_through(r, at(3)));
++        rc_registry_image_producer_native_completed(r, claim, at(3), binding);
++        OK(rc_registry_write_cancel(r, claim));
++        if (disposition == 3) {
++            RcSourceRange visible = {RC_GUEST_COMPATIBILITY_BACKING, placement.address, 16};
++            OK(rc_registry_image_hold_readback(r, 100, &image, 1, &visible, 1));
++        } else OK(rc_registry_image_hold_release_extents(r, &image.hold, 1, 0));
++        RcRegistryNativeImageSnapshotFragment fragment;
++        RcRegistryNativeImageFailure failure;
++        uint32_t count = 0;
++        RcRegistryResult result = rc_registry_native_image_snapshot_mixed(r, &padding, 1, &baseline, 1, at(8),
++            &fragment, 1, &count, &failure);
++        if (disposition == 2) {
++            assert(result == RC_REGISTRY_BLOCKED && !count && failure.cause == RC_NATIVE_IMAGE_BLOCK_FOREIGN);
++        } else {
++            assert(result == RC_REGISTRY_OK && count == 1 && fragment.baseline == 0 && !fragment.fragment.binding.image);
++            assert(fragment.native_buffer.allocation == 100 && fragment.native_buffer.offset == 528);
++        }
++        assert(rc_registry_native_image_snapshot_mixed(r, &uncertain, 1, &baseline, 1, at(8), &fragment, 1,
++            &count, &failure) == RC_REGISTRY_BLOCKED && !count && failure.cause == RC_NATIVE_IMAGE_BLOCK_FOREIGN);
++        rc_registry_destroy(r);
++    }
++}
++
+ int main(void) {
++    retired_independent_image_preserves_exact_padding();
+     raw_buffer_observes_independent_image_authority();
+     image_coverage_at_inclusive_handed_frontier();
+     mixed_snapshot_uses_only_exact_current_providers();
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -554,6 +554,13 @@
+     RcRegistryNativeImageBlock cause;
+     uint32_t demand, writer_kind, writer_state, guard_reason;
+ } RcRegistryNativeImageFailure;
++// Optional maximum authored geometry for an independently placed, representable image. The adapter
++// supplies all meaningful texel spans for the immutable allocation and recipe (sorted, nonoverlapping,
++// backing-relative, clipped to each exact normalized hold). An empty span list certifies an extent of
++// padding only. This grants no present or future data, visibility, or ordering. On capacity refusal the
++// old conservative whole-hold authority remains. Repeat with an identical shape is allocation-free.
++RcRegistryResult rc_registry_native_image_possible(RcRegistry *, uint64_t image,
++    const RcRegistryNativeImageWrite *layouts, uint32_t count);
+ // Report actual ordered writes to an independently placed image. Each owner is a live typed hold; its
+ // exact nonempty written spans are sorted, disjoint and backing-relative. The whole vector publishes together.
+ RcRegistryResult rc_registry_native_image_write_fragments(RcRegistry *, uint64_t image,
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -59,8 +59,9 @@
+     NativeImageProjection *native_projection;
+     RcRegistryPosition native_unprojected, native_unprojected_latest;
+     uint8_t native_projected, native_unordered, native_bound_whole, native_ordered_effect;
+-    ForeignCoverage *foreign_coverage;
++    ForeignCoverage *foreign_coverage, *image_possible;
+     uint64_t foreign_address;
++    uint8_t image_possible_known;
+     ImageProducer *image_positions;
+     uint32_t image_count, image_capacity, image_dirty;
+     uint8_t image_incomplete, image_forgotten, guard;
+@@ -1055,6 +1056,7 @@
+         native_projection_clear(r, &r->writers[i]);
+         free(r->writers[i].image_positions);
+         foreign_coverage_release(r, r->writers[i].foreign_coverage);
++        foreign_coverage_release(r, r->writers[i].image_possible);
+     }
+     if (r->records) for (uint32_t i = 1; i <= r->capacity.records; ++i) free(r->records[i].source_spans);
+     free(r->records); free(r->writers); free(r->scopes); free(r->captures); free(r->changes); free(r->schedule_changes);
+@@ -2959,6 +2961,7 @@
+     native_image_output_clear(r, w);
+     image_positions_clear(r, w);
+     foreign_coverage_release(r, w->foreign_coverage);
++    foreign_coverage_release(r, w->image_possible);
+     --*writer_state_count(r, w->state);
+     --*writer_kind_count(r, w->kind);
+     if (w->guard) {
+@@ -3461,6 +3464,97 @@
+            rc_range_valid(interval.range) && interval.range.size <= UINT64_MAX - interval.address;
+ }
+ 
++static int native_possible_equal(const Writer *w, const RcRegistryNativeImageWrite *layout) {
++    const ForeignCoverage *known = w->image_possible;
++    if ((known ? known->count : 0) != layout->written_count) return 0;
++    for (uint32_t i = 0; i < layout->written_count; ++i) {
++        const RcSourceRange span = layout->written[i];
++        uint64_t address = w->image_address + (span.offset - w->interval.range.offset);
++        if (known->spans[i].begin != address || known->spans[i].end != address + span.size) return 0;
++    }
++    return 1;
++}
++
++RcRegistryResult rc_registry_native_image_possible(RcRegistry *r, uint64_t image,
++    const RcRegistryNativeImageWrite *layouts, uint32_t count) {
++    if (!r || !image || !layouts || !count || count > r->capacity.writers) return RC_REGISTRY_INVALID;
++    lock_registry(r);
++    RcRegistryResult result = r->stats.fail_closed ? RC_REGISTRY_STALE : RC_REGISTRY_OK;
++    int install = 0;
++    for (uint32_t i = 0; result == RC_REGISTRY_OK && i < count; ++i) {
++        const RcRegistryNativeImageWrite *layout = &layouts[i];
++        RcInterval interval = layout->owner.interval;
++        Writer *w = writer_of(r, layout->owner.hold);
++        if (!native_image_hold_exact(r, w, layout->owner.hold, image, &interval)) result = RC_REGISTRY_STALE;
++        else if (w->native_unordered || rc_registry_position_valid(w->native_output)) result = RC_REGISTRY_UNSUPPORTED;
++        else if (!native_projected_interval(interval) || (layout->written_count && !layout->written))
++            result = RC_REGISTRY_INVALID;
++        if (result != RC_REGISTRY_OK) break;
++        for (uint32_t j = 0; j < i; ++j)
++            if (layouts[j].owner.hold.index == layout->owner.hold.index) result = RC_REGISTRY_INVALID;
++        uint64_t prior_end = interval.range.offset;
++        uint64_t end = prior_end + interval.range.size;
++        for (uint32_t j = 0; result == RC_REGISTRY_OK && j < layout->written_count; ++j) {
++            RcSourceRange span = layout->written[j];
++            if (!rc_range_valid(span) || span.backing != interval.range.backing ||
++                span.offset < prior_end || span.offset + span.size > end) result = RC_REGISTRY_INVALID;
++            else prior_end = span.offset + span.size;
++        }
++        if (result == RC_REGISTRY_OK && w->image_possible_known && !native_possible_equal(w, layout))
++            result = RC_REGISTRY_STALE;
++        install |= !w->image_possible_known;
++    }
++    ForeignCoverage *local[4] = {0}, **staged = local;
++    if (result == RC_REGISTRY_OK && install) {
++        if (count > sizeof local / sizeof *local) staged = calloc(count, sizeof *staged);
++        if (!staged) result = RC_REGISTRY_CAPACITY;
++        for (uint32_t i = 0; result == RC_REGISTRY_OK && i < count; ++i) {
++            const RcRegistryNativeImageWrite *layout = &layouts[i];
++            Writer *w = writer_of(r, layout->owner.hold);
++            if (w->image_possible_known || !layout->written_count) continue;
++            ForeignCoverage *shape = foreign_coverage_alloc(r, layout->written_count);
++            if (!shape) { result = RC_REGISTRY_CAPACITY; break; }
++            staged[i] = shape;
++            for (uint32_t j = 0; j < shape->count; ++j) {
++                const RcSourceRange span = layout->written[j];
++                const uint64_t address = w->image_address + (span.offset - w->interval.range.offset);
++                shape->spans[j] = (ForeignSpan){.begin = address, .end = address + span.size};
++            }
++        }
++        for (uint32_t i = 0; staged && i < count; ++i) {
++            Writer *w = writer_of(r, layouts[i].owner.hold);
++            if (result == RC_REGISTRY_OK && !w->image_possible_known) {
++                w->image_possible = staged[i];
++                w->image_possible_known = 1;
++            } else foreign_coverage_release(r, staged[i]);
++        }
++        if (staged != local) free(staged);
++    }
++    unlock_registry(r);
++    return result;
++}
++
++static int native_possible_covers(const Writer *w, RcSourceRange range) {
++    if (!w->image_possible_known) return 1;
++    const ForeignCoverage *shape = w->image_possible;
++    if (!shape) return 0;
++    uint64_t at = w->image_address + (range.offset - w->interval.range.offset);
++    const uint64_t end = at + range.size;
++    for (uint32_t i = foreign_span_first(shape, at); i < shape->count; ++i) {
++        ForeignSpan span = shape->spans[i];
++        if (span.begin > at) return 0;
++        if (span.end >= end) return 1;
++        at = span.end;
++    }
++    return 0;
++}
++
++static void native_possible_revoke(RcRegistry *r, Writer *w) {
++    foreign_coverage_release(r, w->image_possible);
++    w->image_possible = NULL;
++    w->image_possible_known = 0;
++}
++
+ typedef struct { RcRegistryPosition output; RcRegistryImageBinding binding; int matched; } NativeImageAssociation;
+ static int native_projection_association(RcRegistry *r, uint32_t i, void *data) {
+     NativeImageAssociation *state = data;
+@@ -3528,6 +3622,12 @@
+             RcSourceRange range = write->written[j];
+             if (range.backing != interval.range.backing || range.offset < prior_end ||
+                 !rc_range_valid(range) || range.offset + range.size > end) return RC_REGISTRY_INVALID;
++            if (!bound && !native_possible_covers(w, range)) {
++                // The adapter already recorded the operation. A contradictory actual write may not
++                // use the old geometry as an exclusion proof when this physical image retires.
++                native_possible_revoke(r, w);
++                return RC_REGISTRY_INVALID;
++            }
+             prior_end = range.offset + range.size;
+         }
+     }
+@@ -4194,26 +4294,45 @@
+     r->scratch[g->count++] = i;
+     return 0;
+ }
+-static void native_projection_retirement_order(RcRegistry *r, Writer *w) {
+-    if (w->state != WRITE_HOLD || (!w->native_projected && !w->native_ordered_effect) || w->native_unordered) return;
++static int native_projection_retirement_order(RcRegistry *r, Writer *w) {
++    if (w->state != WRITE_HOLD || (!w->native_projected && !w->native_ordered_effect) || w->native_unordered) return 0;
+     RcRegistryPosition first = w->native_unprojected, last = w->native_unprojected_latest;
+     for (const NativeImageProjection *p = w->native_projection; p; p = p->next) {
+-        if (!p->confirmed || p->physically_bound || rc_registry_position_compare(p->output, r->handed) > 0) return;
++        if (!p->confirmed || p->physically_bound || rc_registry_position_compare(p->output, r->handed) > 0) return 0;
+         if (!rc_registry_position_valid(first) || rc_registry_position_compare(p->output, first) < 0) first = p->output;
+         if (rc_registry_position_compare(p->output, last) > 0) last = p->output;
+     }
+     if (!rc_registry_position_valid(first) || !rc_registry_position_valid(last) ||
+-        rc_registry_position_compare(last, r->handed) > 0) return;
++        rc_registry_position_compare(last, r->handed) > 0) return 0;
+     // The retained physical image is going away, but its earlier actual GPU writes still bound
+     // what can authorize a read. Keep that real order while retaining foreign (no CPU) authority.
+     w->visibility_position = first;
+     w->visibility_latest = last;
+     w->submission = last.scene;
++    return 1;
++}
++
++static int native_possible_retirement(const Writer *w) {
++    return w->image_possible_known && !w->native_unordered && !rc_registry_position_valid(w->native_output);
+ }
+ 
+ static void finish_writer_locked(RcRegistry *r, uint32_t index, int cpu_visible, int notify) {
+     Writer *w = &r->writers[index];
+-    if (!cpu_visible && (w->native_projection || w->native_ordered_effect)) native_projection_retirement_order(r, w);
++    const int ordered_image = !cpu_visible && (w->native_projection || w->native_ordered_effect) &&
++        native_projection_retirement_order(r, w);
++    if (ordered_image && native_possible_retirement(w) && !w->foreign_coverage) {
++        // An independently placed image cannot write its guest-layout padding. Lose the physical
++        // receipt without making those raw bytes foreign or publishing any new CPU-visible data.
++        if (!w->image_possible) {
++            if (notify) invalidate(r, w->interval.range);
++            free_writer(r, index);
++            return;
++        }
++        w->foreign_coverage = w->image_possible;
++        w->foreign_address = w->image_address;
++        w->image_possible = NULL;
++    }
++    native_possible_revoke(r, w);
+     if (w->native_projection) native_projection_retire(r, w);
+     native_image_output_clear(r, w);
+     RcSourceRange range = w->interval.range;
+@@ -4308,6 +4427,8 @@
+     original.image_incomplete = 0; original.image = original.image_address = original.image_mapping = 0;
+     original.guard = 0; original.guard_next = original.guard_prev = 0;
+     original.foreign_coverage = NULL;
++    original.image_possible = NULL;
++    original.image_possible_known = 0;
+     original.foreign_address = 0;
+     return original;
+ }
+@@ -4383,6 +4504,26 @@
+     }
+ }
+ 
++// Intersect the actual readback complement with the independently placed image's possible bytes.
++static uint32_t readback_possible_gaps(const ForeignCoverage *possible, const ForeignCoverage *gaps,
++                                      ForeignSpan *out) {
++    uint32_t count = 0;
++    if (!possible || !gaps) return count;
++    uint32_t i = 0, j = foreign_span_first(gaps, possible->spans[0].begin);
++    while (i < possible->count && j < gaps->count) {
++        ForeignSpan a = possible->spans[i], b = gaps->spans[j];
++        uint64_t lo = a.begin > b.begin ? a.begin : b.begin;
++        uint64_t hi = a.end < b.end ? a.end : b.end;
++        if (lo < hi) {
++            if (out) out[count] = (ForeignSpan){.begin = lo, .end = hi};
++            count++;
++        }
++        if (a.end <= b.end) i++;
++        if (b.end <= a.end) j++;
++    }
++    return count;
++}
++
+ RcRegistryResult rc_registry_image_hold_readback(RcRegistry *r, uint64_t image, const RcRegistryImageWriteExtent *targets,
+                                                  uint32_t count, const RcSourceRange *visible, uint32_t visible_count) {
+     if (!r || !image || !targets || !count || count > r->capacity.writers || !visible || !visible_count)
+@@ -4433,8 +4574,18 @@
+             uint32_t first = coverage ? foreign_span_first(coverage, target->interval.address) : 0;
+             if (coverage && first < coverage->count &&
+                 coverage->spans[first].begin < target->interval.address + target->interval.range.size) {
+-                coverage->refs++;
+-                w->foreign_coverage = coverage;
++                ForeignCoverage *remaining = coverage;
++                if (native_possible_retirement(w) && native_projection_retirement_order(r, w)) {
++                    uint32_t wanted = readback_possible_gaps(w->image_possible, coverage, NULL);
++                    if (!wanted) { free_writer(r, index); continue; }
++                    ForeignCoverage *clipped = foreign_coverage_alloc(r, wanted);
++                    if (clipped) {
++                        readback_possible_gaps(w->image_possible, coverage, clipped->spans);
++                        remaining = clipped;
++                    }
++                }
++                if (remaining == coverage) coverage->refs++;
++                w->foreign_coverage = remaining;
+                 w->foreign_address = target->interval.address;
+                 finish_writer_locked(r, index, 0, 0);
+             } else free_writer(r, index);

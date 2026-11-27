@@ -1,0 +1,31 @@
+--- worktree/runtime/vk_texture.c
++++ worktree/runtime/vk_texture.c
+@@ -4559,6 +4559,28 @@
+     TextureSourceStamp cutoff = snapshot ? e->source_copy_stamp : observation.stamp;
+     uint8_t material_digest[32];
+     if (e->source_canonical && !snapshot) {
++        if (e->t.d.format == 0x87 && e->t.d.width == 1664 && e->t.d.height == 1280) {
++            const Tex *head = nvn_hm_get(&by_addr, &e->key.addr);
++            const MaterialCertificate *cert = &material_certificates[content_source_bucket(e->key.addr)];
++            int cert_key = cert->slot && !memcmp(&cert->source, &e->key, sizeof e->key) &&
++                !memcmp(&cert->intent, &e->material_intent, sizeof cert->intent);
++            const MaterialSlot *slot = cert_key ? &material_slots[cert->slot - 1] : NULL;
++            int cert_owner = slot && content_slot_matches(slot, e, NULL) && slot->material->id == cert->material_id;
++            rt_log("vk: ASTC snapshot trace eligible %d blocked %u mirrored %u gpu-only %d writable %u "
++                   "gpu-owned %u gpu-dirty %u bound %d fill %u flat %d superseded %u overwritten %u retiring %u "
++                   "gone %u skip %u released %u depth %u stencil %u span count %u mem %d pool flags %#x "
++                   "usage %#x by-address head %d next %d peer object %llu material %d provider %d "
++                   "certificate owner %d resident %d provider %d native format %u stamp %d stage %u deferred %d",
++                   content_image_eligible(e), e->source_blocked, e->pub.mirrored, nvn_gpu_only(e->key.addr),
++                   e->material_writable, e->pub.gpu_owned, e->gpu_dirty, e->bound_to != NULL, e->sfill,
++                   e->flat3d != NULL, e->superseded, e->overwritten, e->retiring, e->pub.gone, e->pub.skip,
++                   e->released, e->f.depth, e->f.stencil, e->source_count, e->t.mem != NULL,
++                   (unsigned)e->t.pool_flags, (unsigned)e->pub.usage, head != NULL && head != e,
++                   e->next_at != NULL, (unsigned long long)(head && head != e ? head->t.serial : 0),
++                   e->material != NULL, e->material && e->material->provider, cert_owner,
++                   cert_owner && slot->material->resident.image, cert_owner && slot->material->provider,
++                   (unsigned)e->pub.format, texture_source_stamp_valid(&cutoff), e->source_refusal, tex_deferred);
++        }
+         source_note_refusal(e, SOURCE_REFUSAL_SNAPSHOT_MISSING, RC_REGISTRY_UNSUPPORTED);
+         e->source_blocked=1;
+         return;

@@ -1,0 +1,292 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -5786,7 +5786,12 @@
+         ex->resource_op = operation;
+         if (rc_registry_position_compare(vk_exec_resource_position(), input))
+             rt_fatal("vk: dispatch input changed its read position");
++        dispatch->input_failure = (VkExecDispatchInputFailure){.binding = -1, .slot = -1, .member = -1};
+         VkExecGpaSampleScope *pending = compatibility ? NULL : prepare_dispatch_uniform_gpa(ex, dispatch, input, *attempted);
++        if (pending) {
++            dispatch->input_failure.stage = "uniform-prefix";
++            dispatch->input_failure.result = VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        }
+         VkExecGraphicsResult result = pending ? VK_EXEC_GRAPHICS_NEEDS_ORDERED :
+             compatibility ? vk_exec_dispatch_prepare_compat_samples(ex, dispatch, *attempted, &pending) :
+                             vk_exec_dispatch_prepare_native_inputs(ex, dispatch, *attempted, &pending);
+@@ -5810,6 +5815,19 @@
+             replanned = 1;
+             continue;
+         }
++        const VkExecDispatchInputFailure *failure = &dispatch->input_failure;
++        rt_log("vk: required dispatch input read=%llu/%llu program=%llu op=%u path=%s stage=%s status=%d stage-result=%d "
++               "reason=%s subtype=%d binding=%d slot=%d member=%d handle=%#llx image=%#llx peer=%#llx addr=%#llx bytes=%#llx "
++               "selection=%d pool=%d scratch=%d descriptor-vk=%d descriptor-set=%u retried=%d",
++               (unsigned long long)input.scene, (unsigned long long)input.ordinal,
++               (unsigned long long)dispatch->program_serial, h->op, compatibility ? "compat" : "native",
++               failure->stage ? failure->stage : "unrecorded", result, failure->result,
++               failure->reason ? failure->reason : "unrecorded", failure->subtype,
++               failure->binding, failure->slot, failure->member, (unsigned long long)failure->handle,
++               (unsigned long long)failure->image, (unsigned long long)failure->peer_image,
++               (unsigned long long)failure->address, (unsigned long long)failure->bytes,
++               dispatch->selection != NULL, dispatch->pool_grant != NULL, dispatch->scratch != NULL,
++               dispatch->descriptors.refusal, dispatch->descriptors.refused_set, replanned);
+         if (dispatch->descriptors.refusal != VK_SUCCESS)
+             rt_log("vk: required compute descriptor grant failed (op %u, submission %llu, operation %llu, program %llu, "
+                    "set %u, Vulkan %d, status %d)", h->op, (unsigned long long)input.scene, (unsigned long long)operation,
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -241,6 +241,12 @@
+     uint32_t refused_set;
+ } DrawDescriptorGrant;
+ 
++typedef struct {
++    const char *stage, *reason;
++    int result, subtype, binding, slot, member;
++    uint64_t image, peer_image, address, bytes, handle;
++} VkExecDispatchInputFailure;
++
+ typedef struct VkExecDispatch {
+     const GfxShader *shader;
+     const VkPipeInfo *info;
+@@ -253,6 +259,7 @@
+     VkExecDispatchImages *selection;
+     VkExecBufferScratchReceipt *scratch;
+     DrawDescriptorGrant descriptors;
++    VkExecDispatchInputFailure input_failure;
+     struct VkExecPoolGrant *pool_grant;
+     VkMemSpan indirect;
+     VkMemSpanCapture *indirect_hold;
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -19179,45 +19179,77 @@
+     return (support & 2u) && rc_native_image_store_format(proof, spirv_format[i], support & 4u);
+ }
+ 
+-static int dispatch_storage_output_disjoint(const VkExec *ex, const VkExecDispatch *dispatch,
++static VkExecGraphicsResult dispatch_record_input_stage(VkExecDispatch *dispatch, const char *stage,
++                                                        VkExecGraphicsResult result) {
++    if (dispatch && result != VK_EXEC_GRAPHICS_READY) {
++        dispatch->input_failure.stage = stage;
++        dispatch->input_failure.result = result;
++    }
++    return result;
++}
++
++static int dispatch_storage_conflict(VkExecDispatch *dispatch, const EffectImageCapture *image,
++                                     const char *reason, VkImage peer, int binding, int member) {
++    VkExecDispatchInputFailure *failure = &dispatch->input_failure;
++    failure->reason = reason;
++    failure->handle = image->handle;
++    failure->slot = image->slot;
++    failure->binding = binding;
++    failure->member = member;
++    failure->image = (uint64_t)(uintptr_t)image->image.image;
++    failure->peer_image = (uint64_t)(uintptr_t)peer;
++    failure->address = image->image.addr;
++    failure->bytes = image->size;
++    return 0;
++}
++
++static int dispatch_storage_output_disjoint(const VkExec *ex, VkExecDispatch *dispatch,
+                                              const EffectImageCapture *output) {
+     const VkExecDispatchImages *selection = dispatch->selection;
+     for (uint32_t i = 0; i < selection->count; ++i) {
+         const EffectImageCapture *peer = &selection->images[i];
+         if (peer == output) continue;
+-        if (peer->image.image == output->image.image) return 0;
++        if (peer->image.image == output->image.image)
++            return dispatch_storage_conflict(dispatch, output, "storage-peers-share-image", peer->image.image, -1, -1);
+         if (peer->written && peer->size && (peer->image.addr > UINT64_MAX - peer->size ||
+             output->image.addr > UINT64_MAX - output->size ||
+             (peer->image.addr < output->image.addr + output->size &&
+-             output->image.addr < peer->image.addr + peer->size))) return 0;
++             output->image.addr < peer->image.addr + peer->size)))
++            return dispatch_storage_conflict(dispatch, output, "storage-peer-range", peer->image.image, -1, -1);
+     }
+     const ComputeSamples *samples = selection->samples;
+     for (uint32_t i = 0; i < dispatch->info->n_bindings; ++i) {
+         const VkPipeBinding *binding = &dispatch->info->bindings[i];
+         if (binding->kind != GFX_RES_TEX) continue;
+         const uint32_t count = compute_sample_members(binding);
+-        if (!count || count != (binding->count ? binding->count : 1)) return 0;
++        if (!count || count != (binding->count ? binding->count : 1))
++            return dispatch_storage_conflict(dispatch, output, "sample-binding-shape", VK_NULL_HANDLE, binding->binding, -1);
+         for (uint32_t j = 0; j < count; ++j) {
+             if (!ex->tex[NVN_STAGE_CS][binding->res->slot + j]) continue;
+             uint32_t k = 0;
+             for (; samples && k < samples->count; ++k) {
+                 const GraphicsSample *sample = &samples->entries[k];
+                 if (sample->resource != binding->res || sample->member != (int)j) continue;
+-                if (!sample->image.image || sample->image.image == output->image.image) return 0;
++                if (!sample->image.image || sample->image.image == output->image.image)
++                    return dispatch_storage_conflict(dispatch, output, sample->image.image ? "sample-shares-image" : "sample-image-missing",
++                                                     sample->image.image, binding->binding, (int)j);
+                 break;
+             }
+-            if (!samples || k == samples->count) return 0;
++            if (!samples || k == samples->count)
++                return dispatch_storage_conflict(dispatch, output, "sample-receipt-missing", VK_NULL_HANDLE, binding->binding, (int)j);
+         }
+     }
+     return 1;
+ }
+ 
+-static int dispatch_storage_outputs_disjoint(const VkExec *ex, const VkExecDispatch *dispatch) {
++static int dispatch_storage_outputs_disjoint(const VkExec *ex, VkExecDispatch *dispatch) {
+     const VkExecDispatchImages *selection = dispatch->selection;
+     for (uint32_t i = 0; i < selection->count; ++i) {
+         const EffectImageCapture *output = &selection->images[i];
+-        if (output->independent && (dispatch->info->pool || !dispatch_storage_output_disjoint(ex, dispatch, output)))
+-            return 0;
++        if (!output->independent) continue;
++        if (dispatch->info->pool)
++            return dispatch_storage_conflict(dispatch, output, "bindless-input", VK_NULL_HANDLE, -1, -1);
++        if (!dispatch_storage_output_disjoint(ex, dispatch, output)) return 0;
+     }
+     return 1;
+ }
+@@ -19321,6 +19353,8 @@
+                 failure.status = RC_REGISTRY_CAPACITY;
+             }
+             dispatch_storage_seed_refused(dispatch, image, result, &failure);
++            dispatch_storage_conflict(dispatch, image, "seed-capture", VK_NULL_HANDLE, -1, -1);
++            dispatch->input_failure.subtype = result;
+             return VK_EXEC_GRAPHICS_UNAVAILABLE;
+         }
+         image->issued_planes = planes;
+@@ -19333,6 +19367,8 @@
+         dispatch_storage_seed_sources_current, dispatch, images);
+     if (result == VK_EXEC_RESTORE_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
+     if (result != VK_EXEC_RESTORE_READY) {
++        dispatch->input_failure.reason = "seed-readback-cohort";
++        dispatch->input_failure.subtype = result;
+         for (uint32_t i = 0; i < count; ++i) {
+             vk_texture_alias_read_cancel(pending[i]->storage_seed);
+             pending[i]->storage_seed = NULL;
+@@ -19365,7 +19401,11 @@
+         void *memory = NULL;
+         VkResult result = vk_replay_metadata_allocate(sizeof(ComputeSamples) + count * sizeof(GraphicsSample),
+                                                       1, RC_BUDGET_BUFFER, &budget, &memory);
+-        if (result != VK_SUCCESS) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (result != VK_SUCCESS) {
++            dispatch->input_failure.reason = "sample-metadata-admission";
++            dispatch->input_failure.subtype = result;
++            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        }
+         selection->samples = memory;
+         *selection->samples = (ComputeSamples){.info = dispatch->info, .read = dispatch->read_position,
+                                                .budget = budget, .capacity = count};
+@@ -19402,6 +19442,12 @@
+                 continue; // The existing binder owns refusal when a provisional prefix was unavailable.
+             }
+             if (status == VK_TEXTURE_SAMPLE_UNAVAILABLE || status == VK_TEXTURE_SAMPLE_GONE) {
++                dispatch->input_failure.reason = "sample-source-unavailable";
++                dispatch->input_failure.subtype = status;
++                dispatch->input_failure.handle = handle;
++                dispatch->input_failure.binding = binding->binding;
++                dispatch->input_failure.slot = resource->slot;
++                dispatch->input_failure.member = (int)j;
+                 result = VK_EXEC_GRAPHICS_UNAVAILABLE;
+                 break;
+             }
+@@ -19432,6 +19478,12 @@
+                     : vk_texture_present_retain_image(image, image->image);
+                 if (!picked.hold) {
+                     if (!picked.sample.canonical && !picked.sample.projected && !picked.sample.historical) continue;
++                    dispatch->input_failure.reason = "sample-hold-missing";
++                    dispatch->input_failure.handle = handle;
++                    dispatch->input_failure.binding = binding->binding;
++                    dispatch->input_failure.slot = resource->slot;
++                    dispatch->input_failure.member = (int)j;
++                    dispatch->input_failure.image = (uint64_t)(uintptr_t)image->image;
+                     result = VK_EXEC_GRAPHICS_UNAVAILABLE;
+                     break;
+                 }
+@@ -19515,16 +19567,16 @@
+     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed())
+         return VK_EXEC_GRAPHICS_STOPPED;
+     if (!dispatch_compat_read_current(ex, dispatch) || !dispatch->selection || !dispatch->pipeline || !dispatch->info)
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return dispatch_record_input_stage(dispatch, "initial-selection", VK_EXEC_GRAPHICS_UNAVAILABLE);
+     if (shader_skipped(dispatch->shader) || (dispatch->info->pool && !pool_on()))
+         return VK_EXEC_GRAPHICS_READY;
+-    VkExecGraphicsResult result = compute_samples_select(ex, dispatch, attempted, pending);
++    VkExecGraphicsResult result = dispatch_record_input_stage(dispatch, "sample-capture", compute_samples_select(ex, dispatch, attempted, pending));
+     if (result == VK_EXEC_GRAPHICS_READY)
+-        result = compute_aliases_prepare(ex, dispatch->selection->samples);
++        result = dispatch_record_input_stage(dispatch, "sample-restore", compute_aliases_prepare(ex, dispatch->selection->samples));
+     if (result == VK_EXEC_GRAPHICS_INVALIDATED)
+         compute_samples_release(&dispatch->selection->samples);
+     if (result == VK_EXEC_GRAPHICS_READY && !dispatch_compat_read_current(ex, dispatch))
+-        return VK_EXEC_GRAPHICS_INVALIDATED;
++        return dispatch_record_input_stage(dispatch, "compat-read-current", VK_EXEC_GRAPHICS_INVALIDATED);
+     return result;
+ }
+ 
+@@ -19535,41 +19587,48 @@
+     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
+     if (!dispatch || !dispatch->selection || !dispatch->pipeline || !dispatch->info ||
+         dispatch->info->bind_point != VK_PIPELINE_BIND_POINT_COMPUTE || !dispatch_read_current(ex, dispatch))
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return dispatch_record_input_stage(dispatch, "initial-selection", VK_EXEC_GRAPHICS_UNAVAILABLE);
+     if (shader_skipped(dispatch->shader) || (dispatch->info->pool && !pool_on())) return VK_EXEC_GRAPHICS_READY;
+     const GfxShader *shader = dispatch->shader;
+     const RcEffectProgram *program = dispatch->info->compute_effect_shader == shader ? gfx_shader_effects(shader) : NULL;
+     const p_dispatch *direct = dispatch->opcode == OP_DISPATCH ? dispatch->payload : NULL;
+-    VkExecGraphicsResult result = compute_samples_select(ex, dispatch, attempted, pending);
+-    if (result == VK_EXEC_GRAPHICS_READY) result = dispatch_device_pointers_prepare(ex, dispatch);
++    VkExecGraphicsResult result = dispatch_record_input_stage(dispatch, "sample-capture", compute_samples_select(ex, dispatch, attempted, pending));
++    if (result == VK_EXEC_GRAPHICS_READY) result = dispatch_record_input_stage(dispatch, "device-pointers", dispatch_device_pointers_prepare(ex, dispatch));
+     VkExecDispatchImages *selection = dispatch->selection;
+     if (result == VK_EXEC_GRAPHICS_READY)
+-        result = selected_storage_writers_prepare(ex, dispatch->info, 1, shader, program, direct,
+-            &selection->selected_writers, selection->pointer_sources, selection->pointer_count, NULL, NULL);
++        result = dispatch_record_input_stage(dispatch, "buffer-writers",
++            selected_storage_writers_prepare(ex, dispatch->info, 1, shader, program, direct,
++                &selection->selected_writers, selection->pointer_sources, selection->pointer_count, NULL, NULL));
+     if (result == VK_EXEC_GRAPHICS_READY)
+-        result = device_storage_pointer_outputs_prepare(ex, dispatch->info, selection->pointer_sources,
+-                                                        selection->pointer_count, selection->selected_writers);
++        result = dispatch_record_input_stage(dispatch, "pointer-outputs",
++            device_storage_pointer_outputs_prepare(ex, dispatch->info, selection->pointer_sources,
++                                                   selection->pointer_count, selection->selected_writers));
+     if (result == VK_EXEC_GRAPHICS_READY && dispatch->info->pool)
+-        result = vk_exec_pool_prepare_info(ex, vk_exec_pool_shader_kinds(dispatch->shader), &dispatch->pool_grant,
+-                                           1, 1, attempted, pending, NULL);
++        result = dispatch_record_input_stage(dispatch, "sampled-pool",
++            vk_exec_pool_prepare_info(ex, vk_exec_pool_shader_kinds(dispatch->shader), &dispatch->pool_grant,
++                                      1, 1, attempted, pending, NULL));
+     if (result == VK_EXEC_GRAPHICS_READY)
+-        result = compute_aliases_prepare(ex, dispatch->selection->samples);
++        result = dispatch_record_input_stage(dispatch, "sample-restore", compute_aliases_prepare(ex, dispatch->selection->samples));
+     if (result == VK_EXEC_GRAPHICS_READY && !dispatch_storage_outputs_disjoint(ex, dispatch))
+-        result = VK_EXEC_GRAPHICS_UNAVAILABLE;
++        result = dispatch_record_input_stage(dispatch, "storage-disjoint", VK_EXEC_GRAPHICS_UNAVAILABLE);
+     if (result == VK_EXEC_GRAPHICS_READY) dispatch_storage_overwrite_select(dispatch);
+-    if (result == VK_EXEC_GRAPHICS_READY) result = dispatch_storage_seeds_prepare(ex, dispatch);
++    if (result == VK_EXEC_GRAPHICS_READY) result = dispatch_record_input_stage(dispatch, "storage-seed", dispatch_storage_seeds_prepare(ex, dispatch));
+     if (result == VK_EXEC_GRAPHICS_READY && dispatch->info->pool && !vk_exec_pool_grant_current(ex, dispatch->pool_grant)) {
+         vk_exec_pool_grant_release(&dispatch->pool_grant);
+-        return VK_EXEC_GRAPHICS_INVALIDATED;
++        return dispatch_record_input_stage(dispatch, "pool-original-read", VK_EXEC_GRAPHICS_INVALIDATED);
+     }
+     if (result == VK_EXEC_GRAPHICS_INVALIDATED) compute_samples_release(&dispatch->selection->samples);
+     if (result == VK_EXEC_GRAPHICS_READY)
+-        result = dispatch_read_current(ex, dispatch) ? dispatch_first_write_prepare(ex, &dispatch->selection->write_plan)
+-                                                    : VK_EXEC_GRAPHICS_UNAVAILABLE;
+-    if (result == VK_EXEC_GRAPHICS_READY && !dispatch_read_current(ex, dispatch)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        result = dispatch_read_current(ex, dispatch)
++            ? dispatch_record_input_stage(dispatch, "first-write-plan", dispatch_first_write_prepare(ex, &dispatch->selection->write_plan))
++            : dispatch_record_input_stage(dispatch, "read-before-first-write", VK_EXEC_GRAPHICS_UNAVAILABLE);
++    if (result == VK_EXEC_GRAPHICS_READY && !dispatch_read_current(ex, dispatch))
++        return dispatch_record_input_stage(dispatch, "read-before-descriptors", VK_EXEC_GRAPHICS_UNAVAILABLE);
+     if (result == VK_EXEC_GRAPHICS_READY)
+-        result = draw_descriptor_grant_prepare(ex, dispatch->info, &dispatch->descriptors, 1);
+-    if (result == VK_EXEC_GRAPHICS_READY && !dispatch_read_current(ex, dispatch)) return VK_EXEC_GRAPHICS_INVALIDATED;
++        result = dispatch_record_input_stage(dispatch, "descriptor-grant",
++            draw_descriptor_grant_prepare(ex, dispatch->info, &dispatch->descriptors, 1));
++    if (result == VK_EXEC_GRAPHICS_READY && !dispatch_read_current(ex, dispatch))
++        return dispatch_record_input_stage(dispatch, "read-after-descriptors", VK_EXEC_GRAPHICS_INVALIDATED);
+     return result;
+ }
+ 

@@ -1,0 +1,123 @@
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -377,6 +377,10 @@
+ typedef enum { VK_EXEC_UNIFORM_UPDATE_NONE, VK_EXEC_UNIFORM_UPDATE_READY, VK_EXEC_UNIFORM_UPDATE_STALE }
+     VkExecUniformUpdateRead;
+ VkExecUniformUpdateRead upd_read_uniform(const VkExec *, uint64_t address, uint64_t bytes, void *out);
++// A whole native descriptor may consume an inline write only if that write fully covers the selected
++// backing and provider at this read position. The caller keeps the exact span through native binding.
++VkExecUniformUpdateRead vk_exec_uniform_update_native(const VkExec *, uint64_t address, uint64_t size,
++                                                      const VkMemSpan *, const VkMemSpanCapture *);
+ void vk_exec_draw_update_history_end(uint64_t scene);
+ VkResult vk_exec_draw_update_prepare(VkExec *ex, const p_update_ub *op, VkExecUpdateDestination *,
+                                      VkDrawScratchUpdate **out, RcVmaDependency *dependency);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -3083,15 +3083,12 @@
+     return VK_EXEC_UNIFORM_UPDATE_READY;
+ }
+ 
+-VkExecUniformUpdateRead upd_read_uniform(const VkExec *ex, uint64_t address, uint64_t bytes, void *out) {
++static VkExecUniformUpdateRead upd_resolve(const VkExec *ex, uint64_t address, uint64_t bytes,
++                                         const VkMemSpan *span, const VkMemSpanCapture *hold, void *out) {
+     if (UPD.fence != ex->fence || !UPD.n || !bytes || bytes > UINT64_MAX - address) return VK_EXEC_UNIFORM_UPDATE_NONE;
+     uint32_t top = vk_exec_upd_top(UPD.n);
+-    VkMemSpan span = {0};
+-    VkMemSpanCapture *hold = NULL;
+-    uint32_t count = 0;
+     RcInterval *ranges = NULL;
+-    if (vk_mem_span_native_input(address, bytes, 0, &span, &hold) == RC_REGISTRY_OK)
+-        count = vk_mem_span_input_intervals(hold, address, bytes, &ranges);
++    uint32_t count = span && hold ? vk_mem_span_input_intervals(hold, address, bytes, &ranges) : 0;
+     VkExecUniformUpdateRead result = VK_EXEC_UNIFORM_UPDATE_NONE;
+     for (uint32_t i = top, end = top > UPD_N ? top - UPD_N : 0; i-- > end;) {
+         const InlineUpdate *entry = &UPD.u[i % UPD_N];
+@@ -3101,20 +3098,34 @@
+             result = VK_EXEC_UNIFORM_UPDATE_STALE;
+             break;
+         }
+-        result = upd_match(entry, &span, ranges, count, address, bytes, &offset);
++        result = upd_match(entry, span, ranges, count, address, bytes, &offset);
+         if (result == VK_EXEC_UNIFORM_UPDATE_NONE) continue;
+         if (result == VK_EXEC_UNIFORM_UPDATE_READY) {
+             RcRegistryPosition read = vk_exec_resource_position();
+-            if (!UPD.watched || !vk_mem_span_capture_current(hold, &span) ||
++            if (!UPD.watched || !vk_mem_span_capture_current(hold, span) ||
+                 rc_registry_read_produced_at(rc_registry_runtime(), ranges, count, entry->written, read) != RC_REGISTRY_OK ||
+-                !vk_mem_span_capture_current(hold, &span)) result = VK_EXEC_UNIFORM_UPDATE_STALE;
+-            else memcpy(out, entry->data + offset, (size_t)bytes);
++                !vk_mem_span_capture_current(hold, span)) result = VK_EXEC_UNIFORM_UPDATE_STALE;
++            else if (out) memcpy(out, entry->data + offset, (size_t)bytes);
+         }
+         break;
+     }
+     free(ranges);
++    return result;
++}
++
++VkExecUniformUpdateRead upd_read_uniform(const VkExec *ex, uint64_t address, uint64_t bytes, void *out) {
++    if (UPD.fence != ex->fence || !UPD.n || !bytes || bytes > UINT64_MAX - address) return VK_EXEC_UNIFORM_UPDATE_NONE;
++    VkMemSpan span = {0};
++    VkMemSpanCapture *hold = NULL;
++    vk_mem_span_native_input(address, bytes, 0, &span, &hold);
++    VkExecUniformUpdateRead result = upd_resolve(ex, address, bytes, &span, hold, out);
+     vk_mem_span_capture_release(&hold);
+     return result;
++}
++
++VkExecUniformUpdateRead vk_exec_uniform_update_native(const VkExec *ex, uint64_t address, uint64_t bytes,
++                                                      const VkMemSpan *span, const VkMemSpanCapture *hold) {
++    return upd_resolve(ex, address, bytes, span, hold, NULL);
+ }
+ 
+ static int uniform_pointer_value(const VkExec *ex, const p_bind_buf *binding, uint64_t offset, uint64_t *out) {
+--- a/tests/inline_uniform_backing_check.py
++++ b/tests/inline_uniform_backing_check.py
+@@ -42,13 +42,13 @@
+     *out=malloc(sizeof **out);assert(*out);**out=(VkMemSpanCapture){*span,a,incarnation};
+     reads=0;return RC_REGISTRY_OK;
+ }
+-static int vk_mem_span_capture_current(VkMemSpanCapture *capture,const VkMemSpan *span){
++static int vk_mem_span_capture_current(const VkMemSpanCapture *capture,const VkMemSpan *span){
+     assert(span->buffer==capture->span.buffer);
+     if(++reads==2&&mapping_race) incarnation++;
+     return incarnation==capture->incarnation;
+ }
+ static void vk_mem_span_capture_release(VkMemSpanCapture **hold){free(*hold);*hold=NULL;}
+-static uint32_t vk_mem_span_input_intervals(VkMemSpanCapture *capture,uint64_t a,uint64_t n,RcInterval **out){
++static uint32_t vk_mem_span_input_intervals(const VkMemSpanCapture *capture,uint64_t a,uint64_t n,RcInterval **out){
+     assert(capture->address==a&&!*out&&n==capture->span.avail);
+     *out=calloc(2,sizeof **out);assert(*out);
+     uint64_t offset=a&0xfff;
+@@ -85,6 +85,16 @@
+     vk_mem_span_capture_release(&target.hold);
+     uint8_t bytes[16]={0};position=(RcRegistryPosition){1,6};
+     assert(upd_read_uniform(&ex,0x2004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_READY && !memcmp(bytes,command.data+4,8));
++    VkMemSpan bound;
++    VkMemSpanCapture *held=NULL;
++    OK(vk_mem_span_native_input(0x2000,16,0,&bound,&held));
++    assert(vk_exec_uniform_update_native(&ex,0x2000,16,&bound,held)==VK_EXEC_UNIFORM_UPDATE_READY);
++    VkMemSpan wrong=bound;wrong.buffer++;
++    assert(vk_exec_uniform_update_native(&ex,0x2000,16,&wrong,held)==VK_EXEC_UNIFORM_UPDATE_STALE);
++    vk_mem_span_capture_release(&held);
++    OK(vk_mem_span_native_input(0x2000,20,0,&bound,&held));
++    assert(vk_exec_uniform_update_native(&ex,0x2000,20,&bound,held)==VK_EXEC_UNIFORM_UPDATE_STALE);
++    vk_mem_span_capture_release(&held);
+     assert(upd_read_uniform(&ex,0x2004,16,bytes)==VK_EXEC_UNIFORM_UPDATE_STALE); // Only a prefix was updated.
+     assert(upd_read_uniform(&ex,0x3020,8,bytes)==VK_EXEC_UNIFORM_UPDATE_NONE);
+     alias_buffer=13;assert(upd_read_uniform(&ex,0x2004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_STALE); // Separate mirror, same guest backing.
+@@ -98,9 +108,14 @@
+     for(unsigned i=0;i<2;i++){OK(rc_registry_write_submit(r,emitted[i],1));OK(rc_registry_write_complete(r,emitted[i],1));}
+     OK(rc_registry_write_submit(r,disjoint,1));OK(rc_registry_write_complete(r,disjoint,1));
+     position.ordinal=8;assert(upd_read_uniform(&ex,0x2004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_READY);
++    OK(vk_mem_span_native_input(0x2000,16,0,&bound,&held));
++    assert(vk_exec_uniform_update_native(&ex,0x2000,16,&bound,held)==VK_EXEC_UNIFORM_UPDATE_READY);
+     position.ordinal=10;assert(upd_read_uniform(&ex,0x2004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_STALE);
++    assert(vk_exec_uniform_update_native(&ex,0x2000,16,&bound,held)==VK_EXEC_UNIFORM_UPDATE_STALE);
+     OK(rc_registry_write_cancel(r,interferes));
+     assert(upd_read_uniform(&ex,0x2004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_READY);
++    assert(vk_exec_uniform_update_native(&ex,0x2000,16,&bound,held)==VK_EXEC_UNIFORM_UPDATE_READY);
++    vk_mem_span_capture_release(&held);
+     OK(rc_registry_write_cancel(r,future));
+     vk_exec_draw_update_history_end(1);
+     assert(!UPD.n&&!UPD.fence&&!UPD.u[0].writes&&!r->produced_scene);

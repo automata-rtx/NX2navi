@@ -1,0 +1,24 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2516,6 +2516,11 @@
+     b->texture_release(&newer);
+     b->pool_fini(&physical);
+     b->pool_fini(&imported);
++    if (partial) {
++        printf("probe-vkexec: actual alias box %dx%d at (%d,%d) of %ux%u\n",
++               new_extent.width, new_extent.height, new_extent.xoffset, new_extent.yoffset,
++               (unsigned)newer.d.width, (unsigned)newer.d.height);
++    }
+     printf("probe-vkexec: current image alias preserved %u earlier bytes, applied %u later bytes, and matched %u native receiver pixels\n",
+            OLD_BYTES - changed, changed, OLD_BYTES);
+     return 0;
+@@ -2560,7 +2565,8 @@
+     int w = 0, h = 0, inside = 0, xfer_bytes = 0;
+     int bad, sync_bad = 0, draw_bad = 0, drawn = 0, tries = 0, dispatched = 0;
+     int zero_bytes = 0, nvnx_bytes = 0, mirror_bytes = 0;
+-    const int current_alias = rt_knob("PROBE_CURRENT_IMAGE_ALIAS", "0");
++    const char *alias_config = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS");
++    const int current_alias = alias_config ? atoi(alias_config) : 0;
+     const int current_alias_only = current_alias == 1 || current_alias == 2;
+     if (current_alias_only) {
+         bad = test_current_image_alias(b, guest, current_alias == 2);

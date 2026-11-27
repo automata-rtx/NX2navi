@@ -1,0 +1,373 @@
+--- a/runtime/resource_command_effects.c
++++ b/runtime/resource_command_effects.c
+@@ -2,6 +2,8 @@
+ #include "host.h"
+ #include "vk.h"
+ #include <stdlib.h>
++#include <stdarg.h>
++#include <stdio.h>
+ #include "platform/platform.h"
+ 
+ typedef struct EffectActual {
+@@ -120,8 +122,95 @@
+     RcRegistryWriteCompletion opaque;
+     RcSourceRange *opaque_ranges;
+     int emitted, opaque_resolved;
++    uint32_t trace_opcode;
++    uint64_t trace_program;
+ };
+ static _Thread_local ResourceCommandEffects *current;
++
++int rc_trace_image_producer_range(RcSourceRange range);
++void rc_trace_image_producer_event(RcRegistryPosition, RcRegistryImageBinding, const char *, ...)
++    __attribute__((format(printf, 3, 4)));
++
++/* This receipt ring records observation only. No retained authority or registry callback is held here. */
++enum { TRACE_IMAGE_EVENTS = 2048, TRACE_IMAGE_TERMINAL_EVENTS = 40 };
++typedef struct {
++    RcRegistryPosition output;
++    RcRegistryImageBinding binding;
++    char message[384];
++} TraceImageProducerEvent;
++static TraceImageProducerEvent trace_image_events[TRACE_IMAGE_EVENTS];
++static PlatMutex trace_image_lock = PLAT_MUTEX_INIT;
++static PlatOnce trace_image_once = PLAT_ONCE_INIT;
++static uint64_t trace_image_address, trace_image_offset, trace_image_count;
++
++static void trace_image_init(void *unused) {
++    (void)unused;
++    const char *address = getenv("NX2NAVI_IMAGE_PRODUCER_TRACE_ADDRESS");
++    const char *offset = getenv("NX2NAVI_IMAGE_PRODUCER_TRACE_OFFSET");
++    if (address) trace_image_address = strtoull(address, NULL, 0);
++    if (offset) trace_image_offset = strtoull(offset, NULL, 0);
++}
++
++static int trace_image_contains(RcSourceRange range, uint64_t address) {
++    return address && address >= range.offset && address - range.offset < range.size;
++}
++
++int rc_trace_image_producer_range(RcSourceRange range) {
++    plat_once(&trace_image_once, trace_image_init, NULL);
++    return trace_image_contains(range, trace_image_address) || trace_image_contains(range, trace_image_offset);
++}
++
++void rc_trace_image_producer_origin(ResourceCommandEffects *effects, uint32_t opcode, uint64_t program) {
++    effects->trace_opcode = opcode;
++    effects->trace_program = program;
++}
++
++void rc_trace_image_producer_event(RcRegistryPosition output, RcRegistryImageBinding binding,
++                                   const char *format, ...) {
++    if (!rc_registry_position_valid(output)) return;
++    TraceImageProducerEvent event = {.output = output, .binding = binding};
++    va_list args;
++    va_start(args, format);
++    vsnprintf(event.message, sizeof event.message, format, args);
++    va_end(args);
++    plat_mutex_lock(&trace_image_lock);
++    trace_image_events[trace_image_count++ % TRACE_IMAGE_EVENTS] = event;
++    plat_mutex_unlock(&trace_image_lock);
++}
++
++void rc_trace_image_producer_report(RcRegistryPosition read, RcRegistryPosition output,
++                                    RcRegistryImageBinding winner) {
++    plat_once(&trace_image_once, trace_image_init, NULL);
++    if ((!trace_image_address && !trace_image_offset) || !winner.hold.id || !rc_registry_position_valid(output))
++        return;
++    TraceImageProducerEvent kept[TRACE_IMAGE_TERMINAL_EVENTS];
++    uint32_t count = 0, matches = 0, exact = 0;
++    plat_mutex_lock(&trace_image_lock);
++    const uint64_t end = trace_image_count, begin = end > TRACE_IMAGE_EVENTS ? end - TRACE_IMAGE_EVENTS : 0;
++    for (uint64_t i = end; i > begin;) {
++        const TraceImageProducerEvent *event = &trace_image_events[--i % TRACE_IMAGE_EVENTS];
++        if (rc_registry_position_compare(event->output, output)) continue;
++        ++matches;
++        exact += event->binding.image == winner.image && event->binding.hold.id == winner.hold.id &&
++                 event->binding.hold.index == winner.hold.index;
++        if (count < TRACE_IMAGE_TERMINAL_EVENTS) kept[count++] = *event;
++    }
++    plat_mutex_unlock(&trace_image_lock);
++    rt_log("vk: image producer tentative read=%llu/%llu output %llu/%llu selected=%#llx hold=%llu/%u "
++           "events=%u shown=%u exact=%u history-overwritten=%u",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++           (unsigned long long)output.scene, (unsigned long long)output.ordinal,
++           (unsigned long long)winner.image, (unsigned long long)winner.hold.id, winner.hold.index,
++           matches, count, exact, (unsigned)(begin != 0));
++    while (count) {
++        const TraceImageProducerEvent *event = &kept[--count];
++        rt_log("vk: image producer tentative read=%llu/%llu output %llu/%llu image=%#llx hold=%llu/%u %s",
++               (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++               (unsigned long long)output.scene, (unsigned long long)output.ordinal,
++               (unsigned long long)event->binding.image, (unsigned long long)event->binding.hold.id,
++               event->binding.hold.index, event->message);
++    }
++}
+ static RcInterval guest_interval(RcSourceRange range) {
+     return (RcInterval){.address=range.offset,.range=range};
+ }
+@@ -632,9 +721,35 @@
+     if(!e)return;
+     e->emitted |= emitted != 0;
+     for(EffectClaim *c=e->claims;c;c=c->next) {
++        if (c->kind == RC_REGISTRY_IMAGE && rc_trace_image_producer_range(c->effect.range)) {
++            const RcRegistryWrite writer = image_ticket(c);
++            rc_trace_image_producer_event(e->position, (RcRegistryImageBinding){0},
++                "phase=effect opcode=%u program=%llu writer=%llu/%u resolved=%u emitted=%d "
++                "effect=%#llx/%llu:%llu:%#llx+%#llx descriptor=%#llx/%llu:%llu:%#llx+%#llx pinned=%#llx",
++                e->trace_opcode, (unsigned long long)e->trace_program, (unsigned long long)writer.id, writer.index,
++                c->position_resolved, e->emitted,
++                (unsigned long long)c->effect.address, (unsigned long long)c->effect.mapping,
++                (unsigned long long)c->effect.range.backing, (unsigned long long)c->effect.range.offset,
++                (unsigned long long)c->effect.range.size, (unsigned long long)c->descriptor.address,
++                (unsigned long long)c->descriptor.mapping, (unsigned long long)c->descriptor.range.backing,
++                (unsigned long long)c->descriptor.range.offset, (unsigned long long)c->descriptor.range.size,
++                (unsigned long long)c->pinned_image);
++            for (const EffectActual *a = c->actual; a; a = a->next)
++                rc_trace_image_producer_event(e->position, (RcRegistryImageBinding){a->image, a->hold},
++                    "phase=actual writer=%llu/%u prepared=%d recorded=%d owned=%d visible=%d "
++                    "range=%#llx/%llu:%llu:%#llx+%#llx",
++                    (unsigned long long)writer.id, writer.index, a->prepared, a->recorded, a->owned, a->visible,
++                    (unsigned long long)a->interval.address, (unsigned long long)a->interval.mapping,
++                    (unsigned long long)a->interval.range.backing, (unsigned long long)a->interval.range.offset,
++                    (unsigned long long)a->interval.range.size);
++        }
+         if(c->kind==RC_REGISTRY_IMAGE)
+             for(EffectActual *a=c->actual;a;a=a->next)if(a->recorded && a->owned &&
+                 !rc_registry_image_hold_covers(rc_registry_runtime(),a->hold,a->interval.range)) {
++                if (rc_trace_image_producer_range(a->interval.range))
++                    rc_trace_image_producer_event(e->position, (RcRegistryImageBinding){a->image, a->hold},
++                        "phase=lost-hold opcode=%u program=%llu", e->trace_opcode,
++                        (unsigned long long)e->trace_program);
+                 a->owned=0;
+                 invalidate_image_position(c);
+             }
+@@ -672,6 +787,11 @@
+             recorded=1;known=0;
+         }
+         if(!recorded)continue;
++        if (rc_trace_image_producer_range(c->effect.range))
++            rc_trace_image_producer_event(e->position, image,
++                "phase=effect-resolve writer=%llu/%u opcode=%u program=%llu recorded=%d known=%d",
++                (unsigned long long)image_writer.id, image_writer.index, e->trace_opcode,
++                (unsigned long long)e->trace_program, recorded, known);
+         rc_registry_image_producer_resolve(rc_registry_runtime(),image_writer,e->position,known?&image:NULL,0);
+         c->position_resolved=1;
+     }
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -2,6 +2,10 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <limits.h>
++
++int rc_trace_image_producer_range(RcSourceRange range);
++void rc_trace_image_producer_event(RcRegistryPosition, RcRegistryImageBinding, const char *, ...)
++    __attribute__((format(printf, 3, 4)));
+ #ifndef RC_REGISTRY_SINGLE_THREADED
+ #include "platform/platform.h"
+ #endif
+@@ -675,6 +679,9 @@
+     if (!held || held->image != binding.image) return 0;
+     for (NativeImageProjection *p = held->native_projection; p; p = p->next) {
+         if (rc_registry_position_compare(p->output, output)) continue;
++        if (rc_trace_image_producer_range(held->interval.range))
++            rc_trace_image_producer_event(output, binding, "phase=confirm old=%u new=%d bound=%u completed=%u",
++                                          p->confirmed, confirmed, p->physically_bound, p->completed);
+         p->confirmed = confirmed;
+         return confirmed;
+     }
+@@ -686,6 +693,10 @@
+     w->image_incomplete = 1;
+     for (uint32_t i = 0; i < w->image_count; ++i) {
+         ImageProducer *p = &w->image_positions[i];
++        if (rc_trace_image_producer_range(w->interval.range))
++            rc_trace_image_producer_event(p->position, p->image,
++                "phase=registry-incomplete writer=%llu refs=%u unresolved=%u active=%u unknown=%u projected=%u",
++                (unsigned long long)w->id, p->refs, p->unresolved, p->active, p->unknown, p->projected);
+         if (p->active && p->image.image) p->projected = native_projection_confirm(r, p->image, p->position, 0);
+     }
+ }
+@@ -789,6 +800,12 @@
+         r->stats.late_declarations++; poison(r); unlock_registry(r); return RC_REGISTRY_STALE;
+     }
+     if (w->image_count) invalidate_schedule(r, w->interval.range, ticket, position, RC_REGISTRY_SCHEDULE_ADD);
++    if (rc_trace_image_producer_range(w->interval.range))
++        rc_trace_image_producer_event(position, (RcRegistryImageBinding){0},
++            "phase=declare writer=%llu/%u backing=%llu offset=%#llx bytes=%#llx writer-state=%u incomplete=%u",
++            (unsigned long long)ticket.id, ticket.index, (unsigned long long)w->interval.range.backing,
++            (unsigned long long)w->interval.range.offset, (unsigned long long)w->interval.range.size,
++            w->state, w->image_incomplete);
+     uint32_t at = image_position_lower(w, position);
+     if (at < w->image_count && !rc_registry_position_compare(w->image_positions[at].position, position)) {
+         ImageProducer *p = &w->image_positions[at];
+@@ -825,6 +842,10 @@
+     uint32_t at = image_position_lower(w, position);
+     if (at == w->image_count || rc_registry_position_compare(w->image_positions[at].position, position) ||
+         !w->image_positions[at].unresolved) {
++        if (rc_trace_image_producer_range(w->interval.range))
++            rc_trace_image_producer_event(position, image ? *image : (RcRegistryImageBinding){0},
++                "phase=resolve-missing writer=%llu/%u producer-index=%u producers=%u",
++                (unsigned long long)ticket.id, ticket.index, at, w->image_count);
+         image_position_incomplete(r, w); invalidate_content(r, w->interval.range, 0);
+         unlock_registry(r); return RC_REGISTRY_STALE;
+     }
+@@ -837,6 +858,15 @@
+     }
+     if (p->image.image) p->projected = native_projection_confirm(r, p->image, position,
+         !w->image_incomplete && !p->unresolved && !p->unknown);
++    if (rc_trace_image_producer_range(w->interval.range))
++        rc_trace_image_producer_event(position, p->image,
++            "phase=resolve writer=%llu/%u input=%#llx input-hold=%llu/%u canceled=%d "
++            "refs=%u unresolved=%u active=%u unknown=%u projected=%u incomplete=%u backing=%llu offset=%#llx bytes=%#llx",
++            (unsigned long long)ticket.id, ticket.index, (unsigned long long)(image ? image->image : 0),
++            (unsigned long long)(image ? image->hold.id : 0), image ? image->hold.index : 0, canceled,
++            p->refs, p->unresolved, p->active, p->unknown, p->projected, w->image_incomplete,
++            (unsigned long long)w->interval.range.backing, (unsigned long long)w->interval.range.offset,
++            (unsigned long long)w->interval.range.size);
+     if (at < w->image_dirty) w->image_dirty = at;
+     // Resolving an already declared boundary does not extend any existing receipt past that boundary. A prior
+     // unresolved producer could not issue a receipt at all. Avoid turning ordinary command progress into a new
+@@ -3598,6 +3628,12 @@
+     uint32_t at = image_position_lower(w, state->output);
+     if (at == w->image_count) return 0;
+     ImageProducer *p = &w->image_positions[at];
++    if (!rc_registry_position_compare(p->position, state->output) && rc_trace_image_producer_range(w->interval.range))
++        rc_trace_image_producer_event(state->output, state->binding,
++            "phase=associate-candidate writer=%llu/%u refs=%u unresolved=%u active=%u unknown=%u projected=%u "
++            "declared-image=%#llx declared-hold=%llu/%u",
++            (unsigned long long)w->id, i, p->refs, p->unresolved, p->active, p->unknown, p->projected,
++            (unsigned long long)p->image.image, (unsigned long long)p->image.hold.id, p->image.hold.index);
+     if (rc_registry_position_compare(p->position, state->output) || !p->active || p->unresolved ||
+         p->unknown || !image_binding_equal(p->image, state->binding)) return 0;
+     p->projected = 1;
+@@ -3705,6 +3741,15 @@
+         NativeImageAssociation association = {.output = output, .binding = {image, writes[i - 1].owner.hold}};
+         authority_overlaps(r, w->interval.range, native_projection_association, &association);
+         p->confirmed = association.matched;
++        if (rc_trace_image_producer_range(w->interval.range))
++            rc_trace_image_producer_event(output, association.binding,
++                "phase=projection initial-confirmed=%u bound=%u spans=%u hold-state=%u forgotten=%u "
++                "address=%#llx mapping=%llu backing=%llu offset=%#llx bytes=%#llx",
++                p->confirmed, p->physically_bound, p->count, w->state, w->image_forgotten,
++                (unsigned long long)writes[i - 1].owner.interval.address,
++                (unsigned long long)writes[i - 1].owner.interval.mapping,
++                (unsigned long long)w->interval.range.backing, (unsigned long long)w->interval.range.offset,
++                (unsigned long long)w->interval.range.size);
+     }
+     else {
+         while (staged) native_projection_remove(r, &staged);
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -26,6 +26,8 @@
+ #include "resource_prep.h"
+ #include "resource_image_write.h"
+ #include "resource_command_effects.h"
++
++void rc_trace_image_producer_report(RcRegistryPosition, RcRegistryPosition, RcRegistryImageBinding);
+ #include "resource_core_vma.h"
+ #include "tex.h"
+ #include "vk.h"
+@@ -4398,6 +4400,12 @@
+ static void graphics_preparation_unavailable(VkExec *ex, uint32_t opcode, VkExecGraphicsResult result,
+     const VkExecPreparationFailure *failure, const char *reason) {
+     char details[448];
++    // Keep the standard attachment/image terminal lines adjacent to the final refusal.
++    if (failure && failure->coverage.gate == RC_NATIVE_IMAGE_READ_TENTATIVE) {
++        const uint64_t operation = ex->resource_op ? ex->resource_op : ex->resource_next + 1;
++        const RcRegistryPosition read = {ex->fence, operation * 2};
++        rc_trace_image_producer_report(read, failure->coverage.selected_output, failure->coverage.selected);
++    }
+     if (failure) {
+         static const char *const owners[] = {"none", "image", "descriptor", "scratch", "pool-image", "pipeline"};
+         static const char *const reasons[] = {"mapping", "order", "placement", "pressure", "attachment",
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -38,6 +38,11 @@
+ #include "resource_image_write.h"
+ #include "resource_host_write.h"
+ #include "resource_command_effects.h"
++
++int rc_trace_image_producer_range(RcSourceRange range);
++void rc_trace_image_producer_event(RcRegistryPosition, RcRegistryImageBinding, const char *, ...)
++    __attribute__((format(printf, 3, 4)));
++void rc_trace_image_producer_origin(ResourceCommandEffects *, uint32_t, uint64_t);
+ #include "vk_texture_lifetime.h"
+ #include "vk_gpa.h"
+ #include "mesh_fb.h"
+@@ -18884,6 +18889,15 @@
+     int reconstructed = packed_scene && vk_dlaa_scene_upscale(ex, sw, sh, &captured_output,
+         captured ? &captured->scene : NULL, captured ? &captured->blit : &legacy_output);
+     vk_mem_image_release(legacy_output.hold);
++    if (reconstructed && rc_trace_image_producer_range((RcSourceRange){1, dst_addr, 1})) {
++        RcRegistryPosition output = vk_exec_resource_position();
++        if (rc_registry_position_valid(output)) ++output.ordinal;
++        rc_trace_image_producer_event(output, (RcRegistryImageBinding){(uint64_t)(uintptr_t)di, {0}},
++            "phase=scene-resolve opcode=%u program=%llu captured=%u address=%#llx extent=%ux%u->%ux%u "
++            "source-format=%u destination-format=%u",
++            effect_current ? effect_current->opcode : 0, (unsigned long long)(ex->prog ? ex->prog->serial : 0),
++            captured != NULL, (unsigned long long)dst_addr, sw, sh, dw, dh, sf, df);
++    }
+     if (reconstructed) return;
+     if (vk_exec_recording_failed()) return;
+     static int logged;
+@@ -22162,6 +22176,12 @@
+         return 0;
+     }
+     *capture=candidate;d->fallback=capture;
++    if (rc_trace_image_producer_range((RcSourceRange){1, candidate.output.addr, candidate.size}))
++        rc_trace_image_producer_event(d->position, (RcRegistryImageBinding){(uint64_t)(uintptr_t)candidate.output.image, {0}},
++            "phase=fallback-declaration opcode=%u program=%llu slot=%d address=%#llx bytes=%#llx "
++            "capture-hold=%u mapping-count=%u",
++            d->opcode, (unsigned long long)d->program_serial, slot, (unsigned long long)candidate.output.addr,
++            (unsigned long long)candidate.size, candidate.blit.hold != NULL, candidate.blit.mapping_count);
+     effect_emit(d,candidate.output.addr,candidate.size,RC_REGISTRY_IMAGE);
+     for(unsigned i=0;i<2;i++)if(candidate.scene.ranges[i].size)
+         effect_emit(d,candidate.scene.ranges[i].offset,candidate.scene.ranges[i].size,RC_REGISTRY_IMAGE);
+@@ -23307,6 +23327,7 @@
+     *inputs=NULL;
+     EffectDeclaration *d=effect_declaration_new(ex,position);
+     d->opcode=opcode;
++    rc_trace_image_producer_origin(d->commands, d->opcode, d->program_serial);
+     d->native_bindings=1;
+     d->buffer_scratch=buffer_scratch_adopt(scratch_receipt, ex, opcode, payload, selected, position);
+     d->images=receipt->images;d->image_count=receipt->count;d->write_plan=receipt->write_plan;
+@@ -23338,6 +23359,7 @@
+     if (!target) return NULL;
+     EffectDeclaration *d = effect_declaration_new(ex, position);
+     d->opcode = opcode;
++    rc_trace_image_producer_origin(d->commands, d->opcode, d->program_serial);
+     vk_texture_write_target_declare(target,d->commands);
+     return d;
+ }
+@@ -23347,6 +23369,7 @@
+     if (!transfer->target) return NULL;
+     EffectDeclaration *d = effect_declaration_new(ex, output);
+     d->opcode = transfer->opcode;
++    rc_trace_image_producer_origin(d->commands, d->opcode, d->program_serial);
+     if (!vk_exec_projected_transfer_current(transfer) ||
+         vk_texture_projected_transfer_declare(transfer->target, d->commands, output) != RC_REGISTRY_OK) {
+         vk_exec_effects_release(d);
+@@ -23361,6 +23384,7 @@
+     if (!copy->output) return NULL;
+     EffectDeclaration *d = effect_declaration_new(ex, position);
+     d->opcode = OP_COPY_T2B;
++    rc_trace_image_producer_origin(d->commands, d->opcode, d->program_serial);
+     if (vk_exec_restore_copy_declare(op, copy, d->commands, position) != RC_REGISTRY_OK) {
+         vk_exec_effects_release(d);
+         vk_exec_required_graphics_unavailable(ex, OP_COPY_T2B, "texture copy output declaration unavailable");
+@@ -23373,6 +23397,7 @@
+     VkExecBufferTransfer *transfer, RcRegistryPosition position) {
+     EffectDeclaration *d = effect_declaration_new(ex, position);
+     d->opcode = opcode;
++    rc_trace_image_producer_origin(d->commands, d->opcode, d->program_serial);
+     d->buffer_transfer = transfer;
+     RcRegistryResult result = vk_exec_buffer_transfer_declare(transfer, d->commands, position);
+     if (result != RC_REGISTRY_OK) {
+@@ -23482,6 +23507,7 @@
+     }
+     EffectDeclaration *d = effect_declaration_new(ex, position);
+     d->opcode=opcode;
++    rc_trace_image_producer_origin(d->commands, d->opcode, d->program_serial);
+     if (compat_dispatch && (!compute || !dispatch_compat_samples_transfer(ex, d, opcode, payload, compat_dispatch)))
+         vk_exec_required_graphics_unavailable(ex, opcode, "compatibility compute sample receipt changed before declaration");
+     d->native_bindings=graphics && graphics_current && !graphics_current->compatibility && !graphics_current->fallback;

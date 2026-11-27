@@ -1,0 +1,450 @@
+--- runtime\vk_texture.c
++++ build\flat3d-resource-owner\runtime\vk_texture.c
+@@ -57,6 +57,8 @@
+ typedef struct TextureFlat3D {
+     VkTexImage image;
+     VmaAllocation allocation;
++    TextureMaterial *material;
++    uint64_t source_instance;
+     VkImage source;
+     uint64_t revision;
+     uint32_t upload, layer;
+@@ -868,6 +870,7 @@
+ static void content_image_forget(Tex *e);
+ static int content_early_prepare(Tex *e);
+ static uint64_t content_release(Tex *e, int reclaim);
++static uint64_t content_retire(TextureMaterial *material);
+ static int content_write_begin(Tex *e, int preserve);
+ static uint64_t content_reclaim(uint64_t wanted, int live);
+ static uint64_t content_reclaim_in(uint64_t wanted, int live, uint32_t domain);
+@@ -889,6 +892,8 @@
+ static Tex *texture_registration_source(const TexSlot *s);
+ static void texture_registration_source_dirty(Tex *e, void (*visit)(int, void *), void *arg);
+ static void slot_result_view(const TexSlot *s, const Tex *e, view_t *view, int *has_view);
++static const TexSlot *texture_read_key_slot(VkTextureReadKey key);
++static Tex *texture_read_key_source(const TexSlot *slot, VkImage expected);
+ static int source_access_matches(const Tex *e,RcRegistryHandle handle);
+ static int source_observe(Tex *e, const TextureSourceStamp *prior, TextureSourceObservation *out);
+ static void source_commit(Tex *e, const TextureSourceStamp *stamp, int same_contents);
+@@ -2232,8 +2237,12 @@
+ int vk_texture_pool_note_locked(int id, uint32_t *ent) {
+     *ent = 0;
+     if (id < 0 || id >= ntslots || !tslots[id].used) return 0;
+-    if (tslots[id].ce && tslots[id].cgen != agen[sinfo[id] & 0xffff]) vk_texture_by_id_locked(id, NULL, NULL);
+-    Tex *e = tslots[id].ce;
++    TexSlot *slot = &tslots[id];
++    Tex *e = texture_registration_source(slot);
++    if (!e) {
++        if (slot->cgen == agen[sinfo[id] & 0xffff]) e = slot->ce;
++        else if (slot->ce) e = (Tex *)vk_texture_by_id_locked(id, NULL, NULL);
++    }
+     if (!e) return 0;
+     content_use(e);
+     *ent = pool_ref(e);
+@@ -2498,14 +2507,24 @@
+ static volatile int32_t n_flat3d;
+ 
+ static void flat3d_retire(TextureFlat3D *copy) {
+-    vk_exec_image_gone(copy->image.image);
+-    vk_defer_image(copy->image.image, copy->allocation);
++    if (copy->material) {
++        if (texture_material_release(copy->material, 1)) content_retire(copy->material);
++    } else {
++        vk_exec_image_gone(copy->image.image);
++        vk_defer_image(copy->image.image, copy->allocation);
++    }
+     copy->image.gone = 1;
+     vk_defer_free(copy);
+ }
+ 
+ static int flat3d_current(const Tex *source, const TextureFlat3D *copy, RcRegistryPosition position, int strict) {
+     if (copy->image.gone || copy->source != source->pub.image || copy->upload != source->n_up) return 0;
++    if (copy->material) {
++        if (!source->material || !source->material->resident.instance ||
++            source->material->resident.instance->value.id != copy->source_instance ||
++            (!rc_registry_position_valid(position) || (copy->position.scene != position.scene &&
++             !rc_registry_position_handed(rc_registry_runtime(), copy->position)))) return 0;
++    }
+     int ordered = source->pub.gpu_owned || source->content_revision || source->material_writable || !from_storage(source);
+     if (!ordered && copy->ordered) return 0;
+     if (ordered) {
+@@ -2517,8 +2536,29 @@
+     return copy->revision == source->content_revision;
+ }
+ 
+-const VkTexImage *vk_texture_flat3d_locked(const VkTexImage *img, uint32_t layer,
+-                                          VkCommandBuffer ordered_cb, int required) {
++static int flat3d_material_attach(Tex *source, TextureFlat3D *copy, const VkImageCreateInfo *ci) {
++    if (copy->material) return 1;
++    TextureMaterial *material = malloc(sizeof *material);
++    if (!material) return 0;
++    ImgKey key;
++    img_key_of(ci, &key);
++    VmaAllocationInfo allocation;
++    vmaGetAllocationInfo(vk_ctx()->vma, copy->allocation, &allocation);
++    if (!texture_material_init(material, &material_ledger, copy->image.image, copy->allocation, &key, allocation.size, 1)) {
++        free(material);
++        return 0;
++    }
++    texture_material_require(rc_lifetime_recovery_set(&material->lifetime, material->id, RC_LIFETIME_RECOVERY_NONE));
++    material->ready = 1;
++    copy->material = material;
++    copy->allocation = 0;
++    copy->source_instance = source->material->resident.instance->value.id;
++    content_use_image_add(material->resident.instance);
++    return 1;
++}
++
++static const VkTexImage *texture_flat3d_prepare(const VkTexImage *img, Tex *e, uint32_t layer,
++                                               VkCommandBuffer ordered_cb, int required) {
+     static int on = -1;
+     if (on < 0) on = rt_knob("TEX_FLAT3D", "1") == 1;
+     if (!on || !img || img->gone || !img->image || img->type != VK_IMAGE_TYPE_2D || img->samples > 1 ||
+@@ -2526,32 +2566,50 @@
+         (uint64_t)img->width * img->height > FLAT3D_MAX || layer >= img->layers || !img->levels || img->levels > 16)
+         return NULL;
+     // The argument may be an immutable value capture, not the first member of a live Tex.
+-    Tex *e = nvn_hm_get(&by_addr, &img->addr);
+-    while (e && (e->pub.image != img->image || e->pub.gone)) e = e->next_at;
++    int selected = e != NULL;
++    if (!e) {
++        e = nvn_hm_get(&by_addr, &img->addr);
++        while (e && (e->pub.image != img->image || e->pub.gone)) e = e->next_at;
++    }
+     if (!e) return NULL;
++    int owned = selected && e->material && e->material->ready && e->material->resident.instance;
+     RcRegistryPosition position = vk_exec_resource_position();
+     TextureFlat3D **link = &e->flat3d;
+     while (*link && (*link)->layer != layer) link = &(*link)->next;
+     TextureFlat3D *old = *link;
+-    if (old && flat3d_current(e, old, position, ordered_cb || required != 1)) return &old->image;
+-    if (!ordered_cb || vk_exec_turn_due() || !rc_registry_position_valid(position)) {
+-        if (required || ordered_cb) tex_deferred = 1;
+-        return NULL;
+-    }
+-    TextureFlat3D *copy = calloc(1, sizeof *copy);
+-    if (!copy) { if (required) tex_deferred = 1; return NULL; }
+-    copy->image = e->pub;
+     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_3D,
+         .format = img->format, .extent = {img->width, img->height, 1}, .mipLevels = img->levels,
+         .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
++    // An earlier compatibility image has no material captures. Create its exact successor at an ordered
++    // copy point rather than changing the ownership contract of descriptors which may already refer to it.
++    if (old && (!owned || old->material) && flat3d_current(e, old, position, ordered_cb || required != 1)) {
++        return &old->image;
++    }
++    if (!ordered_cb || vk_exec_turn_due() || !rc_registry_position_valid(position)) {
++        if (required || ordered_cb) tex_deferred = 1;
++        return NULL;
++    }
++    TextureFlat3D *copy = calloc(1, sizeof *copy);
++    if (!copy) { if (required) tex_deferred = 1; return NULL; }
++    copy->image = e->pub;
+     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+     if (texture_image_allocate(vk_ctx(), &ci, &ai, &copy->image.image, &copy->allocation,
+                                required, "3D sampling", NULL) != VK_SUCCESS) {
+         free(copy);
+         if (required) tex_deferred = 1;
+         return NULL;
++    }
++    if (owned && !flat3d_material_attach(e, copy, &ci)) {
++        resource_core_vma_destroy_image(vk_ctx()->vma, copy->image.image, copy->allocation);
++        free(copy);
++        if (required) tex_deferred = 1;
++        return NULL;
++    }
++    if (owned) {
++        const VkImage images[] = {img->image, copy->image.image};
++        vk_texture_use_images(images, 2); // The actual GPU copy owns both physical instances.
+     }
+     VkTexImage *f = &copy->image;
+     f->type = VK_IMAGE_TYPE_3D; f->view_type = VK_IMAGE_VIEW_TYPE_3D; f->depth = f->layers = 1;
+@@ -2585,6 +2643,23 @@
+     log_limited(&n_flat3d, "texture %#llx layer %u: immutable 3D sampling copy recorded at scene %llu operation %llu",
+         (unsigned long long)img->addr, layer, (unsigned long long)position.scene, (unsigned long long)position.ordinal);
+     return f;
++}
++
++const VkTexImage *vk_texture_flat3d_locked(const VkTexImage *img, uint32_t layer,
++                                          VkCommandBuffer ordered_cb, int required) {
++    return texture_flat3d_prepare(img, NULL, layer, ordered_cb, required);
++}
++
++const VkTexImage *vk_texture_flat3d_selected_locked(const VkTexImage *img, VkTextureReadKey key, uint32_t layer,
++                                                    VkCommandBuffer ordered_cb, int required) {
++    if (!key.canonical || !img) return vk_texture_flat3d_locked(img, layer, ordered_cb, required);
++    const TexSlot *slot = texture_read_key_slot(key);
++    Tex *source = slot ? texture_read_key_source(slot, img->image) : NULL;
++    if (!source) {
++        if (required) tex_deferred = 1;
++        return NULL;
++    }
++    return texture_flat3d_prepare(img, source, layer, ordered_cb, required);
+ }
+ 
+ // ---- origins (NX2NAVI_TRACE=perf; a run without it tests the flag and counts the drops, nothing more)
+@@ -5113,8 +5188,8 @@
+     VkPreparedStaging stage;
+     VkImage image;
+     VmaAllocation allocation;
+-    RcAdmissionVector cached_stage_peak, cached_stage_reuse;
+-    int staging_missing, cached_stage_can_reuse;
++    RcAdmissionVector cached_stage_peak;
++    int staging_missing;
+     uint64_t sample_registration;
+     int sample_native;
+     RcRegistryPosition sample_read;
+@@ -5216,7 +5291,7 @@
+         .imageType = (VkImageType)key->type, .format = (VkFormat)key->format, .extent = {key->w,key->h,key->d},
+         .mipLevels = key->levels, .arrayLayers = key->layers, .samples = (VkSampleCountFlagBits)key->samples,
+         .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = key->usage, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+-    RcVmaRequest request = {.producer = RC_BUDGET_TEXTURE, .required = 1, .dependency = dependency};
++    RcVmaRequest request = {.producer = RC_BUDGET_TEXTURE, .required = 1};
+     VmaAllocationCreateInfo settings = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE}, placement;
+     RcAdmissionVector image_peak, stage_peak;
+     VkResult result = resource_core_vma_image_peak(&request, &image_info, &settings, &placement, &image_peak);
+@@ -5229,10 +5304,6 @@
+ 
+     RcAdmissionVector work = {{0}};
+     work.amount[RC_BUDGET_RAM] = work.amount[RC_BUDGET_COMMIT] = copy->workspace + sizeof(TextureMaterialInstance);
+-    restore->cached_stage_reuse = dependency->reuse;
+-    restore->cached_stage_can_reuse = dependency->can_reuse && restore_peak_add(&restore->cached_stage_reuse, &work);
+-    dependency->reuse = restore->cached_stage_reuse;
+-    dependency->can_reuse = restore->cached_stage_can_reuse && restore_peak_add(&dependency->reuse, &stage_peak);
+     restore->cached_stage_peak = image_peak;
+     if (!restore_peak_add(&restore->cached_stage_peak, &work)) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -5244,15 +5315,7 @@
+         goto failed;
+     }
+     dependency->selected = 1;
+-    int reuse_only = 0;
+     RcAdmissionStatus admitted = resource_core_budget_reserve(RC_BUDGET_TEXTURE, 1, &dependency->peak, &copy->ticket);
+-    if (admitted == RC_ADMISSION_REFUSED && dependency->can_reuse) {
+-        admitted = resource_core_budget_reserve(RC_BUDGET_TEXTURE, 1, &dependency->reuse, &copy->ticket);
+-        if (admitted == RC_ADMISSION_OK) {
+-            reuse_only = 1;
+-            placement.flags |= VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
+-        } else dependency->reuse_unattempted = 1;
+-    }
+     if (admitted != RC_ADMISSION_OK) {
+         result = admitted == RC_ADMISSION_REFUSED || admitted == RC_ADMISSION_NO_RECORDS ?
+             VK_NOT_READY : VK_ERROR_INITIALIZATION_FAILED;
+@@ -5284,18 +5347,9 @@
+         dependency->can_reuse = native.can_reuse && restore_peak_add(&dependency->reuse, &work) &&
+             restore_peak_add(&dependency->reuse, &stage_peak);
+     }
+-    if (result != VK_SUCCESS) {
+-        // The full incremental peak is still unavailable. A non-growing miss proves no compatible slot
+-        // was available for this request; a genuinely new compatible release or growth grant can retry it.
+-        if (reuse_only && result == VK_ERROR_OUT_OF_DEVICE_MEMORY) result = VK_NOT_READY;
+-        goto failed;
+-    }
++    if (result != VK_SUCCESS) goto failed;
+     result = vk_staging_prepare_allocate(&restore->stage, &copy->ticket, 1);
+-    if (result != VK_SUCCESS) {
+-        // Releasing our own image during rollback is not new evidence about the stage that failed.
+-        dependency->can_reuse = 0;
+-        goto failed;
+-    }
++    if (result != VK_SUCCESS) goto failed;
+     if (recovery_copy_fill(&recipe, copy, restore->stage.map)) return VK_SUCCESS;
+     result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+ failed:
+@@ -5312,8 +5366,7 @@
+     if (!restore->staging_missing || !vk_staging_prepare_available(restore->copy.bytes)) return 0;
+     RcBudgetReadiness now;
+     resource_core_budget_readiness(1, &now);
+-    return resource_core_budget_peak_ready(&restore->cached_stage_peak, &now) ||
+-           (restore->cached_stage_can_reuse && resource_core_budget_peak_ready(&restore->cached_stage_reuse, &now));
++    return resource_core_budget_peak_ready(&restore->cached_stage_peak, &now);
+ }
+ 
+ uint64_t vk_texture_restore_upload_supplier(const VkTextureRestore *restore, uint64_t after) {
+@@ -7063,6 +7116,11 @@
+     // again (slot_resolve's stale rule), so it goes the full way. A slot held out of the pool (cheld) keeps that too:
+     // the same descriptor names the same held texture. Both only while the resolution is current (cgen): a destroyed
+     // entry bumped the generation and its record may be freed, so ce is not read past that.
++    if (s->used && !s->finalized && texture_registration_source(s) && texture_registration_same(s, t, v)) {
++        n_same_regs++;
++        unlock();
++        return 1;
++    }
+     int current = s->used && !s->finalized && s->cgen == agen[sinfo[id] & 0xffff];
+     if (current && ((s->ce && !s->ce->released) || s->cheld) && !memcmp(&s->t, t, sizeof *t) &&
+         s->has_view == (v != NULL) && (!v || !memcmp(&s->v, v, sizeof *v))) {
+@@ -7700,7 +7758,7 @@
+ static const TexSlot *texture_read_key_slot(VkTextureReadKey key) {
+     if (!key.registration || key.native_slot < 0 || key.native_slot >= ntslots) return NULL;
+     const TexSlot *slot = &tslots[key.native_slot];
+-    return slot->used && slot->pool_owner == vk_exec_texture_pool() && slot->registration &&
++    return slot->used && !slot->finalized && slot->pool_owner == vk_exec_texture_pool() && slot->registration &&
+         slot->registration->handle.id == key.registration &&
+         slot->registration->publication <= vk_texture_registration_publication() ? slot : NULL;
+ }
+@@ -7713,6 +7771,31 @@
+     return e;
+ }
+ 
++static int texture_read_derived_current(const TexSlot *slot, const Tex *source, VkImage expected) {
++    if (!expected || !source->flat3d) return 0;
++    view_t view;
++    int has_view;
++    slot_result_view(slot, source, &view, &has_view);
++    uint32_t layer = has_view && view.set_layers ? view.min_layer : 0;
++    RcRegistryPosition position = vk_exec_resource_position();
++    for (const TextureFlat3D *copy = source->flat3d; copy; copy = copy->next)
++        if (copy->material && copy->image.image == expected && copy->layer == layer)
++            return flat3d_current(source, copy, position, 1);
++    return 0;
++}
++
++int vk_texture_flat3d_selected_current_locked(VkTextureReadKey key, VkImage child) {
++    const TexSlot *slot = key.canonical ? texture_read_key_slot(key) : NULL;
++    Tex *source = slot ? texture_registration_source(slot) : NULL;
++    return source && texture_read_key_source(slot, source->pub.image) && texture_read_derived_current(slot, source, child);
++}
++
++static Tex *texture_read_key_image(const TexSlot *slot, VkImage expected) {
++    Tex *source = texture_registration_source(slot);
++    return source && texture_read_key_source(slot, source->pub.image) &&
++        (source->pub.image == expected || texture_read_derived_current(slot, source, expected)) ? source : NULL;
++}
++
+ static int texture_read_key_compatibility(const TexSlot *slot, int native_slot) {
+     const Tex *e = texture_binding_entry(slot, native_slot);
+     return e && e->t.serial == slot->registration->descriptor.serial;
+@@ -7724,7 +7807,7 @@
+     if (!key.canonical)
+         return texture_read_key_compatibility(slot, key.native_slot) ?
+             vk_texture_binding_receipt_locked(key.native_slot, expected, next_write) : 0;
+-    Tex *e = texture_read_key_source(slot, expected);
++    Tex *e = texture_read_key_image(slot, expected);
+     if (!e) return 0;
+     binding_path.calls++;
+     if (next_write) *next_write = (RcRegistryPosition){0};
+@@ -7797,7 +7880,7 @@
+     if (!key.canonical)
+         return texture_read_key_compatibility(slot, key.native_slot) ?
+             vk_texture_binding_schedule_locked(key.native_slot, expected, next_read) : 0;
+-    Tex *e = texture_read_key_source(slot, expected);
++    Tex *e = texture_read_key_image(slot, expected);
+     if (!e) return 0;
+     binding_path.calls++;
+     if (!source_binding_receipt(e, next_read)) return 0;
+@@ -7815,31 +7898,6 @@
+           !rc_registry_position_compare(position, e->compatibility_position)));
+ }
+ 
+-int vk_texture_published_sample_schedule_locked(const TextureImagePublication *set_images, uint32_t descriptor,
+-                                               VkTextureReadKey key, VkImage expected, RcRegistryPosition *next_read) {
+-    if (next_read) *next_read = (RcRegistryPosition){0};
+-    if (!key.canonical || !rc_registry_position_valid(vk_exec_resource_position())) return 0;
+-    const TexSlot *slot = texture_read_key_slot(key);
+-    if (!slot || slot->finalized) return 0;
+-    Tex *e = texture_registration_source(slot);
+-    if (!e || !e->material || e->released || e->retiring || e->superseded ||
+-        e->t.serial != slot->registration->descriptor.serial || !e->source_canonical ||
+-        !source_private_sample(e) || !source_effects_read_allowed(e)) return 0;
+-    const TextureMaterialInstance *installed = texture_publication_image_locked(set_images, descriptor, expected);
+-    TextureMaterial *material = e->material;
+-    if (!installed || installed->material != material || !material->ready || material->retired ||
+-        !material->provider || !rc_input_exact(&material->input)) return 0;
+-    if (e->pub.image == expected) return vk_texture_resolved_schedule_locked(key, expected, next_read);
+-
+-    // The indexed descriptor retains its native image independently from its material's resident slot.
+-    // Renew only the same immutable content when the live registration's exact bytes are still clean.
+-    TextureSourceObservation observation;
+-    if (source_observe(e, &e->source_stamp, &observation) != TEX_SOURCE_CLEAN) return 0;
+-    source_commit(e, &observation.stamp, 1);
+-    if (!texture_source_stamp_valid(&e->source_stamp) || !source_permission_current(e)) return 0;
+-    return texture_binding_schedule(e, expected, next_read, VK_TEXTURE_BINDING_SOURCE);
+-}
+-
+ static int source_binding_ready(Tex *e) {
+     if (!from_storage(e) || e->pub.gpu_owned || (e->sfill && e->released)) return 1;
+     return source_binding_ordered(e) ? source_binding_current(e) : source_binding_compat_current(e);
+@@ -7861,12 +7919,9 @@
+     return !memcmp(&e->key, &key, sizeof key);
+ }
+ 
+-static void sample_result(int native, const Tex *e, VkTextureSample *out) {
+-    const TexSlot *s = &tslots[native];
++static void sample_result(const TexSlot *s, const Tex *e, VkTextureSample *out) {
+     out->image = &e->pub;
+-    out->native_slot = native;
+-    out->registration = texture_slot_registration(native);
+-    out->canonical = out->registration && texture_registration_source(s) == e;
++    out->canonical = texture_registration_source(s) == e;
+     if (out->canonical) {
+         slot_result_view(s, e, &out->view, &out->has_view);
+         resource_bridge.canonical_ready++;
+@@ -7903,7 +7958,7 @@
+         if (!source_binding_current(e)) return VK_TEXTURE_SAMPLE_PREPARE;
+     } else if (!source_binding_compat_current(e))
+         return VK_TEXTURE_SAMPLE_PREPARE;
+-    sample_result(id, e, out);
++    sample_result(s, e, out);
+     resource_path.ready++;
+     return VK_TEXTURE_SAMPLE_READY;
+ }
+@@ -8012,7 +8067,7 @@
+     s->cheld = 0;
+     s->cwant = 0;
+     s->absent_mapping = s->absent_protection = 0;
+-    sample_result(id, e, out);
++    sample_result(s, e, out);
+     return VK_TEXTURE_SAMPLE_READY;
+ }
+ 
+@@ -8087,7 +8142,9 @@
+     slot->cepoch = submit_epoch;
+     slot->cheld = slot->cwant = 0;
+     slot->absent_mapping = slot->absent_protection = 0;
+-    sample_result(native, e, out);
++    sample_result(slot, e, out);
++    out->registration = restore->sample_registration;
++    out->native_slot = native;
+     return VK_TEXTURE_SAMPLE_READY;
+ }
+ 
+@@ -8118,11 +8175,11 @@
+     }
+     if (result == VK_TEXTURE_SAMPLE_FALLBACK) {
+         out->image = texture_by_slot_locked(native, &out->view, &out->has_view, &result);
+-        if (result == VK_TEXTURE_SAMPLE_READY) out->registration = texture_slot_registration(native);
+-        out->canonical = out->registration && out->image && out->image->image &&
++        out->canonical = result == VK_TEXTURE_SAMPLE_READY && out->image && out->image->image &&
+                          !(flags & VK_TEXTURE_READ_FORCE_COMPAT) &&
+                          texture_registration_source_attach(&tslots[native], (Tex *)out->image);
+     }
++    if (result == VK_TEXTURE_SAMPLE_READY) out->registration = texture_slot_registration(native);
+     out->native_slot = native;
+     return result;
+ }
+@@ -8342,8 +8399,21 @@
+ }
+ 
+ const VkTexImage *vk_texture_current_registration_locked(int logical, view_t *view, int *has_view) {
+-    if (vk_texture_registration_expected_locked(logical, NULL) != VK_TEXTURE_REGISTRATION_CURRENT) return NULL;
+-    return vk_texture_by_id_locked(vk_texture_pool_slot_locked(vk_exec_texture_pool(), logical), view, has_view);
++    return vk_texture_current_registration_read_locked(logical, view, has_view, NULL);
++}
++
++const VkTexImage *vk_texture_current_registration_read_locked(int logical, view_t *view, int *has_view, VkTextureReadKey *key) {
++    if (key) *key = (VkTextureReadKey){0};
++    const TextureRegistration *history;
++    int native;
++    if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT) return NULL;
++    const VkTexImage *image = vk_texture_by_id_locked(native, view, has_view);
++    if (key && image && native >= 0) {
++        VkTextureReadKey selected = {.registration = texture_slot_registration(native), .native_slot = native, .canonical = 1};
++        const TexSlot *slot = texture_read_key_slot(selected);
++        if (slot && texture_read_key_source(slot, image->image)) *key = selected;
++    }
++    return image;
+ }
+ 
+ static const VkTexImage *texture_by_slot_locked(int id, view_t *view, int *has_view, VkTextureSampleStatus *status) {

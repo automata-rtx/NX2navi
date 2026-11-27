@@ -1,0 +1,528 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -829,6 +829,7 @@
+ const VkTexImage *vk_texture_get_alias_transfer_write(const tex_t *);
+ void vk_texture_alias_transfer_written(const tex_t *, VkImage, const view_t *, const NVNcopyRegion *);
+ void vk_texture_alias_depth_clear_written(const tex_t *, VkImage, const NVNcopyRegion *);
++VkImage vk_texture_alias_probe_receiver_image(const tex_t *);
+ typedef struct VkTextureAliasRead VkTextureAliasRead;
+ typedef enum {
+     VK_TEXTURE_ALIAS_ORDER, VK_TEXTURE_ALIAS_MAPPING, VK_TEXTURE_ALIAS_LAYOUT, VK_TEXTURE_ALIAS_COVERAGE,
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -7232,6 +7232,27 @@
+     return known;
+ }
+ 
++static int pool_alias_refill_pending_locked(GraphicsPoolRestore *request, uint32_t id, uint32_t mask) {
++    if (!request || !request->aliases) return 0;
++    uint32_t wanted = pool_request_kinds(request, id) & mask;
++    if (!wanted) return 0;
++    PoolAliasMember *planned = pool_alias_member(request->aliases, id);
++    if (planned) return planned->installed ? 2 : 1;
++    const TextureImagePublication *images = pool_member_installed_images();
++    int force = 0;
++    uint32_t pending = 0;
++    for (uint32_t kind = 0; kind < VK_POOL_KINDS; ++kind) {
++        if (!(wanted >> kind & 1)) continue;
++        uint32_t at = kind * VK_POOL_TEX + id;
++        VkTextureAliasRead *alias = vk_texture_publication_alias_locked(images, at, PL.image[at]);
++        if (!alias || !vk_texture_alias_published_current_locked((int)id, alias, request->read)) {
++            pending |= 1u << kind;
++            force |= alias != NULL;
++        }
++    }
++    return pending && pool_need_alias_locked(request, id, __builtin_ctz(pending), force) < 0;
++}
++
+ static int pool_fill(VkExec *ex, uint32_t id, uint32_t mask, uint64_t tok) {
+     int status = tok ? vk_texture_registration_expected_locked((int)id, NULL) : VK_TEXTURE_REGISTRATION_ABSENT;
+     int historical = tok && status != VK_TEXTURE_REGISTRATION_CURRENT;
+@@ -7239,6 +7260,10 @@
+         mask &= ~pool_transfer_selected_kinds(id, mask);
+         if (!mask) return 1;
+     }
++    // A selected cold receiver covered by ordered native fragments is filled by its own qualified
++    // image. It must not concurrently create a guessed same-address source through the legacy lookup.
++    int alias_fill = tok && !historical ? pool_alias_refill_pending_locked(graphics_pool_restore, id, mask) : 0;
++    if (alias_fill) return alias_fill == 2;
+     if (tok && !historical && pool_need_restore(id, mask)) return 0;
+     uint32_t previously_issued = tok && !historical ? pool_required_previous_kinds(id, mask) : 0;
+     pool_sample_availability(id, status == VK_TEXTURE_REGISTRATION_GONE ? POOL_MISSING_HISTORY : 0);
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2483,9 +2483,9 @@
+ uint64_t vk_texture_alias_probe_dormant_loads(void);
+ 
+ static int test_current_alias_sample(const GfxBackend *b, pool_t *output_pool, tex_t *source,
+-                                     const uint8_t *expected, int mode) {
++                                     const uint8_t *expected, int mode, VkImage predecessor) {
+     enum { LEFT = 17, RIGHT = 18, SAMPLER = 3, KIND = 2 };
+-    int finite = mode == 4, dynamic = mode == 5 || mode == 19 || mode == 20;
++    int finite = mode == 4 || mode == 22, dynamic = mode == 5 || mode == 19 || mode == 20;
+     const int source_width = source->d.width, source_height = source->d.height;
+     const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv, sizeof hdr_fullscreen_spv / sizeof *hdr_fullscreen_spv,
+         "{\"key\":\"current-alias-vs\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
+@@ -2532,9 +2532,10 @@
+     output.d.height = source_height;
+     nvn_tex_layout(&output.d, &output.L);
+     const NVNcopyRegion full = {0, 0, 0, source_width, source_height, 1};
+-    const VkTexImage *old = vk_texture_get(source);
+-    CHECK(old && old->image, "old independently placed texture remains physically real");
+-    const VkImage old_image = old->image;
++    const VkTexImage *old = predecessor ? NULL : vk_texture_get(source);
++    CHECK(predecessor ? !vk_texture_alias_probe_receiver_image(source) : old && old->image,
++          "sampled receiver starts truly cold or keeps its explicitly tested earlier VkImage");
++    const VkImage old_image = predecessor ? predecessor : old->image;
+     uint64_t writes, composed, confirmed_writes, confirmed_composed;
+     vk_texture_alias_probe_counts(&writes, &composed);
+     uint64_t finite_binds = vk_exec_pool_probe_finite_bindings();
+@@ -2543,6 +2544,8 @@
+     vk_texture_alias_probe_counts(&confirmed_writes, &confirmed_composed);
+     CHECK(confirmed_writes == writes && confirmed_composed > composed,
+           "drawing composed exact reads created no fabricated image writer");
++    if (predecessor) CHECK(!vk_texture_alias_probe_receiver_image(source),
++                           "a first sampled draw did not allocate or select a legacy receiving Tex");
+     const uint64_t observed_finite = vk_exec_pool_probe_finite_bindings() - finite_binds;
+     CHECK(observed_finite == (unsigned)finite, "actual scoped native bound set");
+     VkImage used = VK_NULL_HANDLE, other = VK_NULL_HANDLE;
+@@ -2584,6 +2587,7 @@
+     int replacement_load = mode == 12 || mode == 13 || mrt_load || dormant_load, fresh_load = mode == 8 || mode == 9;
+     int padded_bound = mode == 14;
+     int depth_alias = mode == 18 || mode == 19;
++    int prospective = mode == 21 || mode == 22;
+     int clear_texture = mode >= 11 && mode <= 16, migrate = mode >= 10 && mode <= 16;
+     int mixed_load = fresh_load || replacement_load;
+     int partial = mode == 2 || fresh_load, rendered = mode == 6 || mode == 7 || depth_alias, raster = mode == 7;
+@@ -2654,6 +2658,15 @@
+               "known exact region contents in the freshly loaded native shape");
+         for (unsigned y = LOAD_Y; y < LOAD_Y + LOAD_H; ++y)
+             memset(load_expected + y * LOAD_WIDTH + LOAD_X, DRAW_VALUE, LOAD_W);
++    }
++    if (prospective) {
++        init_tex(&load, &physical, 0, NVN_FORMAT_R8);
++        load.serial = nvn_new_serial();
++        load.d.width = LOAD_WIDTH, load.d.height = LOAD_HEIGHT;
++        nvn_tex_layout(&load.d, &load.L);
++        CHECK(load.L.size < old.L.size && load.L.size > newer.L.size &&
++              !nvn_deswizzle(&load.d, 0, 0, guest_bytes, load_expected, LOAD_WIDTH),
++              "unmaterialized receiver covers bytes from both native producers in a different shape");
+     }
+     if (replacement_load) {
+         memcpy(load_expected, expected, sizeof expected);
+@@ -2855,8 +2868,15 @@
+                old_pixels, old_pixels);
+     }
+     if ((mode >= 3 && mode <= 5) || mode == 19) {
+-        int bad = test_current_alias_sample(b, &imported, &old, expected, mode);
++        int bad = test_current_alias_sample(b, &imported, &old, expected, mode, VK_NULL_HANDLE);
+         if (bad) return bad;
++    }
++    if (prospective) {
++        int bad = test_current_alias_sample(b, &imported, &load, load_expected, mode, a->image);
++        if (bad) return bad;
++        printf("probe-vkexec: mode %d first sampled receiver %ux%u serial %llu composed directly from two retained native writers; no legacy Tex\n",
++               mode, load.d.width, load.d.height, (unsigned long long)load.serial);
++        b->texture_release(&load);
+     }
+     if (raster || mixed_load) b->texture_release(&paint);
+     if (mrt_load) {
+@@ -3119,7 +3139,7 @@
+            "%u meaningful of %llu held depth bytes, %u earlier/current pixels each\n",
+            DEPTH_W, DEPTH_H, (void *)original_depth, (void *)original_color, useful_depth,
+            (unsigned long long)depth.L.size, PIXELS);
+-    int sampled = test_current_alias_sample(b, &imported, &color, reference, 20);
++    int sampled = test_current_alias_sample(b, &imported, &color, reference, 20, VK_NULL_HANDLE);
+     free(reference);
+     vk_texture_present_release(prior);
+     b->texture_release(&depth);
+@@ -3174,7 +3194,7 @@
+     const char *alias_setting = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS");
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+-    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 20);
++    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 22);
+     if (current_alias_only && current_alias == 20) {
+         bad = test_current_bound_d32_alias(b, guest);
+     } else if (current_alias_only) {
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -1427,6 +1427,21 @@
+     return vma_image_mode(c, ci, ik, img, alloc, 1, "texture", NULL);
+ }
+ 
++static void texture_image_components(const nvn_texdesc *d, const TexVkFormat *format, VkTexImage *image) {
++    image->alpha_one = format->alpha_one;
++    memcpy(image->chan, format->chan, sizeof image->chan);
++    image->swz[0] = (uint8_t)d->swizzle_r;
++    image->swz[1] = (uint8_t)d->swizzle_g;
++    image->swz[2] = (uint8_t)d->swizzle_b;
++    image->swz[3] = (uint8_t)d->swizzle_a;
++    if (!(image->swz[0] | image->swz[1] | image->swz[2] | image->swz[3])) {
++        image->swz[0] = NVN_TEXTURE_SWIZZLE_R;
++        image->swz[1] = NVN_TEXTURE_SWIZZLE_G;
++        image->swz[2] = NVN_TEXTURE_SWIZZLE_B;
++        image->swz[3] = NVN_TEXTURE_SWIZZLE_A;
++    }
++}
++
+ // defer_init: the caller records the image's first transition (init_image or alias_copy).
+ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init, int private_output, int *capacity_failure) {
+     *capacity_failure = 0;
+@@ -1556,13 +1571,7 @@
+                  : d->target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY && (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
+                  : layers > 1 || d->target == NVN_TEXTURE_TARGET_2D_ARRAY || d->target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY
+                      ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+-    p->alpha_one = f.alpha_one;
+-    memcpy(p->chan, f.chan, sizeof p->chan);
+-    p->swz[0] = (uint8_t)d->swizzle_r, p->swz[1] = (uint8_t)d->swizzle_g;
+-    p->swz[2] = (uint8_t)d->swizzle_b, p->swz[3] = (uint8_t)d->swizzle_a;
+-    if (!(p->swz[0] | p->swz[1] | p->swz[2] | p->swz[3]))   // descriptors built without nvnTextureBuilderSetDefaults
+-        p->swz[0] = NVN_TEXTURE_SWIZZLE_R, p->swz[1] = NVN_TEXTURE_SWIZZLE_G, p->swz[2] = NVN_TEXTURE_SWIZZLE_B,
+-        p->swz[3] = NVN_TEXTURE_SWIZZLE_A;
++    texture_image_components(d, &f, p);
+     p->mirrored = (uint8_t)tex_mirrored(t);
+     p->block_views = (uint8_t)block_views;
+     p->fb_usage = (uint8_t)fb_usage;
+@@ -7927,6 +7936,9 @@
+     TexKey key;
+     RcRegistryPosition read;
+     uint64_t receiver_registration;
++    uint64_t receiver_pool;
++    int receiver_logical, receiver_native;
++    uint8_t registration_only;
+     VkTexImage result;
+     ImgKey placement;
+     VkTextureAliasLayout receiver_layout;
+@@ -8045,6 +8057,8 @@
+ 
+ VkImageView vk_texture_alias_read_view_locked(VkTextureAliasRead *alias, const VkImageViewCreateInfo *create) {
+     if (create->image != alias->result.image || create->pNext || create->flags) return VK_NULL_HANDLE;
++    if (alias->registration_only && !texture_alias_view_covered(create->subresourceRange, &alias->receiver_layout))
++        return VK_NULL_HANDLE;
+     for (uint32_t i = 0; i < alias->view_count; ++i) {
+         const struct ImageAliasView *view = &alias->views[i];
+         if (view->create.viewType == create->viewType && view->create.format == create->format &&
+@@ -8123,12 +8137,21 @@
+     return -1;
+ }
+ 
+-static int image_alias_read_capture_locked(const tex_t *t, const Tex *e, VkTextureAliasRead **out,
+-                                           VkTexImage *shape, int force, int target, VkTextureAliasFailure *failure) {
+-    if (!e || (!target && !e->alias_fragment_owner)) return 0;
+-    const RcInterval mapped = e->image_private_mapping_count ? e->image_private_mapping[0] : (RcInterval){0};
+-    if (!image_alias_placement_current(e))
+-        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_MAPPING, RC_REGISTRY_STALE, mapped);
++typedef struct {
++    const tex_t *texture;
++    TexKey key;
++    ImgKey placement;
++    VkTexImage image;
++    const RcInterval *mapping;
++    uint32_t mapping_count;
++    const view_t *view;
++} ImageAliasReceiver;
++
++static int image_alias_read_prepare_locked(const ImageAliasReceiver *receiver, const Tex *target_entry,
++    VkTextureAliasRead **out, VkTexImage *shape, int force, int target, VkTextureAliasFailure *failure) {
++    const tex_t *t = receiver->texture;
++    const RcInterval mapped = receiver->mapping[0];
++    const int prospective = target_entry == NULL;
+     RcRegistryPosition read = vk_exec_resource_position();
+     if (!rc_registry_position_valid(read))
+         return image_alias_refuse(failure, VK_TEXTURE_ALIAS_ORDER, RC_REGISTRY_INVALID, mapped);
+@@ -8136,23 +8159,25 @@
+     if (!alias) return image_alias_refuse(failure, VK_TEXTURE_ALIAS_CAPACITY, RC_REGISTRY_CAPACITY, mapped);
+     alias->owners = 1;
+     alias->read = read;
+-    alias->key = e->key;
++    alias->key = receiver->key;
+     if (out) alias->receiver = nvn_texture_pin_acquire(t);
+-    alias->result = e->pub;
+-    if (target == 1) alias->target_hold = vk_mem_image_hold(e->pub.image);
++    alias->result = receiver->image;
++    VkImage original = receiver->image.image;
++    alias->registration_only = prospective;
++    if (target == 1) alias->target_hold = vk_mem_image_hold(original);
+     else alias->result.image = VK_NULL_HANDLE;
+     if (target == 2) {
+-        alias->predecessor = e->pub.image;
+-        alias->predecessor_serial = e->t.serial;
+-        alias->predecessor_dormant = e->released;
+-        alias->predecessor_revision = e->content_revision;
+-        alias->predecessor_hold = vk_mem_image_hold(e->pub.image);
++        alias->predecessor = original;
++        alias->predecessor_serial = target_entry->t.serial;
++        alias->predecessor_dormant = target_entry->released;
++        alias->predecessor_revision = target_entry->content_revision;
++        alias->predecessor_hold = vk_mem_image_hold(original);
+     }
+     alias->result.bound = 0;
+-    alias->placement = e->ik;
+-    alias->guest_bytes = e->t.L.size;
++    alias->placement = receiver->placement;
++    alias->guest_bytes = t->L.size;
+     alias->workspace_bytes = alias->guest_bytes;
+-    alias->mapping_count = e->image_private_mapping_count;
++    alias->mapping_count = receiver->mapping_count;
+     alias->receiver_mapping = malloc(alias->mapping_count * sizeof *alias->receiver_mapping);
+     alias->demands = malloc(IMAGE_ALIAS_MAX_WRITE_FRAGMENTS * sizeof *alias->demands);
+     alias->fragments = malloc(IMAGE_ALIAS_MAX_WRITE_FRAGMENTS * sizeof *alias->fragments);
+@@ -8163,12 +8188,20 @@
+         image_alias_release(alias);
+         return image_alias_refuse(failure, VK_TEXTURE_ALIAS_CAPACITY, RC_REGISTRY_CAPACITY, mapped);
+     }
+-    memcpy(alias->receiver_mapping, e->image_private_mapping, alias->mapping_count * sizeof *alias->receiver_mapping);
+-    if (!image_alias_material_layout(e, &alias->receiver_layout) ||
++    memcpy(alias->receiver_mapping, receiver->mapping, alias->mapping_count * sizeof *alias->receiver_mapping);
++    int layout = prospective ? texture_alias_layout(&t->d, &receiver->image, &alias->receiver_layout)
++                             : image_alias_material_layout(target_entry, &alias->receiver_layout);
++    if (!layout || !texture_alias_selected_planes(receiver->view, &receiver->image, &alias->receiver_layout) ||
+         !texture_alias_demand(&t->d, &alias->receiver_layout, alias->receiver_mapping, alias->mapping_count,
+             alias->result.addr, alias->guest_bytes, alias->demands, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->demand_count)) {
+         image_alias_release(alias);
+         return image_alias_refuse(failure, VK_TEXTURE_ALIAS_LAYOUT, RC_REGISTRY_UNSUPPORTED, mapped);
++    }
++    // Physical padding alone does not make a prospective registered image depend on a producer.
++    if (prospective && !rc_registry_native_image_has_prior_projection(rc_registry_runtime(), alias->demands,
++                                                                       alias->demand_count, read)) {
++        image_alias_release(alias);
++        return 0;
+     }
+     RcRegistryNativeImageFailure *detail = failure ? &failure->coverage : NULL;
+     RcRegistryResult coverage = rc_registry_native_image_snapshot_fragments(rc_registry_runtime(), alias->demands,
+@@ -8179,9 +8212,9 @@
+                                   detail && detail->interval.mapping ? detail->interval : mapped);
+     }
+     // The original live texture path is sufficient when that very VkImage supplies every demanded byte.
+-    int reconstruct = force;
++    int reconstruct = force || prospective;
+     for (uint32_t i = 0; i < alias->fragment_count; i++)
+-        reconstruct |= alias->fragments[i].binding.image != (uint64_t)(uintptr_t)e->pub.image;
++        reconstruct |= alias->fragments[i].binding.image != (uint64_t)(uintptr_t)original;
+     if (!reconstruct) {
+         image_alias_release(alias);
+         return 0;
+@@ -8208,6 +8241,17 @@
+         *out = alias;
+     } else image_alias_release(alias);
+     return 1;
++}
++
++static int image_alias_read_capture_locked(const tex_t *t, const Tex *e, VkTextureAliasRead **out,
++                                           VkTexImage *shape, int force, int target, VkTextureAliasFailure *failure) {
++    if (!e || (!target && !e->alias_fragment_owner)) return 0;
++    const RcInterval mapped = e->image_private_mapping_count ? e->image_private_mapping[0] : (RcInterval){0};
++    if (!image_alias_placement_current(e))
++        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_MAPPING, RC_REGISTRY_STALE, mapped);
++    ImageAliasReceiver receiver = {.texture = t, .key = e->key, .placement = e->ik, .image = e->pub,
++        .mapping = e->image_private_mapping, .mapping_count = e->image_private_mapping_count};
++    return image_alias_read_prepare_locked(&receiver, e, out, shape, force, target, failure);
+ }
+ 
+ int vk_texture_alias_read_capture(const tex_t *t, VkTextureAliasRead **out, VkTexImage *shape,
+@@ -8228,13 +8272,17 @@
+         !entry->retiring && !entry->pub.gone;
+ }
+ 
++static int image_alias_sample_receiver_locked(int logical, const VkTextureAliasRead *alias);
++
+ static int image_alias_read_current_with(const VkTextureAliasRead *alias, RcRegistryPosition read,
+                                          RcRegistryNativeImageFragment *scratch, uint32_t capacity) {
+     lock();
+-    const Tex *destination = nvn_hm_get(&by_key, &alias->key);
++    const Tex *destination = alias->registration_only ? NULL : nvn_hm_get(&by_key, &alias->key);
+     const uint64_t expected_serial = alias->predecessor ? alias->predecessor_serial : alias->receiver->serial;
+-    int exact = destination && destination->t.serial == expected_serial &&
+-        image_alias_guest_mapping_current(alias->result.addr, alias->guest_bytes, alias->receiver_mapping, alias->mapping_count);
++    int exact = alias->registration_only ? image_alias_sample_receiver_locked(alias->receiver_logical, alias) :
++        destination && destination->t.serial == expected_serial;
++    if (exact) exact = image_alias_guest_mapping_current(alias->result.addr, alias->guest_bytes, alias->receiver_mapping,
++                                                          alias->mapping_count);
+     if (exact && alias->target_hold)
+         exact = destination->pub.image == alias->result.image && !vk_mem_image_hold_retired(alias->target_hold);
+     if (exact && alias->predecessor)
+@@ -9935,6 +9983,16 @@
+     return 1;
+ }
+ 
++VkImage vk_texture_alias_probe_receiver_image(const tex_t *texture) {
++    TexKey key;
++    make_key(texture, &key);
++    lock();
++    const Tex *entry = nvn_hm_get(&by_key, &key);
++    VkImage image = entry && entry->t.serial == texture->serial ? entry->pub.image : VK_NULL_HANDLE;
++    unlock();
++    return image;
++}
++
+ static const Tex *image_alias_sample_entry_locked(const TexSlot *slot, int native) {
+     const Tex *entry = texture_binding_entry(slot, native);
+     if (entry || !slot->registration) return entry;
+@@ -9947,6 +10005,60 @@
+     return entry && entry->t.serial == descriptor->serial ? entry : NULL;
+ }
+ 
++static int image_alias_sample_recipe(const TextureRegistration *record, ImageAliasReceiver *receiver) {
++    const tex_t *t = &record->descriptor;
++    const nvn_texdesc *d = &t->d;
++    TexVkFormat f;
++    if (d->target != NVN_TEXTURE_TARGET_2D && d->target != NVN_TEXTURE_TARGET_2D_ARRAY) return 0;
++    if ((record->has_view && record->view.set_format && record->view.format != d->format) ||
++        !tex_vk_format(d->format, &f) || f.depth || f.stencil || f.vk != f.ideal || f.expand_rgb || f.astc_bw || f.astc_bc ||
++        shader_metadata_cold(t, &receiver->image) != 1 || receiver->image.samples != 1) return 0;
++    make_key(t, &receiver->key);
++    VkTexImage *image = &receiver->image;
++    image->addr = receiver->key.addr;
++    image->scale = 1;
++    image->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
++    image->usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    texture_image_components(d, &f, image);
++    receiver->placement = (ImgKey){.type = image->type, .format = image->format, .w = image->width, .h = image->height,
++        .d = image->depth, .levels = image->levels, .layers = image->layers, .samples = 1, .usage = image->usage};
++    receiver->texture = t;
++    receiver->view = record->has_view ? &record->view : NULL;
++    return 1;
++}
++
++static int image_alias_sample_prospective_locked(const TextureRegistration *record, int logical, int native,
++    RcRegistryPosition read, VkTextureAliasRead **alias, VkTextureSample *sample, VkTexImage *shape,
++    VkTextureAliasFailure *failure) {
++    const tex_t *t = &record->descriptor;
++    const uint64_t address = (uintptr_t)t->mem;
++    if (!address || !nvn_gpu_only(address) || !t->serial || !t->L.size) return 0;
++    if (!rc_registry_position_valid(read) || rc_registry_position_compare(read, vk_exec_resource_position())) return 0;
++    VkMemSpan span;
++    RcInterval *mapping = NULL;
++    uint32_t count = vk_mem_lookup(address, t->L.size, &span) ?
++        vk_mem_device_intervals(&span, address, t->L.size, &mapping) : 0;
++    int status = 0;
++    if (count && rc_registry_native_image_has_prior_projection(rc_registry_runtime(), mapping, count, read)) {
++        ImageAliasReceiver receiver = {.mapping = mapping, .mapping_count = count};
++        if (t->L.size > VK_TEXTURE_ALIAS_MAX_BYTES)
++            status = image_alias_refuse(failure, VK_TEXTURE_ALIAS_CAPACITY, RC_REGISTRY_CAPACITY, mapping[0]);
++        else if (!image_alias_sample_recipe(record, &receiver))
++            status = image_alias_refuse(failure, VK_TEXTURE_ALIAS_LAYOUT, RC_REGISTRY_UNSUPPORTED, mapping[0]);
++        else status = image_alias_read_prepare_locked(&receiver, NULL, alias, shape, 1, 0, failure);
++    }
++    free(mapping);
++    if (status > 0 && alias) {
++        (*alias)->receiver_registration = record->handle.id;
++        (*alias)->receiver_pool = vk_exec_texture_pool();
++        (*alias)->receiver_logical = logical;
++        (*alias)->receiver_native = native;
++        *sample = (VkTextureSample){.registration = record->handle.id, .native_slot = native,
++            .view = record->view, .has_view = record->has_view};
++    }
++    return status;
++}
++
+ static int image_alias_sample_select_locked(int logical, RcRegistryPosition read, VkTextureAliasRead **alias,
+     VkTextureSample *sample, VkTexImage *shape, int force, VkTextureAliasFailure *failure) {
+     if (failure) *failure = (VkTextureAliasFailure){0};
+@@ -9955,13 +10067,16 @@
+     if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT || native < 0) return 0;
+     const TexSlot *slot = &tslots[native];
+     const TextureRegistration *record = slot->registration;
++    if (!record || slot->finalized) return 0;
+     const Tex *entry = image_alias_sample_entry_locked(slot, native);
+-    if (!record || slot->finalized || !entry || !entry->alias_fragment_owner) return 0;
+     if (failure) {
+         failure->registration = record->handle.id;
+-        failure->material_serial = entry->t.serial;
+-        failure->image = entry->pub.image;
+-    }
++        failure->material_serial = entry ? entry->t.serial : record->descriptor.serial;
++        if (entry) failure->image = entry->pub.image;
++    }
++    if (!entry)
++        return image_alias_sample_prospective_locked(record, logical, native, read, alias, sample, shape, failure);
++    if (!entry->alias_fragment_owner) return 0;
+     TexKey receiver;
+     make_key(&record->descriptor, &receiver);
+     const RcInterval mapped = entry->image_private_mapping_count ? entry->image_private_mapping[0] : (RcInterval){0};
+@@ -9998,9 +10113,13 @@
+     if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT || native < 0)
+         return 0;
+     const TexSlot *slot = &tslots[native];
++    if (!slot->registration || slot->finalized || slot->registration->handle.id != alias->receiver_registration) return 0;
++    if (alias->registration_only)
++        return logical == alias->receiver_logical && native == alias->receiver_native &&
++            vk_exec_texture_pool() == alias->receiver_pool &&
++            slot->registration->descriptor.serial == alias->receiver->serial;
+     const Tex *entry = image_alias_sample_entry_locked(slot, native);
+-    return slot->registration && !slot->finalized && slot->registration->handle.id == alias->receiver_registration &&
+-        entry && entry->t.serial == alias->receiver->serial;
++    return entry && entry->t.serial == alias->receiver->serial;
+ }
+ 
+ int vk_texture_alias_sample_current_locked(int logical, VkTextureAliasRead *alias) {
+@@ -10015,10 +10134,20 @@
+     if (texture_registration_resolve(logical, &history, &selected) != VK_TEXTURE_REGISTRATION_CURRENT ||
+         selected != native) return;
+     const TexSlot *slot = &tslots[native];
++    if (!slot->registration || slot->finalized) return;
+     const Tex *entry = image_alias_sample_entry_locked(slot, native);
+-    if (!entry || !entry->alias_fragment_owner || !slot->registration || slot->finalized) return;
+-    VkTextureSample sample = {.image = &entry->pub, .registration = slot->registration->handle.id, .native_slot = native};
+-    slot_result_view(slot, entry, &sample.view, &sample.has_view);
++    VkTextureSample sample = {.registration = slot->registration->handle.id, .native_slot = native};
++    ImageAliasReceiver receiver = {0};
++    if (entry) {
++        if (!entry->alias_fragment_owner) return;
++        sample.image = &entry->pub;
++        slot_result_view(slot, entry, &sample.view, &sample.has_view);
++    } else {
++        if (!image_alias_sample_recipe(slot->registration, &receiver) || !nvn_gpu_only(receiver.image.addr)) return;
++        sample.image = &receiver.image;
++        sample.view = slot->registration->view;
++        sample.has_view = slot->registration->has_view;
++    }
+     visit(logical, &sample, opaque);
+ }
+ 
+--- a/runtime/vk_texture_alias_bytes.h
++++ b/runtime/vk_texture_alias_bytes.h
+@@ -55,6 +55,42 @@
+     return out->count != 0;
+ }
+ 
++// A temporary sampled receiver exposes only the registered view's subresources. Keep the exact buffer offsets
++// for those planes; omitted planes carry neither pixel proof nor a native copy.
++static int texture_alias_selected_planes(const view_t *view, const VkTexImage *image, VkTextureAliasLayout *layout) {
++    if (!view || (!view->set_levels && !view->set_layers)) return 1;
++    uint32_t mip = view->set_levels ? view->base_level : 0;
++    uint32_t layer = view->set_layers ? view->min_layer : 0;
++    if (mip >= image->levels || layer >= image->layers) return 0;
++    uint32_t levels = image->levels - mip, layers = image->layers - layer;
++    if (view->set_levels && view->nlevels && view->nlevels < levels) levels = view->nlevels;
++    if (view->set_layers && view->nlayers && view->nlayers < layers) layers = view->nlayers;
++    uint32_t kept = 0;
++    layout->bytes = 0;
++    for (uint32_t i = 0; i < layout->count; ++i) {
++        const VkTextureAliasPlane plane = layout->planes[i];
++        uint32_t m = plane.copy.imageSubresource.mipLevel, l = plane.copy.imageSubresource.baseArrayLayer;
++        if (m < mip || m - mip >= levels || l < layer || l - layer >= layers) continue;
++        layout->planes[kept++] = plane;
++        layout->bytes = plane.copy.bufferOffset + (uint64_t)plane.rows * plane.row_bytes * plane.slices;
++    }
++    layout->count = kept;
++    return kept != 0;
++}
++
++static int texture_alias_view_covered(VkImageSubresourceRange range, const VkTextureAliasLayout *layout) {
++    if (range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || !range.levelCount || !range.layerCount ||
++        range.levelCount > layout->count / range.layerCount) return 0;
++    uint32_t found = 0;
++    for (uint32_t i = 0; i < layout->count; ++i) {
++        const VkImageSubresourceLayers layers = layout->planes[i].copy.imageSubresource;
++        if (layers.mipLevel >= range.baseMipLevel && layers.mipLevel - range.baseMipLevel < range.levelCount &&
++            layers.baseArrayLayer >= range.baseArrayLayer && layers.baseArrayLayer - range.baseArrayLayer < range.layerCount)
++            found++;
++    }
++    return found == range.levelCount * range.layerCount;
++}
++
+ static int texture_alias_project(const nvn_texdesc *desc, const VkTextureAliasLayout *layout,
+                                  uint8_t *guest, uint8_t *linear, int to_linear) {
+     for (uint32_t i = 0; i < layout->count; i++) {

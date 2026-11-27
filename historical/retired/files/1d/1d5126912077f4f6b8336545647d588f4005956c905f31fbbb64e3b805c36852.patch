@@ -1,0 +1,208 @@
+--- a/runtime/resource_core_budget.c
++++ b/runtime/resource_core_budget.c
+@@ -55,6 +55,14 @@
+     if (B.event != UINT64_MAX) B.event++;
+     plat_cond_broadcast(&B.changed);
+ }
++static uint64_t probe_heap_caps[RC_BUDGET_GPU_HEAPS];
++
++void resource_core_probe_heap_cap(uint32_t heap, uint64_t bytes) {
++    if (heap >= RC_BUDGET_GPU_HEAPS) return;
++    __atomic_store_n(&probe_heap_caps[heap], bytes, __ATOMIC_RELEASE);
++    resource_core_budget_refresh();
++}
++
+ static uint64_t from_mb(double mb) {
+     if (!(mb > 0)) return 0;
+     return mb >= (double)UINT64_MAX / MIB ? UINT64_MAX : (uint64_t)(mb * MIB);
+@@ -97,6 +105,17 @@
+             out->total.amount[d] = budgets.heapBudget[h];
+             out->free.amount[d] = budgets.heapUsage[h] < budgets.heapBudget[h]
+                 ? budgets.heapBudget[h] - budgets.heapUsage[h] : 0;
++            // Scoped native probe only. Retain the real physical ceiling and update the injected allowance
++            // solely from measured occupied bytes, never from a provider's pending-reclaim estimate.
++            uint64_t cap = __atomic_load_n(&probe_heap_caps[h], __ATOMIC_ACQUIRE);
++            if (cap && cap < out->total.amount[d]) {
++                VmaBudget live[VK_MAX_MEMORY_HEAPS];
++                vmaGetHeapBudgets(c->vma, live);
++                uint64_t used = live[h].statistics.allocationBytes;
++                uint64_t free = used < cap ? cap - used : 0;
++                out->total.amount[d] = cap;
++                if (free < out->free.amount[d]) out->free.amount[d] = free;
++            }
+         }
+     }
+     // No VK_EXT_memory_budget is an unknown GPU allowance, not the installed heap size treated as free VRAM.
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -18,6 +18,7 @@
+ #include "tex.h"
+ #include "vk.h"
+ #include "vk_exec.h"
++#include "resource_core_vma.h"
+ #include "platform/platform.h"
+ #include "hdr_fullscreen_spv.h"
+ #include "sample_restore_probe_spv.h"
+@@ -1942,6 +1943,139 @@
+     return b->fence_wait(b->submit(&handle, 1), UINT64_C(5000000000));
+ }
+ 
++static uint64_t probe_heap_allocation_bytes(uint32_t heap) {
++    VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
++    vmaGetHeapBudgets(vk_ctx()->vma, budgets);
++    return budgets[heap].statistics.allocationBytes;
++}
++
++static int probe_pressure_picture(const GfxBackend *b, const prog_t *program, tex_t *target, uint32_t color) {
++    const NVNcopyRegion rect = {0, 0, 0, 32, 32, 1};
++    uint32_t pixels[32 * 32];
++    if (!probe_sample_draw(b, program, target, 17 | (UINT64_C(3) << 20), 0, NULL, NULL)) return 0;
++    b->read_texels(target, NULL, &rect, (uint8_t *)pixels, 32 * 4, sizeof pixels);
++    for (unsigned i = 0; i < 32 * 32; ++i)
++        if (pixels[i] != color) return 0;
++    return 1;
++}
++
++void resource_core_probe_heap_cap(uint32_t, uint64_t);
++
++static int test_resource_pressure(const GfxBackend *b, uint8_t *guest) {
++    enum { SIDE = 1024, MiB = 1048576 };
++    const uint32_t cache_color = 0xff247dc9, held_color = 0xffb95118;
++    const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv, sizeof hdr_fullscreen_spv / sizeof *hdr_fullscreen_spv,
++        "{\"key\":\"resource-pressure-vs\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
++    const GfxShader *fs = gfx_shader_own(sample_restore_probe_spv, sizeof sample_restore_probe_spv / sizeof *sample_restore_probe_spv,
++        "{\"key\":\"resource-pressure-fs\",\"stage\":\"ps\",\"cbufs\":[],\"sbufs\":[],\"images\":[ ],"
++        "\"textures\":[{\"binding\":1,\"cbuf_slot\":2,\"handle\":8,\"type\":3}]}");
++    CHECK(vs && fs, "own pressure recovery sampling pipeline");
++    ProbeSampleProgram program = {0};
++    probe_sample_program(&program, vs, fs);
++    pool_t pool = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + MiB,
++                   .game_mem = guest + MiB, .size = 12 * MiB};
++    CHECK(b->pool_init(&pool, &pool), "create pressure test private CPU-visible sources");
++    tex_t cache, held, output;
++    init_tex(&cache, &pool, 0, NVN_FORMAT_RGBA8);
++    init_tex(&held, &pool, 5 * MiB, NVN_FORMAT_RGBA8);
++    init_tex(&output, &pool, 10 * MiB, NVN_FORMAT_RGBA8);
++    cache.serial = nvn_new_serial();
++    held.serial = nvn_new_serial();
++    output.serial = nvn_new_serial();
++    cache.d.width = cache.d.height = held.d.width = held.d.height = SIDE;
++    output.d.width = output.d.height = 32;
++    nvn_tex_layout(&cache.d, &cache.L);
++    nvn_tex_layout(&held.d, &held.L);
++    nvn_tex_layout(&output.d, &output.L);
++    CHECK(cache.L.size == 4 * MiB && held.L.size == 4 * MiB, "bounded exact native texture extents");
++    uint32_t *pixels = malloc(4 * MiB);
++    CHECK(pixels, "prepare fixed source pixels");
++    for (unsigned i = 0; i < SIDE * SIDE; ++i) pixels[i] = cache_color;
++    CHECK(!nvn_swizzle(&cache.d, 0, 0, pixels, SIDE * 4, cache.mem), "cache source swizzle");
++    for (unsigned i = 0; i < SIDE * SIDE; ++i) pixels[i] = held_color;
++    CHECK(!nvn_swizzle(&held.d, 0, 0, pixels, SIDE * 4, held.mem), "held source swizzle");
++    free(pixels);
++    b->guest_written((uintptr_t)cache.mem, cache.L.size);
++    b->guest_written((uintptr_t)held.mem, held.L.size);
++    const samp_par sampler = {.minf = NVN_MIN_FILTER_NEAREST, .magf = NVN_MAG_FILTER_NEAREST,
++        .ws = NVN_WRAP_MODE_CLAMP_TO_EDGE, .wt = NVN_WRAP_MODE_CLAMP_TO_EDGE, .wr = NVN_WRAP_MODE_CLAMP_TO_EDGE, .lod_max = 1};
++    vk_sampler_register(3, &sampler);
++    vk_texture_register(17, &cache, NULL);
++    CHECK(probe_pressure_picture(b, &program.program, &output, cache_color), "1,024 exact cached source pixels before pressure");
++    VkImage cache_image = vk_texture_get(&cache)->image;
++    vk_texture_register(17, &held, NULL);
++    CHECK(probe_pressure_picture(b, &program.program, &output, held_color), "1,024 exact held source pixels before pressure");
++    VkTexImage selection;
++    VkTexturePresentSource *loan = vk_texture_present_capture(&held, &selection);
++    CHECK(loan && selection.image && selection.image != cache_image, "retain a different actual native source");
++    b->texture_release(&cache);
++    b->finish();
++    vk_mem_collect();
++
++    VkCtx *c = vk_ctx();
++    VkBufferCreateInfo buffer = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 2 * MiB,
++                                 .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
++    VmaAllocationCreateInfo allocation = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
++        .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT, .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
++    RcAdmissionVector peak = {0}, refused = {0};
++    RcVmaRequest request = {.producer = RC_BUDGET_BUFFER, .required = 1, .refused_peak = &refused};
++    CHECK(resource_core_vma_buffer_peak(&request, &buffer, &allocation, &allocation, &peak) == VK_SUCCESS,
++          "query real bounded 2 MiB dedicated placement");
++    uint32_t heap = 0;
++    while (heap < RC_BUDGET_GPU_HEAPS && !peak.amount[RC_BUDGET_GPU_FIRST + heap]) ++heap;
++    CHECK(heap < RC_BUDGET_GPU_HEAPS, "selected actual heap for pressure request");
++    uint32_t domain = RC_BUDGET_GPU_FIRST + heap;
++    uint64_t before = probe_heap_allocation_bytes(heap);
++    uint64_t private_cap = before + 33 * MiB;
++    resource_core_probe_heap_cap(heap, private_cap);
++    RcAdmissionStatus admission = RC_ADMISSION_OK;
++    VkBuffer requested = VK_NULL_HANDLE;
++    VmaAllocation owned = NULL;
++    VkResult first = resource_core_vma_create_buffer(&request, c->vma, &buffer, &allocation, &requested, &owned, NULL, &admission);
++    CHECK(first == VK_NOT_READY && admission == RC_ADMISSION_REFUSED && !requested && !owned && refused.amount[domain],
++          "actual scoped request refused with no published allocation (VkResult %d, admission %d)", first, admission);
++    printf("probe-vkexec: injected heap %u cap %llu, actual allocated before %llu, refused native request %llu\n", heap,
++        (unsigned long long)private_cap, (unsigned long long)before, (unsigned long long)refused.amount[domain]);
++    fflush(stdout);
++
++    unsigned reclaim = vk_texture_reclaim_heap(domain, refused.amount[domain]);
++    CHECK(reclaim & RC_BUDGET_RECLAIM_PENDING, "actual selected texture reclaimer queued native relief (%u)", reclaim);
++    b->finish();
++    vk_mem_collect();
++    uint64_t after = probe_heap_allocation_bytes(heap);
++    if (after >= before) {
++        CHECK(probe_pressure_picture(b, &program.program, &output, held_color), "advance actual completed collection");
++        b->finish();
++        vk_mem_collect();
++        after = probe_heap_allocation_bytes(heap);
++    }
++    CHECK(before >= after && before - after >= 2 * MiB, "actual native allocation giveback before retry (%llu -> %llu)",
++          (unsigned long long)before, (unsigned long long)after);
++    resource_core_budget_refresh();
++    VkResult retry = resource_core_vma_create_buffer(&request, c->vma, &buffer, &allocation, &requested, &owned, NULL, &admission);
++    CHECK(retry == VK_SUCCESS && requested && owned, "same selected native request admitted after measured destruction (%d/%d)", retry, admission);
++    CHECK(probe_heap_allocation_bytes(heap) >= after + 2 * MiB, "retry owns real measured allocation bytes");
++    resource_core_vma_destroy_buffer(c->vma, requested, owned);
++    resource_core_budget_refresh();
++    const VkTexImage *current = vk_texture_get(&held);
++    CHECK(current && current->image == selection.image &&
++          probe_pressure_picture(b, &program.program, &output, held_color), "held VkImage and its native pixels survived pressure");
++
++    cache.serial = nvn_new_serial();
++    vk_texture_register(17, &cache, NULL);
++    CHECK(probe_pressure_picture(b, &program.program, &output, cache_color), "recovered cache replays 1,024 exact old pixels");
++    vk_texture_present_release(loan);
++    printf("probe-vkexec: measured native giveback %llu bytes (%llu -> %llu), same allocation admitted, held VkImage %p and 2048 recovered/held pixels\n",
++        (unsigned long long)(before - after), (unsigned long long)before, (unsigned long long)after, (void *)selection.image);
++    resource_core_probe_heap_cap(heap, 0);
++    b->texture_release(&cache);
++    b->texture_release(&held);
++    b->texture_release(&output);
++    b->pool_fini(&pool);
++    return 0;
++}
++
++
+ static int test_graphics_device_pointer(const GfxBackend *b, uint8_t *guest) {
+     enum { SIDE=32, PAGE=0x10000 };
+     const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv, sizeof hdr_fullscreen_spv / sizeof *hdr_fullscreen_spv,
+@@ -2802,7 +2936,10 @@
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+     const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 10);
+-    if (current_alias_only) {
++    const int pressure_only = rt_knob("PROBE_RESOURCE_PRESSURE", "0") == 1;
++    if (pressure_only) {
++        bad = test_resource_pressure(b, guest);
++    } else if (current_alias_only) {
+         bad = test_current_image_alias(b, guest, (int)current_alias);
+     } else if (segmented_only) {
+         bad = test_segmented_buffer_transfer(b, guest);
+@@ -2879,6 +3016,10 @@
+         printf("probe-vkexec: ordered %s %s (%ld validation errors)\n",
+                pointer_only ? "device pointer table" : "pooled compute", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
++    }
++    if (pressure_only) {
++        printf("probe-vkexec: scoped native pressure %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
++        return !!(bad || errors);
+     }
+     if (current_alias_only) {
+         printf("probe-vkexec: current image alias %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);

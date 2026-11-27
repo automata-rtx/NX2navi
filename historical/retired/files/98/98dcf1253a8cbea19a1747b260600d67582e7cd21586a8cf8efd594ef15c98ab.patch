@@ -1,0 +1,20 @@
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -3540,9 +3540,14 @@
+             rc_registry_position_compare(w->native_unprojected_latest, winner) >= 0)
+             return native_projection_blocked(slice, w, i, RC_NATIVE_IMAGE_BLOCK_UNPROJECTED, w->native_unprojected_latest);
+         if (rc_registry_position_valid(w->native_output)) {
+-            if (slice->bound_snapshot && slice->winner && slice->winner->physically_bound &&
+-                slice->binding.hold.id == w->id && slice->binding.hold.index == i &&
+-                native_bound_output(w, slice->binding, winner)) return 0;
++            if (slice->bound_snapshot && w->native_bound_whole && !w->native_conflict) {
++                // The actual whole native write declared every meaningful texel. Its raw bound allocation also
++                // contains padding, which cannot hide the earlier writer the projection sweep chose for this slice.
++                for (const NativeImageProjection *p = w->native_projection; p; p = p->next)
++                    if (p->physically_bound && p->confirmed &&
++                        !rc_registry_position_compare(p->output, w->native_output) &&
++                        rc_registry_position_compare(p->output, slice->read) < 0) return 0;
++            }
+             return !w->native_projected && rc_registry_position_compare(w->native_output, winner) >= 0 &&
+                 native_projection_blocked(slice, w, i, RC_NATIVE_IMAGE_BLOCK_UNPROJECTED, w->native_output);
+         }

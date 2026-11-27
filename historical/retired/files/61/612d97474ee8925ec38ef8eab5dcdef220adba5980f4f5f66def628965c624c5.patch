@@ -1,0 +1,27 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -1221,6 +1221,24 @@
+     int w = 0, h = 0, inside = 0, xfer_bytes = 0;
+     int bad, sync_bad = 0, draw_bad = 0, drawn = 0, tries = 0, dispatched = 0;
+     int zero_bytes = 0, nvnx_bytes = 0, mirror_bytes = 0;
++    // A probe-only selection for graphics providers independent of the old shader-census format.
++    {
++        bad = test_sync(b, guest, &first, &last);
++        if (!bad) bad = test_clear(b, guest, &inside);
++        if (!bad) printf("probe-vkexec: scoped public color/depth clears passed (%d scissored texels)\n", inside);
++        if (!bad) bad = test_c0() || test_zero(b, guest, &zero_bytes);
++        if (!bad) printf("probe-vkexec: scoped fixed c0/zero checks passed (%d bytes)\n", zero_bytes);
++        if (!bad) bad = test_pinned_clear(b, guest);
++        b->finish();
++        vk_pipeline_shutdown();
++        vk_exec_draw_shutdown();
++        vk_exec_xfer_shutdown();
++        vk_backend_shutdown();
++        const long errors = vk_validation_errors_total();
++        printf("probe-vkexec: scoped RT/pinned/fixed %s (%ld validation errors)\n",
++               bad || errors ? "FAILED" : "passed", errors);
++        return bad || errors ? 1 : 0;
++    }
+     if (present_only) {
+         bad = test_present(b, guest, &w, &h);
+     } else {

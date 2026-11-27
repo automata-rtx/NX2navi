@@ -1,0 +1,311 @@
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -387,8 +387,17 @@
+ // leaves the operation untouched and reports its capacity dependency. The recorder owns the immutable payload
+ // through retries. Update commit and generated-index emission consume the exact grant.
+ typedef struct VkDrawScratchUpdate VkDrawScratchUpdate;
+-VkResult vk_exec_draw_update_prepare(VkExec *ex, const p_update_ub *op, VkDrawScratchUpdate **out,
+-                                    RcVmaDependency *dependency);
++typedef struct {
++    VkMemSpan span;
++    VkMemSpanCapture *hold;
++    RcInterval *writes;
++    uint32_t count;
++    int backed;
++} VkExecUpdateDestination;
++RcRegistryResult vk_exec_draw_update_select(const p_update_ub *, VkExecUpdateDestination *);
++void vk_exec_draw_update_drop(VkExecUpdateDestination *);
++VkResult vk_exec_draw_update_prepare(VkExec *ex, const p_update_ub *op, VkExecUpdateDestination *,
++                                     VkDrawScratchUpdate **out, RcVmaDependency *dependency);
+ void vk_exec_draw_update_cancel(VkExec *ex, VkDrawScratchUpdate *update);
+ void vk_exec_draw_update_commit(VkExec *ex, const p_update_ub *op, VkDrawScratchUpdate *update);
+ VkResult vk_exec_draw_index_prepare(VkExec *ex, const p_draw *op, VkDrawScratchUpdate **out,
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -187,7 +187,8 @@
+     UpdateSlab *slab;
+     uint64_t fence, ordinal, dst, bytes, offset, aligned;
+     uint32_t opcode;
+-    int fresh, protected_span;
++    int fresh, protected_span, declared;
++    VkExecUpdateDestination destination;
+ };
+ typedef struct {
+     VkImage image;
+@@ -936,6 +937,7 @@
+ 
+ static void update_cancel_pending(CbRes *r) {
+     UpdateSlab *unused = r->update_pending.fresh ? r->update_pending.slab : NULL;
++    vk_exec_draw_update_drop(&r->update_pending.destination);
+     r->update_pending = (struct VkDrawScratchUpdate){0};
+     update_release(unused);
+ }
+@@ -13978,8 +13980,38 @@
+     return scratch_placement_fits(aligned, dependency);
+ }
+ 
++void vk_exec_draw_update_drop(VkExecUpdateDestination *destination) {
++    vk_mem_span_capture_release(&destination->hold);
++    free(destination->writes);
++    *destination = (VkExecUpdateDestination){0};
++}
++
++RcRegistryResult vk_exec_draw_update_select(const p_update_ub *update, VkExecUpdateDestination *destination) {
++    if (!update->size || !update->dst) return RC_REGISTRY_OK;
++    if (update->size > UINT64_MAX - update->dst) return RC_REGISTRY_INVALID;
++    // UpdateUniformBuffer previously picked an already-installed mirror. Before scratch admission it can
++    // commit to the same cold import for this scene without creating a mirror or changing the GPA table.
++    RcRegistryResult result = vk_mem_span_prepare_native_input(update->dst, update->size, 0, VK_MEM_MIRROR_IMPORT,
++                                                               &destination->span, &destination->hold);
++    if (result == RC_REGISTRY_UNSUPPORTED) {
++        VkMemSpan compatibility;
++        destination->backed = vk_mem_lookup(update->dst, update->size, &compatibility);
++        return RC_REGISTRY_OK;
++    }
++    if (result != RC_REGISTRY_OK) return result;
++    destination->backed = 1;
++    destination->count = vk_mem_span_input_intervals(destination->hold, update->dst, update->size,
++                                                     &destination->writes);
++    if (!destination->count) {
++        vk_exec_draw_update_drop(destination);
++        return RC_REGISTRY_CAPACITY;
++    }
++    return RC_REGISTRY_OK;
++}
++
+ static VkResult scratch_grant_prepare(VkExec *ex, uint32_t opcode, const void *payload, uint64_t dst,
+-                                      uint64_t requested, VkDrawScratchUpdate **grant, RcVmaDependency *dependency) {
++                                      uint64_t requested, VkExecUpdateDestination *destination,
++                                      VkDrawScratchUpdate **grant, RcVmaDependency *dependency) {
+     *grant = NULL;
+     *dependency = (RcVmaDependency){0};
+     if (!requested) return VK_SUCCESS;
+@@ -13993,8 +14025,9 @@
+     UpdateSlab *slab = NULL;
+     uint64_t offset = 0;
+     int fresh = 0, protected_span = 0;
+-    VkMemSpan destination;
+-    if (opcode == OP_DRAW || vk_mem_lookup(dst, requested, &destination)) {
++    if (destination && destination->hold && !vk_mem_span_capture_current(destination->hold, &destination->span))
++        return VK_ERROR_INITIALIZATION_FAILED;
++    if (!destination || destination->backed) {
+         for (slab = r ? r->update_slabs : NULL; slab; slab = slab->next)
+             if (bytes <= slab->chunk.size - slab->chunk.used) break;
+         if (slab) offset = slab->chunk.used;
+@@ -14013,24 +14046,28 @@
+             fresh = 1;
+         }
+     }
+-    // An unbacked update destination is a no-op at its preparation boundary. No buffer
+-    // lookup or payload copy from a refused attempt survives a pressure wait.
++    // A hole owns no scratch. A backed update carries its selected incarnation through a refused
++    // attempt and through actual output declaration. Guest command bytes remain in the recording.
+     if (!r) r = cb_res(ex);
+     r->update_pending = (VkDrawScratchUpdate){.owner = r, .payload = payload, .slab = slab, .opcode = opcode,
+         .fence = ex->fence, .ordinal = ex->resource_next + 1, .dst = dst, .bytes = requested,
+         .offset = offset, .aligned = bytes, .fresh = fresh, .protected_span = protected_span};
++    if (destination) {
++        r->update_pending.destination = *destination;
++        *destination = (VkExecUpdateDestination){0};
++    }
+     *grant = &r->update_pending;
+     return VK_SUCCESS;
+ }
+ 
+-VkResult vk_exec_draw_update_prepare(VkExec *ex, const p_update_ub *u, VkDrawScratchUpdate **grant,
+-                                     RcVmaDependency *dependency) {
+-    return scratch_grant_prepare(ex, OP_UPDATE_UB, u, u->dst, u->size, grant, dependency);
++VkResult vk_exec_draw_update_prepare(VkExec *ex, const p_update_ub *u, VkExecUpdateDestination *destination,
++                                     VkDrawScratchUpdate **grant, RcVmaDependency *dependency) {
++    return scratch_grant_prepare(ex, OP_UPDATE_UB, u, u->dst, u->size, destination, grant, dependency);
+ }
+ 
+ VkResult vk_exec_draw_index_prepare(VkExec *ex, const p_draw *d, VkDrawScratchUpdate **grant,
+                                     RcVmaDependency *dependency) {
+-    return scratch_grant_prepare(ex, OP_DRAW, d, 0, nvn_generated_draw_index_bytes(d), grant, dependency);
++    return scratch_grant_prepare(ex, OP_DRAW, d, 0, nvn_generated_draw_index_bytes(d), NULL, grant, dependency);
+ }
+ 
+ static CbRes *update_grant_owner(VkExec *ex, VkDrawScratchUpdate *grant) {
+@@ -14154,10 +14191,17 @@
+     vk_exec_barrier(ex);   // earlier draws finished with the old contents
+ }
+ 
+-static void update_emit(VkExec *ex, const p_update_ub *u, VkMemSpan sp, VkBuffer buffer, VkDeviceSize offset) {
+-    VK_MEM_PICK(sp);
++static void update_emit(VkExec *ex, const p_update_ub *u, VkMemSpan sp, VkExecUpdateDestination *destination,
++                        VkBuffer buffer, VkDeviceSize offset) {
++    if (destination->hold) {
++        int visible = vk_mem_span_input_cpu_visible(destination->hold);
++        note_buffer_written(ex, u->dst, u->size, &sp, visible, destination->writes, destination->count);
++        vk_exec_record_native_input_provider(ex, &destination->hold);
++    } else {
++        VK_MEM_PICK(sp);
++        note_written(ex, u->dst, u->size, &sp);
++    }
+     VkBufferCopy cp = {offset, sp.offset, u->size};
+-    note_written(ex, u->dst, u->size, &sp);
+     vkCmdCopyBuffer(ex->cb, buffer, sp.buffer, 1, &cp);
+     commit_recorded_writes(ex);
+     vk_mem_gpu_wrote(&sp, u->size);
+@@ -14213,18 +14257,33 @@
+     if (grant->opcode != OP_UPDATE_UB || grant->payload != u || grant->dst != u->dst ||
+         grant->bytes != u->size || grant->ordinal != ex->resource_op)
+         rt_fatal("vk: inline update grant names a different operation");
+-    VkMemSpan destination;
+-    if ((!grant->slab && !grant->protected_span) || !vk_mem_resolve(u->dst, u->size, &destination)) {
++    VkExecUpdateDestination *selected = &grant->destination;
++    VkMemSpan destination = selected->span;
++    if (selected->hold) {
++        int visible = vk_mem_span_input_cpu_visible(selected->hold);
++        if (!grant->declared || !vk_mem_span_record_input(selected->hold, &destination) ||
++            !resource_effects_buffer_prepare_intervals(selected->writes, selected->count, visible) ||
++            !resource_effects_buffer_prepare(u->dst, u->size, visible)) {
++            update_cancel_pending(r);
++            vk_exec_required_graphics_unavailable(ex, OP_UPDATE_UB, "retained inline uniform destination changed");
++            return;
++        }
++    } else if (!selected->backed || !vk_mem_resolve(u->dst, u->size, &destination)) {
++        int newly_backed = !selected->backed && vk_mem_lookup(u->dst, u->size, &destination);
+         update_cancel_pending(r);
+-        warn_once(W_UB, "UpdateUniformBuffer to %#llx is not backed: dropped", (unsigned long long)u->dst);
++        if (newly_backed)
++            vk_exec_required_graphics_unavailable(ex, OP_UPDATE_UB, "unmapped inline uniform destination changed");
++        else warn_once(W_UB, "UpdateUniformBuffer to %#llx is not backed: dropped", (unsigned long long)u->dst);
+         return;
+     }
++    VkExecUpdateDestination ownership = *selected;
+     VkBuffer buffer;
+     VkDeviceSize offset;
+     uint8_t *map = scratch_grant_take(r, grant, &buffer, &offset);
+     update_begin(ex);
+     memcpy(map, u->data, u->size);
+-    update_emit(ex, u, destination, buffer, offset);
++    update_emit(ex, u, destination, &ownership, buffer, offset);
++    vk_exec_draw_update_drop(&ownership);
+ }
+ 
+ static int replay_op_timing(void);
+@@ -15800,6 +15859,26 @@
+     return d;
+ }
+ 
++static RcRegistryResult update_declare(VkExec *ex, const p_update_ub *update, ResourceCommandEffects *effects) {
++    if (!update->size) return RC_REGISTRY_OK;
++    CbRes *r = update_current(ex);
++    VkDrawScratchUpdate *grant = r ? &r->update_pending : NULL;
++    if (!grant || grant->opcode != OP_UPDATE_UB || grant->payload != update || grant->ordinal != ex->resource_op)
++        return RC_REGISTRY_INVALID;
++    VkExecUpdateDestination *destination = &grant->destination;
++    if (!destination->backed) return RC_REGISTRY_OK;
++    if (!destination->hold) return RC_REGISTRY_UNSUPPORTED;
++    if (!vk_mem_span_capture_current(destination->hold, &destination->span)) return RC_REGISTRY_STALE;
++    RcRegistryResult result = resource_effects_add_intervals(effects, destination->writes, destination->count,
++                                                             destination->writes, destination->count, RC_REGISTRY_BUFFER);
++    if (result == RC_REGISTRY_OK) {
++        RcSourceRange range = {RC_GUEST_COMPATIBILITY_BACKING, update->dst, update->size};
++        resource_effects_add(effects, range, range, RC_REGISTRY_BUFFER);
++        grant->declared = 1;
++    }
++    return result;
++}
++
+ void *vk_exec_effects_declare(VkExec *ex,uint32_t opcode,const void *payload,RcRegistryPosition position) {
+     int graphics=0,compute=0,xfer=0;
+     switch(opcode) {
+@@ -15819,14 +15898,16 @@
+     VkExecGraphicsScratch *saved_scratch = graphics && graphics_current && !graphics_current->compatibility ?
+         vk_exec_draw_graphics_scratch_enter(graphics_current->scratch) : NULL;
+     if(xfer) {
+-        RcRegistryResult transfer = opcode == OP_COPY_B2B || opcode == OP_CLEAR_BUF ?
+-            vk_exec_buffer_transfer_prepare(opcode, payload, &d->buffer_transfer) : RC_REGISTRY_UNSUPPORTED;
+-        if (transfer == RC_REGISTRY_OK) {
++        RcRegistryResult transfer = RC_REGISTRY_UNSUPPORTED;
++        if (opcode == OP_COPY_B2B || opcode == OP_CLEAR_BUF)
++            transfer = vk_exec_buffer_transfer_prepare(opcode, payload, &d->buffer_transfer);
++        else if (opcode == OP_UPDATE_UB) transfer = update_declare(ex, payload, d->commands);
++        if (transfer == RC_REGISTRY_OK && d->buffer_transfer) {
+             transfer = vk_exec_buffer_transfer_declare(d->buffer_transfer, d->commands);
+             if (transfer == RC_REGISTRY_OK) d->buffer_payload = payload;
+             else vk_exec_required_graphics_unavailable(ex, opcode, "buffer transfer output declaration unavailable");
+-        } else if (transfer != RC_REGISTRY_UNSUPPORTED) {
+-            vk_exec_required_graphics_unavailable(ex, opcode, "buffer transfer backing capture unavailable");
++        } else if (transfer != RC_REGISTRY_OK && transfer != RC_REGISTRY_UNSUPPORTED) {
++            vk_exec_required_graphics_unavailable(ex, opcode, "buffer output backing capture unavailable");
+         }
+         const tex_t *destination = opcode == OP_COPY_B2T ? ((const p_copy_b2t *)payload)->tex :
+                                    opcode == OP_COPY_T2T ? ((const p_copy_t2t *)payload)->dst : NULL;
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -4186,24 +4186,38 @@
+     const void *payload = nvn_op_payload(h);
+     int update = h->op == OP_UPDATE_UB;
+     const char *operation = update ? "UpdateUniformBuffer" : "generated draw indices";
++    if (vk_sync_stopping() || vk_device_is_lost()) return 0;
++    VkExecUpdateDestination destination = {0};
++    if (update && vk_exec_draw_update_select(payload, &destination) != RC_REGISTRY_OK) {
++        vk_exec_required_graphics_unavailable(ex, h->op, "inline uniform destination capture unavailable");
++        return 0;
++    }
+     uint64_t observed_prior = 0;
+     int checked_empty_prefix = 0;
+     VkDrawScratchWaitContext wait = {.ex = ex, .bytes = bytes};
+     for (;;) {
+-        if (vk_sync_stopping() || vk_device_is_lost()) return 0;
++        if (vk_sync_stopping() || vk_device_is_lost()) break;
+         RcVmaDependency dependency = {0};
+-        VkResult result = update ? vk_exec_draw_update_prepare(ex, payload, grant, &dependency)
++        VkResult result = update ? vk_exec_draw_update_prepare(ex, payload, &destination, grant, &dependency)
+                                  : vk_exec_draw_index_prepare(ex, payload, grant, &dependency);
+         if (vk_sync_stopping() || vk_device_is_lost()) {
+             if (update) vk_exec_draw_update_cancel(ex, *grant);
+             else vk_exec_draw_index_finish(ex, *grant);
+             *grant = NULL;
+-            return 0;
++            break;
+         }
+         if (result == VK_SUCCESS) return 1;
+-        if (result != VK_NOT_READY)
++        if (result != VK_NOT_READY) {
++            int stale_destination = update && destination.hold &&
++                !vk_mem_span_capture_current(destination.hold, &destination.span);
++            vk_exec_draw_update_drop(&destination);
++            if (stale_destination) {
++                vk_exec_required_graphics_unavailable(ex, h->op, "inline uniform destination changed during scratch preparation");
++                return 0;
++            }
+             rt_fatal("vk: required %s preparation failed (%llu bytes, result %d)",
+                      operation, (unsigned long long)bytes, (int)result);
++        }
+ 
+         RcBudgetReadiness ready;
+         resource_core_budget_readiness(1, &ready);
+@@ -4213,7 +4227,7 @@
+             if (prior <= vk_sync_fence_done()) continue;
+             VkSyncProgressResult advanced = vk_sync_progress_wait_prior(prior);
+             if (advanced == VK_SYNC_PROGRESS_COMPLETE) continue;
+-            if (advanced == VK_SYNC_PROGRESS_STOPPED || vk_sync_stopping() || vk_device_is_lost()) return 0;
++            if (advanced == VK_SYNC_PROGRESS_STOPPED || vk_sync_stopping() || vk_device_is_lost()) break;
+         }
+         // The private cut waits for every earlier descriptor reader to finish. The ordinary asynchronous
+         // split's requirement for another free set does not apply while this recorder stays parked.
+@@ -4227,14 +4241,17 @@
+             if (tail) progress_adopt_tail(ex, tail);
+             if (cut == VK_SYNC_PROGRESS_COMPLETE) { checked_empty_prefix = 1; continue; }
+             if (cut == VK_SYNC_PROGRESS_STOPPED || cut == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT ||
+-                vk_sync_stopping() || vk_device_is_lost()) return 0;
++                vk_sync_stopping() || vk_device_is_lost()) break;
+         }
+         VkSyncProgressResult advanced = vk_sync_progress_wait_capacity(&dependency, vk_exec_draw_scratch_spare_ready, &wait);
+         if (advanced == VK_SYNC_PROGRESS_COMPLETE) continue;
+-        if (advanced == VK_SYNC_PROGRESS_STOPPED) return 0;
++        if (advanced == VK_SYNC_PROGRESS_STOPPED) break;
++        vk_exec_draw_update_drop(&destination);
+         rt_fatal("vk: required %s cannot acquire preparation capacity (%llu bytes)",
+                  operation, (unsigned long long)bytes);
+     }
++    vk_exec_draw_update_drop(&destination);
++    return 0;
+ }
+ 
+ static void image_write_input_position(VkExec *ex) {

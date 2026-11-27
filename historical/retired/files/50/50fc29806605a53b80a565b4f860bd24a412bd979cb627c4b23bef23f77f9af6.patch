@@ -1,0 +1,202 @@
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -3608,8 +3608,13 @@
+     const RcRegistryBufferSpan *baseline;
+     RcRegistryBufferLocation buffer;
+     RcRegistryPosition buffer_output;
+-    int ambiguous, bound_snapshot, buffer_conflict, use_buffer;
++    int inclusive, ambiguous, bound_snapshot, buffer_conflict, use_buffer;
+ } NativeImageSlice;
++
++static int native_slice_includes(const NativeImageSlice *slice, RcRegistryPosition position) {
++    int order = rc_registry_position_compare(position, slice->read);
++    return order < 0 || (slice->inclusive && !order);
++}
+ 
+ static RcRegistryPosition native_snapshot_buffer_output(const RcRegistry *r, const Writer *w, RcRegistryPosition read) {
+     if (w->kind != RC_REGISTRY_BUFFER || w->kinds != (1u << RC_REGISTRY_BUFFER) || w->guard || w->unordered ||
+@@ -3653,7 +3658,7 @@
+         return 0;
+     }
+     for (const NativeImageProjection *p = w->native_projection; p; p = p->next) {
+-        if (rc_registry_position_compare(p->output, slice->read) >= 0) continue;
++        if (!native_slice_includes(slice, p->output)) continue;
+         uint32_t at = native_projection_first(p, slice->range.offset);
+         if (at == p->count || p->spans[at].begin >= slice->end) continue;
+         const NativeImageSpan span = p->spans[at];
+@@ -3695,7 +3700,7 @@
+         if (w->native_unordered)
+             return native_projection_blocked(slice, w, i, RC_NATIVE_IMAGE_BLOCK_UNORDERED_HOLD, (RcRegistryPosition){0});
+         if (rc_registry_position_valid(w->native_unprojected) &&
+-            rc_registry_position_compare(w->native_unprojected, slice->read) < 0 &&
++            native_slice_includes(slice, w->native_unprojected) &&
+             rc_registry_position_compare(w->native_unprojected_latest, winner) >= 0)
+             return native_projection_blocked(slice, w, i, RC_NATIVE_IMAGE_BLOCK_UNPROJECTED, w->native_unprojected_latest);
+         if (rc_registry_position_valid(w->native_output)) {
+@@ -3710,7 +3715,7 @@
+                 for (const NativeImageProjection *p = w->native_projection; p; p = p->next)
+                     if (p->physically_bound && p->confirmed &&
+                         !rc_registry_position_compare(p->output, w->native_output) &&
+-                        rc_registry_position_compare(p->output, slice->read) < 0) return 0;
++                        native_slice_includes(slice, p->output)) return 0;
+             }
+             return !w->native_projected && rc_registry_position_compare(w->native_output, winner) >= 0 &&
+                 native_projection_blocked(slice, w, i, RC_NATIVE_IMAGE_BLOCK_UNPROJECTED, w->native_output);
+@@ -3743,7 +3748,7 @@
+         return native_projection_blocked(slice, w, i, RC_NATIVE_IMAGE_BLOCK_MISSING_OUTPUT, w->position);
+     for (uint32_t at = image_position_lower(w, winner); at < w->image_count; ++at) {
+         const ImageProducer *p = &w->image_positions[at];
+-        if (rc_registry_position_compare(p->position, slice->read) >= 0) break;
++        if (!native_slice_includes(slice, p->position)) break;
+         if (p->unresolved)
+             return native_projection_blocked(slice, w, i, RC_NATIVE_IMAGE_BLOCK_PENDING_OUTPUT, p->position);
+         if (p->unknown || (p->active && !p->projected))
+@@ -3841,10 +3846,11 @@
+ 
+ static RcRegistryResult native_image_fragments(RcRegistry *r, const RcInterval *demands, uint32_t count,
+     RcRegistryPosition read, uint64_t image, RcRegistryNativeImageFragment *out, uint32_t capacity,
+-    uint32_t *fragment_count, RcRegistryNativeImageFailure *failure, int bound_snapshot, const NativeImageMixed *mixed) {
++    uint32_t *fragment_count, RcRegistryNativeImageFailure *failure, int bound_snapshot, const NativeImageMixed *mixed,
++    int handed_only) {
+     if (failure) *failure = (RcRegistryNativeImageFailure){0};
+     if (fragment_count) *fragment_count = 0;
+-    if (!r || !demands || !count || !fragment_count || !rc_registry_position_valid(read) ||
++    if (!r || !demands || !count || !fragment_count || (!handed_only && !rc_registry_position_valid(read)) ||
+         (capacity && !(mixed ? mixed->out != NULL : out != NULL)) || (mixed && mixed->count && !mixed->baselines)) {
+         if (failure) failure->gate = RC_NATIVE_IMAGE_READ_INVALID_DEMAND;
+         return RC_REGISTRY_INVALID;
+@@ -3858,7 +3864,9 @@
+     lock_registry(r);
+     RcRegistryResult result = RC_REGISTRY_OK;
+     uint32_t used = 0;
+-    if (r->stats.fail_closed || !read_position_open(r, read)) {
++    if (handed_only) read = r->handed;
++    if (r->stats.fail_closed ||
++        !(handed_only ? rc_registry_position_valid(read) : read_position_open(r, read))) {
+         if (failure) failure->gate = RC_NATIVE_IMAGE_READ_CLOSED;
+         result = RC_REGISTRY_STALE;
+     }
+@@ -3872,7 +3880,7 @@
+         RcSourceRange remaining = demands[i].range;
+         while (remaining.size) {
+             NativeImageSlice slice = {.range = remaining, .read = read, .end = remaining.offset + remaining.size,
+-                .failure = failure, .bound_snapshot = bound_snapshot};
++                .failure = failure, .bound_snapshot = bound_snapshot, .inclusive = handed_only};
+             uint32_t baseline_index = UINT32_MAX;
+             const RcRegistryBufferSpan *baseline = native_snapshot_baseline(mixed, demands[i], &slice, &baseline_index);
+             slice.baseline = baseline;
+@@ -3929,19 +3937,19 @@
+ 
+ RcRegistryResult rc_registry_native_image_fragments(RcRegistry *r, const RcInterval *demands, uint32_t count,
+     RcRegistryPosition read, RcRegistryNativeImageFragment *out, uint32_t capacity, uint32_t *fragment_count) {
+-    return native_image_fragments(r, demands, count, read, 0, out, capacity, fragment_count, NULL, 0, NULL);
++    return native_image_fragments(r, demands, count, read, 0, out, capacity, fragment_count, NULL, 0, NULL, 0);
+ }
+ 
+ RcRegistryResult rc_registry_native_image_fragments_checked(RcRegistry *r, const RcInterval *demands, uint32_t count,
+     RcRegistryPosition read, RcRegistryNativeImageFragment *out, uint32_t capacity, uint32_t *fragment_count,
+     RcRegistryNativeImageFailure *failure) {
+-    return native_image_fragments(r, demands, count, read, 0, out, capacity, fragment_count, failure, 0, NULL);
++    return native_image_fragments(r, demands, count, read, 0, out, capacity, fragment_count, failure, 0, NULL, 0);
+ }
+ 
+ RcRegistryResult rc_registry_native_image_snapshot_fragments(RcRegistry *r, const RcInterval *demands, uint32_t count,
+     RcRegistryPosition read, RcRegistryNativeImageFragment *out, uint32_t capacity, uint32_t *fragment_count,
+     RcRegistryNativeImageFailure *failure) {
+-    return native_image_fragments(r, demands, count, read, 0, out, capacity, fragment_count, failure, 1, NULL);
++    return native_image_fragments(r, demands, count, read, 0, out, capacity, fragment_count, failure, 1, NULL, 0);
+ }
+ 
+ RcRegistryResult rc_registry_native_image_snapshot_mixed(RcRegistry *r, const RcInterval *demands, uint32_t count,
+@@ -3949,13 +3957,20 @@
+     RcRegistryNativeImageSnapshotFragment *out, uint32_t capacity, uint32_t *fragment_count,
+     RcRegistryNativeImageFailure *failure) {
+     const NativeImageMixed mixed = {.baselines = baselines, .out = out, .count = baseline_count};
+-    return native_image_fragments(r, demands, count, read, 0, NULL, capacity, fragment_count, failure, 1, &mixed);
++    return native_image_fragments(r, demands, count, read, 0, NULL, capacity, fragment_count, failure, 1, &mixed, 0);
+ }
+ 
+ int rc_registry_native_image_covers(RcRegistry *r, uint64_t image, const RcInterval *demands, uint32_t count,
+                                     RcRegistryPosition read) {
+     uint32_t fragments;
+-    return image && native_image_fragments(r, demands, count, read, image, NULL, 0, &fragments, NULL, 0, NULL) == RC_REGISTRY_OK;
++    return image && native_image_fragments(r, demands, count, read, image, NULL, 0, &fragments, NULL, 0, NULL, 0) == RC_REGISTRY_OK;
++}
++
++int rc_registry_native_image_covers_handed(RcRegistry *r, uint64_t image,
++    const RcInterval *demands, uint32_t count) {
++    uint32_t fragments;
++    return image && native_image_fragments(r, demands, count, (RcRegistryPosition){0}, image,
++        NULL, 0, &fragments, NULL, 1, NULL, 1) == RC_REGISTRY_OK;
+ }
+ 
+ int rc_registry_native_image_whole_written(RcRegistry *r, uint64_t image,
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -591,6 +591,9 @@
+ // validates its actual mapping and LOAD operation before committing a new output.
+ int rc_registry_native_image_covers(RcRegistry *, uint64_t image, const RcInterval *demands, uint32_t count,
+                                     RcRegistryPosition read);
++// Covers the actual inclusive sealed replay frontier for a GPU consumer in the same ordered queue domain.
++// This validates bytes, not GPU completion. The adapter retains the selected image and synchronizes its use.
++int rc_registry_native_image_covers_handed(RcRegistry *, uint64_t image, const RcInterval *demands, uint32_t count);
+ // Advisory discovery before native allocation. A prior tentative or confirmed projected span intersects
+ // one of the captured backing ranges. Ordinary source/visibility checks still apply to every selected read.
+ int rc_registry_native_image_has_prior_projection(RcRegistry *, const RcInterval *, uint32_t count,
+--- a/tests/resource_core_native_image_check.c
++++ b/tests/resource_core_native_image_check.c
+@@ -831,7 +831,54 @@
+     rc_registry_destroy(r);
+ }
+ 
++static void image_coverage_at_inclusive_handed_frontier(void) {
++    RcRegistry *r = rc_registry_create((RcRegistryConfig){12, 16, 4});
++    assert(r);
++    const RcInterval place = interval(9, 0, 64, 0x1000, 17);
++    const RcInterval second = interval(9, 0, 64, 0x3000, 19);
++    const RcInterval center = interval(9, 16, 16, 0x5010, 20);
++    const RcInterval whole = interval(9, 0, 64, 0x5000, 20);
++    const RcRegistryImageWriteExtent old = hold(r, 100, place), newer = hold(r, 200, second);
++    const RcRegistryWrite first = declare_image(r, place, at(3)), update = declare_image(r, second, at(9));
++    OK(rc_registry_declare_through(r, at(12)));
++    publish(r, 100, old, &place.range, 1, at(3));
++    publish(r, 200, newer, &center.range, 1, at(9));
++    record(r, first, 100, old, at(3));
++    record(r, update, 200, newer, at(9));
++    assert(!rc_registry_native_image_covers_handed(r, 100, &whole, 1));
++    OK(rc_registry_handoff_through(r, at(3)));
++    assert(rc_registry_native_image_covers_handed(r, 100, &whole, 1));
++    assert(!rc_registry_native_image_covers_handed(r, 200, &center, 1));
++    OK(rc_registry_write_submit(r, first, 1));
++    assert(rc_registry_native_image_covers_handed(r, 100, &whole, 1));
++    OK(rc_registry_write_complete(r, first, 0));
++    assert(rc_registry_native_image_covers_handed(r, 100, &whole, 1));
++    OK(rc_registry_handoff_through(r, at(9)));
++    assert(rc_registry_native_image_covers_handed(r, 200, &center, 1));
++    assert(!rc_registry_native_image_covers_handed(r, 100, &whole, 1));
++    assert(!rc_registry_native_image_covers_handed(r, 200, &whole, 1));
++    OK(rc_registry_write_submit(r, update, 1));
++    OK(rc_registry_write_complete(r, update, 0));
++    assert(rc_registry_native_image_covers_handed(r, 200, &center, 1));
++    rc_registry_destroy(r);
++
++    r = rc_registry_create((RcRegistryConfig){12, 16, 4});
++    assert(r);
++    const RcRegistryImageWriteExtent physical = hold(r, 300, place);
++    const RcRegistryWrite write = declare_image(r, place, at(3));
++    const RcRegistryNativeImageWrite exact = {physical, &center.range, 1};
++    OK(rc_registry_declare_through(r, at(6)));
++    assert(rc_registry_native_image_written(r, 300, &place, &physical.hold, 1, at(3)));
++    OK(rc_registry_native_image_bound_written(r, 300, &exact, 1, at(3)));
++    record(r, write, 300, physical, at(3));
++    OK(rc_registry_handoff_through(r, at(3)));
++    assert(rc_registry_native_image_covers_handed(r, 300, &center, 1));
++    assert(!rc_registry_native_image_covers_handed(r, 300, &whole, 1));
++    rc_registry_destroy(r);
++}
++
+ int main(void) {
++    image_coverage_at_inclusive_handed_frontier();
+     mixed_snapshot_uses_only_exact_current_providers();
+     mixed_snapshot_does_not_use_raw_padding_under_bound_image();
+     mixed_snapshot_partitions_affine_baselines_per_demand();

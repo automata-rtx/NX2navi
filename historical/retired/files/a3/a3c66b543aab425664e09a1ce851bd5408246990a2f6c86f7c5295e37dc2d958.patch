@@ -1,0 +1,234 @@
+diff --git a/runtime/vk.h b/runtime/vk.h
+index 6824c86..340591a 100644
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -654,7 +654,18 @@ int vk_mem_image_alias_baseline_current(const VkMemImageAliasBaseline *);
+ int vk_mem_image_alias_baseline_source(const VkMemImageAliasBaseline *, uint32_t baseline,
+     RcRegistryBufferLocation, uint64_t size, VkBuffer *, VkDeviceSize *);
+ void vk_mem_image_alias_baseline_release(VkMemImageAliasBaseline **);
+-int vk_mem_bind_image_alias(VkImage image, uint64_t addr, uint64_t size, const VkMemSpan *selected);
++typedef enum {
++    VK_MEM_IMAGE_ALIAS_DIRECT,
++    VK_MEM_IMAGE_ALIAS_PRIVATE_PRESERVE,
++    VK_MEM_IMAGE_ALIAS_STALE,
++    VK_MEM_IMAGE_ALIAS_FAILED
++} VkMemImageAliasPlacement;
++// Texture lock held. Preplacement is advisory; only a successful bind transfers a physical pool hold to the image.
++// Both calls validate the normalized bytes of the whole actual Vulkan requirement, including padding.
++VkMemImageAliasPlacement vk_mem_image_alias_preplacement(uint64_t address, const VkMemoryRequirements *requirements,
++    const VkMemSpan *selected, const RcInterval *mapping, uint32_t mapping_count);
++VkMemImageAliasPlacement vk_mem_bind_image_alias(VkImage image, uint64_t address, const VkMemoryRequirements *requirements,
++    const VkMemSpan *selected, const RcInterval *mapping, uint32_t mapping_count, VkResult *native_failure);
+ int vk_mem_image_alias_overlaps(uint64_t address, uint64_t size, const VkMemSpan *, VkImage *, uint32_t capacity);
+ int vk_mem_image_alias_current(VkImage image, uint64_t addr, uint64_t size, VmaAllocation allocation,
+                                const RcInterval *intervals, uint32_t count);
+diff --git a/runtime/vk_memory.c b/runtime/vk_memory.c
+index cbd4604..d6aff9a 100644
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -1349,19 +1349,25 @@ void vk_mem_input_provider_release(VkMemInputProvider provider) {
+     destroy_rec(vk_ctx(), provider.pool);
+ }
+ 
+-static PoolRec *pool_image_alias_acquire(uint64_t addr, uint64_t size, const VkMemSpan *selected) {
++// pool_lock held. A reused Vulkan handle cannot substitute for a current normalized mapping in placement admission.
++static PoolRec *pool_image_alias_provider_locked(uint64_t addr, uint64_t size, const VkMemSpan *selected,
++                                                 const PoolRec **window) {
+     VkMemSpan current = {0};
+     PoolRec *provider = NULL;
++    const pidx_ent *entry = pidx_find(&pool_index, addr, size);
++    PoolRec *r = entry ? entry->buf : NULL;
++    if (!r || r->unpublished || (r->kind != POOL_PHYS && r->kind != POOL_VIRT) ||
++        !pool_device_span(r, addr, size, &current, &provider) || !provider || provider->unpublished ||
++        current.alloc != selected->alloc || current.alloc_offset != selected->alloc_offset ||
++        current.buffer != selected->buffer) return NULL;
++    if (window) *window = r;
++    return provider;
++}
++
++static PoolRec *pool_image_alias_acquire(uint64_t addr, uint64_t size, const VkMemSpan *selected) {
+     plat_mutex_lock_shared(&pool_lock);
+-    const pidx_ent *e = pidx_find(&pool_index, addr, size);
+-    PoolRec *r = e ? e->buf : NULL;
+-    if (r && (r->kind == POOL_PHYS || r->kind == POOL_VIRT) &&
+-        pool_device_span(r, addr, size, &current, &provider) && current.alloc == selected->alloc &&
+-        current.alloc_offset == selected->alloc_offset && current.buffer == selected->buffer) {
+-        pool_native_acquire(provider);
+-    } else {
+-        provider = NULL;
+-    }
++    PoolRec *provider = pool_image_alias_provider_locked(addr, size, selected, NULL);
++    if (provider) pool_native_acquire(provider);
+     plat_mutex_unlock_shared(&pool_lock);
+     return provider;
+ }
+@@ -7217,16 +7223,76 @@ static void physical_origin_poison(PoolRec *pool, uint64_t lo, uint64_t hi) {
+     pool->physical_origin_poison_count = count - (last - first) + 1;
+ }
+ 
+-static int physical_origin_begin_image(PoolRec *provider, uint64_t offset, uint64_t bytes, PhysicalOriginBinding *binding) {
++// pool_lock held. Keep potential initialization before upload completion as well as completed raw contents.
++// A known earlier optimal alias removes only its exact bytes from the original initialization proof.
++static int physical_origin_fill_overlaps(const PoolRec *provider, uint64_t lo, uint64_t hi) {
++    if (!provider->physical_origin_upload || lo >= provider->physical_origin_bytes) return 0;
++    if (provider->physical_origin_unknown) return 1;
++    if (hi > provider->physical_origin_bytes) hi = provider->physical_origin_bytes;
++    for (uint32_t i = 0; i < provider->physical_origin_poison_count; ++i) {
++        const FlushRange poisoned = provider->physical_origin_poison[i];
++        if (poisoned.hi <= lo) continue;
++        if (lo < poisoned.lo) return 1;
++        lo = poisoned.hi;
++        if (lo >= hi) return 0;
++    }
++    return lo < hi;
++}
++
++static int image_alias_placement_inputs_valid(uint64_t address, const VkMemoryRequirements *requirements,
++    const VkMemSpan *selected, const RcInterval *mapping, uint32_t mapping_count) {
++    return requirements && requirements->size && requirements->alignment && requirements->memoryTypeBits &&
++        requirements->size <= UINT64_MAX - address && selected && selected->alloc && selected->buffer &&
++        requirements->size <= selected->avail && mapping && mapping_count;
++}
++
++static PoolRec *image_alias_placement_provider_locked(uint64_t address, uint64_t size, const VkMemSpan *selected,
++    const RcInterval *mapping, uint32_t mapping_count) {
++    const PoolRec *window = NULL;
++    PoolRec *provider = pool_image_alias_provider_locked(address, size, selected, &window);
++    if (!provider || !provider->publication ||
++        !rc_backing_map_intervals_current(pool_backings, window->map, mapping, mapping_count, address, size))
++        return NULL;
++    return provider;
++}
++
++static VkMemImageAliasPlacement image_alias_preplacement_locked(uint64_t address, uint64_t size,
++    const VkMemSpan *selected, const RcInterval *mapping, uint32_t mapping_count, PoolRec **provider) {
++    *provider = image_alias_placement_provider_locked(address, size, selected, mapping, mapping_count);
++    if (!*provider) return VK_MEM_IMAGE_ALIAS_STALE;
++    const uint64_t lo = selected->alloc_offset;
++    if (lo > (*provider)->size || size > (*provider)->size - lo) return VK_MEM_IMAGE_ALIAS_FAILED;
++    const uint64_t hi = lo + size;
++    if (physical_origin_fill_overlaps(*provider, lo, hi) || !physical_origin_image_allowed(*provider, lo, hi))
++        return VK_MEM_IMAGE_ALIAS_PRIVATE_PRESERVE;
++    return VK_MEM_IMAGE_ALIAS_DIRECT;
++}
++
++VkMemImageAliasPlacement vk_mem_image_alias_preplacement(uint64_t address, const VkMemoryRequirements *requirements,
++    const VkMemSpan *selected, const RcInterval *mapping, uint32_t mapping_count) {
++    if (!image_alias_placement_inputs_valid(address, requirements, selected, mapping, mapping_count))
++        return VK_MEM_IMAGE_ALIAS_FAILED;
++    PoolRec *provider;
++    plat_mutex_lock_shared(&pool_lock);
++    const VkMemImageAliasPlacement result =
++        image_alias_preplacement_locked(address, requirements->size, selected, mapping, mapping_count, &provider);
++    plat_mutex_unlock_shared(&pool_lock);
++    return result;
++}
++
++static VkMemImageAliasPlacement physical_origin_begin_image(uint64_t address, uint64_t size, const VkMemSpan *selected,
++    const RcInterval *mapping, uint32_t mapping_count, PoolRec *provider, PhysicalOriginBinding *binding) {
+     plat_mutex_lock(&pool_lock);
+-    const int allowed = !provider->unpublished && bytes && offset <= provider->size &&
+-        bytes <= provider->size - offset && physical_origin_image_allowed(provider, offset, offset + bytes);
+-    if (allowed) {
+-        *binding = (PhysicalOriginBinding){provider->physical_origin_pending, offset, offset + bytes};
++    PoolRec *current;
++    VkMemImageAliasPlacement result = image_alias_preplacement_locked(address, size, selected, mapping, mapping_count, &current);
++    if (current != provider) result = VK_MEM_IMAGE_ALIAS_STALE;
++    if (result == VK_MEM_IMAGE_ALIAS_DIRECT) {
++        const uint64_t offset = selected->alloc_offset;
++        *binding = (PhysicalOriginBinding){provider->physical_origin_pending, offset, offset + size};
+         provider->physical_origin_pending = binding;
+     }
+     plat_mutex_unlock(&pool_lock);
+-    return allowed;
++    return result;
+ }
+ 
+ static void physical_origin_end_image(PoolRec *provider, PhysicalOriginBinding *binding, int bound) {
+@@ -7483,17 +7549,29 @@ void vk_mem_image_alias_baseline_release(VkMemImageAliasBaseline **owned) {
+     image_alias_baseline_destroy(owner);
+ }
+ 
+-int vk_mem_bind_image_alias(VkImage image, uint64_t addr, uint64_t size, const VkMemSpan *selected) {
+-    PoolRec *provider = pool_image_alias_acquire(addr, size, selected);
+-    if (!provider) return 0;
++VkMemImageAliasPlacement vk_mem_bind_image_alias(VkImage image, uint64_t address, const VkMemoryRequirements *requirements,
++    const VkMemSpan *selected, const RcInterval *mapping, uint32_t mapping_count, VkResult *native_failure) {
++    if (native_failure) *native_failure = VK_SUCCESS;
++    if (!image || !image_alias_placement_inputs_valid(address, requirements, selected, mapping, mapping_count))
++        return VK_MEM_IMAGE_ALIAS_FAILED;
++    const uint64_t size = requirements->size;
++    PoolRec *provider;
++    plat_mutex_lock_shared(&pool_lock);
++    VkMemImageAliasPlacement result = image_alias_preplacement_locked(address, size, selected, mapping, mapping_count, &provider);
++    if (result == VK_MEM_IMAGE_ALIAS_DIRECT) pool_native_acquire(provider);
++    plat_mutex_unlock_shared(&pool_lock);
++    if (result != VK_MEM_IMAGE_ALIAS_DIRECT) return result;
++
+     VkCtx *c = vk_ctx();
+     VmaAllocationInfo allocation;
+     vmaGetAllocationInfo(c->vma, selected->alloc, &allocation);
+     VkDeviceSize start = selected->alloc_offset;
+-    if (!allocation.deviceMemory || !size || start > allocation.size || size > allocation.size - start ||
+-        start > UINT64_MAX - allocation.offset || size > UINT64_MAX - (allocation.offset + start)) {
++    if (!allocation.deviceMemory || start > allocation.size || size > allocation.size - start ||
++        start > UINT64_MAX - allocation.offset || size > UINT64_MAX - (allocation.offset + start) ||
++        (allocation.offset + start) % requirements->alignment || allocation.memoryType >= VK_MAX_MEMORY_TYPES ||
++        !(requirements->memoryTypeBits & (UINT32_C(1) << allocation.memoryType))) {
+         destroy_rec(c, provider);
+-        return 0;
++        return VK_MEM_IMAGE_ALIAS_FAILED;
+     }
+     start += allocation.offset;
+ 
+@@ -7504,7 +7582,7 @@ int vk_mem_bind_image_alias(VkImage image, uint64_t addr, uint64_t size, const V
+         // No native binding or layout transition occurred. The caller can independently admit this image.
+         plat_rmutex_unlock(&cmd_lock);
+         destroy_rec(c, provider);
+-        return 0;
++        return VK_MEM_IMAGE_ALIAS_FAILED;
+     }
+     VkMemoryImageHold *hold = image_hold_find_or_add(image);
+     if (hold->pool || hold->readers) rt_fatal("vk: image pool alias already published");
+@@ -7516,24 +7594,32 @@ int vk_mem_bind_image_alias(VkImage image, uint64_t addr, uint64_t size, const V
+     image_placement_insert(hold, previous, next);
+     plat_rmutex_unlock(&cmd_lock);
+ 
+-    // Reserve the physical span before entering the driver. It stays excluded on both sides of the
+-    // native call; readers cannot accept this placement until a successful bind has actually finished.
++    // Recheck the selected topology and raw bytes before entering the driver. A successful reservation pins
++    // the original provider and defers a raw borrow over these bytes until the native outcome is known.
+     PhysicalOriginBinding raw = {0};
+-    int bound = 0;
+-    if (physical_origin_begin_image(provider, selected->alloc_offset, size, &raw)) {
+-        bound = vmaBindImageMemory2(c->vma, selected->alloc, selected->alloc_offset, image, NULL) == VK_SUCCESS;
+-        physical_origin_end_image(provider, &raw, bound);
++    result = physical_origin_begin_image(address, size, selected, mapping, mapping_count, provider, &raw);
++    if (result == VK_MEM_IMAGE_ALIAS_DIRECT) {
++        const VkResult bound = vmaBindImageMemory2(c->vma, selected->alloc, selected->alloc_offset, image, NULL);
++        physical_origin_end_image(provider, &raw, bound == VK_SUCCESS);
++        if (bound != VK_SUCCESS) {
++            if (native_failure) *native_failure = bound;
++            plat_mutex_lock_shared(&pool_lock);
++            const int current =
++                image_alias_placement_provider_locked(address, size, selected, mapping, mapping_count) == provider;
++            plat_mutex_unlock_shared(&pool_lock);
++            result = current ? VK_MEM_IMAGE_ALIAS_FAILED : VK_MEM_IMAGE_ALIAS_STALE;
++        }
+     }
+     plat_rmutex_lock(&cmd_lock);
+-    if (bound) hold->binding_pending = 0;
++    if (result == VK_MEM_IMAGE_ALIAS_DIRECT) hold->binding_pending = 0;
+     else {
+         image_placement_remove(hold);
+         if (nvn_hm_del(&image_holds, &image) != hold) rt_fatal("vk: invalid provisional image placement");
+         free(hold);
+     }
+     plat_rmutex_unlock(&cmd_lock);
+-    if (!bound) destroy_rec(c, provider);
+-    return bound;
++    if (result != VK_MEM_IMAGE_ALIAS_DIRECT) destroy_rec(c, provider);
++    return result;
+ }
+ 
+ int vk_mem_image_alias_overlaps(uint64_t address, uint64_t size, const VkMemSpan *span, VkImage *images, uint32_t capacity) {

@@ -1,0 +1,922 @@
+diff --git a/runtime/vk.h b/runtime/vk.h
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -696,6 +696,10 @@
+ // Fork the physical owner of a live target, before handing its exact image and a view to composition.
+ VkTexturePresentSource *vk_texture_present_retain_image(const VkTexImage *selected, VkImage exact);
+ void vk_texture_present_release(VkTexturePresentSource *);
++// Capture the explicit transfer image at the ordered read horizon, without resolving or uploading a replacement.
++VkTexturePresentSource *vk_texture_transfer_read_capture(const tex_t *, VkTexImage *);
++// Returns true when the scene use has taken over the material or pin. A raw image still needs the loan.
++int vk_texture_transfer_read_use(const VkTexturePresentSource *, VkImage);
+ // Reserve a previously captured image's actual writer coverage. Texture lock held.
+ void vk_texture_image_write_prepare_locked(const VkTexImage *, uint64_t logical_size);
+ void vk_texture_image_write_prepare(VkImage, uint64_t address, uint64_t logical_size);
+@@ -738,6 +742,7 @@
+ // Negative is a changed candidate, zero leaves compatibility available before the write target is owned.
+ int vk_texture_write_target_capture(const tex_t *, const VkTexImage *, VkTextureWriteTarget **);
+ int vk_texture_write_target_current(const VkTextureWriteTarget *);
++int vk_texture_write_target_needs_allocation(const VkTextureWriteTarget *);
+ VkResult vk_texture_write_target_allocate(VkTextureWriteTarget *, struct RcVmaDependency *);
+ void vk_texture_write_target_declare(const VkTextureWriteTarget *, struct ResourceCommandEffects *);
+ const VkTexImage *vk_texture_write_target_begin(VkTextureWriteTarget *, VkCommandBuffer);
+diff --git a/runtime/vk_texture.c b/runtime/vk_texture.c
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -6364,6 +6364,50 @@
+     free(source);
+ }
+ 
++VkTexturePresentSource *vk_texture_transfer_read_capture(const tex_t *t, VkTexImage *selected) {
++    if (!t || !t->mem) return NULL;
++    lock();
++    Tex *pinned = nvn_texture_pin_attachment(t);
++    Tex *e = pinned;
++    if (!e) {
++        TexKey key;
++        make_key(t, &key);
++        e = nvn_hm_get(&by_key, &key);
++        if (e && (e->released || e->retiring || e->superseded || e->overwritten || e->sfill ||
++            (e->image_host_backing && !mem_backing_current(e->image_host_backing)))) e = NULL;
++    }
++    VkTexturePresentSource *source = NULL;
++    if (e && e->t.serial == t->serial && e->pub.image && !e->pub.gone && !e->bound_to && !e->image_device_count &&
++        (e->pub.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
++        TextureSourceObservation observation;
++        int ready = e->pub.gpu_owned ||
++            (e->material && e->material->ready && e->uploaded && !e->up_retry && e->source_canonical &&
++             source_observe(e, &e->source_stamp, &observation) == TEX_SOURCE_CLEAN);
++        if (ready) {
++            source = calloc(1, sizeof *source);
++            if (!source) rt_fatal("vk: transfer read source lease allocation failed");
++            if (present_source_retain(source, &e->pub, e)) *selected = e->pub;
++            else free(source), source = NULL;
++        }
++    }
++    unlock();
++    return source;
++}
++
++int vk_texture_transfer_read_use(const VkTexturePresentSource *source, VkImage image) {
++    if (!source || !image) rt_fatal("vk: missing exact transfer read lease");
++    if (source->pin) {
++        vk_texture_explicit_read_use(source->pin, image);
++        return 1;
++    }
++    if (source->material.use.instance) {
++        if (source->material.use.instance->value.image != image) rt_fatal("vk: transfer changed its exact material source");
++        vk_texture_use_images(&image, 1);
++        return 1;
++    }
++    return 0;
++}
++
+ static void tex_image_prepare(const Tex *e, uint64_t size) {
+     uint32_t count;
+     const RcInterval *source = image_backing_intervals(e, &count);
+@@ -6846,6 +6890,10 @@
+     int current = write_target_current_locked(target);
+     unlock();
+     return current;
++}
++
++int vk_texture_write_target_needs_allocation(const VkTextureWriteTarget *target) {
++    return target->source_use.instance != NULL;
+ }
+ 
+ VkResult vk_texture_write_target_allocate(VkTextureWriteTarget *target, RcVmaDependency *dependency) {
+diff --git a/runtime/vk_exec.c b/runtime/vk_exec.c
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -4195,20 +4195,23 @@
+ }
+ 
+ static VkSyncProgressResult prepare_ordered_write_target(VkExec *ex, VkTextureWriteTarget *target,
+-                                                        const VkExecBufferToTexture *copy, VkResult *failure) {
++                                                        const VkExecBufferToTexture *buffer,
++                                                        VkExecTextureToTexture *image, VkResult *failure) {
+     uint64_t observed = 0;
+     for (;;) {
+         if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
+-        if (!vk_texture_write_target_current(target) || (copy && !vk_exec_buffer_to_texture_source_current(copy))) {
++        if (!vk_texture_write_target_current(target) || (buffer && !vk_exec_buffer_to_texture_source_current(buffer))) {
+             *failure = VK_ERROR_INITIALIZATION_FAILED;
+             return VK_SYNC_PROGRESS_UNAVAILABLE;
+         }
+         RcVmaDependency dependency = {0};
+-        VkResult result = vk_texture_write_target_allocate(target, &dependency);
++        VkResult result = image && image->scratch_recipe.sType
++            ? vk_exec_texture_to_texture_allocate(image, &dependency)
++            : vk_texture_write_target_allocate(target, &dependency);
+         if (result == VK_ERROR_DEVICE_LOST) vk_device_lost_check(result, "preparing a required image write");
+         if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
+         if (result == VK_SUCCESS) {
+-            if (vk_texture_write_target_current(target) && (!copy || vk_exec_buffer_to_texture_source_current(copy)))
++            if (vk_texture_write_target_current(target) && (!buffer || vk_exec_buffer_to_texture_source_current(buffer)))
+                 return VK_SYNC_PROGRESS_COMPLETE;
+             *failure = VK_ERROR_INITIALIZATION_FAILED;
+             return VK_SYNC_PROGRESS_UNAVAILABLE;
+@@ -4243,7 +4246,7 @@
+     if (handled < 0) rt_fatal("vk: required clear lost its selected texture version");
+     if (!clear->target) return handled;
+     VkResult result = VK_SUCCESS;
+-    VkSyncProgressResult ready = prepare_ordered_write_target(ex, clear->target, NULL, &result);
++    VkSyncProgressResult ready = prepare_ordered_write_target(ex, clear->target, NULL, NULL, &result);
+     if (ready == VK_SYNC_PROGRESS_COMPLETE) return 1;
+     vk_texture_write_target_cancel(clear->target);
+     clear->target = NULL;
+@@ -4261,13 +4264,42 @@
+     if (handled >= 0 && !copy->target) return handled;
+     VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+     VkSyncProgressResult ready = handled > 0
+-        ? prepare_ordered_write_target(ex, copy->target, copy, &result) : VK_SYNC_PROGRESS_UNAVAILABLE;
++        ? prepare_ordered_write_target(ex, copy->target, copy, NULL, &result) : VK_SYNC_PROGRESS_UNAVAILABLE;
+     if (ready == VK_SYNC_PROGRESS_COMPLETE && vk_exec_buffer_to_texture_prepare_source(copy) &&
+         !vk_sync_stopping() && !vk_device_is_lost() && !vk_exec_recording_failed()) return 1;
+     vk_exec_buffer_to_texture_cancel(copy);
+     if (ready != VK_SYNC_PROGRESS_STOPPED && !vk_sync_stopping() && !vk_device_is_lost()) {
+         rt_log("vk: required CopyBufferToTexture lost its retained input or private image capacity (serial %llu, result %d)",
+                (unsigned long long)op->tex->serial, (int)result);
++        __atomic_store_n(&recording_failed, RECORDING_RESOURCE_UNAVAILABLE, __ATOMIC_RELEASE);
++    }
++    return -1;
++}
++
++static int texture_transfer_target_current(void *opaque) {
++    return vk_texture_write_target_current(opaque);
++}
++
++static int prepare_ordered_texture_to_texture(VkExec *ex, const p_copy_t2t *op, VkExecTextureToTexture *copy) {
++    if (vk_sync_stopping() || vk_device_is_lost()) return -1;
++    image_write_input_position(ex);
++    int handled = vk_exec_texture_to_texture_capture(ex, op, copy);
++    ex->resource_op = 0;
++    if (handled >= 0 && !copy->target) return handled;
++    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
++    if (handled > 0 && copy->restore) {
++        const VkTexImage *restored;
++        VkExecRestoreResult ready = vk_exec_prepare_texture_restore(ex, copy->restore,
++            texture_transfer_target_current, copy->target, &restored, &result);
++        if (ready == VK_EXEC_RESTORE_READY) copy->source.image = restored->image;
++        else handled = -1;
++    }
++    if (handled > 0 && prepare_ordered_write_target(ex, copy->target, NULL, copy, &result) == VK_SYNC_PROGRESS_COMPLETE)
++        return 1;
++    vk_exec_texture_to_texture_cancel(copy);
++    if (!vk_sync_stopping() && !vk_device_is_lost() && !vk_exec_recording_failed()) {
++        rt_log("vk: required CopyTextureToTexture lost its exact source, destination or image capacity (result %d)",
++               (int)result);
+         __atomic_store_n(&recording_failed, RECORDING_RESOURCE_UNAVAILABLE, __ATOMIC_RELEASE);
+     }
+     return -1;
+@@ -4563,6 +4595,16 @@
+             exact_b2t = prepare_ordered_buffer_to_texture(ex, a, &b2t);
+             if (exact_b2t < 0) return &walk_stopped;
+         }
++        VkExecTextureToTexture t2t = {0};
++        int exact_t2t = 0;
++        if (h->op == OP_COPY_T2T) {
++            if (h->size < sizeof *h + sizeof(p_copy_t2t) || (step && (step->ops != 1 || step->opcode != h->op)))
++                rt_fatal("vk: malformed CopyTextureToTexture command payload");
++            group_drain(ex, PW_OP);
++            if (vk_exec_recording_failed()) return &walk_stopped;
++            exact_t2t = prepare_ordered_texture_to_texture(ex, a, &t2t);
++            if (exact_t2t < 0) return &walk_stopped;
++        }
+         VkExecRestoreCopy restored = {0};
+         if (h->op == OP_COPY_T2B) {
+             if (h->size < sizeof *h + sizeof(p_copy_b2t) || (step && (step->ops != 1 || step->opcode != h->op)))
+@@ -4638,8 +4680,9 @@
+             } else if (graphics_noop) {
+                 resource_declare_noop(ex);
+                 effect = NULL;
+-            } else if (exact_clear || exact_b2t) {
+-                effect = resource_declare_texture_write(ex, h->op, exact_clear ? clear.target : b2t.target);
++            } else if (exact_clear || exact_b2t || exact_t2t) {
++                VkTextureWriteTarget *target = exact_clear ? clear.target : exact_b2t ? b2t.target : t2t.target;
++                effect = resource_declare_texture_write(ex, h->op, target);
+             } else effect = resource_declare(ex, h, step ? step->ops : 1);
+             void *previous_effect = vk_exec_effects_enter(effect);
+             RcRegistryPosition read = vk_exec_resource_position();
+@@ -4664,6 +4707,11 @@
+                 vk_exec_frame.copies++;
+                 if (vk_dump_armed) vk_dump_copy(ex, h->op, a);
+                 if (b2t.target) vk_exec_buffer_to_texture_commit(ex, &b2t);
++            } else if (exact_t2t) {
++                RWT_CHAIN(work_operation, RWT_REGION_OP_TRANSFER);
++                vk_exec_frame.copies++;
++                if (vk_dump_armed) vk_dump_copy(ex, h->op, a);
++                if (t2t.target) vk_exec_texture_to_texture_commit(ex, &t2t);
+             } else if (restored.texture) {
+                 RWT_CHAIN(work_operation, RWT_REGION_OP_TRANSFER);
+                 vk_exec_frame.copies++;
+diff --git a/runtime/vk_exec.h b/runtime/vk_exec.h
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -654,6 +654,26 @@
+ int vk_exec_buffer_to_texture_prepare_source(const VkExecBufferToTexture *);
+ void vk_exec_buffer_to_texture_commit(VkExec *, VkExecBufferToTexture *);
+ void vk_exec_buffer_to_texture_cancel(VkExecBufferToTexture *);
++typedef enum { VK_EXEC_IMAGE_COPY, VK_EXEC_IMAGE_RESOLVE, VK_EXEC_IMAGE_BLIT } VkExecImageTransfer;
++typedef struct {
++    VkTextureWriteTarget *target;
++    VkTexturePresentSource *source_hold;
++    VkTextureRestore *restore;
++    VkTexImage source;
++    VkImageSubresourceLayers source_layers, destination_layers;
++    VkOffset3D source_offset, destination_offset;
++    VkExtent3D source_extent, destination_extent;
++    VkExecImageTransfer op;
++    VkFilter filter;
++    VkImageCreateInfo scratch_recipe;
++    VkOffset3D scratch_offset;
++    VkImage scratch;
++    VmaAllocation scratch_memory;
++} VkExecTextureToTexture;
++int vk_exec_texture_to_texture_capture(VkExec *, const p_copy_t2t *, VkExecTextureToTexture *);
++VkResult vk_exec_texture_to_texture_allocate(VkExecTextureToTexture *, RcVmaDependency *);
++void vk_exec_texture_to_texture_commit(VkExec *, VkExecTextureToTexture *);
++void vk_exec_texture_to_texture_cancel(VkExecTextureToTexture *);
+ typedef struct {
+     VkTextureRestore *texture;
+     const VkTexImage *image;
+diff --git a/runtime/vk_exec_xfer.c b/runtime/vk_exec_xfer.c
+--- a/runtime/vk_exec_xfer.c
++++ b/runtime/vk_exec_xfer.c
+@@ -44,6 +44,7 @@
+ #include "vk_exec.h"
+ #include "vk_dlaa.h"
+ #include "resource_core_registry.h"
++#include "resource_core_vma.h"
+ #include "resource_image_write.h"
+ #include "resource_host_write.h"
+ #include "resource_command_effects.h"
+@@ -1295,11 +1296,224 @@
+     *copy = (VkExecRestoreCopy){0};
+ }
+ 
++static int image_copy_same_layers(VkImageSubresourceLayers src, VkImageSubresourceLayers dst) {
++    return src.aspectMask == dst.aspectMask && src.mipLevel == dst.mipLevel &&
++        (uint64_t)src.baseArrayLayer + src.layerCount > dst.baseArrayLayer &&
++        (uint64_t)dst.baseArrayLayer + dst.layerCount > src.baseArrayLayer;
++}
++
++static int image_copy_same_box(const Sub *src, const Sub *dst, int halo) {
++    return (int64_t)src->x + src->w + halo > dst->x && (int64_t)dst->x + dst->w + halo > src->x &&
++        (int64_t)src->y + src->h + halo > dst->y && (int64_t)dst->y + dst->h + halo > src->y &&
++        (src->img->type != VK_IMAGE_TYPE_3D ||
++        ((int64_t)src->z + src->nz + halo > dst->z && (int64_t)dst->z + dst->nz + halo > src->z));
++}
++
++static int image_copy_overlap(const Sub *src, const Sub *dst, int linear) {
++    return src->img->image && src->img->image == dst->img->image &&
++        image_copy_same_layers(sub_layers(src), sub_layers(dst)) && image_copy_same_box(src, dst, linear);
++}
++
++static int image_copy_shape(const VkTexImage *shape, const Sub *sub, const tex_t *tex, const view_t *view, int has_view) {
++    return shape->type == VK_IMAGE_TYPE_2D && shape->aspect == VK_IMAGE_ASPECT_COLOR_BIT && shape->scale <= 1 &&
++        sub->bw == 1 && sub->bh == 1 && (!has_view || !view->set_format || view->format == tex->d.format);
++}
++
++static int image_copy_blit_supported(VkFormat format, VkFilter filter) {
++    VkFormatProperties props;
++    vkGetPhysicalDeviceFormatProperties(vk_ctx()->phys, format, &props);
++    VkFormatFeatureFlags features = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
++    if (filter == VK_FILTER_LINEAR) features |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++    return (props.optimalTilingFeatures & features) == features;
++}
++
++int vk_exec_texture_to_texture_capture(VkExec *ex, const p_copy_t2t *op, VkExecTextureToTexture *copy) {
++    if (ex->tonemap_extent.width || ex->bc_written_mask || vk_contact_pending()) return 0;
++    VkTexImage shape = {0};
++    Sub src = {.img = &copy->source}, dst = {.img = &shape};
++    if (!sub_format(op->src, &src) || !sub_format(op->dst, &dst)) return 1;
++    if (!vk_texture_write_target_shape(op->dst, &shape) ||
++        !image_copy_shape(&shape, &dst, op->dst, &op->dv, op->has_dv) ||
++        !(shape.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return 0;
++    copy->source_hold = vk_texture_transfer_read_capture(op->src, &copy->source);
++    // A COW target and a cold source require a joint incremental peak. Until that is admitted together,
++    // only a previously committed private destination can use this cold-source path.
++    if (!copy->source_hold && shape.gpu_owned)
++        copy->restore = vk_texture_restore_capture(op->src, &copy->source);
++    if (!copy->source_hold && !copy->restore) return 0;
++    int status = 0;
++    if (!image_copy_shape(&copy->source, &src, op->src, &op->sv, op->has_sv) ||
++        !(copy->source.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || copy->source.format != shape.format) goto discard;
++    status = 1;
++    if (!sub_region(op->src, &op->sv, op->has_sv, &op->sr, 1, &src)) goto discard;
++    if (!sub_region(op->dst, &op->dv, op->has_dv, &op->dr, 1, &dst)) goto discard;
++    if (dst.nz != src.nz) {
++        NVNcopyRegion destination = op->dr;
++        destination.depth = (int)src.nz;
++        if (!sub_region(op->dst, &op->dv, op->has_dv, &destination, 1, &dst)) goto discard;
++    }
++    int same_size = src.w == dst.w && src.h == dst.h;
++    copy->op = VK_EXEC_IMAGE_COPY;
++    if (copy->source.samples != shape.samples) {
++        if (copy->source.samples <= 1 || shape.samples != 1 || !same_size) goto discard;
++        copy->op = VK_EXEC_IMAGE_RESOLVE;
++    } else if (!same_size) {
++        copy->op = VK_EXEC_IMAGE_BLIT;
++        copy->filter = (op->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
++        if (shape.samples != 1 || !image_copy_blit_supported(shape.format, copy->filter)) {
++            status = 0;
++            goto discard;
++        }
++    }
++    copy->source_layers = sub_layers(&src);
++    copy->destination_layers = sub_layers(&dst);
++    copy->source_offset = sub_offset(&src);
++    copy->destination_offset = sub_offset(&dst);
++    copy->source_extent = sub_extent(&src);
++    copy->destination_extent = sub_extent(&dst);
++    // A private target writes the same native image. An immutable target instead receives a distinct COW image.
++    int blit = copy->op == VK_EXEC_IMAGE_BLIT;
++    if (shape.gpu_owned && image_copy_overlap(&src, &dst, blit && copy->filter == VK_FILTER_LINEAR)) {
++        VkExtent3D extent = copy->source_extent;
++        copy->scratch_offset = copy->source_offset;
++        if (blit) {
++            // Preserve the texels a filter may sample outside its rectangle at the selected mip's edges.
++            extent = (VkExtent3D){max1(shape.width >> src.level), max1(shape.height >> src.level), 1};
++            copy->scratch_offset = (VkOffset3D){0};
++        }
++        copy->scratch_recipe = (VkImageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++            .imageType = VK_IMAGE_TYPE_2D, .format = shape.format, .extent = extent, .mipLevels = 1,
++            .arrayLayers = copy->source_layers.layerCount, .samples = shape.samples, .tiling = VK_IMAGE_TILING_OPTIMAL,
++            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
++    }
++    status = vk_texture_write_target_capture(op->dst, &shape, &copy->target);
++    if (status > 0) {
++        if ((copy->restore || copy->scratch_recipe.sType) && vk_texture_write_target_needs_allocation(copy->target))
++            rt_fatal("vk: exact image transfer changed its private destination placement");
++        return status;
++    }
++discard:
++    vk_exec_texture_to_texture_cancel(copy);
++    return status;
++}
++
++VkResult vk_exec_texture_to_texture_allocate(VkExecTextureToTexture *copy, RcVmaDependency *dependency) {
++    RcVmaRequest request = {.producer = RC_BUDGET_TEXTURE, .required = 1, .dependency = dependency};
++    VmaAllocationCreateInfo settings = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
++    return resource_core_vma_create_image(&request, vk_ctx()->vma, &copy->scratch_recipe, &settings,
++                                          &copy->scratch, &copy->scratch_memory, NULL, NULL);
++}
++
++static void texture_copy_read_done(void *opaque) {
++    vk_texture_present_release(opaque);
++}
++
++static void texture_copy_read_cancel(void *opaque, int may_have_executed) {
++    (void)may_have_executed;
++    texture_copy_read_done(opaque);
++}
++
++static VkImage texture_copy_stage_source(VkExec *ex, VkExecTextureToTexture *copy) {
++    if (!copy->scratch) return copy->source.image;
++    VkImageMemoryBarrier2 transition = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
++        .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
++        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .image = copy->scratch, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, copy->source_layers.layerCount}};
++    VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
++                                     .pImageMemoryBarriers = &transition};
++    vkCmdPipelineBarrier2(ex->cb, &dependency);
++    VkImageSubresourceLayers scratch_layers = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, copy->source_layers.layerCount};
++    VkImageCopy command = {copy->source_layers, copy->scratch_offset, scratch_layers, {0}, copy->scratch_recipe.extent};
++    vkCmdCopyImage(ex->cb, copy->source.image, VK_IMAGE_LAYOUT_GENERAL, copy->scratch, VK_IMAGE_LAYOUT_GENERAL, 1, &command);
++    ex->recorded++;
++    vk_exec_barrier(ex);
++    copy->source_layers = scratch_layers;
++    copy->source_offset.x -= copy->scratch_offset.x;
++    copy->source_offset.y -= copy->scratch_offset.y;
++    return copy->scratch;
++}
++
++static void image_copy_record(VkExec *ex, const VkExecTextureToTexture *copy, VkImage source, VkImage destination) {
++    VkImageSubresourceLayers sl = copy->source_layers, dl = copy->destination_layers;
++    VkOffset3D so = copy->source_offset, d = copy->destination_offset;
++    VkExtent3D se = copy->source_extent, de = copy->destination_extent;
++    switch (copy->op) {
++    case VK_EXEC_IMAGE_COPY: {
++        VkImageCopy command = {sl, so, dl, d, se};
++        vkCmdCopyImage(ex->cb, source, VK_IMAGE_LAYOUT_GENERAL, destination, VK_IMAGE_LAYOUT_GENERAL, 1, &command);
++        break;
++    }
++    case VK_EXEC_IMAGE_RESOLVE: {
++        VkImageResolve command = {sl, so, dl, d, se};
++        vkCmdResolveImage(ex->cb, source, VK_IMAGE_LAYOUT_GENERAL, destination, VK_IMAGE_LAYOUT_GENERAL, 1, &command);
++        break;
++    }
++    case VK_EXEC_IMAGE_BLIT: {
++        VkImageBlit command = {sl, {so, {so.x + (int32_t)se.width, so.y + (int32_t)se.height, so.z + (int32_t)se.depth}},
++                               dl, {d, {d.x + (int32_t)de.width, d.y + (int32_t)de.height, d.z + (int32_t)de.depth}}};
++        vkCmdBlitImage(ex->cb, source, VK_IMAGE_LAYOUT_GENERAL, destination, VK_IMAGE_LAYOUT_GENERAL, 1, &command, copy->filter);
++        break;
++    }
++    }
++    ex->recorded++;
++}
++
++static int t2t_probe_on;
++static uint64_t t2t_probe_copies, t2t_probe_staged;
++uint64_t vk_exec_texture_to_texture_probe_count(uint64_t *staged) {
++    __atomic_store_n(&t2t_probe_on, 1, __ATOMIC_RELAXED);
++    *staged = __atomic_load_n(&t2t_probe_staged, __ATOMIC_RELAXED);
++    return __atomic_load_n(&t2t_probe_copies, __ATOMIC_RELAXED);
++}
++
++void vk_exec_texture_to_texture_commit(VkExec *ex, VkExecTextureToTexture *copy) {
++    RESOURCE_IMAGE_SCOPE(image_writes, ex->fence);
++    vk_gpu_gap_note(VK_GAP_COPY_T2T, (uint64_t)copy->source_extent.width * copy->source_extent.height);
++    vk_exec_pass_end(ex);
++    vk_exec_barrier(ex);
++    ex->rt_resolved = 0;
++    if (copy->source_hold) {
++        if (vk_texture_transfer_read_use(copy->source_hold, copy->source.image))
++            vk_texture_present_release(copy->source_hold);
++        else vk_completion_add_owned(ex->fence, texture_copy_read_done, texture_copy_read_cancel, copy->source_hold);
++        copy->source_hold = NULL;
++    } else vk_texture_restore_use(copy->restore);
++    VkImage source = texture_copy_stage_source(ex, copy);
++    const VkTexImage *image = vk_texture_write_target_begin(copy->target, ex->cb);
++    vk_dlaa_hud_write(image->image);
++    image_copy_record(ex, copy, source, image->image);
++    vk_texture_write_target_written(copy->target);
++    copy->target = NULL;
++    if (__atomic_load_n(&t2t_probe_on, __ATOMIC_RELAXED)) {
++        __atomic_fetch_add(&t2t_probe_copies, 1, __ATOMIC_RELAXED);
++        if (copy->scratch) __atomic_fetch_add(&t2t_probe_staged, 1, __ATOMIC_RELAXED);
++    }
++    if (copy->scratch) {
++        vk_defer_image(copy->scratch, copy->scratch_memory);
++        copy->scratch = VK_NULL_HANDLE;
++    }
++    vk_exec_texture_to_texture_cancel(copy);
++}
++
++void vk_exec_texture_to_texture_cancel(VkExecTextureToTexture *copy) {
++    vk_texture_present_release(copy->source_hold);
++    vk_texture_restore_cancel(copy->restore);
++    vk_texture_write_target_cancel(copy->target);
++    if (copy->scratch) resource_core_vma_destroy_image(vk_ctx()->vma, copy->scratch, copy->scratch_memory);
++    *copy = (VkExecTextureToTexture){0};
++}
++
+ static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
+     Sub s, d;
+     if (!sub_resolve(p->src, &p->sv, p->has_sv, &p->sr, 1, 0, &s)) return;
+     if (!sub_resolve(p->dst, &p->dv, p->has_dv, &p->dr, 1, 1, &d)) return;
+-    d.nz = s.nz;
++    if (d.nz != s.nz) {
++        NVNcopyRegion destination = p->dr;
++        destination.depth = (int)s.nz;
++        if (!sub_region(p->dst, &p->dv, p->has_dv, &destination, 1, &d)) return;
++    }
+     vk_gpu_gap_note(VK_GAP_COPY_T2T, (uint64_t)s.w * s.h);
+     int same_size = s.w == d.w && s.h == d.h;
+     int same_format = s.img->format == d.img->format;
+@@ -1311,29 +1525,20 @@
+         warn_once(W_COPY, "texture copy between formats %#x and %#x: skipped", p->src->d.format, p->dst->d.format);
+         return;
+     }
++    VkExecImageTransfer op = s.img->samples > 1 && d.img->samples == 1 ? VK_EXEC_IMAGE_RESOLVE :
++        same_size && same_format ? VK_EXEC_IMAGE_COPY : VK_EXEC_IMAGE_BLIT;
++    int linear = (p->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) && s.aspect == VK_IMAGE_ASPECT_COLOR_BIT;
++    if (image_copy_overlap(&s, &d, op == VK_EXEC_IMAGE_BLIT && linear))
++        rt_fatal("vk: overlapping texture copy needs an exact scratch image for its selected representation");
++    VkExecTextureToTexture copy = {.op = op, .source_layers = sub_layers(&s), .destination_layers = sub_layers(&d),
++        .source_offset = sub_offset(&s), .destination_offset = sub_offset(&d),
++        .source_extent = sub_extent(&s), .destination_extent = sub_extent(&d),
++        .filter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST};
+     vk_dlaa_hud_write(d.img->image);
+-    VkImageSubresourceLayers sl = sub_layers(&s), dl = sub_layers(&d);
+     vk_exec_pass_end(ex);
+     vk_exec_barrier(ex);
+     vk_texture_explicit_read_use(p->src, s.img->image);
+-    if (s.img->samples > 1 && d.img->samples == 1) {
+-        VkImageResolve rv = {sl, sub_offset(&s), dl, sub_offset(&d), sub_extent(&s)};
+-        vkCmdResolveImage(ex->cb, s.img->image, VK_IMAGE_LAYOUT_GENERAL, d.img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rv);
+-    } else if (same_size && same_format) {
+-        VkImageCopy cp = {sl, sub_offset(&s), dl, sub_offset(&d), sub_extent(&s)};
+-        vkCmdCopyImage(ex->cb, s.img->image, VK_IMAGE_LAYOUT_GENERAL, d.img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+-    } else {   // scaled or converting copy: nearest, or linear when asked for (colour only)
+-        int is3d = s.img->type == VK_IMAGE_TYPE_3D;
+-        VkImageBlit bl = {.srcSubresource = sl, .dstSubresource = dl};
+-        bl.srcOffsets[0] = sub_offset(&s);
+-        bl.srcOffsets[1] = (VkOffset3D){s.x + (int32_t)s.w, s.y + (int32_t)s.h, is3d ? s.z + (int32_t)s.nz : 1};
+-        bl.dstOffsets[0] = sub_offset(&d);
+-        bl.dstOffsets[1] = (VkOffset3D){d.x + (int32_t)d.w, d.y + (int32_t)d.h, is3d ? d.z + (int32_t)d.nz : 1};
+-        int linear = (p->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) && s.aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+-        vkCmdBlitImage(ex->cb, s.img->image, VK_IMAGE_LAYOUT_GENERAL, d.img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+-                       linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+-    }
+-    ex->recorded++;
++    image_copy_record(ex, &copy, s.img->image, d.img->image);
+     resource_image_written((uint64_t)(uintptr_t)d.img->image, d.img->addr);
+     vk_texture_gpu_written(p->dst);
+     static int lg = -1;
+diff --git a/runtime/vk_exec_probe.c b/runtime/vk_exec_probe.c
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -1385,6 +1385,116 @@
+     return 0;
+ }
+ 
++void nvnp_nvnCommandBufferCopyTextureToTexture(Cpu *);
++void nvnp_nvnCommandBufferDownsample(Cpu *);
++uint64_t vk_exec_texture_to_texture_probe_count(uint64_t *staged);
++
++static int test_ordered_texture_copy(const GfxBackend *b, uint8_t *guest) {
++    enum { SIDE = 32, SMALL = 16, PASSES = 5, PLANE = SIDE * SIDE };
++    static _Alignas(16) NVNcommandBuffer command;
++    static _Alignas(8) uint8_t control[PASSES][4096];
++    pool_t pool = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0xA00000,
++                   .size = 0x100000, .game_mem = guest + 0xA00000};
++    CHECK(b->pool_init(&pool, &pool), "T2T fixture imported backing");
++    tex_t textures[3];
++    uint32_t expected[PLANE], temporary[PLANE];
++    const uint32_t cold_color = 0xffe5b27fu;
++    for (unsigned i = 0; i < 3; i++) {
++        init_tex(&textures[i], &pool, i * 0x10000, NVN_FORMAT_RGBA8);
++        textures[i].serial = nvn_new_serial();
++        unsigned side = i == 1 ? SMALL : SIDE;
++        textures[i].d.width = textures[i].d.height = side;
++        nvn_tex_layout(&textures[i].d, &textures[i].L);
++        for (unsigned y = 0; y < side; y++) for (unsigned x = 0; x < side; x++) {
++            uint32_t value = i == 2 ? cold_color : 0xff007040u + ((y * side + x) << 5);
++            temporary[y * side + x] = value;
++        }
++        if (!i) memcpy(expected, temporary, sizeof expected);
++        CHECK(!nvn_swizzle(&textures[i].d, 0, 0, temporary, side * 4, textures[i].mem), "T2T source swizzle %u", i);
++        b->guest_written((uintptr_t)textures[i].mem, textures[i].L.size);
++    }
++    uint32_t *result = (uint32_t *)(pool.mem + 0x30000);
++    const NVNcopyRegion boxes[3] = {{2, 3, 0, 7, 6, 1}, {4, 4, 0, 7, 6, 1}, {6, 5, 0, 7, 6, 1}};
++    const NVNcopyRegion whole = {0, 0, 0, SIDE, SIDE, 1}, half = {0, 0, 0, SMALL, SMALL, 1};
++    const tex_t *pin = NULL;
++    VkImage original = VK_NULL_HANDLE, writable = VK_NULL_HANDLE;
++    uint64_t staged, count = vk_exec_texture_to_texture_probe_count(&staged), scratch_base = staged;
++    uint64_t restored = vk_texture_restore_probe_count();
++#define TT(proc, ...) pinned_clear_proc(nvnp_##proc, (const uint64_t[8]){(uintptr_t)&command, __VA_ARGS__})
++    CHECK(TT(nvnCommandBufferInitialize, 0), "T2T command buffer initialization");
++    TT(nvnCommandBufferAddCommandMemory, (uintptr_t)&pool, 0x50000, 0x4000);
++    for (unsigned phase = 0; phase < PASSES; phase++) {
++        if (phase == 4) CHECK(vk_texture_restore_probe_evict(&textures[2]), "detach the cold source's physical image");
++        TT(nvnCommandBufferAddControlMemory, (uintptr_t)control[phase], sizeof control[phase]);
++        TT(nvnCommandBufferBeginRecording, 0);
++        if (!phase) {
++            for (unsigned i = 0; i < 3; i++)
++                TT(nvnCommandBufferCopyTextureToBuffer, (uintptr_t)&textures[i], 0, (uintptr_t)(i == 1 ? &half : &whole),
++                   (uintptr_t)(result + i * PLANE), 0);
++        } else if (phase <= 2) {
++            const NVNcopyRegion *s = &boxes[phase - 1], *d = &boxes[phase];
++            TT(nvnCommandBufferCopyTextureToTexture, (uintptr_t)&textures[0], 0, (uintptr_t)s,
++               (uintptr_t)&textures[0], 0, (uintptr_t)d, 0);
++            memcpy(temporary, expected, sizeof temporary);
++            for (int y = 0; y < s->height; y++) for (int x = 0; x < s->width; x++)
++                expected[(d->yoffset + y) * SIDE + d->xoffset + x] = temporary[(s->yoffset + y) * SIDE + s->xoffset + x];
++        } else {
++            unsigned source = phase == 3 ? 0 : 2;
++            TT(nvnCommandBufferDownsample, (uintptr_t)&textures[source], (uintptr_t)&textures[1]);
++            TT(nvnCommandBufferCopyTextureToBuffer, (uintptr_t)&textures[1], 0, (uintptr_t)&half,
++               (uintptr_t)(result + PLANE * (phase - 2)), 0);
++            if (phase == 3)
++                TT(nvnCommandBufferCopyTextureToBuffer, (uintptr_t)&textures[0], 0, (uintptr_t)&whole, (uintptr_t)result, 0);
++        }
++        uint64_t handle = TT(nvnCommandBufferEndRecording, 0);
++        CHECK(handle, "T2T phase %u recorded", phase);
++        if (phase == 1 || phase == 2) {
++            const op_hdr *header = nvn_op_next(nvn_op_first(handle));
++            CHECK(header->op == OP_COPY_T2T, "T2T self-copy operation kind");
++            const p_copy_t2t *copy = nvn_op_payload(header);
++            if (!pin) pin = copy->src;
++            CHECK(copy->src == pin && copy->dst == pin, "self-copy targets the same recorded pin");
++        }
++        CHECK(b->fence_wait(b->submit(&handle, 1), UINT64_C(5000000000)), "T2T phase %u completed", phase);
++        CHECK(vk_exec_texture_to_texture_probe_count(&staged) == count + phase &&
++              staged == scratch_base + (phase >= 2), "T2T phase %u actual ordered copy/scratch count", phase);
++        if (!phase) {
++            const VkTexImage *image = vk_texture_get(&textures[0]);
++            CHECK(image && image->image, "T2T warm original native image");
++            original = image->image;
++        } else if (phase == 1 || phase == 2) {
++            CHECK(nvn_texture_pin_attachment(pin), "T2T holds its actual native version on the command pin");
++            const VkTexImage *image = vk_texture_get(pin);
++            CHECK(image && image->image && image->image != original, "first T2T allocated a private image");
++            if (phase == 1) writable = image->image;
++            else CHECK(image->image == writable, "overlapping T2T modifies the same established private image");
++        }
++    }
++    CHECK(vk_texture_restore_probe_count() == restored + 1, "cold Downsample used one exact staged restoration");
++    b->guest_read((uintptr_t)result, 3 * PLANE * 4);
++    for (unsigned i = 0; i < PLANE; i++)
++        CHECK(result[i] == expected[i], "overlapping T2T pixel %u read %#x expected %#x", i, result[i], expected[i]);
++    for (unsigned y = 0; y < SMALL; y++) for (unsigned x = 0; x < SMALL; x++) {
++        unsigned i = y * SMALL + x, src = y * 2 * SIDE + x * 2;
++        const unsigned offsets[4] = {0, 1, SIDE, SIDE + 1};
++        for (unsigned shift = 0; shift < 32; shift += 8) {
++            int sum = 0;
++            for (unsigned p = 0; p < 4; p++) sum += (expected[src + offsets[p]] >> shift) & 255;
++            int actual = (result[PLANE + i] >> shift) & 255;
++            CHECK(abs(actual - (sum + 2) / 4) <= 1, "filtered T2T pixel %u channel %u read %d", i, shift / 8, actual);
++        }
++        CHECK(result[2 * PLANE + i] == cold_color, "cold Downsample pixel %u read %#x", i, result[2 * PLANE + i]);
++    }
++    for (unsigned i = 0; i < PASSES; i++) TT(nvnCommandBufferAddControlMemory, (uintptr_t)control[i], sizeof control[i]);
++    TT(nvnCommandBufferFinalize, 0);
++#undef TT
++    for (unsigned i = 0; i < 3; i++) b->texture_release(&textures[i]);
++    b->pool_fini(&pool);
++    printf("probe-vkexec: exact T2T used one overlap scratch and one cold restoration; checked %u pixels\n",
++           PLANE + 2 * SMALL * SMALL);
++    return 0;
++}
++
+ enum { BC_SIDE = 32, BC_DEPTH = 4, BC_LEVELS = 2, BC_BYTES = 2304 };
+ typedef struct { uint32_t lo, hi; } ProbeBlock;
+ static const ProbeBlock bc_clear_block = {0x44332211, 0x88776655};
+@@ -1938,12 +2048,16 @@
+     int dispatch_only = dispatch_probe && !strcmp(dispatch_probe, "1");
+     const char *b2t_probe = cfg_get("NX2NAVI_PROBE_PINNED_B2T");
+     int b2t_only = b2t_probe && !strcmp(b2t_probe, "1");
++    const char *t2t_probe = cfg_get("NX2NAVI_PROBE_ORDERED_T2T");
++    int t2t_only = t2t_probe && !strcmp(t2t_probe, "1");
+     uint64_t first = 0, last = 0;
+     int w = 0, h = 0, inside = 0, xfer_bytes = 0;
+     int bad, sync_bad = 0, draw_bad = 0, drawn = 0, tries = 0, dispatched = 0;
+     int zero_bytes = 0, nvnx_bytes = 0, mirror_bytes = 0;
+     if (fallback_only) {
+         bad = test_required_fallbacks(b, guest);
++    } else if (t2t_only) {
++        bad = test_ordered_texture_copy(b, guest);
+     } else if (b2t_only) {
+         bad = test_pinned_buffer_texture(b, guest);
+     } else if (dispatch_only) {
+@@ -1982,6 +2096,10 @@
+     long errors = vk_validation_errors_total();
+     if (fallback_only) {
+         printf("probe-vkexec: required typed fallbacks %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
++        return bad || errors;
++    }
++    if (t2t_only) {
++        printf("probe-vkexec: ordered T2T %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
+     }
+     if (b2t_only) {
+diff --git a/tests/ordered_clear_preparation_check.py b/tests/ordered_clear_preparation_check.py
+--- a/tests/ordered_clear_preparation_check.py
++++ b/tests/ordered_clear_preparation_check.py
+@@ -46,6 +46,7 @@
+ typedef struct { uint64_t serial, mapping; } VkTextureWriteTarget;
+ typedef struct { VkTextureWriteTarget *target; } VkExecClearTexture;
+ typedef struct { VkTextureWriteTarget *target; } VkExecBufferToTexture;
++typedef struct { VkTextureWriteTarget *target; struct { int sType; } scratch_recipe; } VkExecTextureToTexture;
+ typedef enum {VK_SUCCESS, VK_NOT_READY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY,
+               VK_ERROR_DEVICE_LOST, VK_ERROR_FEATURE_NOT_PRESENT, VK_ERROR_INITIALIZATION_FAILED} VkResult;
+ typedef enum {VK_SYNC_PROGRESS_UNAVAILABLE,VK_SYNC_PROGRESS_COMPLETE,VK_SYNC_PROGRESS_STOPPED} VkSyncProgressResult;
+@@ -96,6 +97,10 @@
+     if (stop_after_allocation) stopped = 1;
+     return ++attempts == 1 ? refusal : VK_SUCCESS;
+ }
++static VkResult vk_exec_texture_to_texture_allocate(VkExecTextureToTexture *copy, RcVmaDependency *dep) {
++    assert(copy->scratch_recipe.sType);
++    return vk_texture_write_target_allocate(copy->target, dep);
++}
+ static int vk_texture_write_target_current(const VkTextureWriteTarget *target) {
+     assert(target == &retained && target->serial == 101 && target->mapping == 44);
+     return 1; // an address remap need not change the retained writable version
+@@ -258,6 +263,11 @@
+     reset(&ex); stop_after_allocation=1; refusal=VK_SUCCESS;
+     assert(prepare_ordered_buffer_to_texture(&ex,&op,&incoming)==-1 && !incoming.target && !recording_failed);
+     assert(!touched_source && canceled==1);
++    reset(&ex); ndead=5; retained=(VkTextureWriteTarget){101,44};
++    VkExecTextureToTexture overlap={.target=&retained,.scratch_recipe={1}};
++    VkResult terminal_result;
++    assert(prepare_ordered_write_target(&ex,&retained,NULL,&overlap,&terminal_result)==VK_SYNC_PROGRESS_COMPLETE);
++    assert(attempts==2 && waits==1 && ex.resource_next==7 && !ex.resource_op);
+     VkExecRestoreCopy copy={0};
+     reset(&ex);ready_upload=31;ready_after_upload=1;
+     assert(prepare_ordered_texture_copy(&ex,&op,&copy)==1 && captures==1 && attempts==2 && published==1);
+@@ -290,9 +300,10 @@
+ restore_end = EXEC.index(definition(EXEC, "static int prepare_ordered_texture_copy("), restore_start)
+ restore = EXEC[restore_start:restore_end] + definition(EXEC, "static int prepare_ordered_texture_copy(")
+ walk = EXEC[EXEC.index('static const op_hdr *walk(VkExec *ex,', EXEC.index("static int prepare_ordered_clear(")):]
+-write = 'resource_declare_texture_write(ex, h->op, exact_clear ? clear.target : b2t.target)'
++write = 'resource_declare_texture_write(ex, h->op, target)'
+ assert walk.index('exact_clear = prepare_ordered_clear') < walk.index(write) < walk.index('vk_exec_clear_commit(ex, &clear)')
+ assert walk.index('exact_b2t = prepare_ordered_buffer_to_texture') < walk.index(write) < walk.index('vk_exec_buffer_to_texture_commit(ex, &b2t)')
++assert walk.index('exact_t2t = prepare_ordered_texture_to_texture') < walk.index(write) < walk.index('vk_exec_texture_to_texture_commit(ex, &t2t)')
+ assert walk.index('prepare_ordered_texture_copy(ex, a, &restored)') < walk.index('resource_declare(ex, h, step ? step->ops : 1)')
+ assert walk.index('resource_declare(ex, h, step ? step->ops : 1)') < walk.index('vk_exec_restore_copy_commit(ex, a, &restored)')
+ with tempfile.TemporaryDirectory() as tmp:
+diff --git a/tests/ordered_dispatch_preparation_check.py b/tests/ordered_dispatch_preparation_check.py
+--- a/tests/ordered_dispatch_preparation_check.py
++++ b/tests/ordered_dispatch_preparation_check.py
+@@ -510,6 +510,8 @@
+ }
+ typedef struct { int *target; } VkExecClearTexture;
+ typedef struct { int *target; } VkExecBufferToTexture;
++typedef struct { int *target; } VkExecTextureToTexture;
++typedef int VkTextureWriteTarget;
+ static void *resource_declare_texture_write(VkExec *ex,uint32_t op,int *target) { (void)ex;(void)op;(void)target;abort(); }
+ static void *resource_declare(VkExec *ex,const op_hdr *op,uint32_t n) { (void)ex;(void)op;(void)n;abort(); }
+ static void *vk_exec_effects_enter(void *effect) { assert(effect==(noop?NULL:&transaction)&&outs==1);return NULL; }
+@@ -751,6 +753,8 @@
+     int exact_clear=0;
+     VkExecBufferToTexture b2t={0};
+     int exact_b2t=0;
++    VkExecTextureToTexture t2t={0};
++    int exact_t2t=0;
+     const int graphics_noop=0;
+ ''' + prepare + effect + noop + "} else emit_dispatch(ex,h);\n" + finish + r'''
+     ex->resource_op = 0;
+diff --git a/tests/ordered_texture_to_texture_check.py b/tests/ordered_texture_to_texture_check.py
+new file mode 100644
+--- /dev/null
++++ b/tests/ordered_texture_to_texture_check.py
+@@ -0,0 +1,183 @@
++"""Check the actual ordered texture copy, resolve and blit selection."""
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCE = (ROOT / "runtime/vk_exec_xfer.c").read_text(encoding="utf-8")
++
++
++def between(source, begin, end):
++    first = source.index(begin)
++    return source[first:source.index(end, first)]
++
++
++ADAPTER = r'''
++#define VK_NO_PROTOTYPES
++#include <assert.h>
++#include <stdlib.h>
++#include "tex.h"
++#include "vk.h"
++#include "vk_exec.h"
++
++struct VkTexturePresentSource { int held; };
++struct VkTextureRestore { int held; };
++struct VkTextureWriteTarget { int held; };
++enum { W_FORMAT, W_REGION };
++static VkTexturePresentSource resident;
++static VkTextureRestore restore;
++static VkTextureWriteTarget target;
++static VkCtx context;
++static VkTexImage src_shape, dst_shape;
++static tex_t input, output;
++static int source_calls, restore_calls, capture_calls, releases, cold, contact;
++static VkFormatFeatureFlags features;
++VkCtx *vk_ctx(void) { return &context; }
++static void warn_once(int kind, const char *fmt, ...) { assert(kind >= 0 && fmt); }
++void rt_fatal(const char *fmt, ...) { assert(fmt); abort(); }
++static uint32_t max1(uint32_t value) { return value ? value : 1; }
++int tex_vk_format(int format, TexVkFormat *f) {
++    *f=(TexVkFormat){.vk=VK_FORMAT_R8G8B8A8_UNORM,.ideal=VK_FORMAT_R8G8B8A8_UNORM};
++    return format==NVN_FORMAT_RGBA8;
++}
++int nvn_fmt_bpb(int format, int *bw, int *bh) {
++    assert(format==NVN_FORMAT_RGBA8);
++    *bw=*bh=1;
++    return 4;
++}
++int vk_contact_pending(void) { return contact; }
++int vk_texture_write_target_shape(const tex_t *t, VkTexImage *out) {
++    assert(t==&output);
++    *out=dst_shape;
++    return 1;
++}
++int vk_texture_write_target_capture(const tex_t *t,const VkTexImage *shape,VkTextureWriteTarget **out) {
++    assert(t==&output && shape->image==dst_shape.image && !target.held && (resident.held || restore.held));
++    capture_calls++;
++    target.held=1;
++    *out=&target;
++    return 1;
++}
++int vk_texture_write_target_needs_allocation(const VkTextureWriteTarget *captured) {
++    assert(captured==&target && target.held);
++    return !dst_shape.gpu_owned;
++}
++VkTexturePresentSource *vk_texture_transfer_read_capture(const tex_t *t, VkTexImage *out) {
++    assert(t==&input && !resident.held && !target.held);
++    source_calls++;
++    if (cold) return NULL;
++    *out=src_shape;
++    resident.held=1;
++    return &resident;
++}
++VkTextureRestore *vk_texture_restore_capture(const tex_t *t,VkTexImage *out) {
++    assert(t==&input && cold && !restore.held && !target.held);
++    restore_calls++;
++    *out=src_shape;
++    out->image=VK_NULL_HANDLE;
++    restore.held=1;
++    return &restore;
++}
++void vk_exec_texture_to_texture_cancel(VkExecTextureToTexture *copy) {
++    if (copy->source_hold) { assert(resident.held); resident.held=0; releases++; }
++    if (copy->restore) { assert(restore.held); restore.held=0; releases++; }
++    if (copy->target) { assert(target.held); target.held=0; }
++    *copy=(VkExecTextureToTexture){0};
++}
++void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice phys,VkFormat fmt,VkFormatProperties *out) {
++    assert(phys==context.phys && fmt==src_shape.format);
++    *out=(VkFormatProperties){.optimalTilingFeatures=features};
++}
++static p_copy_t2t reset(void) {
++    assert(!resident.held && !restore.held && !target.held);
++    source_calls=restore_calls=capture_calls=releases=cold=contact=0;
++    input.d.format=output.d.format=NVN_FORMAT_RGBA8;
++    dst_shape=(VkTexImage){.image=(VkImage)(uintptr_t)4,.usage=VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++        .type=VK_IMAGE_TYPE_2D,.format=VK_FORMAT_R8G8B8A8_UNORM,.aspect=VK_IMAGE_ASPECT_COLOR_BIT,
++        .width=32,.height=32,.depth=1,.levels=2,.layers=2,.samples=1,.scale=1,.gpu_owned=1};
++    src_shape=dst_shape;
++    src_shape.usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++    features=VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++    return (p_copy_t2t){.src=&input,.dst=&output,.has_sv=1,.has_dv=1,
++        .sv={.set_levels=1,.base_level=1},.dv={.set_levels=1,.base_level=1},
++        .sr={2,3,0,5,5,1},.dr={4,5,0,5,5,1}};
++}
++'''
++
++CHECKS = r'''
++int main(void) {
++    VkExec ex={0};
++    VkExecTextureToTexture copy={0};
++    p_copy_t2t op=reset();
++    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==1 && copy.op==VK_EXEC_IMAGE_COPY && copy.target);
++    assert(source_calls==1 && capture_calls==1 && !restore_calls);
++    assert(copy.scratch_recipe.sType && copy.scratch_recipe.extent.width==5 && copy.scratch_recipe.extent.height==5);
++    assert(copy.scratch_offset.x==2 && copy.scratch_offset.y==3 && copy.scratch_recipe.arrayLayers==1);
++    vk_exec_texture_to_texture_cancel(&copy);
++
++    op=reset();
++    op.dr.zoffset=1;
++    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==1 && !copy.scratch_recipe.sType);
++    vk_exec_texture_to_texture_cancel(&copy);
++
++    op=reset();
++    op.dr.xoffset=8;
++    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==1 && !copy.scratch_recipe.sType);
++    vk_exec_texture_to_texture_cancel(&copy);
++
++    op=reset();
++    dst_shape.gpu_owned=0;
++    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==1 && copy.target && !copy.scratch_recipe.sType);
++    vk_exec_texture_to_texture_cancel(&copy);
++
++    op=reset();
++    op.dr.xoffset=7;
++    op.dr.width=2;
++    op.flags=NVN_COPY_FLAGS_LINEAR_FILTER_BIT;
++    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==1 && copy.op==VK_EXEC_IMAGE_BLIT);
++    assert(copy.scratch_recipe.extent.width==16 && copy.scratch_recipe.extent.height==16);
++    assert(!copy.scratch_offset.x && !copy.scratch_offset.y);
++    vk_exec_texture_to_texture_cancel(&copy);
++
++    op=reset();
++    src_shape.image=(VkImage)(uintptr_t)7;
++    src_shape.samples=4;
++    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==1 && copy.op==VK_EXEC_IMAGE_RESOLVE);
++    assert(copy.target && !copy.scratch_recipe.sType);
++    vk_exec_texture_to_texture_cancel(&copy);
++
++    op=reset();
++    cold=1;
++    dst_shape.gpu_owned=0;
++    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==0 && !copy.target && !restore_calls && !capture_calls);
++    dst_shape.gpu_owned=1;
++    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==1 && copy.target && copy.restore && restore_calls==1);
++    vk_exec_texture_to_texture_cancel(&copy);
++
++    op=reset();
++    op.sr.depth=2;
++    op.dr.zoffset=1;
++    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==1 && !copy.target && !capture_calls && releases==1);
++    op=reset();
++    op.dr.width=3;
++    features=0;
++    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==0 && !copy.target && !capture_calls && releases==1);
++    return 0;
++}
++'''
++
++region = between(SOURCE, "typedef struct {\n    const VkTexImage *img;", "static int sub_resolve(")
++layers = between(SOURCE, "static VkImageSubresourceLayers sub_layers(", "static int buffer_layout(")
++plan = between(SOURCE, "static int image_copy_same_layers(", "VkResult vk_exec_texture_to_texture_allocate(")
++cc = Path(os.environ["CC"])
++env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))
++with tempfile.TemporaryDirectory(prefix="ordered-texture-copy-") as tmp:
++    check = Path(tmp) / "check.c"
++    binary = check.with_suffix(".exe")
++    check.write_text("\n".join((ADAPTER, region, layers, plan, CHECKS)), encoding="utf-8")
++    subprocess.run([str(cc), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
++                    "-fsanitize=undefined", "-fsanitize-trap=all", "-I", str(ROOT / "runtime"),
++                    "-I", str(cc.parent.parent / "include/vma"), str(check), "-o", str(binary)], env=env, check=True)
++    subprocess.run([str(binary)], env=env, check=True)
++print("Ordered T2T: exact copy, overlap scratch, filter footprint, resolve, cold source and veto passed")

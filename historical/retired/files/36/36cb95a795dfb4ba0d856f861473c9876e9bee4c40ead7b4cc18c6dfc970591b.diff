@@ -1,0 +1,1299 @@
+--- runtime\vk_exec_draw.c
++++ build\history-flat3d-provider\runtime\vk_exec_draw.c
+@@ -3461,13 +3461,17 @@
+                 img = sample.image, v = sample.view, hv = sample.has_view;
+         }
+         if (demanded && (historical == VK_TEXTURE_REGISTRATION_GONE ||
+-                        (historical == VK_TEXTURE_REGISTRATION_EXACT &&
+-                         (storage || res_view_type(r->type) == VK_IMAGE_VIEW_TYPE_3D)))) {
++                        (historical == VK_TEXTURE_REGISTRATION_EXACT && storage))) {
+             vk_exec_registration_gone(ex, logical);
+             return 0;
+         }
+-        // A derived 3D copy has an independent lifetime and cannot be rebuilt by casting a historical 2D value.
+-        if (historical>0 && res_view_type(r->type)==VK_IMAGE_VIEW_TYPE_3D) img=NULL;
++        if (historical == VK_TEXTURE_REGISTRATION_EXACT && !storage && res_view_type(r->type) == VK_IMAGE_VIEW_TYPE_3D) {
++            VkTextureSampleStatus status = vk_texture_history_flat3d_locked(logical, &img, NULL);
++            if (status != VK_TEXTURE_SAMPLE_READY && (demanded || flat3d_pool_consuming)) {
++                vk_exec_registration_gone(ex, demanded ? logical : -logical - 1);
++                return 0;
++            }
++        }
+         // A shader that reads this binding's texels by position, or asks for its size, needs every level of the
+         // texture where the game put it (gfx_shader.c reflect_exact): one made without its top levels is made again.
+         if (!historical && img && img->skip && r->exact)
+@@ -4119,7 +4123,19 @@
+         // can finish native table maintenance, but the selected set still cannot certify a required draw.
+         for (uint32_t k = 0; k < VK_POOL_KINDS; k++) if (kinds >> k & 1) {
+             VkImage image = PL.image[(size_t)k * VK_POOL_TEX + id];
+-            if (image && image != historical_image) return 0;
++            VkImage expected = historical_image;
++            if ((pool_kind_type(k) & 0xff) == 4 && historical == VK_TEXTURE_REGISTRATION_EXACT) {
++                const VkTexImage *child;
++                VkTextureSampleStatus status = vk_texture_history_flat3d_locked((int)id, &child, NULL);
++                if (status == VK_TEXTURE_SAMPLE_READY) {
++                    expected = child->image;
++                    if (flat3d_pool_consuming && !image) return 0;
++                    const TextureImagePublication *installed = image ? pool_member_installed_images() : NULL;
++                    if (installed && !vk_texture_history_flat3d_installed_locked((int)id, installed,
++                                                              k * VK_POOL_TEX + id, expected)) return 0;
++                } else expected = VK_NULL_HANDLE;
++            }
++            if (image && image != expected) return 0;
+         }
+         PoolMemberReceipt *receipt = &pool_member[id];
+         *receipt = (PoolMemberReceipt){.generation = pool_member_generation(), .kinds = kinds,
+@@ -6987,14 +7003,62 @@
+ // A flat 2D source sampled as 3D needs a derived image copied AFTER earlier scene producers. Only this
+ // specialty path visits candidate slots; normal shaders return before acquiring a texture lock. Probe first so
+ // an already current CPU source does not break rendering. Pool descriptors can reach every registered slot.
+-static int flat3d_stage(VkExec *ex, const GfxShader *shader, int stage, int prepare, int *needed) {
++static int flat3d_history_changed(void *plan) {
++    return !vk_texture_history_flat3d_current(plan);
++}
++
++static int flat3d_history_prepare(VkExec *ex, VkTextureHistorical3D *plan) {
++    uint64_t observed_prior = 0;
++    while (!vk_sync_stopping() && !vk_device_is_lost() && vk_texture_history_flat3d_current(plan)) {
++        RcVmaDependency dependency = {0};
++        VkResult status = vk_texture_history_flat3d_prepare(plan, &dependency);
++        if (status == VK_ERROR_DEVICE_LOST) vk_device_lost_check(status, "preparing exact historical 3D texture");
++        if (status == VK_SUCCESS) return 1;
++        VkSyncProgressResult progress = vk_exec_texture_capacity(ex, &dependency, status,
++            flat3d_history_changed, plan, &observed_prior);
++        if (progress != VK_SYNC_PROGRESS_COMPLETE) break;
++    }
++    return 0;
++}
++
++static int flat3d_history_pool_changed(VkExec *ex, uint32_t id, VkImage image) {
++    int usable = 1;
++    plat_mutex_lock(&pool_mt);
++    if (PL.ready && id < (uint32_t)PL.registration_live && PL.registration_pool == ex->tex_pool &&
++        PL.registration_scope == vk_texture_registration_scope_token()) {
++        int changed = 0, replaced = 0;
++        for (uint32_t k = 0; k < VK_POOL_KINDS; ++k) if ((PL.kinds >> k & 1) && (pool_kind_type(k) & 0xff) == 4) {
++            VkImage old = PL.image[(size_t)k * VK_POOL_TEX + id];
++            changed |= old != image;
++            replaced |= old && old != image;
++        }
++        if (changed) {
++            if (replaced && PL.cur_fence == ex->fence && PL.registration_bound) {
++                usable = 0;
++                for (int i = 0; i < PL.nsets; ++i) if (PL.set_fence[i] != ex->fence) { usable = 1; break; }
++                if (usable) PL.sealed = 1;
++            }
++            if (usable) {
++                pool_member_invalidate(id);
++                pool_defer[id] = 0;
++                vk_pool_retry_add(&pool_retry, id);
++                PL.retry = 1;
++                __atomic_store_n(&pool_ready_generation, 0, __ATOMIC_RELEASE);
++            }
++        }
++    }
++    plat_mutex_unlock(&pool_mt);
++    return usable;
++}
++
++static int flat3d_stage(VkExec *ex, const GfxShader *shader, int stage, int prepare, int history_only, int *needed) {
+     if (!shader) return 1;
+     const GfxShaderRes *resources;
+     int nr = gfx_shader_resources(shader, GFX_RES_TEX, &resources), locked = 0, pooled = 0;
+     for (int i = 0; i < nr; i++) {
+         const GfxShaderRes *r = &resources[i];
+         if ((r->type & 0xff) != 4 || (r->type & 0x200) || r->pool == 2) continue;
+-        if (r->pool) ex->dc->flat3d_pool_ready = 1;
++        if (r->pool && !history_only) ex->dc->flat3d_pool_ready = 1;
+         if (r->pool) {
+             int bit = r->exact ? 2 : 1;
+             if ((pooled & 2) || (pooled & bit)) continue;
+@@ -7008,6 +7072,54 @@
+             uint64_t handle = r->pool ? (uint64_t)k : slot >= 0 && slot < 128 ? ex->tex[stage][slot] : 0;
+             if (!r->pool && !handle) continue;
+             int id = r->pool ? k : NVN_HANDLE_TEX(handle);
++            if (vk_texture_registration_scope_token()) {
++                VkTextureHistorical3D *history = NULL;
++                const VkTexImage *child;
++                VkTextureSampleStatus result = vk_texture_history_flat3d_locked(id, &child,
++                    prepare && !vk_exec_in_chunk() ? &history : NULL);
++                if (result == VK_TEXTURE_SAMPLE_READY) {
++                    if (r->pool && !history_only) {
++                        VkImage image = child->image;
++                        vk_texture_unlock();
++                        int usable = flat3d_history_pool_changed(ex, (uint32_t)id, image);
++                        vk_texture_lock();
++                        if (!usable) {
++                            vk_exec_registration_gone(ex, -id - 1);
++                            goto deferred;
++                        }
++                    }
++                    continue;
++                }
++                if (result == VK_TEXTURE_SAMPLE_ABSENT) continue;
++                if (!prepare && (result == VK_TEXTURE_SAMPLE_PREPARE ||
++                                 (history_only && result != VK_TEXTURE_SAMPLE_FALLBACK))) {
++                    *needed = 1;
++                    continue;
++                }
++                if (history) {
++                    vk_texture_unlock();
++                    int admitted = flat3d_history_prepare(ex, history);
++                    vk_texture_lock();
++                    int installed = admitted && !vk_sync_stopping() && !vk_device_is_lost() &&
++                        vk_texture_history_flat3d_record_locked(history, ex->cb);
++                    vk_texture_unlock();
++                    vk_texture_history_flat3d_cancel(history);
++                    vk_texture_lock();
++                    if (installed && !r->pool) continue;
++                    if (installed && vk_texture_history_flat3d_locked(id, &child, NULL) == VK_TEXTURE_SAMPLE_READY) {
++                        VkImage image = child->image;
++                        vk_texture_unlock();
++                        int usable = flat3d_history_pool_changed(ex, (uint32_t)id, image);
++                        vk_texture_lock();
++                        if (usable) continue;
++                    }
++                }
++                if (result != VK_TEXTURE_SAMPLE_FALLBACK) {
++                    if (!vk_sync_stopping() && !vk_device_is_lost()) vk_exec_registration_gone(ex, r->pool ? -id - 1 : id);
++                    goto deferred;
++                }
++            }
++            if (history_only) continue;
+             VkTexImage metadata; view_t view; int has_view;
+             int known = vk_texture_metadata_locked(id, &metadata, &view, &has_view);
+             if (!known || (known > 0 && metadata.type != VK_IMAGE_TYPE_2D)) continue;
+@@ -7040,7 +7152,7 @@
+ static int flat3d_preflight(VkExec *ex, const GfxShader *const *shaders, const int *stages, int count) {
+     ex->dc->flat3d_pool_ready = 0;
+     int needed = 0;
+-    for (int i = 0; i < count; i++) if (!flat3d_stage(ex, shaders[i], stages[i], 0, &needed)) return 0;
++    for (int i = 0; i < count; i++) if (!flat3d_stage(ex, shaders[i], stages[i], 0, 0, &needed)) return 0;
+     if (!needed) return 1;
+     // Never wait while holding the texture lock. Specialty preparation is serialized behind earlier chunks;
+     // immutable operation-scoped GPU copies do not mistake later workers' recorded revisions for GPU order.
+@@ -7049,25 +7161,22 @@
+     // The helpers can emit partial copy work before a later source defers. Keep that work submit-visible and
+     // prevent the following barrier from collapsing with the one preceding these copies.
+     ex->recorded++;
+-    for (int i = 0; i < count; i++) if (!flat3d_stage(ex, shaders[i], stages[i], 1, &needed)) return 0;
++    for (int i = 0; i < count; i++) if (!flat3d_stage(ex, shaders[i], stages[i], 1, 0, &needed)) return 0;
+     return !vk_texture_deferred();
+ }
+ 
+ // The submitting thread retains this selection across compiler pressure. Workers only receive a Ready draw.
+ typedef struct {
+-    const GfxShader *shader;
+     const GfxShaderRes *resource;
+     uint64_t handle, token;
+     VkTextureSample sample;
+     VkTexImage image;
+     VkTexturePresentSource *hold;
+-    int stage, member, seen;
+ } GraphicsSample;
+ 
+ struct VkExecGraphicsDraw {
+     const prog_t *program;
+     uint64_t program_serial, registration, scene;
+-    RcRegistryPosition read_position;
+     uint32_t opcode, tex_serial;
+     uint64_t texture_pool;
+     const dpool_t *sampler_pool;
+@@ -7078,10 +7187,9 @@
+     GraphicsSample *samples;
+     uint32_t sample_count;
+     VkTextureRestore *sample_restore;
+-    const GfxShader *restore_shader;
+-    const GfxShaderRes *restore_resource;
+     uint64_t restore_handle;
+-    int restore_stage, restore_member;
++    uint32_t selected_overlap;
++    int restore_resource, restore_member;
+     VkGraphicsPipelineUse use;
+     VkGraphicsPipelineWait *wait;
+     VkExecGraphicsScratch *scratch;
+@@ -7310,46 +7418,25 @@
+ }
+ 
+ static VkExecGraphicsResult graphics_sample_admit(const GraphicsSample *sample, int ordered) {
+-    if (graphics_sample_shape_current(sample)) return VK_EXEC_GRAPHICS_READY;
+-    if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-    if (sample->sample.canonical || sample->sample.historical) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-    return VK_EXEC_GRAPHICS_COMPAT;
+-}
+-
+-static void graphics_log_sample(const VkExecGraphicsDraw *draw, const GraphicsSample *sample, const char *phase) {
+-    rt_log("vk: graphics sample %s: op %u submission %llu, stage %d member %d, "
+-           "logical slot %d native slot %d registration %llu canonical %d historical %d token %llu",
+-           phase, draw->opcode, (unsigned long long)draw->scene, sample->stage, sample->member,
+-           NVN_HANDLE_TEX(sample->handle), sample->sample.native_slot, (unsigned long long)sample->sample.registration,
+-           sample->sample.canonical, sample->sample.historical, (unsigned long long)sample->token);
++    // A compatibility provider can return a native image for immediate binding without certifying a retained
++    // registration/read receipt. Keep that real provider on the ordered path until it can make that promise.
++    if (sample->sample.canonical || sample->sample.historical || graphics_sample_shape_current(sample))
++        return VK_EXEC_GRAPHICS_READY;
++    return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+ }
+ 
+ static int graphics_sample_prefix_current(const VkExecGraphicsDraw *draw) {
+     for (uint32_t i = 0; i < draw->sample_count; ++i) {
+         const GraphicsSample *sample = &draw->samples[i];
+         if (graphics_sample_shape_current(sample)) continue;
+-        graphics_log_sample(draw, sample, "revalidation failed");
++        rt_log("vk: graphics sample revalidation failed: op %u submission %llu, "
++               "logical slot %d native slot %d registration %llu canonical %d historical %d token %llu",
++               draw->opcode, (unsigned long long)draw->scene, NVN_HANDLE_TEX(sample->handle),
++               sample->sample.native_slot, (unsigned long long)sample->sample.registration,
++               sample->sample.canonical, sample->sample.historical, (unsigned long long)sample->token);
+         return 0;
+     }
+     return 1;
+-}
+-
+-static int graphics_prune_samples(VkExecGraphicsDraw *draw, int invalidated) {
+-    uint32_t kept = 0;
+-    for (uint32_t i = 0; i < draw->sample_count; ++i) {
+-        GraphicsSample *sample = &draw->samples[i];
+-        int keep = sample->seen;
+-        if (invalidated) {
+-            vk_texture_lock();
+-            keep = graphics_sample_shape_current(sample);
+-            vk_texture_unlock();
+-        }
+-        if (keep) draw->samples[kept++] = *sample;
+-        else vk_texture_present_release(sample->hold);
+-    }
+-    int changed = kept != draw->sample_count;
+-    draw->sample_count = kept;
+-    return changed;
+ }
+ 
+ int vk_exec_graphics_draw_current(const VkExec *ex, uint32_t opcode, const void *payload,
+@@ -7385,6 +7472,7 @@
+     vk_exec_graphics_pass_cancel(&draw->pass);
+     vk_texture_restore_cancel(draw->sample_restore);
+     draw->sample_restore = NULL;
++    draw->selected_overlap = 0;
+     vk_mem_span_capture_release(&draw->index_hold);
+     vk_mem_span_capture_release(&draw->indirect_hold);
+     for (uint32_t i = 0; i < draw->sample_count; i++) vk_texture_present_release(draw->samples[i].hold);
+@@ -7393,33 +7481,6 @@
+     draw->sample_count = 0;
+     draw->feedback_selected = 0;
+     draw->state.feedback = 0;
+-}
+-
+-int vk_exec_graphics_draw_replan(VkExec *ex, uint32_t opcode, const void *payload, VkExecGraphicsDraw *draw) {
+-    RcRegistryPosition now = vk_exec_resource_position();
+-    if (!graphics_inputs_match(ex, opcode, payload, draw) || draw->activated || draw->compatibility ||
+-        !rc_registry_position_valid(now) || rc_registry_position_compare(draw->read_position, now))
+-        return 0;
+-    if ((draw->index_hold && !vk_mem_span_capture_current(draw->index_hold, &draw->index)) ||
+-        (draw->indirect_hold && !vk_mem_span_capture_current(draw->indirect_hold, &draw->indirect)))
+-        return 0;
+-
+-    int pass_stale = draw->pass && !vk_exec_graphics_pass_current(ex, draw->pass);
+-    int samples_stale = graphics_prune_samples(draw, 1);
+-    if (!pass_stale && !samples_stale) return 1;
+-    vk_exec_draw_graphics_scratch_finish(&draw->scratch);
+-    vk_pipeline_graphics_cancel(&draw->wait);
+-    vk_pipeline_graphics_release(&draw->use);
+-    draw->feedback_selected = 0;
+-    // Native texture/view answers can affect shader specialization even with unchanged logical bindings.
+-    draw->state = (VkPipeState){0};
+-    draw->hud_incomplete = 0;
+-    if (pass_stale) {
+-        vk_exec_graphics_pass_cancel(&draw->pass);
+-        vk_texture_restore_cancel(draw->sample_restore);
+-        draw->sample_restore = NULL;
+-    }
+-    return 1;
+ }
+ 
+ static const VkTextureSample *graphics_sample(const GfxShaderRes *resource, uint64_t handle, VkTextureSample *out) {
+@@ -7436,8 +7497,8 @@
+ }
+ 
+ static VkExecGraphicsResult graphics_restore_sample(VkExec *ex, VkExecGraphicsDraw *draw, VkTextureSample *sample) {
+-    const VkTexImage *selected = NULL;
+-    VkResult failure = VK_SUCCESS;
++    const VkTexImage *selected;
++    VkResult failure;
+     VkTextureRestore *restore = draw->sample_restore;
+     vk_texture_unlock();
+     VkExecRestoreResult result = vk_exec_prepare_texture_restore(ex, restore, vk_texture_sample_restore_current,
+@@ -7454,8 +7515,9 @@
+                NVN_HANDLE_TEX(draw->restore_handle));
+         return VK_EXEC_GRAPHICS_UNAVAILABLE;
+     }
++    if (!graphics_sample_prefix_current(draw)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+     VkTextureSampleStatus installed = vk_texture_sample_restore_install_locked(restore, sample);
+-    if (installed != VK_TEXTURE_SAMPLE_READY || !sample->image || !selected || sample->image->image != selected->image) {
++    if (installed != VK_TEXTURE_SAMPLE_READY || sample->image->image != selected->image) {
+         rt_log("vk: graphics staged sample installation failed: status %d, slot %d", installed,
+                NVN_HANDLE_TEX(draw->restore_handle));
+         return VK_EXEC_GRAPHICS_UNAVAILABLE;
+@@ -7470,170 +7532,107 @@
+     return status;
+ }
+ 
+-static GraphicsSample *graphics_retained_sample(VkExecGraphicsDraw *draw, const GfxShader *shader,
+-    const GfxShaderRes *resource, int stage, int member, uint64_t handle) {
+-    for (uint32_t i = 0; i < draw->sample_count; ++i) {
+-        GraphicsSample *kept = &draw->samples[i];
+-        if (kept->shader == shader && kept->resource == resource && kept->stage == stage &&
+-            kept->member == member && kept->handle == handle) return kept;
+-    }
+-    return NULL;
+-}
+-
+-static int graphics_sample_wait(VkExec *ex, int logical, RcRegistryPosition attempted,
+-                                VkExecGpaSampleScope **pending) {
+-    if (!pending) return 0;
+-    VkExecGpaSampleScope *scope = vk_exec_gpa_sample_enter(ex, attempted);
+-    vk_texture_sample_wait_gpa_locked(ex, logical);
+-    if (vk_exec_gpa_sample_leave(scope)) {
+-        *pending = scope;
+-        return 1;
+-    }
+-    vk_exec_gpa_sample_cancel(scope);
+-    return 0;
+-}
+-
+-static VkExecGraphicsResult graphics_stage_samples(VkExec *ex, VkExecGraphicsDraw *draw,
+-    const VkExecGraphicsPassShape *shape, const GfxShader *shader, int stage, int nvn_stage, int ordered,
+-    RcRegistryPosition attempted, VkExecGpaSampleScope **pending, uint32_t *overlap) {
++static VkExecGraphicsResult graphics_feedback_select(VkExec *ex, VkExecGraphicsDraw *draw,
++    const VkExecGraphicsPassShape *shape, int ordered, RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
++    int mode = vk_ctx()->feedback;
++    if (!draw->state.fs) return VK_EXEC_GRAPHICS_READY;
++    if (vk_dlaa_swap_img || shape->tonemap_extent.width)
++        return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+     const GfxShaderRes *resources;
+-    int n = gfx_shader_resources(shader, GFX_RES_TEX, &resources);
+-    for (int r = 0; r < n; ++r) {
++    int n = gfx_shader_resources(draw->state.fs, GFX_RES_TEX, &resources);
++    uint32_t overlap = draw->sample_restore ? draw->selected_overlap : 0;
++    int first_resource = draw->sample_restore ? draw->restore_resource : 0;
++    int first_member = draw->sample_restore ? draw->restore_member : 0;
++    VkExecGraphicsResult outcome = VK_EXEC_GRAPHICS_READY;
++    vk_texture_lock();
++    if (!graphics_sample_prefix_current(draw)) outcome = VK_EXEC_GRAPHICS_UNAVAILABLE;
++    for (int r = first_resource; r < n && outcome == VK_EXEC_GRAPHICS_READY; r++) {
+         const GfxShaderRes *resource = &resources[r];
+         if (resource->pool || resource->slot < 0 || resource->slot >= 128) continue;
+         int count = resource->count ? resource->count : 1;
+         if (count > 128 - resource->slot) count = 128 - resource->slot;
+-        for (int k = 0; k < count; ++k) {
+-            uint64_t handle = ex->tex[nvn_stage][resource->slot + k];
+-            int restoring = draw->sample_restore && shader == draw->restore_shader && stage == draw->restore_stage &&
+-                resource == draw->restore_resource && k == draw->restore_member;
+-            if (restoring && handle != draw->restore_handle) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        for (int k = r == first_resource ? first_member : 0; k < count; k++) {
++            uint64_t handle = ex->tex[NVN_STAGE_FS][resource->slot + k];
++            if (draw->sample_restore && (handle != draw->restore_handle ||
++                r != draw->restore_resource || k != draw->restore_member)) {
++                rt_log("vk: graphics retained staged sample selection changed: bound slot %d, resource %d/%d member %d/%d",
++                       resource->slot + k, draw->restore_resource, r, draw->restore_member, k);
++                outcome = VK_EXEC_GRAPHICS_UNAVAILABLE;
++                break;
++            }
+             if (!handle) continue;
+-            GraphicsSample *kept = graphics_retained_sample(draw, shader, resource, stage, k, handle);
+-            if (kept) {
+-                kept->seen = 1;
+-            } else {
+-                int logical = NVN_HANDLE_TEX(handle);
+-                VkTextureSample sample = {0};
+-                int historical = vk_texture_registration_expected_locked(logical, NULL);
+-                int native = registered_slot_locked(logical);
+-                if (!restoring && (historical == VK_TEXTURE_REGISTRATION_ABSENT || (!historical && native < 0)))
+-                    continue;
+-                VkTextureSampleStatus status = VK_TEXTURE_SAMPLE_FALLBACK;
+-                if (!restoring && !historical && !resource->exact) status = graphics_sample_query_locked(native, &sample);
+-                if (!draw->sample_restore && status == VK_TEXTURE_SAMPLE_PREPARE && !historical && !resource->exact) {
+-                    draw->sample_restore = vk_texture_sample_restore_capture_locked(logical);
+-                    if (draw->sample_restore) {
+-                        draw->restore_shader = shader;
+-                        draw->restore_handle = handle;
+-                        draw->restore_stage = stage;
+-                        draw->restore_resource = resource;
+-                        draw->restore_member = k;
+-                        restoring = 1;
+-                    }
+-                }
+-                if (restoring) {
+-                    if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-                    VkExecGraphicsResult outcome = graphics_restore_sample(ex, draw, &sample);
+-                    if (outcome != VK_EXEC_GRAPHICS_READY) return outcome;
+-                    status = VK_TEXTURE_SAMPLE_READY;
+-                } else if (ordered && status != VK_TEXTURE_SAMPLE_READY) {
+-                    status = vk_texture_resolve_sample_locked(logical,
+-                        VK_TEXTURE_READ_REQUIRED | (resource->exact ? VK_TEXTURE_READ_FORCE_COMPAT : 0), &sample);
+-                }
+-                if (status == VK_TEXTURE_SAMPLE_ABSENT) continue;
+-                if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED || status == VK_TEXTURE_SAMPLE_GONE) {
+-                    if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED &&
+-                        graphics_sample_wait(ex, logical, attempted, pending)) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-                    rt_log("vk: required graphics sample unavailable: status %d stage %d logical slot %d",
+-                           status, stage, logical);
+-                    return ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-                }
+-                if (status != VK_TEXTURE_SAMPLE_READY || !sample.image ||
+-                    (resource->exact && sample.image->skip) ||
+-                    (res_view_type(resource->type) == VK_IMAGE_VIEW_TYPE_3D && sample.image->type == VK_IMAGE_TYPE_2D))
+-                    return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-
+-                GraphicsSample selected = {.shader = shader, .resource = resource, .stage = stage, .member = k,
+-                    .handle = handle, .token = token_of(handle), .sample = sample, .image = *sample.image, .seen = 1};
+-                VkExecGraphicsResult outcome = graphics_sample_admit(&selected, ordered);
+-                if (outcome == VK_EXEC_GRAPHICS_UNAVAILABLE && sample.canonical && !sample.historical && !restoring) {
+-                    status = vk_texture_sample_prepare_locked(native, &sample);
+-                    if (status == VK_TEXTURE_SAMPLE_READY && sample.canonical && sample.image) {
+-                        selected.sample = sample;
+-                        selected.image = *sample.image;
+-                        outcome = graphics_sample_admit(&selected, ordered);
+-                    }
+-                }
+-                if (outcome != VK_EXEC_GRAPHICS_READY) {
+-                    if (outcome == VK_EXEC_GRAPHICS_UNAVAILABLE) {
+-                        if (!restoring && graphics_sample_wait(ex, logical, attempted, pending))
+-                            return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-                        graphics_log_sample(draw, &selected, "has no exact admission receipt");
+-                    }
+-                    return outcome;
+-                }
+-                selected.hold = sample.historical ? NULL :
+-                    vk_texture_present_retain_image(sample.image, sample.image->image);
+-                if (!selected.hold && !sample.historical) {
+-                    if (ordered && (sample.canonical || restoring)) {
+-                        graphics_log_sample(draw, &selected, "has no exact native owner");
+-                        return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-                    }
+-                    return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-                }
+-                uint32_t i = draw->sample_count;
+-                GraphicsSample *grown = realloc(draw->samples, ((size_t)i + 1) * sizeof *grown);
+-                if (!grown) rt_fatal("vk: allocating graphics sample selection");
+-                draw->samples = grown;
+-                selected.sample.image = NULL;
+-                kept = &grown[i];
+-                *kept = selected;
+-                draw->sample_count++;
+-                if (restoring) {
+-                    // Keep the installed native owner after retiring this operation's restore.
+-                    VkTextureRestore *installed = draw->sample_restore;
+-                    draw->sample_restore = NULL;
+-                    vk_texture_unlock();
+-                    vk_texture_restore_cancel(installed);
+-                    vk_texture_lock();
+-                    if (!graphics_sample_prefix_current(draw)) return VK_EXEC_GRAPHICS_INVALIDATED;
++            int logical = NVN_HANDLE_TEX(handle);
++            VkTextureSample sample = {0};
++            int historical = vk_texture_registration_expected_locked(logical, NULL);
++            int native = registered_slot_locked(logical);
++            if (!draw->sample_restore && (historical == VK_TEXTURE_REGISTRATION_ABSENT || (!historical && native < 0)))
++                continue;
++            VkTextureSampleStatus status = VK_TEXTURE_SAMPLE_FALLBACK;
++            if (!historical && !resource->exact) status = graphics_sample_query_locked(native, &sample);
++            if (!draw->sample_restore && status == VK_TEXTURE_SAMPLE_PREPARE && !historical && !resource->exact) {
++                draw->sample_restore = vk_texture_sample_restore_capture_locked(logical);
++                if (draw->sample_restore) {
++                    draw->restore_handle = handle;
++                    draw->restore_resource = r;
++                    draw->restore_member = k;
++                    draw->selected_overlap = overlap;
+                 }
+             }
++            if (draw->sample_restore) {
++                outcome = ordered ? graphics_restore_sample(ex, draw, &sample) : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                if (outcome != VK_EXEC_GRAPHICS_READY) break;
++                status = VK_TEXTURE_SAMPLE_READY;
++            } else if (ordered && status != VK_TEXTURE_SAMPLE_READY)
++                status = vk_texture_resolve_sample_locked(logical,
++                    VK_TEXTURE_READ_REQUIRED | (resource->exact ? VK_TEXTURE_READ_FORCE_COMPAT : 0), &sample);
++            if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED && pending) {
++                VkExecGpaSampleScope *scope = vk_exec_gpa_sample_enter(ex, attempted);
++                vk_texture_sample_wait_gpa_locked(ex, logical);
++                if (vk_exec_gpa_sample_leave(scope)) {
++                    *pending = scope;
++                    outcome = VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                    break;
++                }
++                vk_exec_gpa_sample_cancel(scope);
++            }
++            if (status == VK_TEXTURE_SAMPLE_ABSENT) continue;
++            if (status != VK_TEXTURE_SAMPLE_READY || !sample.image ||
++                (resource->exact && sample.image->skip) ||
++                (res_view_type(resource->type) == VK_IMAGE_VIEW_TYPE_3D && sample.image->type == VK_IMAGE_TYPE_2D)) {
++                outcome = ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                break;
++            }
++            GraphicsSample selected = {.resource = resource, .handle = handle, .sample = sample,
++                                       .token = token_of(handle), .image = *sample.image};
++            outcome = graphics_sample_admit(&selected, ordered);
++            if (outcome != VK_EXEC_GRAPHICS_READY) break;
+             ViewKey key;
+-            if (nvn_stage == NVN_STAGE_FS && vk_ctx()->feedback != VK_FEEDBACK_OFF &&
+-                texture_view_key(&kept->image, &kept->sample.view, kept->sample.has_view, resource->type, 0, &key)) {
++            if (mode != VK_FEEDBACK_OFF && texture_view_key(sample.image, &sample.view, sample.has_view, resource->type, 0, &key)) {
+                 SubRange range = {key.image, key.level0, key.level0 + key.levels, key.layer0, key.layer0 + key.layers};
+-                *overlap |= feedback_overlap(shape->color, &shape->depth, shape->pass_ncolor, &range);
++                overlap |= feedback_overlap(shape->color, &shape->depth, shape->pass_ncolor, &range);
+             }
+-        }
+-    }
+-    return VK_EXEC_GRAPHICS_READY;
+-}
+-
+-static VkExecGraphicsResult graphics_feedback_select(VkExec *ex, VkExecGraphicsDraw *draw,
+-    const VkExecGraphicsPassShape *shape, int ordered, RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+-    int mode = vk_ctx()->feedback;
+-    if (vk_dlaa_swap_img || shape->tonemap_extent.width)
+-        return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-    const GfxShader *const shaders[] = {draw->state.vs, draw->state.ts, draw->state.fs};
+-    const int stages[] = {draw->mesh ? NVN_STAGE_MESH : NVN_STAGE_VS, NVN_STAGE_TASK, NVN_STAGE_FS};
+-    uint32_t overlap = 0;
+-    for (uint32_t i = 0; i < draw->sample_count; ++i) draw->samples[i].seen = 0;
+-    vk_texture_lock();
+-    VkExecGraphicsResult outcome = graphics_sample_prefix_current(draw) ?
+-        VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_INVALIDATED;
+-    for (int stage = 0; stage < 3 && outcome == VK_EXEC_GRAPHICS_READY; ++stage) {
+-        if (!shaders[stage]) continue;
+-        outcome = graphics_stage_samples(ex, draw, shape, shaders[stage], stage, stages[stage], ordered,
+-                                         attempted, pending, &overlap);
+-    }
+-    if (outcome == VK_EXEC_GRAPHICS_READY && !graphics_sample_prefix_current(draw))
+-        outcome = VK_EXEC_GRAPHICS_INVALIDATED;
++            VkTexturePresentSource *hold = sample.historical ? NULL :
++                vk_texture_present_retain_image(sample.image, sample.image->image);
++            if (!hold && !sample.historical) {
++                outcome = ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                break;
++            }
++            uint32_t i = draw->sample_count;
++            GraphicsSample *grown = realloc(draw->samples, ((size_t)i + 1) * sizeof *grown);
++            if (!grown) rt_fatal("vk: allocating graphics sample selection");
++            draw->samples = grown;
++            selected.hold = hold;
++            selected.sample.image = NULL;
++            grown[i] = selected;
++            draw->sample_count++;
++            if (draw->sample_restore) {
++                vk_texture_restore_cancel(draw->sample_restore);
++                draw->sample_restore = NULL;
++            }
++        }
++    }
+     vk_texture_unlock();
+     if (outcome != VK_EXEC_GRAPHICS_READY) return outcome;
+-    if (draw->sample_restore) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-    graphics_prune_samples(draw, 0);
+     if (overlap && !ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+     int reopen = !shape->in_pass || draw->opcode == OP_DRAW_MESH_IND;
+     draw->feedback = feedback_plan_shape(shape->color, &shape->depth, shape->pass_ncolor, overlap,
+@@ -7736,8 +7735,7 @@
+                                                  RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+     VkExecGraphicsResult result = graphics_arguments(ex, draw);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+-    int retained_pass = draw->pass != NULL;
+-    if (!retained_pass) {
++    if (!draw->pass) {
+         switch (vk_exec_graphics_pass_capture(ex, ordered, &draw->pass)) {
+         case VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED: return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+         case VK_EXEC_GRAPHICS_PASS_COMPAT: return VK_EXEC_GRAPHICS_COMPAT;
+@@ -7758,9 +7756,7 @@
+     if (draw->opcode == OP_DRAW_MESH_IND && !ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+     if (draw->opcode == OP_DRAW_MESH_IND && shape->in_pass) return VK_EXEC_GRAPHICS_COMPAT;
+     if (!vk_exec_graphics_pass_current(ex, draw->pass)) {
+-        graphics_log_pass(ex, draw, "pass selection revalidation");
+-        if (retained_pass) return VK_EXEC_GRAPHICS_INVALIDATED;
+-        vk_exec_graphics_pass_cancel(&draw->pass);
++        if (ordered) graphics_log_pass(ex, draw, "ordered pass selection");
+         return ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+     }
+     if (!draw->state.vs) {
+@@ -7789,6 +7785,13 @@
+         if (shape->hud_alpha_attachment && !vk_hud_alpha_pipeline(&state)) draw->hud_incomplete = 1;
+         draw->state = state;
+     }
++    if (!ordered && vk_texture_registration_scope_token()) {
++        const GfxShader *shaders[] = {draw->state.vs, draw->state.fs, draw->state.ts};
++        const int stages[] = {draw->mesh ? NVN_STAGE_MESH : NVN_STAGE_VS, NVN_STAGE_FS, NVN_STAGE_TASK};
++        int historical = 0;
++        for (int i = 0; i < 3 && !historical; i++) flat3d_stage(ex, shaders[i], stages[i], 0, 1, &historical);
++        if (historical) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++    }
+     if (!draw->feedback_selected) {
+         result = graphics_feedback_select(ex, draw, shape, ordered, attempted, pending);
+         if (result != VK_EXEC_GRAPHICS_READY) return result;
+@@ -7812,18 +7815,10 @@
+         if (!draw) rt_fatal("vk: allocating exact graphics draw selection");
+         *draw = (VkExecGraphicsDraw){.program = ex->prog, .program_serial = ex->prog->serial,
+             .registration = vk_texture_registration_publication(), .scene = ex->fence, .opcode = opcode, .payload = payload,
+-            .tex_serial = ex->tex_serial, .texture_pool = ex->tex_pool, .sampler_pool = ex->samp_pool,
+-            .read_position = vk_exec_resource_position()};
++            .tex_serial = ex->tex_serial, .texture_pool = ex->tex_pool, .sampler_pool = ex->samp_pool};
+     }
+     if (!graphics_inputs_match(ex, opcode, payload, draw)) {
+         graphics_log_identity(ex, opcode, payload, draw);
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-    }
+-    RcRegistryPosition now = vk_exec_resource_position();
+-    if (!rc_registry_position_valid(now) || rc_registry_position_compare(draw->read_position, now)) {
+-        rt_log("vk: graphics preparation input moved: submission %llu read %llu/%llu",
+-               (unsigned long long)draw->scene, (unsigned long long)draw->read_position.ordinal,
+-               (unsigned long long)now.ordinal);
+         return VK_EXEC_GRAPHICS_UNAVAILABLE;
+     }
+     VkExecGraphicsResult result = graphics_draw_select(ex, draw, ordered, attempted, pending);
+@@ -7831,6 +7826,11 @@
+         if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+         vk_exec_graphics_draw_release_gpa_inputs(draw);
+         draw->compatibility = 1;
++    } else if (result == VK_EXEC_GRAPHICS_NEEDS_ORDERED && !draw->feedback_selected && !draw->sample_restore) {
++        for (uint32_t i = 0; i < draw->sample_count; i++) vk_texture_present_release(draw->samples[i].hold);
++        free(draw->samples);
++        draw->samples = NULL;
++        draw->sample_count = 0;
+     }
+     return result;
+ }
+@@ -8024,7 +8024,7 @@
+     int flat_needed = 0;
+     if (draw) {
+         for (int i = 0; i < 3; i++)
+-            if (!flat3d_stage(ex, flat_shaders[i], flat_stages[i], 0, &flat_needed)) return 0;
++            if (!flat3d_stage(ex, flat_shaders[i], flat_stages[i], 0, 0, &flat_needed)) return 0;
+     } else if (!flat3d_preflight(ex, flat_shaders, flat_stages, 3)) return 0;
+     if (!ex->in_pass) vk_exec_pass_begin(ex);
+     if (vk_texture_deferred()) return 0;
+@@ -9155,273 +9155,29 @@
+ // reused by every draw (vk_mesh_fb.c), which the barrier before a draw's first dispatch makes safe: the previous
+ // draw's vertex stage has read them by then.
+ //
+-// A conversion worker owns the CPU transformations. The ordered draw obtains the resulting immutable shaders and
+-// prepares their native compute pipelines through the same provider as an ordinary dispatch.
+-typedef enum {
+-    MFB_TRANSFORM_PENDING, MFB_TRANSFORM_READY, MFB_TRANSFORM_STOPPED, MFB_TRANSFORM_TERMINAL,
+-    MFB_TRANSFORM_ATTEMPT_FAILED,
+-} MfbTransformResult;
+-
+-typedef struct {
+-    const GfxShader *ms, *ts;
++// The modules of a program are made once, on a thread of their own, with their compute pipelines (a mesh program of
++// the game is up to 900,000 SPIR-V words, and its pipeline compiles for as long as the mesh pipeline it replaces):
++// until they are ready the program's draws are skipped, like draws whose pipeline is being built. Without background
++// pipeline builds (the probes) they are made at the draw.
++typedef struct MfbCs {
++    const GfxShader *ms, *ts;              // the key: the translated mesh and task shaders (ts NULL: none)
+     MeshFbInfo mi, ti;
+-} MfbTransformKey;
+-
+-typedef struct MfbWorker MfbWorker;
+-typedef struct MfbCs {
+-    MfbTransformKey key;
+-    MfbTransformResult result;
+-    const GfxShader *cs_mesh, *cs_task;
+-    struct MfbCs *next;
+-    MfbWorker *worker;
+-    char failure[160];
++    volatile int32_t state;                // 0 queued or being made, 1 ready, -1 failed
++    const GfxShader *cs_mesh, *cs_task;    // the compute modules (gfx_shader_own)
++    struct MfbCs *next;                    // the worker's queue
+ } MfbCs;
+-
+-struct MfbWorker {
+-    PlatThread *thread;
+-    int raised;
+-};
+-
+-typedef struct {
+-    const MfbCs *transform;
+-    uint32_t mask;
+-    uint8_t type[32];
+-    const GfxShader *vs;
+-} MfbVs;
+-
++typedef struct { const GfxShader *ms; uint32_t mask; uint8_t type[32]; const GfxShader *vs; } MfbVs;
+ #define MFB_TAB 4096
+ static MfbCs *mfb_cs_tab[MFB_TAB];
+ static MfbVs mfb_vs_tab[MFB_TAB];
+ static struct {
+     PlatMutex lock;
+     PlatCond wake;
+-    MfbWorker workers[4];
+-    unsigned threads, active_inline;
+-    int closed, joining, joined;
++    int threads, busy;                     // workers started, workers making a program now
+     MfbCs *head, *tail;
+-} MFB = {.lock = PLAT_MUTEX_INIT, .wake = PLAT_COND_INIT};
+-
+-static int mfb_worker_count(void);
+-static const GfxShader *mfb_module(const MfbTransformKey *key, int stage, char *err, size_t cap, int *retryable);
+-
+-static int mfb_transform_key(VkExec *ex, const GfxShader *ms, const GfxShader *ts, MfbTransformKey *key,
+-                             char *failure, size_t capacity) {
+-    *key = (MfbTransformKey){.ms = ms, .ts = ts};
+-    const uint8_t *ctl, *code;
+-    uint32_t len;
+-    if (!find_stage_scan(ex->prog, NVN_STAGE_MESH, &ctl, &code, &len) || len < 0x80) {
+-        snprintf(failure, capacity, "missing mesh program header");
+-        return 0;
+-    }
+-    if (!meshfb_info(ctl, code, NVN_STAGE_MESH, &key->mi, failure, capacity)) return 0;
+-    if (key->mi.has_task != !!ts) {
+-        snprintf(failure, capacity, "mesh payload expects a different task stage");
+-        return 0;
+-    }
+-    if (ts) {
+-        if (!find_stage_scan(ex->prog, NVN_STAGE_TASK, &ctl, &code, &len)) {
+-            snprintf(failure, capacity, "missing task program header");
+-            return 0;
+-        }
+-        if (!meshfb_info(ctl, code, NVN_STAGE_TASK, &key->ti, failure, capacity)) return 0;
+-    }
+-    return 1;
+-}
+-
+-// The only persistent cache key is the immutable original shader pair plus the validated program layout.
+-static int mfb_key_equal(const MfbTransformKey *a, const MfbTransformKey *b) {
+-    return a->ms == b->ms && a->ts == b->ts &&
+-        !memcmp(&a->mi, &b->mi, sizeof a->mi) && !memcmp(&a->ti, &b->ti, sizeof a->ti);
+-}
+-
+-static unsigned mfb_cache_index(const MfbTransformKey *key) {
+-    unsigned at = (unsigned)((((uintptr_t)key->ms >> 4) * 0x9e3779b1u) ^
+-                             (((uintptr_t)key->ts >> 4) * 0x85ebca6bu)) & (MFB_TAB - 1);
+-    for (unsigned n = 0; n < MFB_TAB; n++, at = (at + 1) & (MFB_TAB - 1))
+-        if (!mfb_cs_tab[at] || mfb_key_equal(key, &mfb_cs_tab[at]->key)) return at;
+-    return MFB_TAB;
+-}
+-
+-static int mfb_transform_stopped(void) {
+-    return vk_sync_stopping() || vk_device_is_lost();
+-}
+-
+-static void mfb_publish_transform(MfbCs *entry) {
+-    char failure[sizeof entry->failure] = {0};
+-    int retryable = 0;
+-    const GfxShader *mesh = mfb_module(&entry->key, NVN_STAGE_MESH, failure, sizeof failure, &retryable);
+-    const GfxShader *task = mesh && entry->key.ts ?
+-        mfb_module(&entry->key, NVN_STAGE_TASK, failure, sizeof failure, &retryable) : NULL;
+-    int complete = mesh && (!entry->key.ts || task);
+-    plat_mutex_lock(&MFB.lock);
+-    MfbWorker *worker = entry->worker;
+-    if (worker && worker->raised) {
+-        plat_thread_set_priority(worker->thread, PLAT_PRIO_BELOW_NORMAL);
+-        worker->raised = 0;
+-    }
+-    entry->worker = NULL;
+-    if (MFB.closed || mfb_transform_stopped()) entry->result = MFB_TRANSFORM_STOPPED;
+-    else if (complete) {
+-        entry->cs_mesh = mesh;
+-        entry->cs_task = task;
+-        mesh = task = NULL;
+-        entry->result = MFB_TRANSFORM_READY;
+-    } else {
+-        snprintf(entry->failure, sizeof entry->failure, "%s", failure[0] ? failure : "conversion refused");
+-        entry->result = retryable ? MFB_TRANSFORM_ATTEMPT_FAILED : MFB_TRANSFORM_TERMINAL;
+-    }
+-    plat_cond_broadcast(&MFB.wake);
+-    plat_mutex_unlock(&MFB.lock);
+-
+-    // These shaders were never installed in a pipeline key. Published shaders are retired after that cache.
+-    gfx_shader_release_private(mesh);
+-    gfx_shader_release_private(task);
+-    if (!worker) {
+-        plat_mutex_lock(&MFB.lock);
+-        MFB.active_inline--;
+-        plat_cond_broadcast(&MFB.wake);
+-        plat_mutex_unlock(&MFB.lock);
+-    }
+-}
+-
+-static void mfb_worker(void *context) {
+-    MfbWorker *worker = context;
+-    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
+-    for (;;) {
+-        plat_mutex_lock(&MFB.lock);
+-        while (!MFB.closed && !MFB.head) plat_cond_wait(&MFB.wake, &MFB.lock);
+-        if (MFB.closed) { plat_mutex_unlock(&MFB.lock); return; }
+-        MfbCs *entry = MFB.head;
+-        if (!(MFB.head = entry->next)) MFB.tail = NULL;
+-        entry->next = NULL;
+-        entry->worker = worker;
+-        plat_mutex_unlock(&MFB.lock);
+-        mfb_publish_transform(entry);
+-    }
+-}
+-
+-static void mfb_promote_locked(MfbCs *entry) {
+-    if (entry->worker) {
+-        MfbWorker *worker = entry->worker;
+-        if (!worker->raised) {
+-            plat_thread_set_priority(worker->thread, PLAT_PRIO_NORMAL);
+-            worker->raised = 1;
+-        }
+-        return;
+-    }
+-    if (entry == MFB.head) return;
+-    for (MfbCs *prior = MFB.head; prior && prior->next; prior = prior->next) {
+-        if (prior->next != entry) continue;
+-        prior->next = entry->next;
+-        if (MFB.tail == entry) MFB.tail = prior;
+-        entry->next = MFB.head;
+-        MFB.head = entry;
+-        break;
+-    }
+-}
+-
+-// allow_start is set only inside the parked ordered owner. A frontend probe never starts native or CPU work.
+-static MfbTransformResult mfb_transform_prepare(const MfbTransformKey *key, int allow_start, MfbCs **use) {
+-    *use = NULL;
+-    if (mfb_transform_stopped()) return MFB_TRANSFORM_STOPPED;
+-    if (allow_start) plat_mutex_lock(&MFB.lock);
+-    else if (!plat_mutex_trylock(&MFB.lock)) return MFB_TRANSFORM_PENDING;
+-    if (MFB.closed || mfb_transform_stopped()) {
+-        plat_mutex_unlock(&MFB.lock);
+-        return MFB_TRANSFORM_STOPPED;
+-    }
+-    unsigned at = mfb_cache_index(key);
+-    if (at == MFB_TAB) {
+-        plat_mutex_unlock(&MFB.lock);
+-        return MFB_TRANSFORM_TERMINAL;
+-    }
+-    MfbCs *entry = mfb_cs_tab[at];
+-    int inline_conversion = 0;
+-    if (allow_start && (!entry || entry->result == MFB_TRANSFORM_ATTEMPT_FAILED)) {
+-        if (!entry) {
+-            entry = calloc(1, sizeof *entry);
+-            if (!entry) {
+-                plat_mutex_unlock(&MFB.lock);
+-                return MFB_TRANSFORM_ATTEMPT_FAILED;
+-            }
+-            mfb_cs_tab[at] = entry;
+-        }
+-        *entry = (MfbCs){.key = *key, .result = MFB_TRANSFORM_PENDING};
+-        if (!MFB.threads) {
+-            for (int i = 0, wanted = mfb_worker_count(); i < wanted; i++) {
+-                MfbWorker *worker = &MFB.workers[MFB.threads];
+-                worker->thread = plat_thread_new(mfb_worker, worker, "mesh transform");
+-                if (!worker->thread) break;
+-                MFB.threads++;
+-            }
+-        }
+-        if (MFB.threads) {
+-            if (MFB.tail) MFB.tail->next = entry;
+-            else MFB.head = entry;
+-            MFB.tail = entry;
+-            plat_cond_signal(&MFB.wake);
+-        } else {
+-            MFB.active_inline++;
+-            inline_conversion = 1;
+-        }
+-    }
+-    *use = entry;
+-    MfbTransformResult result = entry ? entry->result : MFB_TRANSFORM_PENDING;
+-    if (allow_start && entry && result == MFB_TRANSFORM_PENDING && !inline_conversion)
+-        mfb_promote_locked(entry);
+-    plat_mutex_unlock(&MFB.lock);
+-    if (!inline_conversion) return result;
+-    mfb_publish_transform(entry);
+-    plat_mutex_lock(&MFB.lock);
+-    result = entry->result;
+-    plat_mutex_unlock(&MFB.lock);
+-    return result;
+-}
+-
+-static MfbTransformResult mfb_transform_wait(MfbCs *entry) {
+-    plat_mutex_lock(&MFB.lock);
+-    while (!MFB.closed && !mfb_transform_stopped() && entry->result == MFB_TRANSFORM_PENDING)
+-        plat_cond_wait_ms(&MFB.wake, &MFB.lock, 100);
+-    MfbTransformResult result = MFB.closed || mfb_transform_stopped() ? MFB_TRANSFORM_STOPPED : entry->result;
+-    plat_mutex_unlock(&MFB.lock);
+-    return result;
+-}
+-
+-void vk_exec_draw_mfb_stop(void) {
+-    plat_mutex_lock(&MFB.lock);
+-    while (MFB.joining) plat_cond_wait(&MFB.wake, &MFB.lock);
+-    if (MFB.joined) { plat_mutex_unlock(&MFB.lock); return; }
+-    MFB.closed = MFB.joining = 1;
+-    for (MfbCs *entry = MFB.head; entry; entry = entry->next) entry->result = MFB_TRANSFORM_STOPPED;
+-    MFB.head = MFB.tail = NULL;
+-    unsigned threads = MFB.threads;
+-    plat_cond_broadcast(&MFB.wake);
+-    plat_mutex_unlock(&MFB.lock);
+-    for (unsigned i = 0; i < threads; i++) plat_thread_join(MFB.workers[i].thread);
+-    plat_mutex_lock(&MFB.lock);
+-    while (MFB.active_inline) plat_cond_wait(&MFB.wake, &MFB.lock);
+-    MFB.joining = 0;
+-    MFB.joined = 1;
+-    plat_cond_broadcast(&MFB.wake);
+-    plat_mutex_unlock(&MFB.lock);
+-}
+-
+-// The backend calls only after stopping replay and healthy shared pipeline teardown.
+-void vk_exec_draw_mfb_shutdown(void) {
+-    if (vk_device_is_lost()) return;
+-    vk_exec_draw_mfb_stop();
+-    for (unsigned i = 0; i < MFB_TAB; i++) {
+-        MfbCs *entry = mfb_cs_tab[i];
+-        if (entry) {
+-            gfx_shader_release_private(entry->cs_task);
+-            gfx_shader_release_private(entry->cs_mesh);
+-            free(entry);
+-            mfb_cs_tab[i] = NULL;
+-        }
+-        gfx_shader_release_private(mfb_vs_tab[i].vs);
+-        mfb_vs_tab[i] = (MfbVs){0};
+-    }
+-}
++    uint64_t made, failed, pending_skips;
++    uint64_t first_ms, drained;            // the first program's queueing; the queue has emptied once (logged)
++} MFB = {.lock = PLAT_MUTEX_INIT};
+ 
+ static uint32_t mfb_binding_base(const GfxShader *s) {   // one past the highest binding the module declares
+     uint64_t n;
+@@ -9436,146 +9192,157 @@
+     return top + 1;
+ }
+ 
+-static int mfb_worker_count(void) {
+-    const char *v = cfg_value("NX2NAVI_MESH_FALLBACK_WORKERS");
+-    int n = strcmp(v, "auto") ? atoi(v) : (int)plat_cpu_usable() / 4;
+-    return n < 1 ? 1 : n > 4 ? 4 : n;
+-}
+-
+-static const GfxShader *mfb_module(const MfbTransformKey *e, int stage, char *err, size_t cap, int *retryable) {
++// The compute module of stage (6 task, 7 mesh) of e, as a shader of the runtime's own with the stage's resources and
++// the fallback's buffers.
++static const GfxShader *mfb_module(const MfbCs *e, int stage, char *err, size_t cap) {
+     const GfxShader *src = stage == 6 ? e->ts : e->ms;
+     uint64_t n, on = 0;
+     const uint32_t *w = gfx_shader_spirv(src, &n);
+     uint32_t base = mfb_binding_base(src);
+     uint32_t *out = stage == 6 ? meshfb_task_cs(w, n, &e->ti, base, &on, err, cap)
+                                : meshfb_mesh_cs(w, n, &e->mi, base, e->ti.payload_bytes / 4, &on, err, cap);
+-    if (!out) {
+-        *retryable = !strcmp(err, "out of memory");
+-        return NULL;
+-    }
++    if (!out) return NULL;
+     static const int task_slots[1] = {MESHFB_CB_TASK}, mesh_slots[3] = {MESHFB_CB_TASK, MESHFB_CB_MESH, MESHFB_CB_LIST};
+     char *res = stage == 6 ? meshfb_res_json(gfx_shader_res_json(src), base, task_slots, 1)
+               : e->mi.has_task ? meshfb_res_json(gfx_shader_res_json(src), base, mesh_slots, 3)
+                                : meshfb_res_json(gfx_shader_res_json(src), base + 1, mesh_slots + 1, 1);
+     const GfxShader *s = res ? gfx_shader_own(out, on, res) : NULL;
+-    if (!s) {
+-        *retryable = 1;
+-        snprintf(err, cap, "could not own the transformed shader and reflection");
+-    }
++    if (!s) snprintf(err, cap, "the converted module or its reflection is malformed");
+     free(out), free(res);
+     return s;
+ }
+ 
++static void mfb_make(MfbCs *e) {
++    char err[200] = "";
++    const VkPipeInfo *info;
++    int ok = (e->cs_mesh = mfb_module(e, 7, err, sizeof err)) != NULL;
++    if (ok && e->ts) ok = (e->cs_task = mfb_module(e, 6, err, sizeof err)) != NULL;
++    if (ok && !vk_pipeline_compute(e->cs_mesh, &info)) ok = 0, snprintf(err, sizeof err, "the mesh stage's compute pipeline failed");
++    if (ok && e->ts && !vk_pipeline_compute(e->cs_task, &info)) ok = 0, snprintf(err, sizeof err, "the task stage's compute pipeline failed");
++    plat_mutex_lock(&MFB.lock);
++    uint64_t nth = ok ? ++MFB.made : ++MFB.failed;
++    plat_mutex_unlock(&MFB.lock);
++    if (!ok && (nth <= 8 || !(nth & (nth - 1))))
++        rt_log("vk: mesh fallback: a program's modules could not be made (%s): its draws are skipped (%llu such programs)", err,
++               (unsigned long long)nth);
++    __atomic_store_n(&e->state, ok ? 1 : -1, __ATOMIC_RELEASE);
++}
++
++// The programs queued at their first draws are made by NX2NAVI_MESH_FALLBACK_WORKERS threads (auto: one for each 4
++// logical processors, 1 to 4). A place's mesh programs all arrive in its first frames and each one's draws are left
++// out until its compute pipelines are built (up to seconds each on some drivers), so with one thread the foliage of a
++// first visit filled in one program at a time. The first time the queue empties the log says how long it took.
++static int mfb_worker_count(void) {
++    const char *v = cfg_value("NX2NAVI_MESH_FALLBACK_WORKERS");
++    int n = strcmp(v, "auto") ? atoi(v) : (int)plat_cpu_usable() / 4;
++    return n < 1 ? 1 : n > 4 ? 4 : n;
++}
++
++static void mfb_worker(void *arg) {
++    (void)arg;
++    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);   // as the pipeline workers' optimised builds: the game's threads go first
++    for (;;) {
++        plat_mutex_lock(&MFB.lock);
++        while (!MFB.head) plat_cond_wait(&MFB.wake, &MFB.lock);
++        MfbCs *e = MFB.head;
++        if (!(MFB.head = e->next)) MFB.tail = NULL;
++        MFB.busy++;
++        plat_mutex_unlock(&MFB.lock);
++        mfb_make(e);
++        plat_mutex_lock(&MFB.lock);
++        if (!--MFB.busy && !MFB.head && !MFB.drained++)
++            rt_log("vk: mesh fallback: %llu programs made (%llu refused) on %d threads, the queue empty %llu ms after the "
++                   "first program was queued (NX2NAVI_MESH_FALLBACK_WORKERS)", (unsigned long long)MFB.made,
++                   (unsigned long long)MFB.failed, MFB.threads, (unsigned long long)(plat_now_ms() - MFB.first_ms));
++        plat_mutex_unlock(&MFB.lock);
++    }
++}
++
++// The entry of (ms, ts), made and queued at its first draw; NULL (logged) when the program's layout is not carried.
++static MfbCs *mfb_cs_get(VkExec *ex, const GfxShader *ms, const GfxShader *ts) {
++    uint32_t i = (uint32_t)((((uintptr_t)ms >> 4) * 0x9e3779b1u) ^ (((uintptr_t)ts >> 4) * 0x85ebca6bu)) & (MFB_TAB - 1);
++    for (uint32_t k = 0; k < MFB_TAB; k++, i = (i + 1) & (MFB_TAB - 1)) {
++        MfbCs *e = mfb_cs_tab[i];
++        if (e && (e->ms != ms || e->ts != ts)) continue;
++        if (e) return e;
++        const uint8_t *ctl, *code;
++        uint32_t len;
++        char err[160] = "";
++        e = calloc(1, sizeof *e);
++        if (!e) rt_fatal("vk: out of memory");
++        e->ms = ms, e->ts = ts, e->state = -1;
++        mfb_cs_tab[i] = e;   // a program that is refused is not looked at again
++        int ok = find_stage_scan(ex->prog, NVN_STAGE_MESH, &ctl, &code, &len) && len >= 0x80 &&
++                 meshfb_info(ctl, code, 7, &e->mi, err, sizeof err);
++        if (ok && ts) ok = find_stage_scan(ex->prog, NVN_STAGE_TASK, &ctl, &code, &len) && meshfb_info(ctl, code, 6, &e->ti, err, sizeof err);
++        if (ok && e->mi.has_task != (ts != NULL)) ok = 0, snprintf(err, sizeof err, "the mesh stage %s a task stage and the program has %s",
++                                                                   e->mi.has_task ? "expects" : "does not expect", ts ? "one" : "none");
++        if (!ok) {
++            warn_once(W_MESH, "mesh fallback: a program is not carried (%s): its draws are skipped", *err ? err : "no stage data");
++            return e;
++        }
++        e->state = 0;
++        if (!vk_pipeline_async_on()) {
++            mfb_make(e);
++            return e;
++        }
++        plat_mutex_lock(&MFB.lock);
++        if (!MFB.threads) {
++            plat_cond_init(&MFB.wake);
++            MFB.first_ms = plat_now_ms();
++            for (int w = mfb_worker_count(); w > 0; w--) {
++                PlatThread *t = plat_thread_new(mfb_worker, NULL, "mesh fallback");
++                if (t) plat_thread_detach(t), MFB.threads++;
++            }
++            if (!MFB.threads) rt_fatal("vk: mesh fallback: cannot start a worker thread");
++        }
++        if (MFB.tail) MFB.tail->next = e;
++        else MFB.head = e;
++        MFB.tail = e;
++        plat_cond_signal(&MFB.wake);
++        plat_mutex_unlock(&MFB.lock);
++        return e;
++    }
++    rt_fatal("vk: mesh fallback: more than %d task and mesh program pairs", MFB_TAB);
++}
++
++// The vertex stage that draws e's mesh buffer slots for fragment shader fs: an output for every input fs reads, in
++// its type.
+ static const GfxShader *mfb_vs_get(const MfbCs *e, const GfxShader *fs) {
+     GfxShaderIo fin[32];
+     uint8_t type[32] = {0};
+     uint32_t mask = fs ? gfx_shader_inputs(fs, fin) : 0;
+     for (int g = 0; g < 32; g++)
+         if (mask >> g & 1) type[g] = fin[g].type;
+-    uint32_t i = (uint32_t)((((uintptr_t)e >> 4) * 0x9e3779b1u) ^ (mask * 0x85ebca6bu)) & (MFB_TAB - 1);
++    uint32_t i = (uint32_t)((((uintptr_t)e->ms >> 4) * 0x9e3779b1u) ^ (mask * 0x85ebca6bu)) & (MFB_TAB - 1);
+     for (uint32_t k = 0; k < MFB_TAB; k++, i = (i + 1) & (MFB_TAB - 1)) {
+         MfbVs *v = &mfb_vs_tab[i];
+-        if (v->transform && (v->transform != e || v->mask != mask || memcmp(v->type, type, 32))) continue;
+-        if (v->transform) return v->vs;
++        if (v->ms && (v->ms != e->ms || v->mask != mask || memcmp(v->type, type, 32))) continue;
++        if (v->ms) return v->vs;
+         static const char res[] = "{\"key\":\"meshfb\",\"stage\":\"vs\",\"notes\":[],\"cbufs\":[],\"sbufs\":[{\"binding\": 1, "
+                                   "\"slot\": -1, \"cb_slot\": 66, \"cb_offset\": 0, \"flags\": 0}],\"textures\":[],\"images\":[]}";
+         _Static_assert(MESHFB_CB_MESH == 66, "the vertex stage's reflection names the mesh buffer");
+         uint64_t n = 0;
+-        uint32_t *w = meshfb_vs(&e->key.mi, mask, type, &n);
+-        const GfxShader *vs = w ? gfx_shader_own(w, n, res) : NULL;
++        uint32_t *w = meshfb_vs(&e->mi, mask, type, &n);
++        v->ms = e->ms, v->mask = mask, memcpy(v->type, type, 32);
++        v->vs = w ? gfx_shader_own(w, n, res) : NULL;
+         free(w);
+-        if (!vs) return NULL;
+-        *v = (MfbVs){.transform = e, .mask = mask, .vs = vs};
+-        memcpy(v->type, type, sizeof type);
+-        return vs;
++        if (!v->vs) warn_once(W_MESH, "mesh fallback: a vertex stage could not be made: its draws are skipped");
++        return v->vs;
+     }
+     rt_fatal("vk: mesh fallback: more than %d vertex stages", MFB_TAB);
+-}
+-
+-typedef struct {
+-    const MfbTransformKey *key;
+-    MfbCs *entry;
+-    MfbTransformResult result;
+-} MfbTransformWork;
+-
+-static int mfb_transform_parked(void *opaque) {
+-    MfbTransformWork *work = opaque;
+-    work->result = mfb_transform_prepare(work->key, 1, &work->entry);
+-    if (work->result == MFB_TRANSFORM_PENDING) work->result = mfb_transform_wait(work->entry);
+-    return work->result != MFB_TRANSFORM_STOPPED;
+-}
+-
+-static VkExecGraphicsResult mfb_transform_ready(VkExec *ex, const MfbTransformKey *key, int ordered, MfbCs **out) {
+-    if (*out) return VK_EXEC_GRAPHICS_READY;
+-    MfbTransformWork work = {.key = key};
+-    work.result = mfb_transform_prepare(key, 0, &work.entry);
+-    if (work.result == MFB_TRANSFORM_PENDING || work.result == MFB_TRANSFORM_ATTEMPT_FAILED) {
+-        if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-        VkSyncProgressResult progress = vk_exec_graphics_progress_prepare(ex, mfb_transform_parked, &work);
+-        if (progress != VK_SYNC_PROGRESS_COMPLETE)
+-            return progress == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED;
+-    }
+-    if (work.result == MFB_TRANSFORM_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
+-    if (work.result == MFB_TRANSFORM_READY) {
+-        *out = work.entry;
+-        return VK_EXEC_GRAPHICS_READY;
+-    }
+-    rt_log("vk: mesh stage conversion failed (%s)", work.entry && work.entry->failure[0] ?
+-           work.entry->failure : "no usable transform owner");
+-    return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-}
+-
+-typedef struct {
+-    const GfxShader *shader;
+-    VkPipeline pipeline;
+-    const VkPipeInfo *info;
+-    VkExecGraphicsScratch *scratch;
+-} MfbPhaseUse;
+-
+-typedef struct {
+-    MfbPhaseUse *phase;
+-    VkComputePipelineResult result;
+-    VkComputePipelinePending pending;
+-} MfbCompiler;
+-
+-static int mfb_compute_parked(void *opaque) {
+-    MfbCompiler *compiler = opaque;
+-    MfbPhaseUse *phase = compiler->phase;
+-    do {
+-        compiler->result = vk_pipeline_compute_prepare(phase->shader, 1, &phase->pipeline, &phase->info,
+-                                                       &compiler->pending);
+-        if (compiler->result != VK_COMPUTE_PENDING) return compiler->result != VK_COMPUTE_STOPPED;
+-    } while (vk_pipeline_compute_wait(&compiler->pending));
+-    compiler->result = VK_COMPUTE_STOPPED;
+-    return 0;
+-}
+-
+-static VkExecGraphicsResult mfb_compute_ready(VkExec *ex, MfbPhaseUse *phase, int ordered) {
+-    if (!phase->shader || (phase->pipeline && phase->info)) return VK_EXEC_GRAPHICS_READY;
+-    MfbCompiler compiler = {.phase = phase};
+-    compiler.result = vk_pipeline_compute_prepare(phase->shader, 0, &phase->pipeline, &phase->info, &compiler.pending);
+-    if (compiler.result == VK_COMPUTE_PENDING) {
+-        if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-        VkSyncProgressResult progress = vk_exec_graphics_progress_prepare(ex, mfb_compute_parked, &compiler);
+-        if (progress != VK_SYNC_PROGRESS_COMPLETE)
+-            return progress == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED;
+-    }
+-    if (compiler.result == VK_COMPUTE_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
+-    if (compiler.result == VK_COMPUTE_READY && phase->pipeline && phase->info &&
+-        (!phase->info->pool || pool_on())) return VK_EXEC_GRAPHICS_READY;
+-    rt_log("vk: transformed mesh compute dependency failed (%s, Vulkan %d)",
+-           compiler.pending.failure ? compiler.pending.failure : "unusable compute layout", compiler.pending.error);
+-    return VK_EXEC_GRAPHICS_UNAVAILABLE;
+ }
+ 
+ // One of the draw's compute dispatches: module cs with the bindings of NVN stage `stage`, its group counts read from
+ // the record at `at`. 0 when its pipeline is not there.
+-static int mfb_dispatch(VkExec *ex, const MfbPhaseUse *phase, int stage, VkBuffer rec, VkDeviceSize at) {
+-    const GfxShader *cs = phase->shader;
++static int mfb_dispatch(VkExec *ex, const GfxShader *cs, int stage, VkBuffer rec, VkDeviceSize at) {
++    const VkPipeInfo *info = NULL;
++    VkPipeline p = RWT_CALL(RWT_STAGE_PIPELINE, vk_pipeline_compute(cs, &info));
++    if (!p || !info || (info->pool && !pool_on())) return 0;
+     if (!flat3d_preflight(ex, &cs, &stage, 1)) return 0;
+-    bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, phase->pipeline);
++    bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+     ex->dc->mfb_stage = stage;
+-    bind_resources(ex, phase->info);
++    bind_resources(ex, info);
+     ex->dc->mfb_stage = 0;
+     if (vk_texture_deferred() || vk_exec_recording_failed()) return 0;
+     VkPassMark *m = dispatch_mark(ex, cs, 0, 0, 0);
+@@ -9589,7 +9356,6 @@
+ // A mesh draw of `count` workgroups, or of the count in the game's record at ind (4 bytes, GPU-written).
+ static void mfb_draw(VkExec *ex, uint32_t count, const VkMemSpan *ind) {
+     DrawCtx *const cx = ex->dc;
+-    uint32_t opcode = ind ? OP_DRAW_MESH_IND : OP_DRAW_MESH;
+     if (ex->render_disabled) {
+         vk_cond_draws_skip += ex->has_render_cond;
+         draw_skipped(ex, 1, SK_DISABLED);
+@@ -9611,26 +9377,19 @@
+         return;
+     }
+     if (!ms || (has_ts && !ts) || (has_fs && !fs)) { draw_skipped(ex, 1, SK_SHADER_FAILED); return; }
+-    MfbTransformKey key;
+-    MfbCs *c = NULL;
+-    char failure[160] = {0};
+-    if (!mfb_transform_key(ex, ms, ts, &key, failure, sizeof failure)) {
+-        vk_exec_required_graphics_unavailable(ex, opcode, failure);
+-        return;
+-    }
+-    VkExecGraphicsResult prepared = mfb_transform_ready(ex, &key, 1, &c);
+-    MfbPhaseUse task = {.shader = c ? c->cs_task : NULL}, mesh = {.shader = c ? c->cs_mesh : NULL};
+-    if (prepared == VK_EXEC_GRAPHICS_READY) prepared = mfb_compute_ready(ex, &task, 1);
+-    if (prepared == VK_EXEC_GRAPHICS_READY) prepared = mfb_compute_ready(ex, &mesh, 1);
+-    if (prepared == VK_EXEC_GRAPHICS_STOPPED) return;
+-    if (prepared != VK_EXEC_GRAPHICS_READY) {
+-        vk_exec_required_graphics_unavailable(ex, opcode, "required transformed mesh compute dependencies");
+-        return;
+-    }
+-    const GfxShader *vs = mfb_vs_get(c, fs);
++    MfbCs *c = mfb_cs_get(ex, ms, ts);
++    int state = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
++    if (!state && !vk_exec_targets_recent(ex, pipe_skip_mode() >= 1)) {
++        // a target the game does not render every frame: the draw may not come again, so it waits for its modules
++        // from the frame's wait pool, as such a draw waits for a pipeline (prepare_draw_ex)
++        uint64_t *pool = frame_wait(), t0 = kern_now_ns();
++        while (!state && pool_ms(pool, t0)) plat_sleep_ms(1), state = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
++        pool_charge(pool, t0);
++    }
++    if (!state) { MFB.pending_skips++; draw_skipped(ex, 1, SK_PIPE_PENDING); return; }
++    const GfxShader *vs = state > 0 ? mfb_vs_get(c, fs) : NULL;
+     if (!vs || !vk_meshfb_init()) { draw_skipped(ex, 1, SK_PIPE_FAILED); return; }
+-    const MeshFbInfo *mi = &c->key.mi, *ti = &c->key.ti;
+-    uint32_t verts = mi->maxp * mi->ipp, slot_words = meshfb_slot_words(mi);
++    uint32_t verts = c->mi.maxp * c->mi.ipp, slot_words = meshfb_slot_words(&c->mi);
+     uint32_t most = vk_ctx()->props.limits.maxComputeWorkGroupCount[0];
+     if (count > most) count = most;   // a count the GPU wrote is not looked at here: the dispatch reads it as it is
+     VkBuffer rec;
+@@ -9641,27 +9400,21 @@
+     ex->recorded += (uint32_t)cmds;
+     vk_exec_barrier(ex);
+     if (ts) {
+-        if (!mfb_dispatch(ex, &task, NVN_STAGE_TASK, rec, at)) {
+-            vk_exec_required_graphics_unavailable(ex, opcode, "transformed task inputs unavailable after recording");
+-            return;
+-        }
++        if (!mfb_dispatch(ex, c->cs_task, NVN_STAGE_TASK, rec, at)) { draw_skipped(ex, 1, SK_PIPE_FAILED); return; }
+         vk_exec_barrier(ex);
+-        vk_meshfb_scan(ex->cb, at, ti->payload_bytes / 4, ti->threads, slot_words, verts);
++        vk_meshfb_scan(ex->cb, at, c->ti.payload_bytes / 4, c->ti.threads, slot_words, verts);
+         compute_bindings_disturbed(cx);   // the scan bound its own
+         ex->recorded += 4;
+         vk_exec_barrier(ex);
+     }
+-    if (!mfb_dispatch(ex, &mesh, NVN_STAGE_MESH, rec, at + 16)) {
+-        vk_exec_required_graphics_unavailable(ex, opcode, "transformed mesh inputs unavailable after recording");
+-        return;
+-    }
++    if (!mfb_dispatch(ex, c->cs_mesh, NVN_STAGE_MESH, rec, at + 16)) { draw_skipped(ex, 1, SK_PIPE_FAILED); return; }
+     vk_exec_barrier(ex);
+     vk_meshfb_note(ex->cb, at);
+     ex->recorded++;
+     vk_exec_barrier(ex);
+     cx->c0_binst = 0;
+     cx->mfb_cur_vs = vs;
+-    int prim = mi->ipp == 1 ? NVN_DRAW_PRIMITIVE_POINTS : mi->ipp == 2 ? NVN_DRAW_PRIMITIVE_LINES : NVN_DRAW_PRIMITIVE_TRIANGLES;
++    int prim = c->mi.ipp == 1 ? NVN_DRAW_PRIMITIVE_POINTS : c->mi.ipp == 2 ? NVN_DRAW_PRIMITIVE_LINES : NVN_DRAW_PRIMITIVE_TRIANGLES;
+     if (!prepare_draw_ex(ex, prim, 0x7fffffff, 0, 2, 0)) return;
+     vk_exec_frame.draws++;
+     vkCmdDrawIndirect(ex->cb, rec, at + 32, 1, sizeof(VkDrawIndirectCommand));

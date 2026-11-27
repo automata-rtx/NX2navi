@@ -1,0 +1,23 @@
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -297,6 +297,20 @@
+     VK_EXEC_GRAPHICS_INVALIDATED,
+ } VkExecGraphicsResult;
+ 
++typedef struct VkExecPoolGrant VkExecPoolGrant;
++typedef struct {
++    const VkPipeInfo *info;
++    VkExecPoolGrant *grant;
++    uint32_t opcode;
++} VkExecPoolBindScope;
++uint32_t vk_exec_pool_shader_kinds(const GfxShader *shader);
++VkExecGraphicsResult vk_exec_pool_prepare_info(VkExec *ex, uint32_t required_kinds, VkExecPoolGrant **grant,
++    int ordered, int allow_prefix, RcRegistryPosition attempted, struct VkExecGpaSampleScope **pending,
++    VkExecGraphicsPass *pass);
++int vk_exec_pool_grant_current(const VkExec *ex, const VkExecPoolGrant *grant);
++void vk_exec_pool_grant_release(VkExecPoolGrant **grant);
++VkExecPoolBindScope vk_exec_pool_bind_enter(VkExecPoolBindScope scope);
++
+ // Workers receive a Ready manifest. An initial group-front probe never grows or records; the submitting
+ // thread resumes any retained manifest on the original draw if an ordered dependency is needed.
+ VkExecGraphicsResult vk_exec_graphics_draw_prepare(VkExec *ex, uint32_t opcode, const void *payload,

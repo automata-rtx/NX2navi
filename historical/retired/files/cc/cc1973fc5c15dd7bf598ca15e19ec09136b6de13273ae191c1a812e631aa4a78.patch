@@ -1,0 +1,122 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4760,6 +4760,17 @@
+                                             VkPipeline pipeline, const VkPipeInfo *info) {
+     const VkExecDispatch *dispatch = dispatch_current;
+     EffectDeclaration *d = effect_current;
++    const int trace = cfg_get("NX2NAVI_PROBE_ORDERED_UBO_MERGE") != NULL;
++    if (trace && d && d->gpa) {
++        const EffectInputCapture *input = d->capture[NVN_STAGE_CS];
++        rt_log("vk: GPA donor writer %llu/%llu program %llu scope %d/%u unknown %d ranges %u paired %d "
++               "narrowed %d module %d selected %d/%d/%d dims %u,%u,%u",
++               (unsigned long long)d->position.scene, (unsigned long long)d->position.ordinal,
++               (unsigned long long)d->program_serial, d->gpa_prepared, d->gpa_stage, d->gpa_unknown, d->gpa_count,
++               input && input->mirrored_gpa, input && input->narrowed, info->compute_effect_shader == shader,
++               dispatch && dispatch->payload == payload, dispatch && dispatch->pipeline == pipeline,
++               dispatch && dispatch->info == info, (unsigned)payload->x, (unsigned)payload->y, (unsigned)payload->z);
++    }
+     if (!d || !d->gpa_prepared || d->gpa_stage != NVN_STAGE_CS || d->gpa_unknown || !d->gpa_count ||
+         !dispatch || dispatch->opcode != OP_DISPATCH || dispatch->payload != payload ||
+         dispatch->shader != shader || dispatch->pipeline != pipeline || dispatch->info != info ||
+@@ -4767,6 +4778,11 @@
+         info->compute_effect_shader != shader) return;
+     const EffectInputCapture *capture = d->capture[NVN_STAGE_CS];
+     const GfxShaderRes *binding = d->gpa_binding;
++    if (trace)
++        rt_log("vk: GPA donor selected binding cb %u set %u binding %u expected %u/%u exact read %d",
++               (unsigned)binding->cbuf_slot, (unsigned)binding->set, (unsigned)binding->binding,
++               capture ? capture->gpa_set : UINT32_MAX, capture ? capture->gpa_binding : UINT32_MAX,
++               capture && !rc_registry_position_compare(dispatch->read_position, capture->read_position));
+     if (!capture || !capture->narrowed || !capture->mirrored_gpa || capture->shader != shader ||
+         binding->cbuf_slot != VK_GPA_CB_SLOT || binding->set != capture->gpa_set || binding->binding != capture->gpa_binding ||
+         rc_registry_position_compare(dispatch->read_position, capture->read_position) ||
+@@ -4776,10 +4792,12 @@
+         if (selected->res == binding && selected->stage == NVN_STAGE_CS && selected->kind == GFX_RES_SSBO &&
+             selected->count == 1 && selected->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+             selected->set == binding->set && selected->binding == binding->binding) {
++            if (trace) rt_log("vk: GPA donor passed actual compute descriptor selection");
+             vk_gpa_write_record_definite(d->gpa, d->gpa_effects, d->gpa_count);
+             return;
+         }
+     }
++    if (trace) rt_log("vk: GPA donor missing exact selected native descriptor");
+ }
+ 
+ static int mfb_device_pointer_descriptor(VkExec *ex, int stage, const GfxShaderRes *resource,
+--- a/runtime/vk_gpa.c
++++ b/runtime/vk_gpa.c
+@@ -447,9 +447,19 @@
+     RcRegistryWriteCompletion completion = {scope->guard, coverage->written.items, coverage->uncertain.items,
+                                              coverage->written.count, coverage->uncertain.count};
+     const GpaDefiniteWrite *definite = scope->definite;
+-    if (!coverage->unknown && definite && !definite->invalid &&
+-        rc_registry_write_complete_gpa_projection(registry, &completion, definite->spans, definite->count) == RC_REGISTRY_OK)
+-        return;
++    if (!coverage->unknown && definite && !definite->invalid) {
++        RcRegistryResult projected =
++            rc_registry_write_complete_gpa_projection(registry, &completion, definite->spans, definite->count);
++        if (cfg_get("NX2NAVI_PROBE_ORDERED_UBO_MERGE"))
++            rt_log("vk: GPA donor completion %llu/%llu native parts %u affected %u uncertain %u status %d",
++                   (unsigned long long)scope->position.scene, (unsigned long long)scope->position.ordinal,
++                   definite->count, completion.written_count, completion.uncertain_count, (int)projected);
++        if (projected == RC_REGISTRY_OK) return;
++    } else if (cfg_get("NX2NAVI_PROBE_ORDERED_UBO_MERGE")) {
++        rt_log("vk: GPA donor untyped completion %llu/%llu unknown %d native parts %u replaced %d",
++               (unsigned long long)scope->position.scene, (unsigned long long)scope->position.ordinal,
++               coverage->unknown, definite ? definite->count : 0, definite && definite->invalid);
++    }
+     if (coverage->unknown || rc_registry_write_complete_extents(registry, &completion, 1) != RC_REGISTRY_OK)
+         rc_registry_write_guard_accumulate(registry, scope->guard);
+ }
+@@ -754,22 +764,28 @@
+         return;
+     GpaDefiniteWrite *write = calloc(1, sizeof *write);
+     if (!write) return;
++    const int trace = cfg_get("NX2NAVI_PROBE_ORDERED_UBO_MERGE") != NULL;
++    unsigned step = 0;
+     uint64_t primary[GPA_DEFINITE_SPANS], twin[GPA_DEFINITE_SPANS];
+     uint64_t remaining = GPA_DEFINITE_RANGES * sizeof(uint32_t);
+     for (uint32_t i = 0; i < count; i++) {
+         const VkGpaEffectRange range = ranges[i];
++        step = 1;
+         if (!range.size || range.size > remaining || ((range.addr | range.size) & 3) ||
+             i >= scope->count || range.addr != scope->ranges[i].lo ||
+             range.size != scope->ranges[i].hi - scope->ranges[i].lo) goto refuse;
+         remaining -= range.size;
+         VkMemSpan span;
+         VkMemSpanCapture **hold = &write->holds[write->held];
++        step = 2;
+         if (vk_mem_span_native_input(range.addr, range.size, 0, &span, hold) != RC_REGISTRY_OK) goto refuse;
+         write->held++;
+         RcRegistryBufferLocation location;
+         VkBuffer twin_buffer;
++        step = 3;
+         if (!vk_mem_span_gpa_donor(*hold, &span, &location, &twin_buffer)) goto refuse;
+         uint64_t primary_address = vk_gpa_device_address(span.buffer), twin_address = vk_gpa_device_address(twin_buffer);
++        step = 4;
+         if (!primary_address || !twin_address || primary_address == twin_address ||
+             span.offset > UINT64_MAX - primary_address || span.offset > UINT64_MAX - twin_address)
+             goto refuse;
+@@ -788,6 +804,7 @@
+             at += part.range.size;
+         }
+         free(mapped);
++        step = 5;
+         if (at != end) goto refuse;
+     }
+     plat_mutex_lock(&gpa_lock);
+@@ -799,8 +816,13 @@
+         definite_scopes++;
+     }
+     plat_mutex_unlock(&gpa_lock);
+-    if (current) return;
++    step = 6;
++    if (current) {
++        if (trace) rt_log("vk: GPA donor retained exact primary/twin projection, %u spans", write->count);
++        return;
++    }
+ refuse:
++    if (trace) rt_log("vk: GPA donor rejected at step %u, holds %u spans %u", step, write->held, write->count);
+     definite_release(write);
+ }
+ 

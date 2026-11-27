@@ -1,0 +1,53 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -12058,6 +12058,11 @@
+ // Private probe instrumentation. Counts only the two production U8 proof/consumption points.
+ static uint64_t probe_byte_host_captures, probe_byte_binds;
+ 
++static int probe_byte_index_enabled(void) {
++    const char *enabled = cfg_get("NX2NAVI_PROBE_BYTE_INDEX");
++    return enabled && !strcmp(enabled, "1");
++}
++
+ void vk_exec_probe_byte_index_counts(uint64_t *captures, uint64_t *binds) {
+     *captures = __atomic_load_n(&probe_byte_host_captures, __ATOMIC_ACQUIRE);
+     *binds = __atomic_load_n(&probe_byte_binds, __ATOMIC_ACQUIRE);
+@@ -12076,7 +12081,7 @@
+     vkCmdBindIndexBuffer(ex->cb, grant->slab->chunk.buf, grant->start + grant->widen_offset, VK_INDEX_TYPE_UINT16);
+     ex->recorded++;
+     vk_mem_count(VK_MCLS_SCRATCH, VK_MUSE_IB, grant->widen_bytes);
+-    if (cfg_bool("NX2NAVI_PROBE_BYTE_INDEX"))
++    if (probe_byte_index_enabled())
+         __atomic_fetch_add(&probe_byte_binds, 1, __ATOMIC_RELEASE);
+     return 1;
+ }
+@@ -14035,7 +14040,7 @@
+         if (result == VK_EXEC_HOST_INPUT_UNSUPPORTED) return VK_EXEC_HOST_INPUT_STALE;
+         if (result != VK_EXEC_HOST_INPUT_READY) return result;
+         if (!mem_protection_range_unchanged(address, count, protection)) return VK_EXEC_HOST_INPUT_STALE;
+-        if (cfg_bool("NX2NAVI_PROBE_BYTE_INDEX"))
++        if (probe_byte_index_enabled())
+             __atomic_fetch_add(&probe_byte_host_captures, 1, __ATOMIC_RELEASE);
+     }
+     vk_mem_count(span->cls, VK_MUSE_CPU_READ, count);
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -1979,14 +1979,16 @@
+     uint64_t heap = 0;
+     CHECK(mem_set_heap_size(16ull << 20, &heap) == 0 && heap, "SetHeapSize 16 MiB");
+     uint8_t *guest = (uint8_t *)(uintptr_t)heap;
+-    int fallback_only = cfg_int("NX2NAVI_PROBE_REQUIRED_FALLBACKS");
++    const char *fallback_probe = cfg_get("NX2NAVI_PROBE_REQUIRED_FALLBACKS");
++    int fallback_only = fallback_probe && !strcmp(fallback_probe, "1");
+     const char *present_probe = cfg_get("NX2NAVI_PROBE_PRESENT_ONLY");
+     int present_only = present_probe && !strcmp(present_probe, "1");
+     const char *bc_probe = cfg_get("NX2NAVI_PROBE_BC_PASS");
+     int bc_only = bc_probe && !strcmp(bc_probe, "1");
+     const char *sample_probe = cfg_get("NX2NAVI_PROBE_SAMPLE_RESTORE");
+     int sample_only = sample_probe && !strcmp(sample_probe, "1");
+-    int byte_index_only = cfg_bool("NX2NAVI_PROBE_BYTE_INDEX");
++    const char *byte_index_probe = cfg_get("NX2NAVI_PROBE_BYTE_INDEX");
++    int byte_index_only = byte_index_probe && !strcmp(byte_index_probe, "1");
+     const char *pool_probe = cfg_get("NX2NAVI_PROBE_POOL_RESTORE");
+     int pool_only = pool_probe && !strcmp(pool_probe, "1");
+     const char *dispatch_probe = cfg_get("NX2NAVI_PROBE_POOL_DISPATCH");

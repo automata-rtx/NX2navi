@@ -1,0 +1,7 @@
+diagnostic-next7-native-sample-binding1/binding1-reviewed.patch	files/df/dfb1ff27e60508e71da19b451ad7ee5cad0a21fec9d1f5000a9d0153eedfbe33.patch
+diagnostic-next7-native-sample-binding1/build_variant.py	files/8b/8b5e62f7af081be98e07adab98071bcf5a3376babb33c66d5224e09c0855cf08.py
+diagnostic-next7-native-sample-binding1/patch_inputs.py	files/b2/b29bc1ffd8a1d1ff6544fe9e27bda8240b47b3ef41109d4586ab5b038e915321.py
+diagnostic-next7-native-sample-binding1/probe-only.patch	files/2c/2cde9e2a47acde29e6f80251fd83559f3f730684f57a205faef9eec5850d5f1c.patch
+diagnostic-next7-native-sample-binding1/source-checkpoint.zip/probe-only.patch	files/2c/2cde9e2a47acde29e6f80251fd83559f3f730684f57a205faef9eec5850d5f1c.patch
+diagnostic-next7-native-sample-binding1/source-checkpoint.zip/runtime/vk_exec_probe.c	files/29/290d551c20c005abd342f2d7eadd30e45a858e3534b76c056499e04a4ea41d72.c
+diagnostic-next7-native-sample-binding1/source-checkpoint.zip/tools/make_sample_restore_probe.py	files/c8/c8f7464b6541c3604ce167e6d6abc714ce0464f80703f75fffbbe489e6634c99.py

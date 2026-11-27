@@ -1,0 +1,492 @@
+--- a/runtime/resource_command_effects.h
++++ b/runtime/resource_command_effects.h
+@@ -72,3 +72,11 @@
+ void resource_effects_release(ResourceCommandEffects *);
+ 
+ void resource_effects_report(uint64_t frame);
++
++// Private failure observer. Configuration is a normalized backing:offset+size in hex.
++int rc_foreign_probe_range(RcSourceRange);
++RcSourceRange rc_foreign_probe_window(void);
++void rc_foreign_probe_origin(ResourceCommandEffects *, uint32_t opcode, uint64_t program);
++void rc_foreign_probe_event(RcRegistryPosition, RcRegistryWrite, uint64_t image, const char *, ...)
++    __attribute__((format(printf, 4, 5)));
++void rc_foreign_probe_report(RcRegistryPosition, const RcRegistryNativeImageFailure *);
+--- a/runtime/resource_command_effects.c
++++ b/runtime/resource_command_effects.c
+@@ -2,6 +2,9 @@
+ #include "host.h"
+ #include "vk.h"
+ #include <stdlib.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
+ #include "platform/platform.h"
+ 
+ typedef struct EffectActual {
+@@ -120,8 +123,116 @@
+     RcRegistryWriteCompletion opaque;
+     RcSourceRange *opaque_ranges;
+     int emitted, opaque_resolved;
++    uint32_t probe_opcode;
++    uint64_t probe_program;
+ };
+ static _Thread_local ResourceCommandEffects *current;
++
++typedef struct {
++    RcRegistryPosition position;
++    RcRegistryWrite ticket;
++    uint64_t image;
++    char detail[460];
++} ForeignProbeEvent;
++
++enum { FOREIGN_PROBE_RING=16384, FOREIGN_PROBE_REPORT=80 };
++static ForeignProbeEvent foreign_probe_events[FOREIGN_PROBE_RING];
++static uint64_t foreign_probe_count;
++static int foreign_probe_configured;
++static RcSourceRange foreign_probe_bounds;
++static PlatMutex foreign_probe_lock=PLAT_MUTEX_INIT;
++
++RcSourceRange rc_foreign_probe_window(void) {
++    if (!__atomic_load_n(&foreign_probe_configured, __ATOMIC_ACQUIRE)) {
++        plat_mutex_lock(&foreign_probe_lock);
++        if (!foreign_probe_configured) {
++            const char *text=getenv("NX2NAVI_FOREIGN_IMAGE_RANGE");
++            unsigned long long key, start, size;
++            char tail;
++            if (text && sscanf(text, "%llx:%llx+%llx%c", &key, &start, &size, &tail)==3) {
++                RcSourceRange range={key,start,size};
++                if (rc_range_valid(range)) foreign_probe_bounds=range;
++            }
++            __atomic_store_n(&foreign_probe_configured, 1, __ATOMIC_RELEASE);
++        }
++        plat_mutex_unlock(&foreign_probe_lock);
++    }
++    return foreign_probe_bounds;
++}
++
++int rc_foreign_probe_range(RcSourceRange range) {
++    const RcSourceRange watched=rc_foreign_probe_window();
++    return watched.size && rc_range_overlap(watched,range);
++}
++
++void rc_foreign_probe_origin(ResourceCommandEffects *effects,uint32_t opcode,uint64_t program) {
++    effects->probe_opcode=opcode;
++    effects->probe_program=program;
++}
++
++void rc_foreign_probe_event(RcRegistryPosition position, RcRegistryWrite ticket, uint64_t image,
++                             const char *format, ...) {
++    ForeignProbeEvent event={.position=position,.ticket=ticket,.image=image};
++    va_list args;
++    va_start(args,format);
++    vsnprintf(event.detail,sizeof event.detail,format,args);
++    va_end(args);
++    plat_mutex_lock(&foreign_probe_lock);
++    foreign_probe_events[foreign_probe_count++ % FOREIGN_PROBE_RING]=event;
++    plat_mutex_unlock(&foreign_probe_lock);
++}
++
++static int same_foreign_probe_position(RcRegistryPosition a,RcRegistryPosition b) {
++    return rc_registry_position_valid(a) && !rc_registry_position_compare(a,b);
++}
++
++static int foreign_probe_exact(const ForeignProbeEvent *e,RcRegistryPosition read,
++                                const RcRegistryNativeImageFailure *failure) {
++    return same_foreign_probe_position(e->position,read) ||
++        same_foreign_probe_position(e->position,failure->blocking_output) ||
++        (e->ticket.id && failure->blocker.id==e->ticket.id && failure->blocker.index==e->ticket.index);
++}
++
++void rc_foreign_probe_report(RcRegistryPosition read,const RcRegistryNativeImageFailure *failure) {
++    if (!failure || failure->cause!=RC_NATIVE_IMAGE_BLOCK_FOREIGN ||
++        !rc_foreign_probe_range(failure->interval.range)) return;
++    uint64_t related[16]={0};
++    unsigned nrelated=0, shown=0, exact=0;
++    ForeignProbeEvent report[FOREIGN_PROBE_REPORT];
++    plat_mutex_lock(&foreign_probe_lock);
++    const uint64_t count=foreign_probe_count;
++    const uint64_t first=count>FOREIGN_PROBE_RING ? count-FOREIGN_PROBE_RING : 0;
++    // Retain the exact output and ticket first. Additional shape and custody events use only joined VkImage IDs.
++    for (uint64_t i=first;i<count;i++) {
++        const ForeignProbeEvent *e=&foreign_probe_events[i%FOREIGN_PROBE_RING];
++        if (!foreign_probe_exact(e,read,failure)) continue;
++        if (shown<FOREIGN_PROBE_REPORT) report[shown++]=*e;
++        exact++;
++        if (e->image && nrelated<sizeof related/sizeof *related) {
++            unsigned j=0;
++            while (j<nrelated && related[j]!=e->image) j++;
++            if (j==nrelated) related[nrelated++]=e->image;
++        }
++    }
++    for (uint64_t i=count;i>first && shown<FOREIGN_PROBE_REPORT;) {
++        const ForeignProbeEvent *e=&foreign_probe_events[--i%FOREIGN_PROBE_RING];
++        if (!e->image || foreign_probe_exact(e,read,failure)) continue;
++        for (unsigned j=0;j<nrelated;j++) if (related[j]==e->image) {report[shown++]=*e;break;}
++    }
++    plat_mutex_unlock(&foreign_probe_lock);
++    rt_log("vk: foreign-image probe read=%llu/%llu old-output=%llu/%llu ticket=%llu/%u "
++           "events=%llu overwritten=%llu exact=%u shown=%u",
++           (unsigned long long)read.scene,(unsigned long long)read.ordinal,
++           (unsigned long long)failure->blocking_output.scene,(unsigned long long)failure->blocking_output.ordinal,
++           (unsigned long long)failure->blocker.id,failure->blocker.index,
++           (unsigned long long)count,(unsigned long long)first,exact,shown);
++    for (unsigned i=0;i<shown;i++) {
++        const ForeignProbeEvent *e=&report[i];
++        rt_log("vk: foreign-image probe at=%llu/%llu ticket=%llu/%u image=0x%llx %s",
++               (unsigned long long)e->position.scene,(unsigned long long)e->position.ordinal,
++               (unsigned long long)e->ticket.id,e->ticket.index,(unsigned long long)e->image,e->detail);
++    }
++}
+ static RcInterval guest_interval(RcSourceRange range) {
+     return (RcInterval){.address=range.offset,.range=range};
+ }
+@@ -632,6 +743,23 @@
+     if(!e)return;
+     e->emitted |= emitted != 0;
+     for(EffectClaim *c=e->claims;c;c=c->next) {
++        if (c->kind==RC_REGISTRY_IMAGE && !c->position_resolved && rc_foreign_probe_range(c->effect.range)) {
++            const RcRegistryWrite ticket=image_ticket(c);
++            rc_foreign_probe_event(e->position,ticket,c->pinned_image,
++                "phase=command opcode=%u program=%llu emitted=%d pinned=%llx "
++                "descriptor=%llx/%llu:%llu:%llx+%llx effect=%llx+%llx",
++                e->probe_opcode,(unsigned long long)e->probe_program,e->emitted,(unsigned long long)c->pinned_image,
++                (unsigned long long)c->descriptor.address,(unsigned long long)c->descriptor.mapping,
++                (unsigned long long)c->effect.range.backing,(unsigned long long)c->descriptor.range.offset,
++                (unsigned long long)c->descriptor.range.size,(unsigned long long)c->effect.range.offset,
++                (unsigned long long)c->effect.range.size);
++            for (const EffectActual *a=c->actual;a;a=a->next)
++                rc_foreign_probe_event(e->position,ticket,a->image,
++                    "phase=actual prepared=%d recorded=%d owned=%d visible=%d hold=%llu/%u mapping=%llu range=%llx+%llx",
++                    a->prepared,a->recorded,a->owned,a->visible,(unsigned long long)a->hold.id,a->hold.index,
++                    (unsigned long long)a->interval.mapping,(unsigned long long)a->interval.range.offset,
++                    (unsigned long long)a->interval.range.size);
++        }
+         if(c->kind==RC_REGISTRY_IMAGE)
+             for(EffectActual *a=c->actual;a;a=a->next)if(a->recorded && a->owned &&
+                 !rc_registry_image_hold_covers(rc_registry_runtime(),a->hold,a->interval.range)) {
+@@ -751,6 +879,12 @@
+             n += a->recorded && !a->visible && !a->owned;
+             m += a->recorded && !a->owned;
+         }
++        if (c->kind==RC_REGISTRY_IMAGE && rc_foreign_probe_range(c->effect.range))
++            rc_foreign_probe_event(e->position,image_ticket(c),c->pinned_image,
++                "phase=command-dispose opcode=%u program=%llu emitted=%d completed=%d maybe=%d unhanded=%d "
++                "recorded=%d uncertain=%u executed_unowned=%u resolved=%u",
++                e->probe_opcode,(unsigned long long)e->probe_program,e->emitted,completed,may_have_executed,
++                unhanded,recorded,n,m,c->position_resolved);
+         if(c->shared) {
+             if(!c->position_resolved)
+                 rc_registry_image_producer_resolve(rc_registry_runtime(),c->shared->ticket,e->position,NULL,!e->emitted && !recorded);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -23316,6 +23316,7 @@
+     *inputs=NULL;
+     EffectDeclaration *d=effect_declaration_new(ex,position);
+     d->opcode=opcode;
++    rc_foreign_probe_origin(d->commands, d->opcode, d->program_serial);
+     d->native_bindings=1;
+     d->buffer_scratch=buffer_scratch_adopt(scratch_receipt, ex, opcode, payload, selected, position);
+     d->images=receipt->images;d->image_count=receipt->count;d->write_plan=receipt->write_plan;
+@@ -23347,6 +23348,7 @@
+     if (!target) return NULL;
+     EffectDeclaration *d = effect_declaration_new(ex, position);
+     d->opcode = opcode;
++    rc_foreign_probe_origin(d->commands, d->opcode, d->program_serial);
+     vk_texture_write_target_declare(target,d->commands);
+     return d;
+ }
+@@ -23356,6 +23358,7 @@
+     if (!transfer->target) return NULL;
+     EffectDeclaration *d = effect_declaration_new(ex, output);
+     d->opcode = transfer->opcode;
++    rc_foreign_probe_origin(d->commands, d->opcode, d->program_serial);
+     if (!vk_exec_projected_transfer_current(transfer) ||
+         vk_texture_projected_transfer_declare(transfer->target, d->commands, output) != RC_REGISTRY_OK) {
+         vk_exec_effects_release(d);
+@@ -23370,6 +23373,7 @@
+     if (!copy->output) return NULL;
+     EffectDeclaration *d = effect_declaration_new(ex, position);
+     d->opcode = OP_COPY_T2B;
++    rc_foreign_probe_origin(d->commands, d->opcode, d->program_serial);
+     if (vk_exec_restore_copy_declare(op, copy, d->commands, position) != RC_REGISTRY_OK) {
+         vk_exec_effects_release(d);
+         vk_exec_required_graphics_unavailable(ex, OP_COPY_T2B, "texture copy output declaration unavailable");
+@@ -23382,6 +23386,7 @@
+     VkExecBufferTransfer *transfer, RcRegistryPosition position) {
+     EffectDeclaration *d = effect_declaration_new(ex, position);
+     d->opcode = opcode;
++    rc_foreign_probe_origin(d->commands, d->opcode, d->program_serial);
+     d->buffer_transfer = transfer;
+     RcRegistryResult result = vk_exec_buffer_transfer_declare(transfer, d->commands, position);
+     if (result != RC_REGISTRY_OK) {
+@@ -23491,6 +23496,7 @@
+     }
+     EffectDeclaration *d = effect_declaration_new(ex, position);
+     d->opcode=opcode;
++    rc_foreign_probe_origin(d->commands, d->opcode, d->program_serial);
+     if (compat_dispatch && (!compute || !dispatch_compat_samples_transfer(ex, d, opcode, payload, compat_dispatch)))
+         vk_exec_required_graphics_unavailable(ex, opcode, "compatibility compute sample receipt changed before declaration");
+     d->native_bindings=graphics && graphics_current && !graphics_current->compatibility && !graphics_current->fallback;
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -4475,6 +4475,8 @@
+         }
+         if (failure->registration || failure->image || failure->coverage.gate) {
+             const RcRegistryNativeImageFailure *coverage = &failure->coverage;
++            const uint64_t operation = ex->resource_op ? ex->resource_op : ex->resource_next + 1;
++            rc_foreign_probe_report((RcRegistryPosition){ex->fence, operation * 2}, coverage);
+             rt_log("vk: required graphics image selection stage=%s registration=%llu material=%llu image=%p "
+                 "coverage gate=%u cause=%u demand=%u winner=%llx hold=%llu/%u output=%llu/%llu "
+                 "blocker=%llu/%u writer=%u/%u guard=%u output=%llu/%llu "
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -1,4 +1,5 @@
+ #include "resource_core_registry.h"
++#include "resource_command_effects.h"
+ #include <stdlib.h>
+ #include <string.h>
+ #include <limits.h>
+@@ -3705,6 +3706,21 @@
+         NativeImageAssociation association = {.output = output, .binding = {image, writes[i - 1].owner.hold}};
+         authority_overlaps(r, w->interval.range, native_projection_association, &association);
+         p->confirmed = association.matched;
++        if (rc_foreign_probe_range(w->interval.range)) {
++            const RcSourceRange watched=rc_foreign_probe_window();
++            uint64_t covered=0;
++            for (uint32_t j=0;j<p->count;j++) {
++                const NativeImageSpan span=p->spans[j];
++                const uint64_t lo=watched.offset>span.begin?watched.offset:span.begin;
++                const uint64_t hi=watched.offset+watched.size<span.end?watched.offset+watched.size:span.end;
++                if (hi>lo) covered+=hi-lo;
++            }
++            rc_foreign_probe_event(output,writes[i - 1].owner.hold,image,
++                "phase=projection spans=%u watched-covered=%llx confirmed=%u bound=%u "
++                "handed=%llu/%llu",
++                p->count,(unsigned long long)covered,p->confirmed,p->physically_bound,
++                (unsigned long long)r->handed.scene,(unsigned long long)r->handed.ordinal);
++        }
+     }
+     else {
+         while (staged) native_projection_remove(r, &staged);
+@@ -3892,6 +3908,26 @@
+         failure->writer_kind = writer->kind;
+         failure->writer_state = writer->state;
+         failure->guard_reason = writer->diagnostic_guard_reason;
++        if (cause==RC_NATIVE_IMAGE_BLOCK_FOREIGN && rc_foreign_probe_range(slice->range)) {
++            const ForeignCoverage *coverage=writer->foreign_coverage;
++            const ForeignSpan impact=writer_foreign_span(writer,slice->range);
++            const uint32_t at=coverage ? foreign_span_first(coverage,impact.begin) : 0;
++            const ForeignSpan hit=coverage && at<coverage->count ? coverage->spans[at] : (ForeignSpan){0};
++            rc_foreign_probe_event(slice->read,failure->blocker,slice->binding.image,
++                "phase=block kind=%u old-output=%llu/%llu mapping=%llu demand=%llx+%llx hull=%llx+%llx "
++                "foreign-spans=%u hit=%llx-%llx image=%llx output=%llu/%llu raw=%d base=%d "
++                "raw-output=%llu/%llu native=%llu/%llu+%llx conflict=%d",
++                writer->kind,(unsigned long long)output.scene,(unsigned long long)output.ordinal,
++                (unsigned long long)slice->demand.mapping,(unsigned long long)slice->range.offset,
++                (unsigned long long)slice->range.size,(unsigned long long)writer->interval.range.offset,
++                (unsigned long long)writer->interval.range.size,coverage?coverage->count:0,
++                (unsigned long long)hit.begin,(unsigned long long)hit.end,(unsigned long long)slice->binding.image,
++                (unsigned long long)(slice->winner?slice->winner->output.scene:0),
++                (unsigned long long)(slice->winner?slice->winner->output.ordinal:0),
++                slice->use_buffer,slice->baseline!=NULL,(unsigned long long)slice->buffer_output.scene,
++                (unsigned long long)slice->buffer_output.ordinal,(unsigned long long)slice->buffer.allocation,
++                (unsigned long long)slice->buffer.incarnation,(unsigned long long)slice->buffer.offset,slice->buffer_conflict);
++        }
+     }
+     return 1;
+ }
+@@ -3966,6 +4002,49 @@
+     return 0;
+ }
+ 
++typedef struct {
++    RcRegistryPosition read;
++    RcSourceRange range;
++    uint32_t shown;
++} ForeignProbeAlternatives;
++
++static int foreign_probe_alternative(RcRegistry *r,uint32_t index,void *data) {
++    ForeignProbeAlternatives *probe=data;
++    const Writer *w=&r->writers[index];
++    if (w->kind!=RC_REGISTRY_IMAGE || w->state!=WRITE_HOLD || !w->image) return 0;
++    const NativeImageProjection *projected=w->native_projection;
++    RcRegistryPosition newest={0};
++    uint64_t watched=0;
++    unsigned candidates=0, confirmed=0;
++    for (const NativeImageProjection *p=projected;p;p=p->next) {
++        const uint32_t first=native_projection_first(p,probe->range.offset);
++        const uint64_t end=probe->range.offset+probe->range.size;
++        if (first==p->count || p->spans[first].begin>=end) continue;
++        candidates++;
++        if (rc_registry_position_compare(p->output,probe->read)>=0) continue;
++        if (p->confirmed) confirmed++;
++        if (rc_registry_position_compare(p->output,newest)<=0) continue;
++        newest=p->output;
++        watched=0;
++        for (uint32_t j=first;j<p->count && p->spans[j].begin<end;j++) {
++            const NativeImageSpan span=p->spans[j];
++            const uint64_t b=probe->range.offset>span.begin?probe->range.offset:span.begin;
++            const uint64_t e=end<span.end?end:span.end;
++            if (e>b) watched+=e-b;
++        }
++    }
++    rc_foreign_probe_event(probe->read,(RcRegistryWrite){w->id,index},w->image,
++        "phase=live-alternative address=%llx mapping=%llu hull=%llx+%llx possible=%u "
++        "unordered=%u forgotten=%u bound=%u intersecting-outputs=%u before-confirmed=%u "
++        "newest=%llu/%llu watched-covered=%llx handed=%llu/%llu",
++        (unsigned long long)w->image_address,(unsigned long long)w->image_mapping,
++        (unsigned long long)w->interval.range.offset,(unsigned long long)w->interval.range.size,
++        w->image_possible_known,w->native_unordered,w->image_forgotten,w->native_bound_whole,candidates,
++        confirmed,(unsigned long long)newest.scene,(unsigned long long)newest.ordinal,
++        (unsigned long long)watched,(unsigned long long)r->handed.scene,(unsigned long long)r->handed.ordinal);
++    return ++probe->shown==12;
++}
++
+ static RcRegistryNativeImageGate native_projection_read_gate(RcRegistry *r, NativeImageSlice *slice, uint64_t image,
+                                                               const Writer *hold) {
+     if (slice->baseline) {
+@@ -3975,6 +4054,11 @@
+         slice->use_buffer = !slice->winner || newer > 0;
+         if (slice->use_buffer) {
+             int blocked = authority_overlaps(r, slice->range, native_projection_blocker, slice);
++            if (blocked && slice->failure && slice->failure->cause==RC_NATIVE_IMAGE_BLOCK_FOREIGN &&
++                rc_foreign_probe_range(slice->range)) {
++                ForeignProbeAlternatives probe={.read=slice->read,.range=slice->range};
++                authority_overlaps(r,slice->range,foreign_probe_alternative,&probe);
++            }
+             return blocked || slice->buffer_conflict ? RC_NATIVE_IMAGE_READ_BLOCKED : RC_NATIVE_IMAGE_READ_OK;
+         }
+     }
+@@ -4526,6 +4610,51 @@
+     Writer *w = &r->writers[index];
+     const int ordered_image = !cpu_visible && (w->native_projection || w->native_ordered_effect) &&
+         native_projection_retirement_order(r, w);
++    if (w->kind==RC_REGISTRY_IMAGE && rc_foreign_probe_range(w->interval.range)) {
++        const RcRegistryPosition latest=rc_registry_position_valid(w->visibility_latest) ? w->visibility_latest : w->position;
++        const ForeignCoverage *shape=w->image_possible;
++        const ForeignCoverage *foreign=w->foreign_coverage;
++        const RcSourceRange range=w->interval.range;
++        uint64_t covered=0, window_covered=0;
++        const RcSourceRange window=rc_foreign_probe_window();
++        const uint64_t lo=window.offset>range.offset ? window.offset : range.offset;
++        const uint64_t hi=window.offset+window.size<range.offset+range.size ?
++            window.offset+window.size : range.offset+range.size;
++        if (shape && hi>lo) {
++            const uint64_t begin=w->image_address+lo-range.offset, end=w->image_address+hi-range.offset;
++            for (uint32_t i=0;i<shape->count;i++) {
++                const ForeignSpan span=shape->spans[i];
++                covered+=span.end-span.begin;
++                const uint64_t b=begin>span.begin?begin:span.begin, e=end<span.end?end:span.end;
++                if (e>b) window_covered+=e-b;
++            }
++        }
++        const RcRegistryWrite ticket={w->id,index};
++        rc_foreign_probe_event(latest,ticket,w->image,
++            "phase=finish state=%u submit=%llu cpu=%d notify=%d flags=%x image-address=%llx mapping=%llu "
++            "hull=%llx+%llx handed=%llu/%llu ordered=%d possible=%d spans=%u covered=%llx watched-covered=%llx "
++            "foreign-spans=%u native=%llu/%llu unprojected=%llu/%llu opaque=%llu/%llu",
++            w->state,(unsigned long long)w->submission,cpu_visible,notify,w->diagnostic_flags,
++            (unsigned long long)w->image_address,(unsigned long long)w->image_mapping,
++            (unsigned long long)range.offset,(unsigned long long)range.size,
++            (unsigned long long)r->handed.scene,(unsigned long long)r->handed.ordinal,ordered_image,
++            w->image_possible_known,shape ? shape->count : 0,(unsigned long long)covered,
++            (unsigned long long)window_covered,foreign ? foreign->count : 0,
++            (unsigned long long)w->native_output.scene,(unsigned long long)w->native_output.ordinal,
++            (unsigned long long)w->native_unprojected_latest.scene,(unsigned long long)w->native_unprojected_latest.ordinal,
++            (unsigned long long)w->native_unprojected_opaque.scene,(unsigned long long)w->native_unprojected_opaque.ordinal);
++        for (const NativeImageProjection *q=w->native_projection;q;q=q->next) {
++            uint64_t overlap=0;
++            for (uint32_t j=0;j<q->count;j++) {
++                const NativeImageSpan span=q->spans[j];
++                const uint64_t b=lo>span.begin?lo:span.begin, e=hi<span.end?hi:span.end;
++                if (e>b) overlap+=e-b;
++            }
++            rc_foreign_probe_event(q->output,ticket,w->image,
++                "phase=finish-projection spans=%u watched-covered=%llx confirmed=%u bound=%u complete=%u",
++                q->count,(unsigned long long)overlap,q->confirmed,q->physically_bound,q->completed);
++        }
++    }
+     if (ordered_image && native_possible_retirement(w) && !w->foreign_coverage) {
+         // An independently placed image cannot write its guest-layout padding. Lose the physical
+         // receipt without making those raw bytes foreign or publishing any new CPU-visible data.
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -1119,8 +1119,29 @@
+     return mem_backing_intervals(e->image_host_backing, count);
+ }
+ 
++static void foreign_probe_texture(const Tex *e,RcRegistryPosition pos,const char *phase) {
++    uint32_t count;
++    const RcInterval *mapped=image_backing_intervals(e,&count);
++    if (rc_registry_position_valid(pos)) pos.ordinal|=1;
++    for (uint32_t i=0;i<count;i++) {
++        const RcInterval *m=&mapped[i];
++        if (!rc_foreign_probe_range(m->range)) continue;
++        const RcRegistryWrite hold=i<e->image_mapped_hold_count ? e->image_mapped_holds[i] : (RcRegistryWrite){0};
++        rc_foreign_probe_event(pos,hold,(uint64_t)(uintptr_t)e->pub.image,
++            "phase=%s address=%llx mapping=%llu range=%llx+%llx serial=%llu revision=%llu "
++            "guest=%x native=%u %ux%u type=%d levels=%u layers=%u samples=%u target=%d gpu=%u "
++            "bound=%u private=%u preserve=%u gone=%u detached=%d projected=%u raw-map=%u",
++            phase,(unsigned long long)e->pub.addr,(unsigned long long)m->mapping,
++            (unsigned long long)m->range.offset,(unsigned long long)m->range.size,
++            (unsigned long long)e->t.serial,(unsigned long long)e->content_revision,
++            e->t.d.format,e->pub.format,e->pub.width,e->pub.height,e->pub.type,e->pub.levels,
++            e->pub.layers,e->pub.samples,e->t.d.target,e->pub.gpu_owned,e->bound_to!=NULL,e->alloc!=NULL,
++            e->pub.preserve_pool_bytes,e->pub.gone,e->pin_detached,e->alias_full_count,e->image_private_mapping_count);
++    }
++}
+ static void image_holds_end(Tex *e) {
+     if (!e->image_mapped_holds) return;
++    foreign_probe_texture(e,e->native_write,"texture-release");
+     RcRegistry *registry = rc_registry_runtime();
+     // A layout-copy may omit padding/levels. This retirement proves that the old owner cannot authorize a
+     // typed binding, and leaves foreign coverage until an adapter proves an exact CPU-visible byte interval.
+@@ -1136,6 +1157,7 @@
+     // Range authority can outlive a particular allocation. Revoke its typed association before replacement,
+     // including a detach to NULL, so later Vulkan handle recycling cannot resurrect the old physical identity.
+     if (e->pub.image == next) return 0;
++    foreign_probe_texture(e,e->native_write,"texture-owner-replacing");
+     const int retained = native_texture_output_transfer(e);
+     e->native_write = (RcRegistryPosition){0};
+     if (e->image_authority.id) rc_registry_image_hold_forget(rc_registry_runtime(), e->image_authority);
+@@ -1965,6 +1987,7 @@
+         }
+     }
+     if (e->image_mapped_holds) {
++        foreign_probe_texture(e,output,"texture-written");
+         resource_image_owned_mapped(image, e->pub.addr, intervals, e->image_mapped_holds, e->image_mapped_hold_count);
+         const int ordered = rc_registry_position_valid(output) && count == e->image_mapped_hold_count &&
+             resource_effects_image_emitted_intervals(image, intervals, e->image_mapped_holds, count, output, first_write);
+@@ -9172,6 +9195,31 @@
+         } else if (captured != RC_REGISTRY_OK) coverage = captured;
+     }
+     if (coverage != RC_REGISTRY_OK) {
++        if (detail && detail->cause==RC_NATIVE_IMAGE_BLOCK_FOREIGN && rc_foreign_probe_range(detail->interval.range)) {
++            const VkTexImage *image=&receiver->image;
++            const view_t *view=receiver->view;
++            rc_foreign_probe_event(read,detail->blocker,(uint64_t)(uintptr_t)original,
++                "phase=receiver guest=%x native=%u extent=%ux%u levels=%u layers=%u target=%d samples=%u "
++                "address=%llx bytes=%llx serial=%llu bound=%u preserve=%u "
++                "view=%u format=%u/%x mip=%u/%u/%u layer=%u/%u/%u "
++                "raw=%u/%d/%u raw-provider=%llu/%llu+%llx target=%d force=%d",
++                t->d.format,image->format,image->width,image->height,image->levels,image->layers,t->d.target,image->samples,
++                (unsigned long long)image->addr,(unsigned long long)t->L.size,(unsigned long long)t->serial,
++                image->bound,image->preserve_pool_bytes,view!=NULL,view&&view->set_format,view?view->format:0,
++                view&&view->set_levels,view?view->base_level:0,view?view->nlevels:0,
++                view&&view->set_layers,view?view->min_layer:0,view?view->nlayers:0,
++                failure->raw_attempted,failure->raw_status,failure->raw_spans,
++                (unsigned long long)failure->raw_origin.allocation,(unsigned long long)failure->raw_origin.incarnation,
++                (unsigned long long)failure->raw_origin.offset,target,force);
++            if (target_entry) rc_foreign_probe_event(read,detail->blocker,(uint64_t)(uintptr_t)original,
++                "phase=receiver-owner native-write=%llu/%llu revision=%llu owner=%u projected=%u maps=%u "
++                "released=%u retiring=%u superseded=%u overwritten=%u uploaded=%u gone=%u",
++                (unsigned long long)target_entry->native_write.scene,
++                (unsigned long long)target_entry->native_write.ordinal,(unsigned long long)target_entry->content_revision,
++                target_entry->alias_fragment_owner,target_entry->alias_full_count,target_entry->image_mapped_hold_count,
++                target_entry->released,target_entry->retiring,target_entry->superseded,target_entry->overwritten,
++                target_entry->uploaded,target_entry->pub.gone);
++        }
+         image_alias_release(alias);
+         return image_alias_refuse(failure, VK_TEXTURE_ALIAS_COVERAGE, coverage,
+                                   detail && detail->interval.mapping ? detail->interval : mapped);

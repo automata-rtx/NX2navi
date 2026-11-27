@@ -1,0 +1,2274 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -301,6 +301,68 @@
+ } DrawDescriptorPool;
+ 
+ static _Thread_local DrawDescriptorGrant *descriptor_binding_grant;
++
++enum { GRAPHICS_TRACE_LIMIT = 64 };
++typedef struct GraphicsTraceEvent {
++    const char *gate;
++    uint64_t values[4];
++    unsigned line;
++    int result;
++} GraphicsTraceEvent;
++
++static _Thread_local struct {
++    GraphicsTraceEvent events[GRAPHICS_TRACE_LIMIT], first;
++    unsigned total, attempts;
++    uint64_t scene, operation;
++    uint32_t opcode;
++    int active;
++    char shaders[4][65];
++} graphics_trace;
++
++static void graphics_trace_start(uint64_t scene, uint64_t operation, uint32_t opcode) {
++    if (!cfg_bool("NX2NAVI_GRAPHICS_PREP_TRACE")) {
++        graphics_trace.active = 0;
++        return;
++    }
++    if (graphics_trace.scene != scene || graphics_trace.operation != operation || graphics_trace.opcode != opcode) {
++        memset(&graphics_trace, 0, sizeof graphics_trace);
++        graphics_trace.scene = scene;
++        graphics_trace.operation = operation;
++        graphics_trace.opcode = opcode;
++    }
++    graphics_trace.active = 1;
++}
++
++void vk_exec_graphics_trace_note(const char *gate, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
++    if (graphics_trace.active)
++        graphics_trace.events[graphics_trace.total++ % GRAPHICS_TRACE_LIMIT] =
++            (GraphicsTraceEvent){.gate = gate, .values = {a, b, c, d}};
++}
++
++int vk_exec_graphics_trace_result(const char *gate, unsigned line, int result, int ready) {
++    if (graphics_trace.active && result != ready) {
++        GraphicsTraceEvent event = {.gate = gate, .line = line, .result = result};
++        if (!graphics_trace.first.gate) graphics_trace.first = event;
++        graphics_trace.events[graphics_trace.total++ % GRAPHICS_TRACE_LIMIT] = event;
++    }
++    return result;
++}
++
++static void graphics_trace_shader(unsigned role, const GfxShader *shader) {
++    if (!graphics_trace.active || role >= 4) return;
++    char *key_text = graphics_trace.shaders[role];
++    const uint8_t *key = shader ? gfx_shader_key(shader) : NULL;
++    if (!key) return;
++    for (unsigned i = 0; i < 32; i++) snprintf(key_text + 2 * i, 3, "%02x", key[i]);
++}
++
++static void graphics_trace_event(const char *kind, const GraphicsTraceEvent *event) {
++    rt_log("vk: graphics trace %s %s source-line %u result %d operands %#llx/%#llx/%#llx/%#llx",
++           kind, event->gate, event->line, event->result, (unsigned long long)event->values[0],
++           (unsigned long long)event->values[1], (unsigned long long)event->values[2],
++           (unsigned long long)event->values[3]);
++}
++
+ static void draw_descriptor_pools_complete(CbRes *);
+ 
+ struct CbRes {
+@@ -4361,40 +4423,40 @@
+ static int selected_storage_plan(VkExec *ex, const VkPipeBinding *pipe, SelectedStoragePlan *plan,
+                                  int ordered) {
+     const GfxShaderRes *r = pipe->res;
+-    if (pipe->kind != GFX_RES_SSBO || !(r->flags & 1)) return 0;
++    if (pipe->kind != GFX_RES_SSBO || !(r->flags & 1)) return vk_exec_graphics_trace_result("selected_storage_plan", 4364, (0), 0);
+     const int stage = nvn_stage_of(pipe->stage);
+     const p_bind_buf *binding = effect_storage_fixed(ex, stage, r);
+-    if (!binding) return 0;
++    if (!binding) return vk_exec_graphics_trace_result("selected_storage_plan", 4367, (0), 0);
+     if (!__atomic_load_n(&LIM.ubo_max, __ATOMIC_ACQUIRE)) limits_init();
+     const uint64_t translation = vk_caps.sbuf_align;
+     const uint64_t lead = translation ? binding->addr & (translation - 1) : 0;
+     const uint64_t address = binding->addr - lead;
+-    if (!address || nvn_gpu_only(address) || binding->size > UINT64_MAX - lead) return 0;
++    if (!address || nvn_gpu_only(address) || binding->size > UINT64_MAX - lead) return vk_exec_graphics_trace_result("selected_storage_plan", 4372, (0), 0);
+     VkMemSpan span;
+     if (!vk_mem_lookup(address, 1, &span) || span.alloc || !span.buffer || !span.pool ||
+         span.offset % LIM.sbo_align)
+-        return 0;
++        return vk_exec_graphics_trace_result("selected_storage_plan", 4376, (0), 0);
+     int cold = vk_mem_span_import_writer_candidate(address, &span);
+-    if (!cold && (!translation || !(span.offset & (translation - 1)))) return 0;
+-    if (!ordered) return 1;
++    if (!cold && (!translation || !(span.offset & (translation - 1)))) return vk_exec_graphics_trace_result("selected_storage_plan", 4378, (0), 0);
++    if (!ordered) return vk_exec_graphics_trace_result("selected_storage_plan", 4379, (1), 0);
+     uint64_t range = binding->size + lead;
+     if (range > LIM.sbo_max) range = LIM.sbo_max;
+     if (range > span.avail) range = span.avail;
+     const uint64_t alignment = vk_caps.storage_write_alignment;
+     if (!range || !alignment || alignment & (alignment - 1) || span.offset % alignment ||
+-        range > UINT64_MAX - (alignment - 1)) return -1;
++        range > UINT64_MAX - (alignment - 1)) return vk_exec_graphics_trace_result("selected_storage_plan", 4385, (-1), 0);
+     const uint64_t authority = (range + alignment - 1) & ~(alignment - 1);
+     if (authority > span.avail || authority > UINT64_MAX - address ||
+         mem_backing_capture_plan(address, authority, &plan->mapping) != RC_BACKING_OK)
+-        return -1;
++        return vk_exec_graphics_trace_result("selected_storage_plan", 4389, (-1), 0);
+     RcRegistryResult selected = cold ? vk_mem_span_import_writer_plan(&span, &plan->mapping, &plan->native) :
+         vk_mem_span_import_input_plan(&span, &plan->mapping, &plan->native);
+-    if (selected != RC_REGISTRY_OK) return selected == RC_REGISTRY_STALE ? -2 : -1;
++    if (selected != RC_REGISTRY_OK) return vk_exec_graphics_trace_result("selected_storage_plan", 4392, (selected == RC_REGISTRY_STALE ? -2 : -1), 0);
+     plan->range = range;
+     plan->binding = *binding;
+     plan->resource = r;
+     plan->stage = stage;
+-    return 1;
++    return vk_exec_graphics_trace_result("selected_storage_plan", 4397, (1), 0);
+ }
+ 
+ static int selected_storage_service(void *context) {
+@@ -4441,12 +4503,12 @@
+ static VkExecGraphicsResult selected_storage_writers_prepare(VkExec *ex, const VkPipeInfo *info, int ordered,
+     const GfxShader *shader, const RcEffectProgram *definite, const p_dispatch *dispatch, SelectedStorageWriters **out) {
+     const uint64_t translation = vk_caps.sbuf_align;
+-    if (translation <= 1 && !vk_mirror_on) return VK_EXEC_GRAPHICS_READY;
++    if (translation <= 1 && !vk_mirror_on) return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4444, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     const RcRegistryPosition read = vk_exec_resource_position();
+     if (*out) {
+-        if (selected_storage_writers_current(ex, *out, info, read)) return VK_EXEC_GRAPHICS_READY;
++        if (selected_storage_writers_current(ex, *out, info, read)) return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4447, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+         selected_storage_writers_release(out);
+-        return VK_EXEC_GRAPHICS_INVALIDATED;
++        return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4449, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
+     }
+     SelectedStoragePlan plans[8 * 16]; // one fixed writable inventory across the eight stage tables
+     uint32_t count = 0;
+@@ -4455,18 +4517,21 @@
+     for (uint32_t i = 0; i < info->n_bindings; ++i) {
+         SelectedStoragePlan candidate = {0};
+         int match = selected_storage_plan(ex, &info->bindings[i], &candidate, ordered);
++        if (match) vk_exec_graphics_trace_note("storage writer classification", (uint64_t)(int64_t)match,
++            ((uint64_t)info->bindings[i].stage << 32) | info->bindings[i].binding,
++            candidate.mapping.address, candidate.native.mirror_incarnation);
+         if (!match) continue;
+-        if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-        if (match == -2) return VK_EXEC_GRAPHICS_INVALIDATED;
++        if (!ordered) return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4459, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
++        if (match == -2) return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4460, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
+         if (match < 0 || count == sizeof plans / sizeof *plans || candidate.native.bytes > SIZE_MAX - sizeof(SelectedStorageWriter) ||
+             host_bytes > SIZE_MAX - sizeof(SelectedStorageWriter) - candidate.native.bytes)
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4463, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         plans[count++] = candidate;
+         mirrors += candidate.native.mirror_incarnation != 0;
+         host_bytes += sizeof(SelectedStorageWriter) + candidate.native.bytes;
+     }
+-    if (!count) return VK_EXEC_GRAPHICS_READY;
+-    if (!rc_registry_position_valid(read) || read.scene != ex->fence) return VK_EXEC_GRAPHICS_INVALIDATED;
++    if (!count) return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4468, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
++    if (!rc_registry_position_valid(read) || read.scene != ex->fence) return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4469, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
+     size_t workspace_bytes = 0;
+     if (mirrors) {
+         const size_t store_bytes = SELECTED_STORAGE_MAX_STORES * sizeof(SelectedStorageStore);
+@@ -4474,10 +4539,10 @@
+         // proves every store with no read callback and exactly one writable descriptor.
+         if (count != 1 || !shader || !dispatch || !rc_effect_has_definite_store_plan(definite) ||
+             gfx_shader_guest_writes(shader) != RC_EFFECT_WRITES_BUFFER ||
+-            host_bytes > SIZE_MAX - store_bytes) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            host_bytes > SIZE_MAX - store_bytes) return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4477, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         host_bytes += store_bytes;
+         workspace_bytes = rc_effect_workspace_size(definite);
+-        if (!workspace_bytes || workspace_bytes > SIZE_MAX - host_bytes) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (!workspace_bytes || workspace_bytes > SIZE_MAX - host_bytes) return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4480, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     }
+     const RcAdmissionVector cost = {.amount = {
+         [RC_BUDGET_RAM] = host_bytes + workspace_bytes, [RC_BUDGET_COMMIT] = host_bytes + workspace_bytes}};
+@@ -4491,13 +4556,13 @@
+         RcAdmissionVector wanted = cost;
+         VkSyncProgressResult progress = vk_sync_progress_prepare_pipeline(selected_storage_service, &wanted);
+         if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
+-            return VK_EXEC_GRAPHICS_STOPPED;
++            return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4494, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
+         resource_core_budget_readiness(1, &now);
+         if (progress == VK_SYNC_PROGRESS_COMPLETE &&
+             resource_core_budget_peak_progress(&cost, &before, &now))
+             admitted = resource_core_budget_reserve(RC_BUDGET_BUFFER, 1, &cost, &budget);
+     }
+-    if (admitted != RC_ADMISSION_OK) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (admitted != RC_ADMISSION_OK) return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4500, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     SelectedStorageWriters *writers = calloc(1, sizeof *writers + count * sizeof *writers->entries);
+     VkExecGraphicsResult result = VK_EXEC_GRAPHICS_UNAVAILABLE;
+     if (!writers) goto cancel;
+@@ -4554,12 +4619,12 @@
+         goto cancel;
+     }
+     *out = writers;
+-    return VK_EXEC_GRAPHICS_READY;
++    return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4557, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ 
+ cancel:
+     selected_storage_writers_release(&writers);
+     if (budget.token.ledger) resource_core_budget_cancel(&budget);
+-    return result;
++    return vk_exec_graphics_trace_result("selected_storage_writers_prepare", 4562, (result), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ 
+@@ -10384,6 +10449,22 @@
+     return draw && draw->failure.owner ? &draw->failure : NULL;
+ }
+ 
++
++void vk_exec_graphics_trace_finish(const VkExec *ex, uint32_t opcode, uint64_t operation) {
++    if (!cfg_bool("NX2NAVI_GRAPHICS_PREP_TRACE") || graphics_trace.scene != ex->fence ||
++        graphics_trace.opcode != opcode || graphics_trace.operation != operation) return;
++    uint64_t program = ex->prog ? ex->prog->serial : 0;
++    rt_log("vk: graphics trace terminal scene %llu op %u original %llu program %llu attempts %u "
++           "VS %s FS %s TASK %s MESH %s",
++           (unsigned long long)ex->fence, opcode, (unsigned long long)operation, (unsigned long long)program,
++           graphics_trace.attempts, graphics_trace.shaders[0], graphics_trace.shaders[1],
++           graphics_trace.shaders[2], graphics_trace.shaders[3]);
++    if (graphics_trace.first.gate) graphics_trace_event("first", &graphics_trace.first);
++    unsigned start = graphics_trace.total > GRAPHICS_TRACE_LIMIT ? graphics_trace.total - GRAPHICS_TRACE_LIMIT : 0;
++    for (unsigned i = start; i < graphics_trace.total; i++)
++        graphics_trace_event("event", &graphics_trace.events[i % GRAPHICS_TRACE_LIMIT]);
++}
++
+ static _Thread_local VkExecGraphicsDraw *graphics_current;
+ static _Thread_local VkExecPoolBindScope pool_binding;
+ 
+@@ -10419,9 +10500,9 @@
+     for (uint32_t stage = 0; stage < sizeof selected / sizeof selected[0]; stage++) {
+         VkExecGraphicsResult result = device_shader_pointers_prepare(ex, selected[stage], (int)stage, draw->read_position,
+             &draw->pointer_sources, &draw->pointer_count, ordered, DEVICE_POINTER_GRAPHICS);
+-        if (result != VK_EXEC_GRAPHICS_READY) return result;
+-    }
+-    return VK_EXEC_GRAPHICS_READY;
++        if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_device_pointers_prepare", 10422, (result), VK_EXEC_GRAPHICS_READY);
++    }
++    return vk_exec_graphics_trace_result("graphics_device_pointers_prepare", 10424, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static void pool_index_snapshot_release(void *arg) {
+@@ -11016,6 +11097,8 @@
+ VkExecGraphicsDraw *vk_exec_graphics_draw_enter(VkExecGraphicsDraw *draw) {
+     VkExecGraphicsDraw *old = graphics_current;
+     graphics_current = draw;
++    if (draw) graphics_trace_start(draw->scene, draw->read_position.ordinal / 2, draw->opcode);
++    else graphics_trace.active = 0;
+     return old;
+ }
+ 
+@@ -11044,21 +11127,21 @@
+ 
+ static VkExecGraphicsResult graphics_indirect_select(VkExecGraphicsDraw *draw, uint64_t address, uint64_t size) {
+     if (draw->indirect_hold)
+-        return vk_mem_span_capture_current(draw->indirect_hold, &draw->indirect) ?
+-               VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_INVALIDATED;
+-    if (!address) return VK_EXEC_GRAPHICS_COMPAT;
++        return vk_exec_graphics_trace_result("graphics_indirect_select", 11047, (vk_mem_span_capture_current(draw->indirect_hold, &draw->indirect) ?
++               VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
++    if (!address) return vk_exec_graphics_trace_result("graphics_indirect_select", 11049, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+     RcRegistryResult retained = vk_mem_span_native_input(address, size, 0, &draw->indirect, &draw->indirect_hold);
+     if (retained == RC_REGISTRY_UNSUPPORTED)
+-        return graphics_argument_span(address, size, 4, &draw->indirect, &draw->indirect_hold) ?
+-               VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_COMPAT;
++        return vk_exec_graphics_trace_result("graphics_indirect_select", 11052, (graphics_argument_span(address, size, 4, &draw->indirect, &draw->indirect_hold) ?
++               VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+     if (retained != RC_REGISTRY_OK)
+-        return retained == RC_REGISTRY_STALE ? VK_EXEC_GRAPHICS_INVALIDATED : VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return vk_exec_graphics_trace_result("graphics_indirect_select", 11055, (retained == RC_REGISTRY_STALE ? VK_EXEC_GRAPHICS_INVALIDATED : VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     if (draw->indirect.offset % 4) {
+         vk_mem_span_capture_release(&draw->indirect_hold);
+-        return VK_EXEC_GRAPHICS_COMPAT;
++        return vk_exec_graphics_trace_result("graphics_indirect_select", 11058, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+     }
+     draw->exact_indirect = 1;
+-    return VK_EXEC_GRAPHICS_READY;
++    return vk_exec_graphics_trace_result("graphics_indirect_select", 11061, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static void graphics_argument_release(void *opaque) {
+@@ -11107,15 +11190,15 @@
+ 
+ static VkExecGraphicsResult graphics_byte_index_select(VkExecGraphicsDraw *draw, const p_draw_idx *indices) {
+     if (draw->index_hold) {
+-        if (!vk_mem_span_capture_current(draw->index_hold, &draw->index)) return VK_EXEC_GRAPHICS_INVALIDATED;
++        if (!vk_mem_span_capture_current(draw->index_hold, &draw->index)) return vk_exec_graphics_trace_result("graphics_byte_index_select", 11110, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
+     } else {
+         RcRegistryResult result = indices->ibuf ?
+             vk_mem_span_native_input(indices->ibuf, (uint64_t)indices->count, 0, &draw->index, &draw->index_hold) :
+             RC_REGISTRY_UNSUPPORTED;
+-        if (result == RC_REGISTRY_STALE) return VK_EXEC_GRAPHICS_INVALIDATED;
+-        if (result != RC_REGISTRY_OK && result != RC_REGISTRY_UNSUPPORTED) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-    }
+-    return draw->index_hold ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_COMPAT;
++        if (result == RC_REGISTRY_STALE) return vk_exec_graphics_trace_result("graphics_byte_index_select", 11115, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
++        if (result != RC_REGISTRY_OK && result != RC_REGISTRY_UNSUPPORTED) return vk_exec_graphics_trace_result("graphics_byte_index_select", 11116, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
++    }
++    return vk_exec_graphics_trace_result("graphics_byte_index_select", 11118, (draw->index_hold ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static VkExecGraphicsResult graphics_arguments(VkExec *ex, VkExecGraphicsDraw *draw) {
+@@ -11124,39 +11207,40 @@
+     case OP_DRAW: {
+         const p_draw *d = payload;
+         draw->prim = d->prim;
+-        return d->count > 0 ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_NOOP;
++        return vk_exec_graphics_trace_result("graphics_arguments", 11127, (d->count > 0 ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_NOOP), VK_EXEC_GRAPHICS_READY);
+     }
+     case OP_DRAW_IDX: {
+         const p_draw_idx *d = payload;
+-        if (d->count <= 0) return VK_EXEC_GRAPHICS_NOOP;
+-        if ((unsigned)d->itype > NVN_INDEX_TYPE_UNSIGNED_INT) return VK_EXEC_GRAPHICS_COMPAT;
++        if (d->count <= 0) return vk_exec_graphics_trace_result("graphics_arguments", 11131, (VK_EXEC_GRAPHICS_NOOP), VK_EXEC_GRAPHICS_READY);
++        if ((unsigned)d->itype > NVN_INDEX_TYPE_UNSIGNED_INT) return vk_exec_graphics_trace_result("graphics_arguments", 11132, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+         uint32_t size = 1u << d->itype;
+         if (size > 1) {
+             uint64_t bytes = (uint64_t)d->count * size;
+             if (!draw->index_hold) {
+                 RcRegistryResult selected = vk_mem_span_native_input(d->ibuf, bytes, 0, &draw->index, &draw->index_hold);
++                vk_exec_graphics_trace_note("index span", selected, d->ibuf, bytes, draw->index.offset);
+                 if (selected == RC_REGISTRY_OK) draw->exact_index = 1;
+-                else if (selected == RC_REGISTRY_STALE) return VK_EXEC_GRAPHICS_INVALIDATED;
+-                else if (selected == RC_REGISTRY_CAPACITY) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++                else if (selected == RC_REGISTRY_STALE) return vk_exec_graphics_trace_result("graphics_arguments", 11139, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
++                else if (selected == RC_REGISTRY_CAPACITY) return vk_exec_graphics_trace_result("graphics_arguments", 11140, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+             }
+             if (!graphics_argument_span(d->ibuf, bytes, size, &draw->index, &draw->index_hold) ||
+-                draw->index.offset % size) return VK_EXEC_GRAPHICS_COMPAT;
++                draw->index.offset % size) return vk_exec_graphics_trace_result("graphics_arguments", 11143, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+         }
+         draw->prim = d->prim;
+         draw->restart = restart_for(ex, d->prim, d->itype);
+-        return VK_EXEC_GRAPHICS_READY;
++        return vk_exec_graphics_trace_result("graphics_arguments", 11147, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     }
+     case OP_DRAW_IDX_IND: {
+         const p_draw_idx_ind *d = payload;
+         if (d->itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && d->itype != NVN_INDEX_TYPE_UNSIGNED_INT)
+-            return VK_EXEC_GRAPHICS_COMPAT;
++            return vk_exec_graphics_trace_result("graphics_arguments", 11152, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+         if (!graphics_argument_span(d->ibuf, 1, 1u << d->itype, &draw->index, &draw->index_hold))
+-            return VK_EXEC_GRAPHICS_COMPAT;
++            return vk_exec_graphics_trace_result("graphics_arguments", 11154, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+         VkExecGraphicsResult args = graphics_indirect_select(draw, d->ind, sizeof(VkDrawIndexedIndirectCommand));
+-        if (args != VK_EXEC_GRAPHICS_READY) return args;
++        if (args != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_arguments", 11156, (args), VK_EXEC_GRAPHICS_READY);
+         draw->prim = d->prim;
+         draw->restart = restart_for(ex, d->prim, d->itype);
+-        return VK_EXEC_GRAPHICS_READY;
++        return vk_exec_graphics_trace_result("graphics_arguments", 11159, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     }
+     case OP_DRAW_MESH: case OP_DRAW_MESH_IND: {
+         static int enabled = -1;
+@@ -11165,47 +11249,48 @@
+         draw->direct_mesh = draw->opcode == OP_DRAW_MESH;
+         draw->prim = NVN_DRAW_PRIMITIVE_TRIANGLES;
+         if (!enabled || (draw->direct_mesh && !((const p_draw_mesh *)payload)->count))
+-            return VK_EXEC_GRAPHICS_NOOP;
+-        if (vk_ctx()->mesh_fallback) return VK_EXEC_GRAPHICS_READY;
++            return vk_exec_graphics_trace_result("graphics_arguments", 11168, (VK_EXEC_GRAPHICS_NOOP), VK_EXEC_GRAPHICS_READY);
++        if (vk_ctx()->mesh_fallback) return vk_exec_graphics_trace_result("graphics_arguments", 11169, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+         if (draw->direct_mesh)
+-            return draw_mesh_fn() ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_COMPAT;
++            return vk_exec_graphics_trace_result("graphics_arguments", 11171, (draw_mesh_fn() ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+         const p_draw_mesh_ind *d = payload;
+-        return draw_mesh_ind_fn() ? graphics_indirect_select(draw, d->ind, sizeof(VkDrawMeshTasksIndirectCommandEXT)) :
+-               VK_EXEC_GRAPHICS_COMPAT;
++        return vk_exec_graphics_trace_result("graphics_arguments", 11173, (draw_mesh_ind_fn() ? graphics_indirect_select(draw, d->ind, sizeof(VkDrawMeshTasksIndirectCommandEXT)) :
++               VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+     }
+     default:
+         rt_fatal("vk: unexpected graphics opcode %u", draw->opcode);
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return vk_exec_graphics_trace_result("graphics_arguments", 11178, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     }
+ }
+ 
+ static VkExecGraphicsResult graphics_prepare_index_mirror(VkExecGraphicsDraw *draw, VkMemMirrorInputPolicy policy) {
+     if (policy == VK_MEM_MIRROR_EXISTING || draw->opcode != OP_DRAW_IDX || draw->exact_index)
+-        return VK_EXEC_GRAPHICS_READY;
++        return vk_exec_graphics_trace_result("graphics_prepare_index_mirror", 11184, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     const p_draw_idx *index = draw->payload;
+-    if (index->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE) return VK_EXEC_GRAPHICS_READY;
+-    if (!vk_mem_span_capture_current(draw->index_hold, &draw->index)) return VK_EXEC_GRAPHICS_INVALIDATED;
++    if (index->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE) return vk_exec_graphics_trace_result("graphics_prepare_index_mirror", 11186, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
++    if (!vk_mem_span_capture_current(draw->index_hold, &draw->index)) return vk_exec_graphics_trace_result("graphics_prepare_index_mirror", 11187, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
+     uint64_t alignment = 1u << index->itype, bytes = (uint64_t)index->count * alignment;
+     VkMemSpan selected;
+     VkMemSpanCapture *capture = NULL;
+     RcRegistryResult result = vk_mem_span_prepare_native_input(index->ibuf, bytes, 0, policy, &selected, &capture);
+-    if (result == RC_REGISTRY_STALE) return VK_EXEC_GRAPHICS_INVALIDATED;
+-    if (result == RC_REGISTRY_CAPACITY) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    vk_exec_graphics_trace_note("index mirror", result, index->ibuf, bytes, policy);
++    if (result == RC_REGISTRY_STALE) return vk_exec_graphics_trace_result("graphics_prepare_index_mirror", 11192, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
++    if (result == RC_REGISTRY_CAPACITY) return vk_exec_graphics_trace_result("graphics_prepare_index_mirror", 11193, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     if (result == RC_REGISTRY_OK) {
+         if (!vk_mem_span_capture_current(draw->index_hold, &draw->index)) {
+             vk_mem_span_capture_release(&capture);
+-            return VK_EXEC_GRAPHICS_INVALIDATED;
++            return vk_exec_graphics_trace_result("graphics_prepare_index_mirror", 11197, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
+         }
+         if (selected.offset % alignment) {
+             vk_mem_span_capture_release(&capture);
+-            return VK_EXEC_GRAPHICS_COMPAT;
++            return vk_exec_graphics_trace_result("graphics_prepare_index_mirror", 11201, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+         }
+         vk_mem_span_capture_release(&draw->index_hold);
+         draw->index_hold = capture;
+         draw->index = selected;
+         draw->exact_index = 1;
+     }
+-    return VK_EXEC_GRAPHICS_READY;
++    return vk_exec_graphics_trace_result("graphics_prepare_index_mirror", 11208, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static uint32_t graphics_vertex_stream_mask(const VkPipeState *state, const VkPipeInfo *info) {
+@@ -11230,11 +11315,11 @@
+ static VkExecGraphicsResult graphics_vertices_select(const VkExec *ex, VkExecGraphicsDraw *draw,
+                                                       VkMemMirrorInputPolicy policy) {
+     GraphicsVertices *vertices = &draw->vertices;
+-    if (draw->mesh || vertices->streams) return VK_EXEC_GRAPHICS_READY;
++    if (draw->mesh || vertices->streams) return vk_exec_graphics_trace_result("graphics_vertices_select", 11233, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     uint32_t used = graphics_vertex_stream_mask(&draw->state, draw->use.info);
+-    if (!used) return VK_EXEC_GRAPHICS_READY;
++    if (!used) return vk_exec_graphics_trace_result("graphics_vertices_select", 11235, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     GraphicsVertex *streams = calloc(__builtin_popcount(used), sizeof *streams);
+-    if (!streams) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (!streams) return vk_exec_graphics_trace_result("graphics_vertices_select", 11237, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     vertices->streams = streams;
+     vertices->used = used;
+     for (uint32_t slot = 0; slot < 16; slot++) {
+@@ -11247,10 +11332,10 @@
+         if (result == RC_REGISTRY_OK) vertices->exact |= 1u << slot;
+         else if (result == RC_REGISTRY_STALE || result == RC_REGISTRY_CAPACITY) {
+             vk_exec_graphics_vertices_release(vertices);
+-            return result == RC_REGISTRY_STALE ? VK_EXEC_GRAPHICS_INVALIDATED : VK_EXEC_GRAPHICS_UNAVAILABLE;
+-        }
+-    }
+-    return VK_EXEC_GRAPHICS_READY;
++            return vk_exec_graphics_trace_result("graphics_vertices_select", 11250, (result == RC_REGISTRY_STALE ? VK_EXEC_GRAPHICS_INVALIDATED : VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
++        }
++    }
++    return vk_exec_graphics_trace_result("graphics_vertices_select", 11253, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static int graphics_vertices_current(const VkExec *ex, const VkExecGraphicsDraw *draw) {
+@@ -11312,7 +11397,7 @@
+     const uint8_t *ctl, *code;
+     uint32_t length;
+     *out = NULL;
+-    if (!find_stage(ex->dc, ex->prog, st, &ctl, &code, &length)) return VK_EXEC_GRAPHICS_READY;
++    if (!find_stage(ex->dc, ex->prog, st, &ctl, &code, &length)) return vk_exec_graphics_trace_result("graphics_stage_select", 11315, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     GraphicsStage stage = {.ex = ex, .stage = st};
+     if (st == NVN_STAGE_VS) vk_pipeline_answers(state, &stage.answers, NULL);
+     else if (st == NVN_STAGE_FS) vk_pipeline_answers(state, NULL, &stage.answers);
+@@ -11327,27 +11412,28 @@
+             answer_of_handle(ex->img[st][slot], 1, &stage.answers.img_type[slot], &stage.answers.img_format[slot], !ordered);
+     }
+     if (mask) vk_texture_unlock();
+-    if (!known) return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++    if (!known) return vk_exec_graphics_trace_result("graphics_stage_select", 11330, (ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+ 
+     int pending = 0;
+     stage.shader = shader_for_resolve_answers_mode(ex, st, &stage.present, &pending, 0, &stage.answers, 1);
+     if (pending) {
+-        if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        if (!ordered) return vk_exec_graphics_trace_result("graphics_stage_select", 11335, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+         VkSyncProgressResult progressed = vk_exec_graphics_progress_prepare(ex, graphics_stage_parked, &stage);
+         if (progressed != VK_SYNC_PROGRESS_COMPLETE) {
+             if (progressed == VK_SYNC_PROGRESS_UNAVAILABLE)
+                 rt_log("vk: required graphics shader cannot park: stage %d program %llu submission %llu operation %llu",
+                        st, (unsigned long long)ex->prog->serial, (unsigned long long)ex->fence,
+                        (unsigned long long)ex->resource_op);
+-            return progressed == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED;
++            return vk_exec_graphics_trace_result("graphics_stage_select", 11342, (progressed == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
+         }
+     }
+     *out = stage.shader;
++    graphics_trace_shader(st == NVN_STAGE_VS ? 0 : st == NVN_STAGE_FS ? 1 : st == NVN_STAGE_TASK ? 2 : 3, *out);
+     if (!stage.shader)
+         rt_log("vk: required graphics shader unavailable: stage %d program %llu submission %llu operation %llu",
+                st, (unsigned long long)ex->prog->serial, (unsigned long long)ex->fence,
+                (unsigned long long)ex->resource_op);
+-    return stage.shader ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_UNAVAILABLE;
++    return vk_exec_graphics_trace_result("graphics_stage_select", 11350, (stage.shader ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static int graphics_inputs_match(const VkExec *ex, uint32_t opcode, const void *payload,
+@@ -11424,10 +11510,10 @@
+ }
+ 
+ static VkExecGraphicsResult graphics_sample_admit(const GraphicsSample *sample, int ordered) {
+-    if (graphics_sample_shape_current(sample)) return VK_EXEC_GRAPHICS_READY;
+-    if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-    if (sample->sample.canonical || sample->sample.historical) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-    return VK_EXEC_GRAPHICS_COMPAT;
++    if (graphics_sample_shape_current(sample)) return vk_exec_graphics_trace_result("graphics_sample_admit", 11427, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
++    if (!ordered) return vk_exec_graphics_trace_result("graphics_sample_admit", 11428, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
++    if (sample->sample.canonical || sample->sample.historical) return vk_exec_graphics_trace_result("graphics_sample_admit", 11429, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
++    return vk_exec_graphics_trace_result("graphics_sample_admit", 11430, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static void graphics_log_sample(const VkExecGraphicsDraw *draw, const GraphicsSample *sample, const char *phase) {
+@@ -11475,24 +11561,24 @@
+                                   const VkExecGraphicsDraw *draw) {
+     if (!graphics_inputs_match(ex, opcode, payload, draw)) {
+         graphics_log_identity(ex, opcode, payload, draw);
+-        return 0;
+-    }
+-    if (draw->pool_index_inputs && draw->pool_index_inputs->finite && !vk_exec_pool_index_inputs_current(ex, draw)) return 0;
++        return vk_exec_graphics_trace_result("vk_exec_graphics_draw_current", 11478, (0), 1);
++    }
++    if (draw->pool_index_inputs && draw->pool_index_inputs->finite && !vk_exec_pool_index_inputs_current(ex, draw)) return vk_exec_graphics_trace_result("vk_exec_graphics_draw_current", 11480, (0), 1);
+     if (opcode == OP_DRAW_IDX && ((const p_draw_idx *)payload)->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE &&
+-        !graphics_widen_current(ex, payload, draw->restart, draw->widened_index)) return 0;
+-    if (!graphics_ubo_merges_current(ex, draw->scratch)) return 0;
++        !graphics_widen_current(ex, payload, draw->restart, draw->widened_index)) return vk_exec_graphics_trace_result("vk_exec_graphics_draw_current", 11482, (0), 1);
++    if (!graphics_ubo_merges_current(ex, draw->scratch)) return vk_exec_graphics_trace_result("vk_exec_graphics_draw_current", 11483, (0), 1);
+     if (graphics_device_inputs_pending(draw) || !device_shader_pointers_current(draw->pointer_sources, draw->pointer_count))
+-        return 0;
+-    if (draw->fallback) return mfb_draw_current(ex, draw, 1);
++        return vk_exec_graphics_trace_result("vk_exec_graphics_draw_current", 11485, (0), 1);
++    if (draw->fallback) return vk_exec_graphics_trace_result("vk_exec_graphics_draw_current", 11486, (mfb_draw_current(ex, draw, 1)), 1);
+     if (draw->compatibility)
+-        return !draw->index_hold || vk_mem_span_capture_current(draw->index_hold, &draw->index);
++        return vk_exec_graphics_trace_result("vk_exec_graphics_draw_current", 11488, (!draw->index_hold || vk_mem_span_capture_current(draw->index_hold, &draw->index)), 1);
+     if (!draw->pass || !draw->use.revision || !vk_exec_graphics_pass_current(ex, draw->pass)) {
+         graphics_log_pass(ex, draw, "Ready pass revalidation");
+-        return 0;
++        return vk_exec_graphics_trace_result("vk_exec_graphics_draw_current", 11491, (0), 1);
+     }
+     if (!draw_descriptor_grant_current(ex, draw->use.info, &draw->descriptors, ex->resource_op) ||
+-        !selected_storage_writers_current(ex, draw->selected_writers, draw->use.info, draw->read_position)) return 0;
+-    if (draw->use.info->pool && !vk_exec_pool_grant_current(ex, draw->pool_grant)) return 0;
++        !selected_storage_writers_current(ex, draw->selected_writers, draw->use.info, draw->read_position)) return vk_exec_graphics_trace_result("vk_exec_graphics_draw_current", 11494, (0), 1);
++    if (draw->use.info->pool && !vk_exec_pool_grant_current(ex, draw->pool_grant)) return vk_exec_graphics_trace_result("vk_exec_graphics_draw_current", 11495, (0), 1);
+     int index_current = !draw->index_hold || vk_mem_span_capture_current(draw->index_hold, &draw->index);
+     int indirect_current = !draw->indirect_hold || vk_mem_span_capture_current(draw->indirect_hold, &draw->indirect);
+     int vertex_current = graphics_vertices_current(ex, draw);
+@@ -11500,12 +11586,12 @@
+         rt_log("vk: graphics Ready argument revalidation failed: op %u submission %llu operation %llu, "
+                "index current %d indirect current %d vertex current %d", opcode, (unsigned long long)ex->fence,
+                (unsigned long long)ex->resource_op, index_current, indirect_current, vertex_current);
+-        return 0;
++        return vk_exec_graphics_trace_result("vk_exec_graphics_draw_current", 11503, (0), 1);
+     }
+     if (draw->sample_count) vk_texture_lock();
+     int current = graphics_sample_prefix_current(draw);
+     if (draw->sample_count) vk_texture_unlock();
+-    return current;
++    return vk_exec_graphics_trace_result("vk_exec_graphics_draw_current", 11508, (current), 1);
+ }
+ 
+ void vk_exec_graphics_draw_release_gpa_inputs(VkExecGraphicsDraw *draw) {
+@@ -11626,24 +11712,24 @@
+     VkExecRestoreResult result = vk_exec_prepare_texture_restore(ex, restore, vk_texture_sample_restore_current,
+                                                                  restore, &selected, &failure);
+     vk_texture_lock();
+-    if (result == VK_EXEC_RESTORE_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
++    if (result == VK_EXEC_RESTORE_STOPPED) return vk_exec_graphics_trace_result("graphics_restore_sample", 11629, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
+     if (result == VK_EXEC_RESTORE_FAILED) {
+         rt_log("vk: required staged sample restoration failed for texture handle %#llx (%d)",
+                (unsigned long long)draw->restore_handle, (int)failure);
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return vk_exec_graphics_trace_result("graphics_restore_sample", 11633, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     }
+     if (result != VK_EXEC_RESTORE_READY) {
+         rt_log("vk: graphics staged sample has no Ready restore: status %d, slot %d", result,
+                NVN_HANDLE_TEX(draw->restore_handle));
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return vk_exec_graphics_trace_result("graphics_restore_sample", 11638, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     }
+     VkTextureSampleStatus installed = vk_texture_sample_restore_install_locked(restore, sample);
+     if (installed != VK_TEXTURE_SAMPLE_READY || !sample->image || !selected || sample->image->image != selected->image) {
+         rt_log("vk: graphics staged sample installation failed: status %d, slot %d", installed,
+                NVN_HANDLE_TEX(draw->restore_handle));
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-    }
+-    return VK_EXEC_GRAPHICS_READY;
++        return vk_exec_graphics_trace_result("graphics_restore_sample", 11644, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
++    }
++    return vk_exec_graphics_trace_result("graphics_restore_sample", 11646, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static VkTextureSampleStatus graphics_select_sample_locked(int logical, unsigned flags, VkTextureSample *sample,
+@@ -11706,25 +11792,25 @@
+     for (uint32_t i = 0; i < draw->sample_count; ++i) {
+         GraphicsSample *sample = &draw->samples[i];
+         if (!sample->seen || !sample->alias || sample->image.image) continue;
+-        if (count == VK_EXEC_ALIAS_READ_LIMIT) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (count == VK_EXEC_ALIAS_READ_LIMIT) return vk_exec_graphics_trace_result("graphics_prepare_alias_samples", 11709, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         pending[count] = sample;
+         aliases[count++] = sample->alias;
+     }
+-    if (!count) return VK_EXEC_GRAPHICS_READY;
++    if (!count) return vk_exec_graphics_trace_result("graphics_prepare_alias_samples", 11713, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     vk_texture_unlock();
+     VkExecRestoreResult outcome = vk_exec_prepare_alias_texture_read(ex, aliases, count,
+         graphics_alias_samples_current, draw, images);
+     vk_texture_lock();
+-    if (outcome == VK_EXEC_RESTORE_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
+-    if (outcome != VK_EXEC_RESTORE_READY) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (outcome == VK_EXEC_RESTORE_STOPPED) return vk_exec_graphics_trace_result("graphics_prepare_alias_samples", 11718, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
++    if (outcome != VK_EXEC_RESTORE_READY) return vk_exec_graphics_trace_result("graphics_prepare_alias_samples", 11719, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     for (uint32_t i = 0; i < count; ++i) {
+         GraphicsSample *sample = pending[i];
+         sample->image = *images[i];
+         if (!alias_sample_view_locked(sample->alias, &sample->image, &sample->sample.view,
+-                                      sample->sample.has_view, sample->resource->type)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-    }
+-    return draw->pass && !vk_exec_graphics_pass_current(ex, draw->pass)
+-        ? VK_EXEC_GRAPHICS_INVALIDATED : VK_EXEC_GRAPHICS_READY;
++                                      sample->sample.has_view, sample->resource->type)) return vk_exec_graphics_trace_result("graphics_prepare_alias_samples", 11724, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
++    }
++    return vk_exec_graphics_trace_result("graphics_prepare_alias_samples", 11726, (draw->pass && !vk_exec_graphics_pass_current(ex, draw->pass)
++        ? VK_EXEC_GRAPHICS_INVALIDATED : VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static VkExecGraphicsResult graphics_stage_samples(VkExec *ex, VkExecGraphicsDraw *draw,
+@@ -11741,7 +11827,7 @@
+             uint64_t handle = ex->tex[nvn_stage][resource->slot + k];
+             int restoring = draw->sample_restore && shader == draw->restore_shader && stage == draw->restore_stage &&
+                 resource == draw->restore_resource && k == draw->restore_member;
+-            if (restoring && handle != draw->restore_handle) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            if (restoring && handle != draw->restore_handle) return vk_exec_graphics_trace_result("graphics_stage_samples", 11744, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+             if (!handle) continue;
+             GraphicsSample *kept = graphics_retained_sample(draw, shader, resource, stage, k, handle);
+             if (kept) {
+@@ -11755,6 +11841,12 @@
+                 VkTextureAliasFailure alias_failure = {0};
+                 VkTextureSampleStatus status = restoring ? VK_TEXTURE_SAMPLE_PREPARE :
+                     graphics_select_sample_locked(logical, flags, &sample, &alias, &alias_shape, &alias_failure);
++                if (status != VK_TEXTURE_SAMPLE_READY && status != VK_TEXTURE_SAMPLE_ABSENT) {
++                    vk_exec_graphics_trace_note("sample role/status/handle/registration", nvn_stage, status, handle, sample.registration);
++                    if (alias_failure.status)
++                        vk_exec_graphics_trace_note("alias phase/status/mapping/backing", alias_failure.phase, alias_failure.status,
++                                                   alias_failure.receiver.mapping, alias_failure.receiver.range.backing);
++                }
+                 const int historical = sample.historical;
+                 if (status == VK_TEXTURE_SAMPLE_ABSENT) continue;
+                 if (status == VK_TEXTURE_SAMPLE_UNAVAILABLE) {
+@@ -11770,12 +11862,12 @@
+                             .range = alias_failure.receiver,
+                         });
+                     }
+-                    return ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                    return vk_exec_graphics_trace_result("graphics_stage_samples", 11773, (ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+                 }
+                 if (alias) {
+                     if (!ordered) {
+                         vk_texture_alias_read_cancel(alias);
+-                        return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                        return vk_exec_graphics_trace_result("graphics_stage_samples", 11778, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+                     }
+                     graphics_keep_sample(draw, (GraphicsSample){.shader = shader, .resource = resource, .stage = stage,
+                         .member = k, .handle = handle, .sample = sample,
+@@ -11794,9 +11886,9 @@
+                     }
+                 }
+                 if (restoring) {
+-                    if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                    if (!ordered) return vk_exec_graphics_trace_result("graphics_stage_samples", 11797, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+                     VkExecGraphicsResult outcome = graphics_restore_sample(ex, draw, &sample);
+-                    if (outcome != VK_EXEC_GRAPHICS_READY) return outcome;
++                    if (outcome != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_stage_samples", 11799, (outcome), VK_EXEC_GRAPHICS_READY);
+                     status = VK_TEXTURE_SAMPLE_READY;
+                 } else if (ordered && status != VK_TEXTURE_SAMPLE_READY) {
+                     status = vk_texture_resolve_sample_locked(logical,
+@@ -11805,15 +11897,15 @@
+                 if (status == VK_TEXTURE_SAMPLE_ABSENT) continue;
+                 if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED || status == VK_TEXTURE_SAMPLE_GONE) {
+                     if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED &&
+-                        graphics_sample_wait(ex, logical, attempted, pending)) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                        graphics_sample_wait(ex, logical, attempted, pending)) return vk_exec_graphics_trace_result("graphics_stage_samples", 11808, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+                     rt_log("vk: required graphics sample unavailable: status %d stage %d logical slot %d",
+                            status, stage, logical);
+-                    return ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                    return vk_exec_graphics_trace_result("graphics_stage_samples", 11811, (ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+                 }
+                 if (status != VK_TEXTURE_SAMPLE_READY || !sample.image ||
+                     (resource->exact && sample.image->skip) ||
+                     (res_view_type(resource->type) == VK_IMAGE_VIEW_TYPE_3D && sample.image->type == VK_IMAGE_TYPE_2D))
+-                    return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                    return vk_exec_graphics_trace_result("graphics_stage_samples", 11816, (ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+ 
+                 uint64_t token = sample.registration || sample.historical ? 0 : token_of(handle);
+                 GraphicsSample selected = {.shader = shader, .resource = resource, .stage = stage, .member = k,
+@@ -11830,19 +11922,19 @@
+                 if (outcome != VK_EXEC_GRAPHICS_READY) {
+                     if (outcome == VK_EXEC_GRAPHICS_UNAVAILABLE) {
+                         if (!restoring && graphics_sample_wait(ex, logical, attempted, pending))
+-                            return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                            return vk_exec_graphics_trace_result("graphics_stage_samples", 11833, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+                         graphics_log_sample(draw, &selected, "has no exact admission receipt");
+                     }
+-                    return outcome;
++                    return vk_exec_graphics_trace_result("graphics_stage_samples", 11836, (outcome), VK_EXEC_GRAPHICS_READY);
+                 }
+                 selected.hold = sample.historical ? NULL :
+                     vk_texture_present_retain_image(sample.image, sample.image->image);
+                 if (!selected.hold && !sample.historical) {
+                     if (ordered && (sample.canonical || restoring)) {
+                         graphics_log_sample(draw, &selected, "has no exact native owner");
+-                        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++                        return vk_exec_graphics_trace_result("graphics_stage_samples", 11843, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+                     }
+-                    return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                    return vk_exec_graphics_trace_result("graphics_stage_samples", 11845, (ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+                 }
+                 kept = graphics_keep_sample(draw, selected);
+                 if (restoring) {
+@@ -11852,7 +11944,7 @@
+                     vk_texture_unlock();
+                     vk_texture_restore_cancel(installed);
+                     vk_texture_lock();
+-                    if (!graphics_sample_prefix_current(draw)) return VK_EXEC_GRAPHICS_INVALIDATED;
++                    if (!graphics_sample_prefix_current(draw)) return vk_exec_graphics_trace_result("graphics_stage_samples", 11855, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
+                 }
+             }
+             ViewKey key;
+@@ -11863,14 +11955,14 @@
+             }
+         }
+     }
+-    return VK_EXEC_GRAPHICS_READY;
++    return vk_exec_graphics_trace_result("graphics_stage_samples", 11866, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static VkExecGraphicsResult graphics_feedback_select(VkExec *ex, VkExecGraphicsDraw *draw,
+     const VkExecGraphicsPassShape *shape, int ordered, RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+     int mode = vk_ctx()->feedback;
+     if (vk_dlaa_swap_img || shape->tonemap_extent.width)
+-        return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        return vk_exec_graphics_trace_result("graphics_feedback_select", 11873, (ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+     const GfxShader *const shaders[] = {draw->state.vs, draw->state.ts, draw->state.fs};
+     const int stages[] = {draw->mesh ? NVN_STAGE_MESH : NVN_STAGE_VS, NVN_STAGE_TASK, NVN_STAGE_FS};
+     uint32_t overlap = 0;
+@@ -11888,17 +11980,17 @@
+     if (outcome == VK_EXEC_GRAPHICS_READY && !graphics_sample_prefix_current(draw))
+         outcome = VK_EXEC_GRAPHICS_INVALIDATED;
+     vk_texture_unlock();
+-    if (outcome != VK_EXEC_GRAPHICS_READY) return outcome;
+-    if (draw->sample_restore) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (outcome != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_feedback_select", 11891, (outcome), VK_EXEC_GRAPHICS_READY);
++    if (draw->sample_restore) return vk_exec_graphics_trace_result("graphics_feedback_select", 11892, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     graphics_prune_samples(draw, 0);
+-    if (overlap && !ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++    if (overlap && !ordered) return vk_exec_graphics_trace_result("graphics_feedback_select", 11894, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+     int reopen = !shape->in_pass || draw->opcode == OP_DRAW_MESH_IND;
+     draw->feedback = feedback_plan_shape(shape->color, &shape->depth, shape->pass_ncolor, overlap,
+         shape->feedback_dirty, shape->fbl_mask, reopen, shape->tonemap_extent.width != 0, mode);
+-    if (draw->feedback.restart) return VK_EXEC_GRAPHICS_COMPAT;
++    if (draw->feedback.restart) return vk_exec_graphics_trace_result("graphics_feedback_select", 11898, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+     uint32_t mask = draw->feedback.sampled & draw->feedback.layouts;
+     draw->state.feedback = (uint8_t)((mask & 0xff ? 1 : 0) | (mask & 0x100 ? 2 : 0));
+-    return VK_EXEC_GRAPHICS_READY;
++    return vk_exec_graphics_trace_result("graphics_feedback_select", 11901, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ typedef struct {
+@@ -11919,26 +12011,28 @@
+ }
+ 
+ static VkExecGraphicsResult graphics_pipeline_ready(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
+-    if (draw->use.revision) return VK_EXEC_GRAPHICS_READY;
++    if (draw->use.revision) return vk_exec_graphics_trace_result("graphics_pipeline_ready", 11922, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     GraphicsCompiler compiler = {.draw = draw};
+     compiler.result = vk_pipeline_graphics_prepare(&draw->state, 0, &draw->wait, &draw->use, &compiler.failure);
++    if (compiler.result != VK_GRAPHICS_READY) vk_exec_graphics_trace_note("pipeline result/VkResult/layout",
++        compiler.result, (uint64_t)(int64_t)compiler.failure.error, draw->state.feedback, draw->state.samples);
+     if (compiler.result == VK_GRAPHICS_PENDING) {
+-        if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        if (!ordered) return vk_exec_graphics_trace_result("graphics_pipeline_ready", 11926, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+         VkSyncProgressResult progress = vk_exec_graphics_progress_prepare(ex, graphics_pipeline_parked, &compiler);
+         if (progress != VK_SYNC_PROGRESS_COMPLETE) {
+             if (progress == VK_SYNC_PROGRESS_UNAVAILABLE)
+                 rt_log("vk: required graphics pipeline cannot park: op %u program %llu", draw->opcode,
+                        (unsigned long long)draw->program_serial);
+-            return progress == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED;
++            return vk_exec_graphics_trace_result("graphics_pipeline_ready", 11932, (progress == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
+         }
+     }
+     if (compiler.result == VK_GRAPHICS_READY)
+-        return draw->use.info->pool && !pool_on() ? VK_EXEC_GRAPHICS_NOOP : VK_EXEC_GRAPHICS_READY;
+-    if (compiler.result == VK_GRAPHICS_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
++        return vk_exec_graphics_trace_result("graphics_pipeline_ready", 11936, (draw->use.info->pool && !pool_on() ? VK_EXEC_GRAPHICS_NOOP : VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
++    if (compiler.result == VK_GRAPHICS_STOPPED) return vk_exec_graphics_trace_result("graphics_pipeline_ready", 11937, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
+     rt_log("vk: required graphics pipeline preparation failed for program %llu, op %u (%s, VkResult %d)",
+         (unsigned long long)draw->program_serial, draw->opcode,
+         compiler.failure.reason ? compiler.failure.reason : "unsupported pipeline", compiler.failure.error);
+-    return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    return vk_exec_graphics_trace_result("graphics_pipeline_ready", 11941, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ uint32_t vk_exec_pool_shader_kinds(const GfxShader *shader) {
+@@ -11978,11 +12072,11 @@
+     VkResult failure = VK_SUCCESS;
+     VkExecRestoreResult result = vk_exec_prepare_texture_restore(ex, request->restore, graphics_pool_restore_current,
+         request, &staged, &failure);
+-    if (result == VK_EXEC_RESTORE_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
++    if (result == VK_EXEC_RESTORE_STOPPED) return vk_exec_graphics_trace_result("graphics_pool_restore_member", 11981, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
+     if (result != VK_EXEC_RESTORE_READY) {
+         rt_log("vk: staged bindless sample unavailable: pool %llu member %u, status %d (VkResult %d)",
+                (unsigned long long)request->base.pool, request->logical, result, failure);
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return vk_exec_graphics_trace_result("graphics_pool_restore_member", 11985, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     }
+     plat_mutex_lock(&pool_mt);
+     vk_texture_lock();
+@@ -12011,7 +12105,7 @@
+     }
+     vk_texture_unlock();
+     plat_mutex_unlock(&pool_mt);
+-    return ready ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_UNAVAILABLE;
++    return vk_exec_graphics_trace_result("graphics_pool_restore_member", 12014, (ready ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static VkExecGraphicsResult graphics_pool_missing(VkExec *ex, uint32_t id, uint8_t reason,
+@@ -12024,7 +12118,7 @@
+             vk_texture_unlock();
+             if (vk_exec_gpa_sample_leave(scope)) {
+                 *pending = scope;
+-                return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                return vk_exec_graphics_trace_result("graphics_pool_missing", 12027, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+             }
+             vk_exec_gpa_sample_cancel(scope);
+         } else {
+@@ -12033,13 +12127,13 @@
+             vk_texture_lock();
+             int waiting = vk_texture_sample_wait_gpa_locked(ex, (int)id);
+             vk_texture_unlock();
+-            if (waiting) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++            if (waiting) return vk_exec_graphics_trace_result("graphics_pool_missing", 12036, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+         }
+         vk_exec_sample_source_refused(ex, -(int)(id + 1));
+     } else if (reason == POOL_MISSING_HISTORY) {
+         vk_exec_registration_gone(ex, -(int)(id + 1));
+     }
+-    return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    return vk_exec_graphics_trace_result("graphics_pool_missing", 12042, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ enum {
+@@ -12161,20 +12255,20 @@
+     const VkTexImage *images[VK_EXEC_ALIAS_READ_LIMIT];
+     PoolAliasMember *members[VK_EXEC_ALIAS_READ_LIMIT];
+     uint32_t count = 0;
+-    if (aliases->refused) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (aliases->refused) return vk_exec_graphics_trace_result("graphics_pool_alias_prepare", 12164, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     for (uint32_t i = 0; i < aliases->count; ++i) {
+         PoolAliasMember *member = &aliases->members[i];
+         if (member->image.image) continue;
+         members[count] = member;
+         reads[count++] = member->read;
+     }
+-    if (!count) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (!count) return vk_exec_graphics_trace_result("graphics_pool_alias_prepare", 12171, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     VkExecRestoreResult result = vk_exec_prepare_alias_texture_read(ex, reads, count, graphics_pool_alias_reads_current,
+                                                                    aliases, images);
+-    if (result == VK_EXEC_RESTORE_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
+-    if (result != VK_EXEC_RESTORE_READY) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (result == VK_EXEC_RESTORE_STOPPED) return vk_exec_graphics_trace_result("graphics_pool_alias_prepare", 12174, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
++    if (result != VK_EXEC_RESTORE_READY) return vk_exec_graphics_trace_result("graphics_pool_alias_prepare", 12175, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     for (uint32_t i = 0; i < count; i++) members[i]->image = *images[i];
+-    return VK_EXEC_GRAPHICS_READY;
++    return vk_exec_graphics_trace_result("graphics_pool_alias_prepare", 12177, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static void graphics_pool_plan_dynamic_alias(int logical, const VkTextureSample *sample, void *opaque) {
+@@ -12396,7 +12490,7 @@
+ VkExecGraphicsResult vk_exec_pool_prepare_info(VkExec *ex, uint32_t kinds, VkExecPoolGrant **out,
+     int ordered, int allow_prefix, RcRegistryPosition attempted, VkExecGpaSampleScope **pending,
+     VkExecGraphicsPass *pass) {
+-    return pool_prepare_indices(ex,kinds,out,ordered,allow_prefix,attempted,pending,pass,NULL);
++    return vk_exec_graphics_trace_result("vk_exec_pool_prepare_info", 12399, (pool_prepare_indices(ex,kinds,out,ordered,allow_prefix,attempted,pending,pass,NULL)), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ typedef struct { VkExec *ex; VkExecGraphicsDraw *draw; int stage; } PoolIndexRead;
+@@ -12444,28 +12538,28 @@
+ }
+ 
+ static VkExecGraphicsResult graphics_required_device_inputs(VkExec *ex, VkExecGraphicsDraw *draw) {
+-    if (draw->pointer_target_refused) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (draw->pointer_target_refused) return vk_exec_graphics_trace_result("graphics_required_device_inputs", 12447, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     if (graphics_device_inputs_pending(draw)) {
+         // Any optional finite capture was refused before emission. Supply only the required scalar input.
+         vk_exec_pool_index_inputs_commit(draw, 0);
+         if (!vk_exec_pool_index_inputs_resolve(ex, draw)) {
+-            if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return vk_exec_graphics_trace_result("graphics_required_device_inputs", 12452, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
++            return vk_exec_graphics_trace_result("graphics_required_device_inputs", 12453, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         }
+     }
+     if (draw->pointer_count && draw->pass && !vk_exec_graphics_pass_current(ex, draw->pass))
+-        return VK_EXEC_GRAPHICS_INVALIDATED;
+-    return VK_EXEC_GRAPHICS_READY;
++        return vk_exec_graphics_trace_result("graphics_required_device_inputs", 12457, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
++    return vk_exec_graphics_trace_result("graphics_required_device_inputs", 12458, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static int graphics_pool_capture_indices(VkExec *ex,VkExecGraphicsDraw *draw,const GfxShader *const shaders[3]) {
+     RcRegistryPosition read=vk_exec_resource_position();
+-    if (!vk_pool_set_layout() || !PL.partially_bound) return 0;
++    if (!vk_pool_set_layout() || !PL.partially_bound) return vk_exec_graphics_trace_result("graphics_pool_capture_indices", 12463, (0), VK_EXEC_GRAPHICS_READY);
+     if (draw->pool_indices.count && !rc_registry_position_compare(draw->pool_index_read,read) &&
+         !memcmp(draw->pool_index_shaders, shaders, sizeof draw->pool_index_shaders) &&
+-        vk_exec_pool_index_inputs_current(ex, draw)) return 1;
++        vk_exec_pool_index_inputs_current(ex, draw)) return vk_exec_graphics_trace_result("graphics_pool_capture_indices", 12466, (1), VK_EXEC_GRAPHICS_READY);
+     vk_exec_pool_index_inputs_commit(draw, 0);
+-    if (!vk_exec_pool_index_inputs_begin(draw)) return 0;
++    if (!vk_exec_pool_index_inputs_begin(draw)) return vk_exec_graphics_trace_result("graphics_pool_capture_indices", 12468, (0), VK_EXEC_GRAPHICS_READY);
+     int available=graphics_pool_indices(ex,draw,shaders,&draw->pool_indices);
+     if (available==2 || (available==1 && graphics_device_inputs_pending(draw))) {
+         draw->pool_indices=(VkExecPoolIndices){0};
+@@ -12479,11 +12573,11 @@
+     }
+     if (available != 1 || !vk_exec_pool_index_inputs_current(ex, draw)) {
+         vk_exec_pool_index_inputs_commit(draw,0);
+-        return 0;
++        return vk_exec_graphics_trace_result("graphics_pool_capture_indices", 12482, (0), VK_EXEC_GRAPHICS_READY);
+     }
+     draw->pool_index_read=read;
+     memcpy(draw->pool_index_shaders,shaders,sizeof draw->pool_index_shaders);
+-    return 1;
++    return vk_exec_graphics_trace_result("graphics_pool_capture_indices", 12486, (1), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ // The actual shader tuple and its retained input bytes belong to this draw and its original read.
+@@ -12493,9 +12587,9 @@
+     int want_finite = ordered && kinds && (allow_prefix || draw->pool_indices.count);
+     int finite = want_finite && graphics_pool_capture_indices(ex, draw, shaders);
+     VkExecGraphicsResult inputs = graphics_required_device_inputs(ex, draw);
+-    if (inputs != VK_EXEC_GRAPHICS_READY) return inputs;
+-    if (finite && draw->pass && !vk_exec_graphics_pass_current(ex, draw->pass)) return VK_EXEC_GRAPHICS_INVALIDATED;
+-    if (finite_only && !finite) return VK_EXEC_GRAPHICS_COMPAT;
++    if (inputs != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_pool_prepare_selected", 12496, (inputs), VK_EXEC_GRAPHICS_READY);
++    if (finite && draw->pass && !vk_exec_graphics_pass_current(ex, draw->pass)) return vk_exec_graphics_trace_result("graphics_pool_prepare_selected", 12497, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
++    if (finite_only && !finite) return vk_exec_graphics_trace_result("graphics_pool_prepare_selected", 12498, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+     VkExecGraphicsResult result = pool_prepare_indices(ex, kinds, &draw->pool_grant, ordered, allow_prefix,
+         attempted, pending, draw->pass, finite ? &draw->pool_indices : NULL);
+     if (finite && (result == VK_EXEC_GRAPHICS_UNAVAILABLE ||
+@@ -12509,20 +12603,20 @@
+     }
+     int consumed = result == VK_EXEC_GRAPHICS_READY && draw->pool_grant && draw->pool_grant->finite;
+     vk_exec_pool_index_inputs_commit(draw, consumed);
+-    return result;
++    return vk_exec_graphics_trace_result("graphics_pool_prepare_selected", 12512, (result), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static VkExecGraphicsResult graphics_pool_prepare(VkExec *ex, VkExecGraphicsDraw *draw, int ordered,
+                                                  int allow_prefix, RcRegistryPosition attempted,
+                                                  VkExecGpaSampleScope **pending,int finite_only) {
+-    if (!draw->use.info->pool) return graphics_required_device_inputs(ex, draw);
++    if (!draw->use.info->pool) return vk_exec_graphics_trace_result("graphics_pool_prepare", 12518, (graphics_required_device_inputs(ex, draw)), VK_EXEC_GRAPHICS_READY);
+     uint32_t kinds = vk_exec_pool_shader_kinds(draw->state.vs) | vk_exec_pool_shader_kinds(draw->state.fs) |
+                      vk_exec_pool_shader_kinds(draw->state.ts);
+     // A late 3D view can depend on the compatibility path's actual flat-to-3D copy.
+     if (!allow_prefix) for (uint32_t k = 0; k < VK_POOL_KINDS; k++)
+-        if ((kinds >> k & 1) && (pool_kind_type(k) & 0xff) == 4) return VK_EXEC_GRAPHICS_READY;
++        if ((kinds >> k & 1) && (pool_kind_type(k) & 0xff) == 4) return vk_exec_graphics_trace_result("graphics_pool_prepare", 12523, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     const GfxShader *shaders[]={draw->state.vs,draw->state.fs,draw->state.ts};
+-    return graphics_pool_prepare_selected(ex, draw, shaders, kinds, ordered, allow_prefix, attempted, pending, finite_only);
++    return vk_exec_graphics_trace_result("graphics_pool_prepare", 12525, (graphics_pool_prepare_selected(ex, draw, shaders, kinds, ordered, allow_prefix, attempted, pending, finite_only)), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static VkExecGraphicsResult graphics_widen_prepare(VkExec *, VkExecGraphicsDraw *, const p_draw_idx *, int ordered);
+@@ -12565,7 +12659,7 @@
+ 
+ static VkExecGraphicsResult graphics_scratch_ready(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
+     if (draw->scratch) {
+-        if (graphics_ubo_merges_current(ex, draw->scratch)) return VK_EXEC_GRAPHICS_READY;
++        if (graphics_ubo_merges_current(ex, draw->scratch)) return vk_exec_graphics_trace_result("graphics_scratch_ready", 12568, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+         vk_exec_draw_graphics_scratch_finish(&draw->scratch);
+     }
+     VkDrawScratchWaitContext wait = {.ex = ex};
+@@ -12577,20 +12671,20 @@
+             draw->payload, ordered, &draw->scratch, &wait.bytes, &dependency);
+         if (result == VK_ERROR_DEVICE_LOST) vk_device_lost_check(result, "preparing graphics binding scratch");
+         if (result == VK_SUCCESS)
+-            return vk_sync_stopping() || vk_device_is_lost() ? VK_EXEC_GRAPHICS_STOPPED : VK_EXEC_GRAPHICS_READY;
++            return vk_exec_graphics_trace_result("graphics_scratch_ready", 12580, (vk_sync_stopping() || vk_device_is_lost() ? VK_EXEC_GRAPHICS_STOPPED : VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+         VkExecGraphicsResult ready = graphics_scratch_wait(draw, ordered, &wait, result, &dependency,
+                                                             &observed_prior, &tried_visible_spare, UINT32_MAX);
+-        if (ready != VK_EXEC_GRAPHICS_READY) return ready;
++        if (ready != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_scratch_ready", 12583, (ready), VK_EXEC_GRAPHICS_READY);
+     }
+ }
+ 
+ static VkExecGraphicsResult graphics_standins_ready(VkExec *ex, const VkPipeInfo *selected, int ordered) {
+     VkResult result = vk_exec_draw_storage_standins_prepare(ex, selected, ordered);
+-    if (result == VK_SUCCESS) return VK_EXEC_GRAPHICS_READY;
+-    if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
+-    if (result == VK_NOT_READY && !ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++    if (result == VK_SUCCESS) return vk_exec_graphics_trace_result("graphics_standins_ready", 12589, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
++    if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return vk_exec_graphics_trace_result("graphics_standins_ready", 12590, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
++    if (result == VK_NOT_READY && !ordered) return vk_exec_graphics_trace_result("graphics_standins_ready", 12591, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+     rt_log("vk: required storage-image stand-ins could not be prepared (VkResult %d)", (int)result);
+-    return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    return vk_exec_graphics_trace_result("graphics_standins_ready", 12593, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static int draw_descriptor_service(void *context) {
+@@ -12654,11 +12748,11 @@
+     grant->refusal = VK_SUCCESS;
+     grant->refused_set = UINT32_MAX;
+     uint32_t mask = draw_descriptor_set_mask(info);
+-    if (!mask) return VK_EXEC_GRAPHICS_READY;
++    if (!mask) return vk_exec_graphics_trace_result("draw_descriptor_grant_prepare", 12657, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     if (!grant->owner) grant->owner = cb_res(ex);
+     if (grant->owner->fence != ex->fence) {
+         grant->refusal = VK_ERROR_VALIDATION_FAILED_EXT;
+-        return VK_EXEC_GRAPHICS_INVALIDATED;
++        return vk_exec_graphics_trace_result("draw_descriptor_grant_prepare", 12661, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
+     }
+     int retry = 0;
+     for (uint32_t i = 0; i < 2; ++i) if (mask & (1u << i)) {
+@@ -12666,35 +12760,37 @@
+         while (!grant->set[i]) {
+             RcVmaDependency wait = {0};
+             VkResult result = draw_descriptor_set_claim(grant->owner, layout, ordered, &grant->set[i], &wait);
++            if (result != VK_SUCCESS) vk_exec_graphics_trace_note("descriptor set/result/layout/fence", i,
++                (uint64_t)(int64_t)result, (uintptr_t)layout, grant->owner->fence);
+             if (result == VK_SUCCESS) break;
+             if (result == VK_ERROR_DEVICE_LOST) vk_device_lost_check(result, "preparing selected descriptor set");
+-            if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_GRAPHICS_STOPPED;
+-            if (result == VK_NOT_READY && !ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++            if (vk_sync_stopping() || vk_device_is_lost()) return vk_exec_graphics_trace_result("draw_descriptor_grant_prepare", 12671, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
++            if (result == VK_NOT_READY && !ordered) return vk_exec_graphics_trace_result("draw_descriptor_grant_prepare", 12672, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+             if (result == VK_NOT_READY && !retry && wait.selected) {
+                 retry = 1;
+                 VkSyncProgressResult progress = draw_descriptor_progress(ex->fence, &wait);
+                 if (progress == VK_SYNC_PROGRESS_COMPLETE) continue;
+                 if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
+-                    return VK_EXEC_GRAPHICS_STOPPED;
++                    return vk_exec_graphics_trace_result("draw_descriptor_grant_prepare", 12678, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
+             }
+             grant->refused_set = i;
+             grant->refusal = result;
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-        }
+-    }
+-    return VK_EXEC_GRAPHICS_READY;
++            return vk_exec_graphics_trace_result("draw_descriptor_grant_prepare", 12682, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
++        }
++    }
++    return vk_exec_graphics_trace_result("draw_descriptor_grant_prepare", 12685, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static VkExecGraphicsResult graphics_phase_descriptors_ready(VkExec *ex, VkExecGraphicsDraw *draw,
+     const VkPipeInfo *info, DrawDescriptorGrant *grant, uint32_t stage, int ordered) {
+     VkExecGraphicsResult result = draw_descriptor_grant_prepare(ex, info, grant, ordered);
+     if (grant->refusal != VK_SUCCESS)
+-        return graphics_descriptor_failure(draw, info, stage, grant->refused_set, result, grant->refusal);
+-    return result;
++        return vk_exec_graphics_trace_result("graphics_phase_descriptors_ready", 12692, (graphics_descriptor_failure(draw, info, stage, grant->refused_set, result, grant->refusal)), VK_EXEC_GRAPHICS_READY);
++    return vk_exec_graphics_trace_result("graphics_phase_descriptors_ready", 12693, (result), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static VkExecGraphicsResult graphics_descriptors_ready(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
+-    return graphics_phase_descriptors_ready(ex, draw, draw->use.info, &draw->descriptors, UINT32_MAX, ordered);
++    return vk_exec_graphics_trace_result("graphics_descriptors_ready", 12697, (graphics_phase_descriptors_ready(ex, draw, draw->use.info, &draw->descriptors, UINT32_MAX, ordered)), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static int graphics_load_pool_members_disjoint(VkExecGraphicsDraw *draw, uint32_t slot, uint32_t kinds) {
+@@ -12742,9 +12838,9 @@
+ static VkExecGraphicsResult graphics_load_peers_prepare(VkExec *ex, VkExecGraphicsDraw *draw) {
+     unsigned first = 0;
+     while (first < 8 && !vk_texture_alias_target_replacement(draw->attachment_seeds[first])) first++;
+-    if (first == 8) return VK_EXEC_GRAPHICS_READY;
++    if (first == 8) return vk_exec_graphics_trace_result("graphics_load_peers_prepare", 12745, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     if (!vk_exec_graphics_pass_attachment_peers(draw->pass, &draw->failure))
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return vk_exec_graphics_trace_result("graphics_load_peers_prepare", 12747, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     const GfxShader *stages[] = {draw->state.vs, draw->state.ts, draw->state.fs};
+     for (uint32_t i = 0; i < sizeof stages / sizeof *stages; i++) {
+         if (stages[i] && (!gfx_shader_write_inventory_complete(stages[i]) || gfx_shader_guest_writes(stages[i]))) {
+@@ -12753,7 +12849,7 @@
+             vk_exec_graphics_failure_set(draw, &(VkExecPreparationFailure){.owner = VK_EXEC_PREPARATION_IMAGE,
+                 .reason = VK_EXEC_PREPARATION_ATTACHMENT, .result = VK_EXEC_GRAPHICS_UNAVAILABLE,
+                 .detail = RC_REGISTRY_BLOCKED, .role = role, .slot = first});
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            return vk_exec_graphics_trace_result("graphics_load_peers_prepare", 12756, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         }
+     }
+     for (uint32_t i = 0; i < draw->use.info->n_bindings; i++) {
+@@ -12762,7 +12858,7 @@
+         vk_exec_graphics_failure_set(draw, &(VkExecPreparationFailure){.owner = VK_EXEC_PREPARATION_IMAGE,
+             .reason = VK_EXEC_PREPARATION_ATTACHMENT, .result = VK_EXEC_GRAPHICS_UNAVAILABLE,
+             .detail = GFX_RES_IMG, .role = binding->stage, .slot = binding->res->slot});
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return vk_exec_graphics_trace_result("graphics_load_peers_prepare", 12765, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     }
+     vk_texture_lock();
+     for (uint32_t i = 0; i < draw->sample_count; i++) {
+@@ -12780,7 +12876,7 @@
+                 NVN_HANDLE_TEX(sample->handle), &draw->failure)) {
+             draw->failure.role = sample->stage;
+             vk_texture_unlock();
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            return vk_exec_graphics_trace_result("graphics_load_peers_prepare", 12783, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         }
+     }
+     vk_texture_unlock();
+@@ -12788,9 +12884,9 @@
+         vk_exec_graphics_failure_set(draw, &(VkExecPreparationFailure){.owner = VK_EXEC_PREPARATION_IMAGE,
+             .reason = VK_EXEC_PREPARATION_ORDER, .result = VK_EXEC_GRAPHICS_UNAVAILABLE,
+             .detail = RC_REGISTRY_STALE, .role = UINT32_MAX, .slot = first});
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-    }
+-    return VK_EXEC_GRAPHICS_READY;
++        return vk_exec_graphics_trace_result("graphics_load_peers_prepare", 12791, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
++    }
++    return vk_exec_graphics_trace_result("graphics_load_peers_prepare", 12793, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static VkExecGraphicsResult graphics_draw_select(VkExec *ex, VkExecGraphicsDraw *draw, int ordered,
+@@ -12800,32 +12896,32 @@
+     int native_indirect = draw->opcode == OP_DRAW_MESH_IND && !vk_ctx()->mesh_fallback;
+     int backed_compat = native_indirect && result == VK_EXEC_GRAPHICS_COMPAT &&
+                         draw->indirect.buffer && draw->indirect.avail >= 12 && !(draw->indirect.offset % 4);
+-    if (result != VK_EXEC_GRAPHICS_READY && !backed_compat) return result;
++    if (result != VK_EXEC_GRAPHICS_READY && !backed_compat) return vk_exec_graphics_trace_result("graphics_draw_select", 12803, (result), VK_EXEC_GRAPHICS_READY);
+     if (draw->opcode == OP_DRAW_IDX) {
+         const p_draw_idx *indices = draw->payload;
+         if (indices->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE) {
+             result = graphics_widen_prepare(ex, draw, indices, ordered);
+-            if (result != VK_EXEC_GRAPHICS_READY) return result;
++            if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12808, (result), VK_EXEC_GRAPHICS_READY);
+         }
+     }
+     if (draw->mesh && vk_ctx()->mesh_fallback)
+-        return mfb_draw_prepare(ex, draw, ordered, attempted, pending);
++        return vk_exec_graphics_trace_result("graphics_draw_select", 12812, (mfb_draw_prepare(ex, draw, ordered, attempted, pending)), VK_EXEC_GRAPHICS_READY);
+     if (native_indirect) {
+         // Indirect arguments are filled in stream order. A worker cannot claim a ring offset ahead of its predecessor.
+-        if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        if (!ordered) return vk_exec_graphics_trace_result("graphics_draw_select", 12815, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+         VkExecGraphicsResult ring = mesh_ring_ready(ex, ordered);
+-        if (ring != VK_EXEC_GRAPHICS_READY) return ring;
+-        if (backed_compat) return result;
++        if (ring != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12817, (ring), VK_EXEC_GRAPHICS_READY);
++        if (backed_compat) return vk_exec_graphics_trace_result("graphics_draw_select", 12818, (result), VK_EXEC_GRAPHICS_READY);
+     }
+     int retained_pass = draw->pass != NULL;
+     if (!retained_pass) {
+         switch (vk_exec_graphics_pass_capture_seeded(ex, ordered, draw->attachment_seeds, &draw->pass, &draw->failure)) {
+-        case VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED: return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-        case VK_EXEC_GRAPHICS_PASS_COMPAT: return VK_EXEC_GRAPHICS_COMPAT;
+-        case VK_EXEC_GRAPHICS_PASS_STOPPED: return VK_EXEC_GRAPHICS_STOPPED;
++        case VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED: return vk_exec_graphics_trace_result("graphics_draw_select", 12823, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
++        case VK_EXEC_GRAPHICS_PASS_COMPAT: return vk_exec_graphics_trace_result("graphics_draw_select", 12824, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
++        case VK_EXEC_GRAPHICS_PASS_STOPPED: return vk_exec_graphics_trace_result("graphics_draw_select", 12825, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
+         case VK_EXEC_GRAPHICS_PASS_UNAVAILABLE:
+             if (!draw->failure.owner) graphics_log_pass(ex, draw, "pass capture");
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            return vk_exec_graphics_trace_result("graphics_draw_select", 12828, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         case VK_EXEC_GRAPHICS_PASS_READY: break;
+         }
+     }
+@@ -12834,14 +12930,14 @@
+         int64_t scale = shape->pass_scale, x = ex->scissor.x * scale, y = ex->scissor.y * scale;
+         if (ex->scissor.w <= 0 || ex->scissor.h <= 0 || x >= shape->pass_w || y >= shape->pass_h ||
+             x + ex->scissor.w * scale <= 0 || y + ex->scissor.h * scale <= 0)
+-            return VK_EXEC_GRAPHICS_NOOP;
+-    }
+-    if (draw->opcode == OP_DRAW_MESH_IND && shape->in_pass) return VK_EXEC_GRAPHICS_COMPAT;
++            return vk_exec_graphics_trace_result("graphics_draw_select", 12837, (VK_EXEC_GRAPHICS_NOOP), VK_EXEC_GRAPHICS_READY);
++    }
++    if (draw->opcode == OP_DRAW_MESH_IND && shape->in_pass) return vk_exec_graphics_trace_result("graphics_draw_select", 12839, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+     if (!vk_exec_graphics_pass_current(ex, draw->pass)) {
+         graphics_log_pass(ex, draw, "pass selection revalidation");
+-        if (retained_pass) return VK_EXEC_GRAPHICS_INVALIDATED;
++        if (retained_pass) return vk_exec_graphics_trace_result("graphics_draw_select", 12842, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
+         vk_exec_graphics_pass_cancel(&draw->pass);
+-        return ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        return vk_exec_graphics_trace_result("graphics_draw_select", 12844, (ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+     }
+     if (!draw->state.vs) {
+         VkPipeState state = ex->pipe;
+@@ -12855,16 +12951,16 @@
+         state.feedback = 0;
+         state.vs = state.fs = state.ts = NULL;
+         result = graphics_stage_select(ex, &state, draw->mesh ? NVN_STAGE_MESH : NVN_STAGE_VS, ordered, &state.vs);
+-        if (result != VK_EXEC_GRAPHICS_READY) return result;
+-        if (!state.vs) return VK_EXEC_GRAPHICS_NOOP;
++        if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12858, (result), VK_EXEC_GRAPHICS_READY);
++        if (!state.vs) return vk_exec_graphics_trace_result("graphics_draw_select", 12859, (VK_EXEC_GRAPHICS_NOOP), VK_EXEC_GRAPHICS_READY);
+         if (draw->mesh) {
+             result = graphics_stage_select(ex, &state, NVN_STAGE_TASK, ordered, &state.ts);
+-            if (result != VK_EXEC_GRAPHICS_READY) return result;
++            if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12862, (result), VK_EXEC_GRAPHICS_READY);
+         }
+         result = graphics_stage_select(ex, &state, NVN_STAGE_FS, ordered, &state.fs);
+-        if (result != VK_EXEC_GRAPHICS_READY) return result;
+-        if (shader_skipped(state.vs) || shader_skipped(state.fs)) return VK_EXEC_GRAPHICS_NOOP;
+-        if (vk_dlaa_skip_draw_depth(shape->depth.image, state.fs)) return VK_EXEC_GRAPHICS_NOOP;
++        if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12865, (result), VK_EXEC_GRAPHICS_READY);
++        if (shader_skipped(state.vs) || shader_skipped(state.fs)) return vk_exec_graphics_trace_result("graphics_draw_select", 12866, (VK_EXEC_GRAPHICS_NOOP), VK_EXEC_GRAPHICS_READY);
++        if (vk_dlaa_skip_draw_depth(shape->depth.image, state.fs)) return vk_exec_graphics_trace_result("graphics_draw_select", 12867, (VK_EXEC_GRAPHICS_NOOP), VK_EXEC_GRAPHICS_READY);
+         if (shape->hud_alpha_attachment && !vk_hud_alpha_pipeline(&state)) draw->hud_incomplete = 1;
+         draw->state = state;
+     }
+@@ -12873,40 +12969,40 @@
+         const int stages[] = {draw->mesh ? NVN_STAGE_MESH : NVN_STAGE_VS, NVN_STAGE_FS, NVN_STAGE_TASK};
+         int historical = 0;
+         for (int i = 0; i < 3 && !historical; i++) flat3d_stage(ex, shaders[i], stages[i], 0, 1, &historical);
+-        if (historical) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        if (historical) return vk_exec_graphics_trace_result("graphics_draw_select", 12876, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+     }
+     if (!draw->feedback_selected) {
+         result = graphics_feedback_select(ex, draw, shape, ordered, attempted, pending);
+-        if (result != VK_EXEC_GRAPHICS_READY) return result;
++        if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12880, (result), VK_EXEC_GRAPHICS_READY);
+         draw->feedback_selected = 1;
+     }
+     result = graphics_pipeline_ready(ex, draw, ordered);
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12884, (result), VK_EXEC_GRAPHICS_READY);
+     result = selected_storage_writers_prepare(ex, draw->use.info, ordered, NULL, NULL, NULL, &draw->selected_writers);
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12886, (result), VK_EXEC_GRAPHICS_READY);
+     result = graphics_device_pointers_prepare(ex, draw, ordered);
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12888, (result), VK_EXEC_GRAPHICS_READY);
+     result = graphics_standins_ready(ex, draw->use.info, ordered);
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12890, (result), VK_EXEC_GRAPHICS_READY);
+     result = graphics_pool_prepare(ex, draw, ordered, 1, attempted, pending,0);
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12892, (result), VK_EXEC_GRAPHICS_READY);
+     result = graphics_load_peers_prepare(ex, draw);
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12894, (result), VK_EXEC_GRAPHICS_READY);
+     result = graphics_scratch_ready(ex, draw, ordered);
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12896, (result), VK_EXEC_GRAPHICS_READY);
+     // The draw and its mandatory resources are now selected. Decide optional mirror publication at this
+     // actual boundary; pass or upload preparation above may have populated the part.
+     VkMemMirrorInputPolicy mirror_policy = vk_exec_mirror_input_policy(ex, ordered);
+     result = graphics_prepare_index_mirror(draw, mirror_policy);
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12901, (result), VK_EXEC_GRAPHICS_READY);
+     result = graphics_vertices_select(ex, draw, mirror_policy);
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12903, (result), VK_EXEC_GRAPHICS_READY);
+     if (!draw->storage) {
+         VkExecStoragePhaseInput storage = {.info = draw->use.info};
+         result = vk_exec_storage_phase_prepare(ex, draw->opcode, &storage, 1, ordered, &draw->storage);
+-        if (result != VK_EXEC_GRAPHICS_READY) return result;
+-    }
+-    return graphics_descriptors_ready(ex, draw, ordered);
++        if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("graphics_draw_select", 12907, (result), VK_EXEC_GRAPHICS_READY);
++    }
++    return vk_exec_graphics_trace_result("graphics_draw_select", 12909, (graphics_descriptors_ready(ex, draw, ordered)), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ typedef struct {
+@@ -12942,7 +13038,7 @@
+     }
+     case OP_DRAW_IDX: {
+         const p_draw_idx *d = draw->payload;
+-        if ((unsigned)d->itype > NVN_INDEX_TYPE_UNSIGNED_INT) return VK_EXEC_GRAPHICS_COMPAT;
++        if ((unsigned)d->itype > NVN_INDEX_TYPE_UNSIGNED_INT) return vk_exec_graphics_trace_result("graphics_compat_pool_prepare", 12945, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_COMPAT);
+         prim = d->prim;
+         restart = restart_for(ex, prim, d->itype);
+         count = d->count;
+@@ -12951,29 +13047,29 @@
+     case OP_DRAW_IDX_IND: {
+         const p_draw_idx_ind *d = draw->payload;
+         if (d->itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && d->itype != NVN_INDEX_TYPE_UNSIGNED_INT)
+-            return VK_EXEC_GRAPHICS_COMPAT;
++            return vk_exec_graphics_trace_result("graphics_compat_pool_prepare", 12954, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_COMPAT);
+         VkMemSpan args, indices;
+         if (!vk_mem_resolve(d->ind, sizeof(VkDrawIndexedIndirectCommand), &args) || args.offset % 4 ||
+             !vk_mem_resolve(d->ibuf, 1, &indices) || indices.offset % (1u << d->itype))
+-            return VK_EXEC_GRAPHICS_COMPAT;
++            return vk_exec_graphics_trace_result("graphics_compat_pool_prepare", 12958, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_COMPAT);
+         prim = d->prim;
+         restart = restart_for(ex, prim, d->itype);
+         break;
+     }
+     case OP_DRAW_MESH:
+-        if (vk_ctx()->mesh_fallback || !draw_mesh_fn()) return VK_EXEC_GRAPHICS_COMPAT;
++        if (vk_ctx()->mesh_fallback || !draw_mesh_fn()) return vk_exec_graphics_trace_result("graphics_compat_pool_prepare", 12964, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_COMPAT);
+         break;
+     case OP_DRAW_MESH_IND: {
+         const p_draw_mesh_ind *d = draw->payload;
+         VkMemSpan args;
+         if (vk_ctx()->mesh_fallback || !draw_mesh_ind_fn() ||
+             !vk_mem_resolve(d->ind, sizeof(VkDrawMeshTasksIndirectCommandEXT), &args) || args.offset % 4)
+-            return VK_EXEC_GRAPHICS_COMPAT;
++            return vk_exec_graphics_trace_result("graphics_compat_pool_prepare", 12971, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_COMPAT);
+         break;
+     }
+     default:
+         rt_fatal("vk: unexpected compatibility graphics opcode %u", draw->opcode);
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return vk_exec_graphics_trace_result("graphics_compat_pool_prepare", 12976, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_COMPAT);
+     }
+     // The same native shader/pipeline selector drives the entered draw. Only this original input phase
+     // may give up the preceding native prefix to free a covered publication.
+@@ -12981,15 +13077,15 @@
+     VkExecGraphicsDraw *previous = vk_exec_graphics_draw_enter(draw);
+     prepare_draw_phase(ex, prim, count, restart, draw->mesh, draw->direct_mesh, &prepare);
+     vk_exec_graphics_draw_enter(previous);
+-    return prepare.result;
+-}
+-
+-VkExecGraphicsResult vk_exec_graphics_draw_prepare(VkExec *ex, uint32_t opcode, const void *payload,
++    return vk_exec_graphics_trace_result("graphics_compat_pool_prepare", 12984, (prepare.result), VK_EXEC_GRAPHICS_COMPAT);
++}
++
++static VkExecGraphicsResult trace_graphics_draw_prepare_impl(VkExec *ex, uint32_t opcode, const void *payload,
+     int ordered, RcRegistryPosition attempted, VkExecGpaSampleScope **pending, VkExecGraphicsDraw **out) {
+     if (pending) *pending = NULL;
+-    if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
+-    if (ex->render_disabled) return VK_EXEC_GRAPHICS_NOOP;
+-    if (!ex->prog || (n_skip_prog && skip_prog_wanted(ex->prog->serial))) return VK_EXEC_GRAPHICS_NOOP;
++    if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return vk_exec_graphics_trace_result("vk_exec_graphics_draw_prepare", 12990, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
++    if (ex->render_disabled) return vk_exec_graphics_trace_result("vk_exec_graphics_draw_prepare", 12991, (VK_EXEC_GRAPHICS_NOOP), VK_EXEC_GRAPHICS_READY);
++    if (!ex->prog || (n_skip_prog && skip_prog_wanted(ex->prog->serial))) return vk_exec_graphics_trace_result("vk_exec_graphics_draw_prepare", 12992, (VK_EXEC_GRAPHICS_NOOP), VK_EXEC_GRAPHICS_READY);
+     if (!ex->dc) ex->dc = dc;
+     VkExecGraphicsDraw *draw = *out;
+     if (!draw) {
+@@ -13003,26 +13099,56 @@
+     draw->failure = (VkExecPreparationFailure){0};
+     if (!graphics_inputs_match(ex, opcode, payload, draw)) {
+         graphics_log_identity(ex, opcode, payload, draw);
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return vk_exec_graphics_trace_result("vk_exec_graphics_draw_prepare", 13006, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     }
+     RcRegistryPosition now = vk_exec_resource_position();
+     if (!rc_registry_position_valid(now) || rc_registry_position_compare(draw->read_position, now)) {
+         rt_log("vk: graphics preparation input moved: submission %llu read %llu/%llu",
+                (unsigned long long)draw->scene, (unsigned long long)draw->read_position.ordinal,
+                (unsigned long long)now.ordinal);
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return vk_exec_graphics_trace_result("vk_exec_graphics_draw_prepare", 13013, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     }
+     VkExecGraphicsResult result = graphics_draw_select(ex, draw, ordered, attempted, pending);
+     if (result == VK_EXEC_GRAPHICS_COMPAT) {
+-        if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        if (!ordered) return vk_exec_graphics_trace_result("vk_exec_graphics_draw_prepare", 13017, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+         for (unsigned i = 0; i < 8; ++i)
+-            if (draw->attachment_seeds[i]) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            if (draw->attachment_seeds[i]) return vk_exec_graphics_trace_result("vk_exec_graphics_draw_prepare", 13019, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         vk_exec_graphics_draw_release_gpa_inputs(draw);
+         draw->compatibility = 1;
+         result = graphics_compat_pool_prepare(ex, draw, attempted, pending);
+     }
++    return vk_exec_graphics_trace_result("vk_exec_graphics_draw_prepare", 13024, (result), VK_EXEC_GRAPHICS_READY);
++}
++
++VkExecGraphicsResult vk_exec_graphics_draw_prepare(VkExec *ex, uint32_t opcode, const void *payload,
++    int ordered, RcRegistryPosition attempted, VkExecGpaSampleScope **pending, VkExecGraphicsDraw **out) {
++    graphics_trace_start(ex->fence, ex->resource_op, opcode);
++    if (graphics_trace.active) {
++        graphics_trace.attempts++;
++        vk_exec_graphics_trace_note("attempt ordered/previous-prefix/provisional", ordered,
++                                    attempted.scene, attempted.ordinal, vk_exec_resource_position().ordinal);
++        if (opcode == OP_DRAW_IDX) {
++            const p_draw_idx *index = payload;
++            vk_exec_graphics_trace_note("index address/count/type/primitive", index->ibuf,
++                                        index->count, index->itype, index->prim);
++        }
++    }
++    VkExecGraphicsResult result = trace_graphics_draw_prepare_impl(ex, opcode, payload, ordered, attempted, pending, out);
++    if (graphics_trace.active && *out) {
++        const VkExecGraphicsDraw *draw = *out;
++        vk_exec_graphics_trace_note("selected compatibility/mesh/pass/bindings", draw->compatibility, draw->mesh,
++                                     draw->pass != NULL, draw->use.info ? draw->use.info->n_bindings : 0);
++        vk_exec_graphics_trace_note("selected registration/direct samples/pool grant/pointers", draw->registration,
++                                     draw->sample_count, draw->pool_grant != NULL, draw->pointer_count);
++        if (draw->failure.owner)
++            vk_exec_graphics_trace_note("typed owner/reason/detail/role-slot", draw->failure.owner,
++                draw->failure.reason, (uint64_t)(int64_t)draw->failure.detail,
++                ((uint64_t)draw->failure.role << 32) | draw->failure.slot);
++    }
++    graphics_trace.active = 0;
+     return result;
+ }
++
+ 
+ // A late compatibility final phase has no typed selection. Its earlier task/mesh receipts
+ // stay on the draw so cancellation can distinguish issued native phases from the unfinished tail.
+@@ -13311,6 +13437,9 @@
+         feedback = feedback_plan(ex, sampled, flat_needed || indirect_mesh, ex->tonemap_extent.width != 0, mode);
+         fbl = feedback.sampled & feedback.layouts;
+     } else fbl = RWT_CALL(RWT_STAGE_TARGET, feedback_prepare(ex, fs));
++    graphics_trace_shader(mesh ? 3 : 0, vs);
++    graphics_trace_shader(1, fs);
++    graphics_trace_shader(2, ts);
+     VkPipeState s = ex->pipe;
+     s.vs = vs, s.fs = fs, s.ts = ts;
+     int hud_incomplete = ex->hud_alpha_attachment && !vk_hud_alpha_pipeline(&s);
+@@ -13327,15 +13456,22 @@
+         }
+         draw->state = s;
+         VkExecGraphicsResult result = graphics_pipeline_ready(ex, draw, 1);
+-        if (result == VK_EXEC_GRAPHICS_READY && !flat_needed)
++        const char *component = "compatibility pipeline";
++        if (result == VK_EXEC_GRAPHICS_READY && !flat_needed) {
++            component = "compatibility pool";
+             result = graphics_pool_prepare(ex, draw, 1, prepare != NULL,
+                                            prepare ? prepare->attempted : (RcRegistryPosition){0},
+                                            prepare ? prepare->pending : NULL, 0);
++        }
+         if (prepare) {
+             if (result != VK_EXEC_GRAPHICS_READY) prepare->result = result;
+             return 0;
+         }
+-        if (result == VK_EXEC_GRAPHICS_READY) result = graphics_scratch_ready(ex, draw, 1);
++        if (result == VK_EXEC_GRAPHICS_READY) {
++            component = "compatibility scratch";
++            result = graphics_scratch_ready(ex, draw, 1);
++        }
++        vk_exec_graphics_trace_result(component, __LINE__, result, VK_EXEC_GRAPHICS_READY);
+         if (result != VK_EXEC_GRAPHICS_READY) {
+             int ordered_gpa = result == VK_EXEC_GRAPHICS_NEEDS_ORDERED && vk_texture_deferred();
+             if (result != VK_EXEC_GRAPHICS_STOPPED && result != VK_EXEC_GRAPHICS_NOOP && !ordered_gpa)
+@@ -14859,23 +14995,23 @@
+ }
+ 
+ static VkExecGraphicsResult mfb_transform_ready(VkExec *ex, const MfbTransformKey *key, int ordered, MfbCs **out) {
+-    if (*out) return VK_EXEC_GRAPHICS_READY;
++    if (*out) return vk_exec_graphics_trace_result("mfb_transform_ready", 14862, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     MfbTransformWork work = {.key = key};
+     work.result = mfb_transform_prepare(key, 0, &work.entry);
+     if (work.result == MFB_TRANSFORM_PENDING || work.result == MFB_TRANSFORM_ATTEMPT_FAILED) {
+-        if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        if (!ordered) return vk_exec_graphics_trace_result("mfb_transform_ready", 14866, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+         VkSyncProgressResult progress = vk_exec_graphics_progress_prepare(ex, mfb_transform_parked, &work);
+         if (progress != VK_SYNC_PROGRESS_COMPLETE)
+-            return progress == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED;
+-    }
+-    if (work.result == MFB_TRANSFORM_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
++            return vk_exec_graphics_trace_result("mfb_transform_ready", 14869, (progress == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
++    }
++    if (work.result == MFB_TRANSFORM_STOPPED) return vk_exec_graphics_trace_result("mfb_transform_ready", 14871, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
+     if (work.result == MFB_TRANSFORM_READY) {
+         *out = work.entry;
+-        return VK_EXEC_GRAPHICS_READY;
++        return vk_exec_graphics_trace_result("mfb_transform_ready", 14874, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     }
+     rt_log("vk: mesh stage conversion failed (%s)", work.entry && work.entry->failure[0] ?
+            work.entry->failure : "no usable transform owner");
+-    return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    return vk_exec_graphics_trace_result("mfb_transform_ready", 14878, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ typedef struct {
+@@ -14897,21 +15033,21 @@
+ }
+ 
+ static VkExecGraphicsResult mfb_compute_ready(VkExec *ex, MfbPhaseUse *phase, int ordered) {
+-    if (!phase->shader || (phase->pipeline && phase->info)) return VK_EXEC_GRAPHICS_READY;
++    if (!phase->shader || (phase->pipeline && phase->info)) return vk_exec_graphics_trace_result("mfb_compute_ready", 14900, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     MfbCompiler compiler = {.phase = phase};
+     compiler.result = vk_pipeline_compute_prepare(phase->shader, 0, &phase->pipeline, &phase->info, &compiler.pending);
+     if (compiler.result == VK_COMPUTE_PENDING) {
+-        if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        if (!ordered) return vk_exec_graphics_trace_result("mfb_compute_ready", 14904, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+         VkSyncProgressResult progress = vk_exec_graphics_progress_prepare(ex, mfb_compute_parked, &compiler);
+         if (progress != VK_SYNC_PROGRESS_COMPLETE)
+-            return progress == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED;
+-    }
+-    if (compiler.result == VK_COMPUTE_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
++            return vk_exec_graphics_trace_result("mfb_compute_ready", 14907, (progress == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
++    }
++    if (compiler.result == VK_COMPUTE_STOPPED) return vk_exec_graphics_trace_result("mfb_compute_ready", 14909, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
+     if (compiler.result == VK_COMPUTE_READY && phase->pipeline && phase->info &&
+-        (!phase->info->pool || pool_on())) return VK_EXEC_GRAPHICS_READY;
++        (!phase->info->pool || pool_on())) return vk_exec_graphics_trace_result("mfb_compute_ready", 14911, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     rt_log("vk: transformed mesh compute dependency failed (%s, Vulkan %d)",
+            compiler.pending.failure ? compiler.pending.failure : "unusable compute layout", compiler.pending.error);
+-    return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    return vk_exec_graphics_trace_result("mfb_compute_ready", 14914, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ typedef struct {
+@@ -14977,14 +15113,14 @@
+     if (work.result == VK_MESHFB_PENDING) {
+         VkSyncProgressResult progress = vk_exec_graphics_progress_prepare(ex, mfb_provider_parked, &work);
+         if (progress != VK_SYNC_PROGRESS_COMPLETE)
+-            return progress == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED;
+-    }
+-    if (work.result == VK_MESHFB_READY) return VK_EXEC_GRAPHICS_READY;
+-    if (work.result == VK_MESHFB_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
++            return vk_exec_graphics_trace_result("mfb_provider_ready", 14980, (progress == VK_SYNC_PROGRESS_UNAVAILABLE ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
++    }
++    if (work.result == VK_MESHFB_READY) return vk_exec_graphics_trace_result("mfb_provider_ready", 14982, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
++    if (work.result == VK_MESHFB_STOPPED) return vk_exec_graphics_trace_result("mfb_provider_ready", 14983, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
+     rt_log("vk: mesh fallback fixed resources (%s, admission %d, Vulkan %d)",
+            work.failure.reason ? work.failure.reason : "no exact capacity progress",
+            work.failure.admission, work.failure.error);
+-    return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    return vk_exec_graphics_trace_result("mfb_provider_ready", 14987, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static int mfb_primitive(const MfbDraw *mfb) {
+@@ -15017,9 +15153,9 @@
+     MfbDraw *mfb = draw->fallback;
+     GfxShader const *fs = NULL;
+     VkExecGraphicsResult result = graphics_stage_select(ex, &state, NVN_STAGE_FS, 1, &fs);
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_final_select", 15020, (result), VK_EXEC_GRAPHICS_READY);
+     const GfxShader *vs = mfb_vs_get(mfb->transform, fs);
+-    if (!vs) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (!vs) return vk_exec_graphics_trace_result("mfb_final_select", 15022, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     state.vs = vs;
+     state.fs = fs;
+     state.ts = NULL;
+@@ -15031,7 +15167,7 @@
+     memset(state.vattr, 0, sizeof state.vattr);
+     memset(state.vstream, 0, sizeof state.vstream);
+     draw->state = state;
+-    return VK_EXEC_GRAPHICS_READY;
++    return vk_exec_graphics_trace_result("mfb_final_select", 15034, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ 
+@@ -15047,7 +15183,7 @@
+     };
+     VkExecGraphicsResult result = vk_exec_storage_phase_prepare(ex, draw->opcode, storage,
+         mfb->final_mode != MFB_FINAL_EXACT && !mfb->final_disabled ? 2 : 3, 1, &draw->storage);
+-    return result == VK_EXEC_GRAPHICS_COMPAT ? VK_EXEC_GRAPHICS_UNAVAILABLE : result;
++    return vk_exec_graphics_trace_result("mfb_storage_phase_ready", 15050, (result == VK_EXEC_GRAPHICS_COMPAT ? VK_EXEC_GRAPHICS_UNAVAILABLE : result), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static int mfb_pointer_input_disjoint(const VkExecStoragePhase *storage, uint32_t preceding,
+@@ -15128,18 +15264,18 @@
+ 
+ static VkExecGraphicsResult mfb_task_pointer_prepare(VkExec *ex, VkExecGraphicsDraw *draw, int early_final) {
+     MfbDraw *mfb = draw->fallback;
+-    if (mfb->task_buffer.native) return VK_EXEC_GRAPHICS_READY;
++    if (mfb->task_buffer.native) return vk_exec_graphics_trace_result("mfb_task_pointer_prepare", 15131, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     // One device-only task buffer and one later readonly aligned mesh binding. The same-op cut cannot carry
+     // pending population-wide descriptor access or an unknown final layout that was selected after task issue.
+     if (!mfb->ts || !mfb->task.info || draw->pointer_count != 1 || draw->pointer_sources[0].stage != NVN_STAGE_MESH ||
+         (!early_final && !mfb->final_disabled) || mfb->task.info->pool || mfb->mesh.info->pool ||
+-        (early_final && draw->use.info->pool)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        (early_final && draw->use.info->pool)) return vk_exec_graphics_trace_result("mfb_task_pointer_prepare", 15136, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     const GfxShaderRes *resource = mfb_task_table_binding(mfb);
+     const p_bind_buf *bound = resource ? effect_storage_fixed(ex, NVN_STAGE_TASK, resource) : NULL;
+     EffectStorageCapture writer = {0};
+     if (!bound || !nvn_gpu_only(bound->addr) ||
+         !effect_storage_capture_span(resource, bound->addr, bound->size, VK_MEM_MIRROR_EXISTING, &writer))
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return vk_exec_graphics_trace_result("mfb_task_pointer_prepare", 15142, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+ 
+     DeviceStoragePointer *pointer = &draw->pointer_sources[0];
+     VkExecGraphicsResult result = VK_EXEC_GRAPHICS_UNAVAILABLE;
+@@ -15159,12 +15295,12 @@
+     mfb->task_effects = effects;
+     mfb->task_buffer = writer;
+     pointer->task_input = 1;
+-    return VK_EXEC_GRAPHICS_READY;
++    return vk_exec_graphics_trace_result("mfb_task_pointer_prepare", 15162, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ 
+ refused:
+     vk_mem_span_capture_release(&writer.native);
+     free(writer.mapped);
+-    return result;
++    return vk_exec_graphics_trace_result("mfb_task_pointer_prepare", 15167, (result), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ 
+@@ -15180,25 +15316,25 @@
+         int stage = stages[i];
+         VkExecGraphicsResult result = device_shader_pointers_prepare(ex, selected[stage], stage, draw->read_position,
+             &draw->pointer_sources, &draw->pointer_count, 1, DEVICE_POINTER_TRANSFORM_READONLY);
+-        if (result != VK_EXEC_GRAPHICS_READY) return result;
++        if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_device_pointers_prepare", 15183, (result), VK_EXEC_GRAPHICS_READY);
+     }
+     if (draw->pointer_count) {
+         VkExecGraphicsResult storage = mfb_storage_phase_ready(ex, draw, early_final);
+-        if (storage != VK_EXEC_GRAPHICS_READY) return storage;
++        if (storage != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_device_pointers_prepare", 15187, (storage), VK_EXEC_GRAPHICS_READY);
+     }
+     // A real predecessor may write other guest resources. Prove this table remains unchanged before staging it.
+     if (!mfb_pointer_predecessors_disjoint(draw, 0)) {
+         VkExecGraphicsResult phase = mfb_task_pointer_prepare(ex, draw, early_final);
+-        if (phase != VK_EXEC_GRAPHICS_READY) return phase;
++        if (phase != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_device_pointers_prepare", 15192, (phase), VK_EXEC_GRAPHICS_READY);
+     }
+     VkExecGraphicsResult ready = graphics_required_device_inputs(ex, draw);
+     if (ready == VK_EXEC_GRAPHICS_READY) {
+         // The decode identifies the actual buffer descriptor. Private image bytes are not visible through a
+         // logical backing alias, so the descriptor too must be disjoint from the earlier phase's output.
+-        if (!mfb_pointer_predecessors_disjoint(draw, 1)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (!mfb_pointer_predecessors_disjoint(draw, 1)) return vk_exec_graphics_trace_result("mfb_device_pointers_prepare", 15198, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         mfb->selected_cb = ex->cb;
+     }
+-    return ready;
++    return vk_exec_graphics_trace_result("mfb_device_pointers_prepare", 15201, (ready), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static VkExecGraphicsResult mfb_dependencies_ready(VkExec *ex, VkExecGraphicsDraw *draw,
+@@ -15206,16 +15342,16 @@
+     MfbDraw *mfb = draw->fallback;
+     const int early_final = !mfb->final_mode && !mfb->final_disabled;
+     const VkPipeInfo *infos[] = {mfb->task.info, mfb->mesh.info, early_final ? draw->use.info : NULL};
+-    if (!infos[1] || (mfb->ts && !infos[0]) || (early_final && !infos[2])) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (!infos[1] || (mfb->ts && !infos[0]) || (early_final && !infos[2])) return vk_exec_graphics_trace_result("mfb_dependencies_ready", 15209, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     VkExecGraphicsResult input = mfb_device_pointers_prepare(ex, draw, early_final);
+-    if (input != VK_EXEC_GRAPHICS_READY) return input;
++    if (input != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_dependencies_ready", 15211, (input), VK_EXEC_GRAPHICS_READY);
+     const GfxShader *shaders[] = {mfb->task.shader, mfb->mesh.shader, draw->state.fs};
+     uint32_t kinds = 0;
+     int needs_pool = 0;
+     for (unsigned i = 0; i < 3; ++i) {
+         if (!infos[i]) continue;
+         VkExecGraphicsResult ready = graphics_standins_ready(ex, infos[i], 1);
+-        if (ready != VK_EXEC_GRAPHICS_READY) return ready;
++        if (ready != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_dependencies_ready", 15218, (ready), VK_EXEC_GRAPHICS_READY);
+         if (infos[i]->pool) {
+             needs_pool = 1;
+             kinds |= vk_exec_pool_shader_kinds(shaders[i]);
+@@ -15225,20 +15361,20 @@
+         // Sampler-only pipelines still need set 2. One grant covers all actual phase bindings.
+         VkExecGraphicsResult ready = vk_exec_pool_prepare_info(ex, kinds, &draw->pool_grant, 1, 1,
+             attempted, pending, draw->pass);
+-        if (ready == VK_EXEC_GRAPHICS_COMPAT) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-        if (ready != VK_EXEC_GRAPHICS_READY) return ready;
++        if (ready == VK_EXEC_GRAPHICS_COMPAT) return vk_exec_graphics_trace_result("mfb_dependencies_ready", 15228, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
++        if (ready != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_dependencies_ready", 15229, (ready), VK_EXEC_GRAPHICS_READY);
+     }
+     VkExecGraphicsResult result = mfb_scratch_cohort_ready(ex, draw);
+     if (result == VK_EXEC_GRAPHICS_READY && !draw->storage)
+         result = mfb_storage_phase_ready(ex, draw, early_final);
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_dependencies_ready", 15234, (result), VK_EXEC_GRAPHICS_READY);
+ 
+     if (infos[0]) result = graphics_phase_descriptors_ready(ex, draw, infos[0], &mfb->task.descriptors,
+                                                             NVN_STAGE_TASK, 1);
+     if (result == VK_EXEC_GRAPHICS_READY)
+         result = graphics_phase_descriptors_ready(ex, draw, infos[1], &mfb->mesh.descriptors, NVN_STAGE_MESH, 1);
+     if (result == VK_EXEC_GRAPHICS_READY && early_final) result = graphics_descriptors_ready(ex, draw, 1);
+-    return result;
++    return vk_exec_graphics_trace_result("mfb_dependencies_ready", 15241, (result), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static int mfb_draw_current(const VkExec *ex, const VkExecGraphicsDraw *draw, int check_pool_order) {
+@@ -15268,17 +15404,17 @@
+ 
+ static VkExecGraphicsResult mfb_draw_prepare(VkExec *ex, VkExecGraphicsDraw *draw, int ordered,
+                                              RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+-    if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++    if (!ordered) return vk_exec_graphics_trace_result("mfb_draw_prepare", 15271, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+     if (!draw->fallback) {
+         draw->fallback = calloc(1, sizeof *draw->fallback);
+-        if (!draw->fallback) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (!draw->fallback) return vk_exec_graphics_trace_result("mfb_draw_prepare", 15274, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     }
+     if (!draw->direct_mesh && !draw->indirect_hold) {
+         const p_draw_mesh_ind *d = draw->payload;
+         if (!graphics_argument_span(d->ind, 12, 4, &draw->indirect, &draw->indirect_hold)) {
+             warn_once(W_INDIRECT, "indirect mesh draw arguments at %#llx are not backed or not aligned: skipped",
+                       (unsigned long long)d->ind);
+-            return VK_EXEC_GRAPHICS_NOOP;
++            return vk_exec_graphics_trace_result("mfb_draw_prepare", 15281, (VK_EXEC_GRAPHICS_NOOP), VK_EXEC_GRAPHICS_READY);
+         }
+     }
+     MfbDraw *mfb = draw->fallback;
+@@ -15286,18 +15422,18 @@
+     VkExecGraphicsResult result;
+     if (!mfb->transform) {
+         result = graphics_stage_select(ex, &ex->pipe, NVN_STAGE_MESH, 1, &mfb->ms);
+-        if (result != VK_EXEC_GRAPHICS_READY) return result == VK_EXEC_GRAPHICS_COMPAT ? VK_EXEC_GRAPHICS_UNAVAILABLE : result;
+-        if (!mfb->ms) return VK_EXEC_GRAPHICS_NOOP;
++        if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_draw_prepare", 15289, (result == VK_EXEC_GRAPHICS_COMPAT ? VK_EXEC_GRAPHICS_UNAVAILABLE : result), VK_EXEC_GRAPHICS_READY);
++        if (!mfb->ms) return vk_exec_graphics_trace_result("mfb_draw_prepare", 15290, (VK_EXEC_GRAPHICS_NOOP), VK_EXEC_GRAPHICS_READY);
+         result = graphics_stage_select(ex, &ex->pipe, NVN_STAGE_TASK, 1, &mfb->ts);
+-        if (result != VK_EXEC_GRAPHICS_READY) return result == VK_EXEC_GRAPHICS_COMPAT ? VK_EXEC_GRAPHICS_UNAVAILABLE : result;
++        if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_draw_prepare", 15292, (result == VK_EXEC_GRAPHICS_COMPAT ? VK_EXEC_GRAPHICS_UNAVAILABLE : result), VK_EXEC_GRAPHICS_READY);
+         MfbTransformKey key;
+         char failure[160] = {0};
+         if (!mfb_transform_key(ex, mfb->ms, mfb->ts, &key, failure, sizeof failure)) {
+             rt_log("vk: transformed mesh program has no supported layout (%s)", failure);
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            return vk_exec_graphics_trace_result("mfb_draw_prepare", 15297, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         }
+         result = mfb_transform_ready(ex, &key, 1, &mfb->transform);
+-        if (result != VK_EXEC_GRAPHICS_READY) return result;
++        if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_draw_prepare", 15300, (result), VK_EXEC_GRAPHICS_READY);
+         mfb->uncertain_phase_writes = gfx_shader_guest_writes(mfb->ms) ||
+                                      (mfb->ts && gfx_shader_guest_writes(mfb->ts));
+         mfb->task.shader = mfb->transform->cs_task;
+@@ -15311,24 +15447,24 @@
+         if (requested > available) {
+             rt_log("vk: required mesh fallback operation %llu in scene %llu requests %u groups, current limit %u",
+                    (unsigned long long)ex->resource_op, (unsigned long long)ex->fence, requested, available);
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            return vk_exec_graphics_trace_result("mfb_draw_prepare", 15314, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         }
+     }
+     if (result == VK_EXEC_GRAPHICS_READY) result = mfb_compute_ready(ex, &mfb->task, 1);
+     if (result == VK_EXEC_GRAPHICS_READY) result = mfb_compute_ready(ex, &mfb->mesh, 1);
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_draw_prepare", 15319, (result), VK_EXEC_GRAPHICS_READY);
+     if (draw->pass && !vk_exec_graphics_pass_current(ex, draw->pass))
+-        return VK_EXEC_GRAPHICS_INVALIDATED;
++        return vk_exec_graphics_trace_result("mfb_draw_prepare", 15321, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
+     if (!draw->pass && !mfb->final_mode) {
+         switch (vk_exec_graphics_pass_capture_reopen(ex, 1, &draw->pass)) {
+         case VK_EXEC_GRAPHICS_PASS_READY: break;
+-        case VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED: return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-        case VK_EXEC_GRAPHICS_PASS_STOPPED: return VK_EXEC_GRAPHICS_STOPPED;
+-        case VK_EXEC_GRAPHICS_PASS_UNAVAILABLE: return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        case VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED: return vk_exec_graphics_trace_result("mfb_draw_prepare", 15325, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
++        case VK_EXEC_GRAPHICS_PASS_STOPPED: return vk_exec_graphics_trace_result("mfb_draw_prepare", 15326, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
++        case VK_EXEC_GRAPHICS_PASS_UNAVAILABLE: return vk_exec_graphics_trace_result("mfb_draw_prepare", 15327, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         case VK_EXEC_GRAPHICS_PASS_COMPAT: mfb->final_mode = MFB_FINAL_PASS_COMPAT; break;
+         }
+     }
+-    if (mfb->final_mode) return mfb_dependencies_ready(ex, draw, attempted, pending);
++    if (mfb->final_mode) return vk_exec_graphics_trace_result("mfb_draw_prepare", 15331, (mfb_dependencies_ready(ex, draw, attempted, pending)), VK_EXEC_GRAPHICS_READY);
+     const VkExecGraphicsPassShape *shape = vk_exec_graphics_pass_shape(draw->pass);
+     if (ex->has_scissor) {
+         int64_t scale = shape->pass_scale > 1 ? shape->pass_scale : 1;
+@@ -15336,7 +15472,7 @@
+         if (ex->scissor.w <= 0 || ex->scissor.h <= 0 || x >= shape->pass_w || y >= shape->pass_h ||
+             x + ex->scissor.w * scale <= 0 || y + ex->scissor.h * scale <= 0) {
+             mfb->final_disabled = 1;
+-            return mfb_dependencies_ready(ex, draw, attempted, pending);
++            return vk_exec_graphics_trace_result("mfb_draw_prepare", 15339, (mfb_dependencies_ready(ex, draw, attempted, pending)), VK_EXEC_GRAPHICS_READY);
+         }
+     }
+     if (!draw->state.vs) {
+@@ -15347,33 +15483,33 @@
+         result = mfb_final_select(ex, draw, state);
+         if (result == VK_EXEC_GRAPHICS_COMPAT) {
+             mfb_final_compat(draw, MFB_FINAL_SAMPLE_COMPAT);
+-            return mfb_dependencies_ready(ex, draw, attempted, pending);
+-        }
+-        if (result != VK_EXEC_GRAPHICS_READY) return result;
++            return vk_exec_graphics_trace_result("mfb_draw_prepare", 15350, (mfb_dependencies_ready(ex, draw, attempted, pending)), VK_EXEC_GRAPHICS_READY);
++        }
++        if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_draw_prepare", 15352, (result), VK_EXEC_GRAPHICS_READY);
+         if (shader_skipped(draw->state.vs) || shader_skipped(draw->state.fs) ||
+             vk_dlaa_skip_draw_depth(shape->depth.image, draw->state.fs)) mfb->final_disabled = 1;
+     }
+-    if (mfb->final_disabled) return mfb_dependencies_ready(ex, draw, attempted, pending);
++    if (mfb->final_disabled) return vk_exec_graphics_trace_result("mfb_draw_prepare", 15356, (mfb_dependencies_ready(ex, draw, attempted, pending)), VK_EXEC_GRAPHICS_READY);
+     const GfxShaderRes *sample;
+     if (mfb->uncertain_phase_writes && draw->state.fs &&
+         gfx_shader_resources(draw->state.fs, GFX_RES_TEX, &sample)) {
+         // No sample receipt captured before these dispatches can certify an overlapping source after them.
+         mfb_final_compat(draw, MFB_FINAL_PHASE_DEPENDENT);
+-        return mfb_dependencies_ready(ex, draw, attempted, pending);
++        return vk_exec_graphics_trace_result("mfb_draw_prepare", 15362, (mfb_dependencies_ready(ex, draw, attempted, pending)), VK_EXEC_GRAPHICS_READY);
+     }
+     if (!draw->feedback_selected) {
+         result = graphics_feedback_select(ex, draw, shape, 1, attempted, pending);
+         if (result == VK_EXEC_GRAPHICS_COMPAT) {
+             mfb_final_compat(draw, MFB_FINAL_SAMPLE_COMPAT);
+-            return mfb_dependencies_ready(ex, draw, attempted, pending);
+-        }
+-        if (result != VK_EXEC_GRAPHICS_READY) return result;
++            return vk_exec_graphics_trace_result("mfb_draw_prepare", 15368, (mfb_dependencies_ready(ex, draw, attempted, pending)), VK_EXEC_GRAPHICS_READY);
++        }
++        if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_draw_prepare", 15370, (result), VK_EXEC_GRAPHICS_READY);
+         draw->feedback_selected = 1;
+     }
+     result = graphics_pipeline_ready(ex, draw, 1);
+-    if (result == VK_EXEC_GRAPHICS_NOOP) { mfb->final_disabled = 1; return mfb_dependencies_ready(ex, draw, attempted, pending); }
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
+-    return mfb_dependencies_ready(ex, draw, attempted, pending);
++    if (result == VK_EXEC_GRAPHICS_NOOP) { mfb->final_disabled = 1; return vk_exec_graphics_trace_result("mfb_draw_prepare", 15374, (mfb_dependencies_ready(ex, draw, attempted, pending)), VK_EXEC_GRAPHICS_READY); }
++    if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_draw_prepare", 15375, (result), VK_EXEC_GRAPHICS_READY);
++    return vk_exec_graphics_trace_result("mfb_draw_prepare", 15376, (mfb_dependencies_ready(ex, draw, attempted, pending)), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static int mfb_dispatch(VkExec *ex, uint32_t opcode, MfbPhaseUse *phase, VkExecPoolGrant *pool,
+@@ -17120,7 +17256,7 @@
+ 
+ static VkExecGraphicsResult device_shader_pointers_prepare(VkExec *ex, const GfxShader *shader, int stage,
+     RcRegistryPosition read, DeviceStoragePointer **sources, uint32_t *used, int ordered, DevicePointerMode mode) {
+-    if (!shader) return VK_EXEC_GRAPHICS_READY;
++    if (!shader) return vk_exec_graphics_trace_result("device_shader_pointers_prepare", 17123, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     int required_target = mode != DEVICE_POINTER_COMPUTE;
+     const GfxShaderRes *resources;
+     int count = gfx_shader_resources(shader, GFX_RES_SSBO, &resources);
+@@ -17134,23 +17270,23 @@
+         uint64_t offset = r->ptr - 1u, size = sizeof(uint64_t);
+         if (!bound->addr || (bound->size && (offset > bound->size || size > bound->size - offset)) ||
+             offset + size > UINT64_MAX - bound->addr || !nvn_gpu_only(bound->addr + offset)) continue;
+-        if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        if (!ordered) return vk_exec_graphics_trace_result("device_shader_pointers_prepare", 17137, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
+         if ((mode == DEVICE_POINTER_TRANSFORM_READONLY && (r->flags & 1)) || (required_target && r->count > 1))
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            return vk_exec_graphics_trace_result("device_shader_pointers_prepare", 17139, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         const DeviceStoragePointer *already = device_storage_pointer(*sources, *used, stage, r);
+         if (already) {
+             if (already->binding.addr != bound->addr || already->binding.size != bound->size ||
+-                !device_shader_pointers_current(already, 1)) return VK_EXEC_GRAPHICS_INVALIDATED;
++                !device_shader_pointers_current(already, 1)) return vk_exec_graphics_trace_result("device_shader_pointers_prepare", 17143, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
+             continue;
+         }
+-        if (*used >= MAX_BINDINGS) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (*used >= MAX_BINDINGS) return vk_exec_graphics_trace_result("device_shader_pointers_prepare", 17146, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         DeviceStoragePointer *more = realloc(*sources, ((size_t)*used + 1) * sizeof *more);
+-        if (!more) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (!more) return vk_exec_graphics_trace_result("device_shader_pointers_prepare", 17148, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         *sources = more;
+         uint64_t address = bound->addr + offset;
+         DeviceStoragePointer pointer = {.resource=r,.read=read,.stage=stage,.binding=*bound};
+         if (vk_mem_span_native_input(address, size, 0, &pointer.span, &pointer.capture) != RC_REGISTRY_OK)
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            return vk_exec_graphics_trace_result("device_shader_pointers_prepare", 17153, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         pointer.count = vk_mem_span_input_intervals(pointer.capture, address, size, &pointer.ranges);
+         if (required_target && pointer.count) {
+             // The selected graphics table joins the same native input batch as finite descriptor words.
+@@ -17165,8 +17301,8 @@
+             vk_mem_span_capture_release(&pointer.capture);
+             free(pointer.ranges);
+             if (staged == VK_SYNC_PROGRESS_STOPPED || staged == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
+-                return VK_EXEC_GRAPHICS_STOPPED;
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++                return vk_exec_graphics_trace_result("device_shader_pointers_prepare", 17168, (VK_EXEC_GRAPHICS_STOPPED), VK_EXEC_GRAPHICS_READY);
++            return vk_exec_graphics_trace_result("device_shader_pointers_prepare", 17169, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         }
+         // A retained table value locates the descriptor. Bound its actual native storage before declaring a writer.
+         // The decoded pointer carries no guest length: use the same maximum and available range as normal binding.
+@@ -17175,7 +17311,7 @@
+         pointer.prepared = 1;
+         (*sources)[(*used)++] = pointer;
+     }
+-    return VK_EXEC_GRAPHICS_READY;
++    return vk_exec_graphics_trace_result("device_shader_pointers_prepare", 17178, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static VkExecGraphicsResult dispatch_device_pointers_prepare(VkExec *ex, VkExecDispatch *dispatch) {
+@@ -19009,28 +19145,28 @@
+ static VkExecGraphicsResult mfb_scratch_cohort_ready(VkExec *ex, VkExecGraphicsDraw *draw) {
+     enum { TASK_PAYLOAD, MESH_PAYLOAD, FINAL_PAYLOAD };
+     MfbDraw *mfb = draw->fallback;
+-    if (mfb->scratch_prepared) return VK_EXEC_GRAPHICS_READY;
++    if (mfb->scratch_prepared) return vk_exec_graphics_trace_result("mfb_scratch_cohort_ready", 19012, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+     memset(mfb->spans, 0, sizeof mfb->spans);
+     VkExecGraphicsScratch *task = &mfb->spans[TASK_PAYLOAD], *mesh = &mfb->spans[MESH_PAYLOAD];
+     VkExecGraphicsScratch *final = &mfb->spans[FINAL_PAYLOAD];
+     if (!mfb_payload_phase(ex, &mfb->task, NVN_STAGE_TASK, draw->opcode, task) ||
+         !mfb_payload_phase(ex, &mfb->mesh, NVN_STAGE_MESH, draw->opcode, mesh))
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return vk_exec_graphics_trace_result("mfb_scratch_cohort_ready", 19018, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     if (!mfb->final_mode && !mfb->final_disabled) {
+         uint32_t base_instance;
+         if (!graphics_payload_plan(ex, &draw->state, draw->use.info, draw->opcode, draw->payload, 0, final, &base_instance, NULL))
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            return vk_exec_graphics_trace_result("mfb_scratch_cohort_ready", 19022, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     }
+ 
+     VkDeviceSize alignment = vk_ctx()->props.limits.minUniformBufferOffsetAlignment;
+-    if (!alignment || (alignment & (alignment - 1))) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (!alignment || (alignment & (alignment - 1))) return vk_exec_graphics_trace_result("mfb_scratch_cohort_ready", 19026, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     if (alignment < 256) alignment = 256;
+     VkExecGraphicsScratch root = {.demand.alignment = alignment, .ordinal = ex->resource_op, .opcode = draw->opcode};
+     VkDeviceSize offsets[3];
+     for (unsigned i = 0; i < 3; ++i) {
+         const VkDeviceSize bytes = mfb->spans[i].demand.bytes;
+         if (bytes && (mfb->spans[i].demand.alignment != alignment || bytes > UINT64_MAX - root.demand.bytes))
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            return vk_exec_graphics_trace_result("mfb_scratch_cohort_ready", 19033, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         offsets[i] = root.demand.bytes;
+         root.demand.bytes += bytes;
+     }
+@@ -19040,15 +19176,15 @@
+         VkDeviceSize c0, support;
+         if (!graphics_payload_align(VK_C0_BYTES, alignment, &c0) ||
+             !graphics_payload_align(SUPPORT_BYTES, alignment, &support) || c0 > (UINT64_MAX - support) / 2)
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            return vk_exec_graphics_trace_result("mfb_scratch_cohort_ready", 19043, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         mfb->late_offset = root.demand.bytes;
+         mfb->late_capacity = c0 * 2 + support;
+-        if (mfb->late_capacity > UINT64_MAX - root.demand.bytes) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (mfb->late_capacity > UINT64_MAX - root.demand.bytes) return vk_exec_graphics_trace_result("mfb_scratch_cohort_ready", 19046, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+         root.demand.bytes += mfb->late_capacity;
+     }
+     if (root.demand.bytes) {
+         VkExecGraphicsResult result = mfb_claim_payload(ex, mfb, root);
+-        if (result != VK_EXEC_GRAPHICS_READY) return result;
++        if (result != VK_EXEC_GRAPHICS_READY) return vk_exec_graphics_trace_result("mfb_scratch_cohort_ready", 19051, (result), VK_EXEC_GRAPHICS_READY);
+         for (unsigned i = 0; i < 3; ++i)
+             if (mfb->spans[i].demand.bytes) mfb_materialize_span(ex, mfb->scratch_owner, &mfb->spans[i], offsets[i]);
+         mfb->task.scratch = task->demand.bytes ? task : NULL;
+@@ -19056,23 +19192,23 @@
+         draw->scratch = final->demand.bytes ? final : NULL;
+     }
+     mfb->scratch_prepared = 1;
+-    return VK_EXEC_GRAPHICS_READY;
++    return vk_exec_graphics_trace_result("mfb_scratch_cohort_ready", 19059, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ static VkExecGraphicsResult mfb_late_scratch_ready(VkExec *ex, VkExecGraphicsDraw *draw) {
+     MfbDraw *mfb = draw->fallback;
+-    if (!mfb->scratch_owner) return graphics_scratch_ready(ex, draw, 1);
++    if (!mfb->scratch_owner) return vk_exec_graphics_trace_result("mfb_late_scratch_ready", 19064, (graphics_scratch_ready(ex, draw, 1)), VK_EXEC_GRAPHICS_READY);
+     VkExecGraphicsScratch *span = &mfb->spans[2];
+     uint32_t base_instance;
+     const uint32_t allowed = (1u << NVN_STAGE_VS) | (1u << NVN_STAGE_FS) | (1u << GRAPHICS_PAYLOAD_SUPPORT);
+     if (!graphics_payload_plan(ex, &draw->state, draw->use.info, draw->opcode, draw->payload, 0, span, &base_instance, NULL) ||
+         (span->demand.slots & ~allowed) || span->demand.bytes > mfb->late_capacity)
+-        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        return vk_exec_graphics_trace_result("mfb_late_scratch_ready", 19070, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
+     if (span->demand.bytes) {
+         mfb_materialize_span(ex, mfb->scratch_owner, span, mfb->late_offset);
+         draw->scratch = span;
+     }
+-    return VK_EXEC_GRAPHICS_READY;
++    return vk_exec_graphics_trace_result("mfb_late_scratch_ready", 19075, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ void vk_exec_draw_graphics_scratch_finish(VkExecGraphicsScratch **scratch) {
+@@ -20085,15 +20221,15 @@
+ 
+ VkExecGraphicsResult vk_exec_storage_phase_prepare(VkExec *ex, uint32_t opcode, const VkExecStoragePhaseInput *inputs,
+     uint32_t phases, int ordered, VkExecStoragePhase **out) {
+-    if (!phases || phases > 3) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-    if (*out) return storage_phase_position_current(ex, *out) ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_INVALIDATED;
++    if (!phases || phases > 3) return vk_exec_graphics_trace_result("vk_exec_storage_phase_prepare", 20088, (VK_EXEC_GRAPHICS_UNAVAILABLE), VK_EXEC_GRAPHICS_READY);
++    if (*out) return vk_exec_graphics_trace_result("vk_exec_storage_phase_prepare", 20089, (storage_phase_position_current(ex, *out) ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
+     int writes = 0;
+     for (uint32_t i = 0; i < phases; ++i) writes |= storage_phase_writes(inputs[i].info);
+-    if (!writes) return VK_EXEC_GRAPHICS_READY;
+-    if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-    if (ex->tonemap_extent.width || vk_dlaa_swap_img) return VK_EXEC_GRAPHICS_COMPAT;
++    if (!writes) return vk_exec_graphics_trace_result("vk_exec_storage_phase_prepare", 20092, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
++    if (!ordered) return vk_exec_graphics_trace_result("vk_exec_storage_phase_prepare", 20093, (VK_EXEC_GRAPHICS_NEEDS_ORDERED), VK_EXEC_GRAPHICS_READY);
++    if (ex->tonemap_extent.width || vk_dlaa_swap_img) return vk_exec_graphics_trace_result("vk_exec_storage_phase_prepare", 20094, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+     const RcRegistryPosition read = vk_exec_resource_position();
+-    if (!ex->prog || !rc_registry_position_valid(read)) return VK_EXEC_GRAPHICS_INVALIDATED;
++    if (!ex->prog || !rc_registry_position_valid(read)) return vk_exec_graphics_trace_result("vk_exec_storage_phase_prepare", 20096, (VK_EXEC_GRAPHICS_INVALIDATED), VK_EXEC_GRAPHICS_READY);
+     VkExecStoragePhase *owner = calloc(1, sizeof *owner);
+     if (!owner) rt_fatal("vk: storage phase owner allocation failed");
+     *owner = (VkExecStoragePhase){.program = ex->prog, .program_serial = ex->prog->serial, .read = read,
+@@ -20138,7 +20274,7 @@
+     }
+     owner->bindings = (VkExecDispatchImages){.images = selection.images, .count = selection.image_count, .write_plan = selection.write_plan};
+     *out = owner;
+-    return VK_EXEC_GRAPHICS_READY;
++    return vk_exec_graphics_trace_result("vk_exec_storage_phase_prepare", 20141, (VK_EXEC_GRAPHICS_READY), VK_EXEC_GRAPHICS_READY);
+ 
+ compatibility_locked:
+     vk_texture_unlock();
+@@ -20147,7 +20283,7 @@
+     free(selection.images);
+     free(selection.write_plan.targets);
+     free(owner);
+-    return result;
++    return vk_exec_graphics_trace_result("vk_exec_storage_phase_prepare", 20150, (result), VK_EXEC_GRAPHICS_READY);
+ }
+ 
+ void vk_exec_storage_phase_declare(const VkExecStoragePhase *owner, ResourceCommandEffects *effects) {
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -224,6 +224,7 @@
+ void vk_exec_required_graphics_unavailable(VkExec *ex, uint32_t opcode, const char *reason) {
+     if (__atomic_exchange_n(&recording_failed, RECORDING_RESOURCE_UNAVAILABLE, __ATOMIC_ACQ_REL)) return;
+     uint64_t operation = ex->resource_op ? ex->resource_op : ex->resource_next + 1;
++    vk_exec_graphics_trace_finish(ex, opcode, operation);
+     rt_log("vk: required graphics preparation failed: %s (op %u, submission %llu, operation %llu)", reason, opcode,
+            (unsigned long long)ex->fence, (unsigned long long)operation);
+ }
+@@ -1155,8 +1156,8 @@
+         if (!vk_texture_alias_target_replacement(binding->load_seed)) continue;
+         uint32_t count;
+         const RcInterval *target = vk_texture_alias_read_intervals(binding->load_seed, &count);
+-        if (!count) return graphics_attachment_peer_failure(failure, i, VK_EXEC_PREPARATION_MAPPING,
+-                                                            RC_REGISTRY_STALE, (RcInterval){0}, (RcInterval){0});
++        if (!count) return vk_exec_graphics_trace_result("vk_exec_graphics_pass_attachment_peers", 1158, (graphics_attachment_peer_failure(failure, i, VK_EXEC_PREPARATION_MAPPING,
++                                                            RC_REGISTRY_STALE, (RcInterval){0}, (RcInterval){0})), 1);
+         for (uint32_t j = 0; j < 9; j++) {
+             if (i == j) continue;
+             const VkExecTarget *attachment = j < 8 ? &pass->shape.color[j] : &pass->shape.depth;
+@@ -1166,22 +1167,22 @@
+             const RcInterval *seed = vk_texture_alias_read_intervals(other->load_seed, &peer_count);
+             if (!peer_count && vk_texture_target_loan_backing_current(pass->loan[j], other->extents, other->extent_count))
+                 peer_count = other->extent_count;
+-            if (!peer_count) return graphics_attachment_peer_failure(failure, i, VK_EXEC_PREPARATION_MAPPING,
+-                                                                     j, target[0], (RcInterval){0});
++            if (!peer_count) return vk_exec_graphics_trace_result("vk_exec_graphics_pass_attachment_peers", 1169, (graphics_attachment_peer_failure(failure, i, VK_EXEC_PREPARATION_MAPPING,
++                                                                     j, target[0], (RcInterval){0})), 1);
+             for (uint32_t p = 0; p < peer_count; p++) {
+                 RcInterval peer = seed ? seed[p] : other->extents[p].interval;
+-                if (!rc_range_valid(peer.range)) return graphics_attachment_peer_failure(failure, i,
+-                    VK_EXEC_PREPARATION_MAPPING, j, target[0], peer);
++                if (!rc_range_valid(peer.range)) return vk_exec_graphics_trace_result("vk_exec_graphics_pass_attachment_peers", 1173, (graphics_attachment_peer_failure(failure, i,
++                    VK_EXEC_PREPARATION_MAPPING, j, target[0], peer)), 1);
+                 for (uint32_t a = 0; a < count; a++) {
+                     if (attachment->image == pass->shape.color[i].image ||
+                         rc_range_overlap(target[a].range, peer.range))
+-                        return graphics_attachment_peer_failure(failure, i, VK_EXEC_PREPARATION_ATTACHMENT,
+-                                                                 j, target[a], peer);
++                        return vk_exec_graphics_trace_result("vk_exec_graphics_pass_attachment_peers", 1178, (graphics_attachment_peer_failure(failure, i, VK_EXEC_PREPARATION_ATTACHMENT,
++                                                                 j, target[a], peer)), 1);
+                 }
+             }
+         }
+     }
+-    return 1;
++    return vk_exec_graphics_trace_result("vk_exec_graphics_pass_attachment_peers", 1184, (1), 1);
+ }
+ 
+ int vk_exec_graphics_pass_attachment_read(const VkExecGraphicsPass *pass, VkImage image,
+@@ -1192,21 +1193,21 @@
+         uint32_t count;
+         const RcInterval *target = vk_texture_alias_read_intervals(binding->load_seed, &count);
+         if (!count || !peer_count)
+-            return graphics_attachment_peer_failure(failure, i, VK_EXEC_PREPARATION_MAPPING, slot,
+-                                                     count ? target[0] : (RcInterval){0}, (RcInterval){0});
++            return vk_exec_graphics_trace_result("vk_exec_graphics_pass_attachment_read", 1195, (graphics_attachment_peer_failure(failure, i, VK_EXEC_PREPARATION_MAPPING, slot,
++                                                     count ? target[0] : (RcInterval){0}, (RcInterval){0})), 1);
+         for (uint32_t p = 0; p < peer_count; p++) {
+             if (!rc_range_valid(peer[p].range))
+-                return graphics_attachment_peer_failure(failure, i, VK_EXEC_PREPARATION_MAPPING, slot, target[0], peer[p]);
++                return vk_exec_graphics_trace_result("vk_exec_graphics_pass_attachment_read", 1199, (graphics_attachment_peer_failure(failure, i, VK_EXEC_PREPARATION_MAPPING, slot, target[0], peer[p])), 1);
+             for (uint32_t a = 0; a < count; a++) {
+                 // The replacement is a different VkImage. Guest overlap is a feedback dependency even
+                 // when native image identity does not detect it.
+                 if (image == pass->shape.color[i].image || rc_range_overlap(target[a].range, peer[p].range))
+-                    return graphics_attachment_peer_failure(failure, i, VK_EXEC_PREPARATION_FEEDBACK,
+-                                                             slot, target[a], peer[p]);
++                    return vk_exec_graphics_trace_result("vk_exec_graphics_pass_attachment_read", 1204, (graphics_attachment_peer_failure(failure, i, VK_EXEC_PREPARATION_FEEDBACK,
++                                                             slot, target[a], peer[p])), 1);
+             }
+         }
+     }
+-    return 1;
++    return vk_exec_graphics_trace_result("vk_exec_graphics_pass_attachment_read", 1209, (1), 1);
+ }
+ 
+ VkExecGraphicsPassResult vk_exec_graphics_pass_capture_seeded(VkExec *ex, int allow_ordered,
+@@ -1218,8 +1219,8 @@
+     for (unsigned i = 0; i < rt_color_count(&scope.rt); ++i) {
+         if (seeds[i]) {
+             if (!vk_texture_alias_read_current(seeds[i]))
+-                return graphics_attachment_failure(failure, VK_EXEC_PREPARATION_MAPPING,
+-                    VK_EXEC_GRAPHICS_PASS_UNAVAILABLE, i, RC_REGISTRY_STALE);
++                return vk_exec_graphics_trace_result("vk_exec_graphics_pass_capture_seeded", 1221, (graphics_attachment_failure(failure, VK_EXEC_PREPARATION_MAPPING,
++                    VK_EXEC_GRAPHICS_PASS_UNAVAILABLE, i, RC_REGISTRY_STALE)), VK_EXEC_GRAPHICS_PASS_READY);
+             continue;
+         }
+         const tex_t *target = scope.rt.color[i];
+@@ -1228,12 +1229,12 @@
+             if (vk_texture_alias_region_transfer(target, NULL, &whole)) {
+                 int preserved = prepare_bound_texture_relocation(ex, target, allow_ordered);
+                 if (preserved > 0)
+-                    return graphics_attachment_failure(failure, VK_EXEC_PREPARATION_ORDER,
+-                        VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED, i, preserved);
++                    return vk_exec_graphics_trace_result("vk_exec_graphics_pass_capture_seeded", 1231, (graphics_attachment_failure(failure, VK_EXEC_PREPARATION_ORDER,
++                        VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED, i, preserved)), VK_EXEC_GRAPHICS_PASS_READY);
+                 if (preserved < 0) {
+-                    if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_GRAPHICS_PASS_STOPPED;
+-                    return graphics_attachment_failure(failure, VK_EXEC_PREPARATION_PLACEMENT,
+-                        VK_EXEC_GRAPHICS_PASS_UNAVAILABLE, i, preserved);
++                    if (vk_sync_stopping() || vk_device_is_lost()) return vk_exec_graphics_trace_result("vk_exec_graphics_pass_capture_seeded", 1234, (VK_EXEC_GRAPHICS_PASS_STOPPED), VK_EXEC_GRAPHICS_PASS_READY);
++                    return vk_exec_graphics_trace_result("vk_exec_graphics_pass_capture_seeded", 1235, (graphics_attachment_failure(failure, VK_EXEC_PREPARATION_PLACEMENT,
++                        VK_EXEC_GRAPHICS_PASS_UNAVAILABLE, i, preserved)), VK_EXEC_GRAPHICS_PASS_READY);
+                 }
+             }
+         }
+@@ -1241,36 +1242,36 @@
+         int captured = vk_texture_alias_target_capture(scope.rt.color[i], scope.rt.has_cview[i] ? &scope.rt.cview[i] : NULL,
+                                                        &seeds[i], allow_ordered, &refused);
+         if (captured == 2)
+-            return graphics_attachment_failure(failure, VK_EXEC_PREPARATION_ORDER,
+-                VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED, i, captured);
++            return vk_exec_graphics_trace_result("vk_exec_graphics_pass_capture_seeded", 1244, (graphics_attachment_failure(failure, VK_EXEC_PREPARATION_ORDER,
++                VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED, i, captured)), VK_EXEC_GRAPHICS_PASS_READY);
+         if (captured < 0) {
+             static const VkExecPreparationReason reasons[] = {VK_EXEC_PREPARATION_ORDER, VK_EXEC_PREPARATION_MAPPING,
+                 VK_EXEC_PREPARATION_ATTACHMENT, VK_EXEC_PREPARATION_ORDER, VK_EXEC_PREPARATION_PLACEMENT,
+                 VK_EXEC_PREPARATION_PRESSURE};
+             graphics_attachment_peer_failure(failure, i, reasons[refused.phase], refused.status,
+                                              refused.receiver, (RcInterval){0});
+-            return VK_EXEC_GRAPHICS_PASS_UNAVAILABLE;
++            return vk_exec_graphics_trace_result("vk_exec_graphics_pass_capture_seeded", 1252, (VK_EXEC_GRAPHICS_PASS_UNAVAILABLE), VK_EXEC_GRAPHICS_PASS_READY);
+         }
+         if (captured == 1) scope.seed[count++] = seeds[i];
+     }
+     if (count) {
+         if (graphics_pass_hooks_active())
+-            return graphics_attachment_failure(failure, VK_EXEC_PREPARATION_ATTACHMENT,
+-                VK_EXEC_GRAPHICS_PASS_UNAVAILABLE, UINT32_MAX, 1);
++            return vk_exec_graphics_trace_result("vk_exec_graphics_pass_capture_seeded", 1258, (graphics_attachment_failure(failure, VK_EXEC_PREPARATION_ATTACHMENT,
++                VK_EXEC_GRAPHICS_PASS_UNAVAILABLE, UINT32_MAX, 1)), VK_EXEC_GRAPHICS_PASS_READY);
+         VkExecRestoreResult result = vk_exec_prepare_alias_texture_read(ex, scope.seed, count, graphics_attachment_seeds_current,
+                                                                        &scope, images);
+-        if (result == VK_EXEC_RESTORE_STOPPED) return VK_EXEC_GRAPHICS_PASS_STOPPED;
++        if (result == VK_EXEC_RESTORE_STOPPED) return vk_exec_graphics_trace_result("vk_exec_graphics_pass_capture_seeded", 1262, (VK_EXEC_GRAPHICS_PASS_STOPPED), VK_EXEC_GRAPHICS_PASS_READY);
+         if (result != VK_EXEC_RESTORE_READY)
+-            return graphics_attachment_failure(failure, result == VK_EXEC_RESTORE_STALE ?
++            return vk_exec_graphics_trace_result("vk_exec_graphics_pass_capture_seeded", 1264, (graphics_attachment_failure(failure, result == VK_EXEC_RESTORE_STALE ?
+                 VK_EXEC_PREPARATION_MAPPING : VK_EXEC_PREPARATION_PRESSURE,
+-                VK_EXEC_GRAPHICS_PASS_UNAVAILABLE, UINT32_MAX, result);
++                VK_EXEC_GRAPHICS_PASS_UNAVAILABLE, UINT32_MAX, result)), VK_EXEC_GRAPHICS_PASS_READY);
+         ex->rt_resolved = 0;
+     }
+-    return graphics_pass_capture(ex, allow_ordered, 0, seeds, out);
++    return vk_exec_graphics_trace_result("vk_exec_graphics_pass_capture_seeded", 1269, (graphics_pass_capture(ex, allow_ordered, 0, seeds, out)), VK_EXEC_GRAPHICS_PASS_READY);
+ }
+ 
+ VkExecGraphicsPassResult vk_exec_graphics_pass_capture_reopen(VkExec *ex, int allow_ordered, VkExecGraphicsPass **out) {
+-    return graphics_pass_capture(ex, allow_ordered, 1, NULL, out);
++    return vk_exec_graphics_trace_result("vk_exec_graphics_pass_capture_reopen", 1273, (graphics_pass_capture(ex, allow_ordered, 1, NULL, out)), VK_EXEC_GRAPHICS_PASS_READY);
+ }
+ 
+ const VkExecGraphicsPassShape *vk_exec_graphics_pass_shape(const VkExecGraphicsPass *pass) {
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -381,6 +381,9 @@
+ 
+ void vk_exec_graphics_failure_set(VkExecGraphicsDraw *, const VkExecPreparationFailure *);
+ const VkExecPreparationFailure *vk_exec_graphics_failure(const VkExecGraphicsDraw *);
++void vk_exec_graphics_trace_note(const char *, uint64_t, uint64_t, uint64_t, uint64_t);
++int vk_exec_graphics_trace_result(const char *, unsigned, int, int);
++void vk_exec_graphics_trace_finish(const VkExec *, uint32_t, uint64_t);
+ 
+ typedef struct VkExecStoragePhase VkExecStoragePhase;
+ typedef struct {
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8034,16 +8034,16 @@
+         uint32_t known = 0;
+         while (known < alias->source_count && alias->sources[known].image.image != image) known++;
+         if (known == alias->source_count) {
+-            if (known == IMAGE_ALIAS_MAX_SOURCES) return 0;
++            if (known == IMAGE_ALIAS_MAX_SOURCES) return vk_exec_graphics_trace_result("image_alias_capture_sources", 8037, (0), 1);
+             const Tex *e = nvn_hm_get(&alias_fragment_owners, &image);
+             ImageAliasSource *source = &alias->sources[known];
+-            if (!image_alias_source_current(e) || !image_alias_material_layout(e, &source->layout)) return 0;
++            if (!image_alias_source_current(e) || !image_alias_material_layout(e, &source->layout)) return vk_exec_graphics_trace_result("image_alias_capture_sources", 8040, (0), 1);
+             source->stage_offset = (alias->stage_bytes + 15) & ~UINT64_C(15);
+             source->workspace_offset = alias->workspace_bytes;
+             source->guest_bytes = e->t.L.size;
+             if (source->stage_offset > VK_TEXTURE_ALIAS_MAX_BYTES ||
+                 source->layout.bytes > VK_TEXTURE_ALIAS_MAX_BYTES - source->stage_offset ||
+-                source->guest_bytes > VK_TEXTURE_ALIAS_MAX_BYTES - alias->workspace_bytes) return 0;
++                source->guest_bytes > VK_TEXTURE_ALIAS_MAX_BYTES - alias->workspace_bytes) return vk_exec_graphics_trace_result("image_alias_capture_sources", 8046, (0), 1);
+             alias->stage_bytes = source->stage_offset + source->layout.bytes;
+             alias->workspace_bytes += source->guest_bytes;
+             source->image = e->pub;
+@@ -8054,7 +8054,7 @@
+         alias->slices[i] = (VkTextureAliasSlice){.covered = f->interval.range, .writer_address = f->interval.address,
+                                                .source = known, .demand = f->demand};
+     }
+-    return alias->source_count != 0;
++    return vk_exec_graphics_trace_result("image_alias_capture_sources", 8057, (alias->source_count != 0), 1);
+ }
+ 
+ static int image_alias_refuse(VkTextureAliasFailure *out, VkTextureAliasPhase phase, RcRegistryResult status,
+@@ -8065,15 +8065,15 @@
+ 
+ static int image_alias_read_capture_locked(const tex_t *t, const Tex *e, VkTextureAliasRead **out,
+                                            VkTexImage *shape, int force, int target, VkTextureAliasFailure *failure) {
+-    if (!e || (!target && !e->alias_fragment_owner)) return 0;
++    if (!e || (!target && !e->alias_fragment_owner)) return vk_exec_graphics_trace_result("image_alias_read_capture_locked", 8068, (0), 1);
+     const RcInterval mapped = e->image_private_mapping_count ? e->image_private_mapping[0] : (RcInterval){0};
+     if (!image_alias_placement_current(e))
+-        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_MAPPING, RC_REGISTRY_STALE, mapped);
++        return vk_exec_graphics_trace_result("image_alias_read_capture_locked", 8071, (image_alias_refuse(failure, VK_TEXTURE_ALIAS_MAPPING, RC_REGISTRY_STALE, mapped)), 1);
+     RcRegistryPosition read = vk_exec_resource_position();
+     if (!rc_registry_position_valid(read))
+-        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_ORDER, RC_REGISTRY_INVALID, mapped);
++        return vk_exec_graphics_trace_result("image_alias_read_capture_locked", 8074, (image_alias_refuse(failure, VK_TEXTURE_ALIAS_ORDER, RC_REGISTRY_INVALID, mapped)), 1);
+     VkTextureAliasRead *alias = calloc(1, sizeof *alias);
+-    if (!alias) return image_alias_refuse(failure, VK_TEXTURE_ALIAS_CAPACITY, RC_REGISTRY_CAPACITY, mapped);
++    if (!alias) return vk_exec_graphics_trace_result("image_alias_read_capture_locked", 8076, (image_alias_refuse(failure, VK_TEXTURE_ALIAS_CAPACITY, RC_REGISTRY_CAPACITY, mapped)), 1);
+     alias->owners = 1;
+     alias->read = read;
+     alias->key = e->key;
+@@ -8100,20 +8100,20 @@
+     alias->slices = malloc(IMAGE_ALIAS_MAX_WRITE_FRAGMENTS * sizeof *alias->slices);
+     if (!alias->receiver || !alias->receiver_mapping || !alias->demands || !alias->fragments || !alias->current || !alias->slices) {
+         image_alias_release(alias);
+-        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_CAPACITY, RC_REGISTRY_CAPACITY, mapped);
++        return vk_exec_graphics_trace_result("image_alias_read_capture_locked", 8103, (image_alias_refuse(failure, VK_TEXTURE_ALIAS_CAPACITY, RC_REGISTRY_CAPACITY, mapped)), 1);
+     }
+     memcpy(alias->receiver_mapping, e->image_private_mapping, alias->mapping_count * sizeof *alias->receiver_mapping);
+     if (!image_alias_material_layout(e, &alias->receiver_layout) ||
+         !texture_alias_demand(&t->d, &alias->receiver_layout, alias->receiver_mapping, alias->mapping_count,
+             alias->result.addr, alias->guest_bytes, alias->demands, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->demand_count)) {
+         image_alias_release(alias);
+-        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_LAYOUT, RC_REGISTRY_UNSUPPORTED, mapped);
++        return vk_exec_graphics_trace_result("image_alias_read_capture_locked", 8110, (image_alias_refuse(failure, VK_TEXTURE_ALIAS_LAYOUT, RC_REGISTRY_UNSUPPORTED, mapped)), 1);
+     }
+     RcRegistryResult coverage = rc_registry_native_image_fragments(rc_registry_runtime(), alias->demands, alias->demand_count,
+         read, alias->fragments, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->fragment_count);
+     if (coverage != RC_REGISTRY_OK) {
+         image_alias_release(alias);
+-        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_COVERAGE, coverage, mapped);
++        return vk_exec_graphics_trace_result("image_alias_read_capture_locked", 8116, (image_alias_refuse(failure, VK_TEXTURE_ALIAS_COVERAGE, coverage, mapped)), 1);
+     }
+     // The original live texture path is sufficient when that very VkImage supplies every demanded byte.
+     int reconstruct = force;
+@@ -8121,22 +8121,22 @@
+         reconstruct |= alias->fragments[i].binding.image != (uint64_t)(uintptr_t)e->pub.image;
+     if (!reconstruct) {
+         image_alias_release(alias);
+-        return 0;
++        return vk_exec_graphics_trace_result("image_alias_read_capture_locked", 8124, (0), 1);
+     }
+     if (!image_alias_capture_sources(alias)) {
+         image_alias_release(alias);
+-        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_OWNER, RC_REGISTRY_STALE, mapped);
++        return vk_exec_graphics_trace_result("image_alias_read_capture_locked", 8128, (image_alias_refuse(failure, VK_TEXTURE_ALIAS_OWNER, RC_REGISTRY_STALE, mapped)), 1);
+     }
+     alias->upload_offset = (alias->stage_bytes + 15) & ~UINT64_C(15);
+     if (alias->upload_offset > VK_TEXTURE_ALIAS_MAX_BYTES ||
+         alias->receiver_layout.bytes > VK_TEXTURE_ALIAS_MAX_BYTES - alias->upload_offset) {
+         image_alias_release(alias);
+-        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_CAPACITY, RC_REGISTRY_CAPACITY, mapped);
++        return vk_exec_graphics_trace_result("image_alias_read_capture_locked", 8134, (image_alias_refuse(failure, VK_TEXTURE_ALIAS_CAPACITY, RC_REGISTRY_CAPACITY, mapped)), 1);
+     }
+     alias->stage_bytes = alias->upload_offset + alias->receiver_layout.bytes;
+     *shape = alias->result;
+     *out = alias;
+-    return 1;
++    return vk_exec_graphics_trace_result("image_alias_read_capture_locked", 8139, (1), 1);
+ }
+ 
+ int vk_texture_alias_read_capture(const tex_t *t, VkTextureAliasRead **out, VkTexImage *shape,
+@@ -9874,29 +9874,29 @@
+                                            VkTexImage *shape, int force, VkTextureAliasFailure *failure) {
+     const TextureRegistration *history;
+     int native;
+-    if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT || native < 0) return 0;
++    if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT || native < 0) return vk_exec_graphics_trace_result("vk_texture_alias_sample_capture_locked", 9877, (0), 1);
+     const TexSlot *slot = &tslots[native];
+     const TextureRegistration *record = slot->registration;
+     const Tex *entry = image_alias_sample_entry_locked(slot, native);
+-    if (!record || slot->finalized || !entry || !entry->alias_fragment_owner) return 0;
++    if (!record || slot->finalized || !entry || !entry->alias_fragment_owner) return vk_exec_graphics_trace_result("vk_texture_alias_sample_capture_locked", 9881, (0), 1);
+     TexKey receiver;
+     make_key(&record->descriptor, &receiver);
+     const RcInterval mapped = entry->image_private_mapping_count ? entry->image_private_mapping[0] : (RcInterval){0};
+     if (!same_but_swizzle(&receiver, &entry->key) || entry->t.L.size != record->descriptor.L.size ||
+         !(entry->pub.usage & VK_IMAGE_USAGE_SAMPLED_BIT))
+-        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_LAYOUT, RC_REGISTRY_UNSUPPORTED, mapped);
++        return vk_exec_graphics_trace_result("vk_texture_alias_sample_capture_locked", 9887, (image_alias_refuse(failure, VK_TEXTURE_ALIAS_LAYOUT, RC_REGISTRY_UNSUPPORTED, mapped)), 1);
+     if (entry->released || entry->retiring || entry->superseded || entry->overwritten)
+-        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_OWNER, RC_REGISTRY_STALE, mapped);
++        return vk_exec_graphics_trace_result("vk_texture_alias_sample_capture_locked", 9889, (image_alias_refuse(failure, VK_TEXTURE_ALIAS_OWNER, RC_REGISTRY_STALE, mapped)), 1);
+     RcRegistryPosition read = vk_exec_resource_position();
+     if (!force && entry->alias_full_count && image_alias_source_current(entry) &&
+         rc_registry_native_image_covers(rc_registry_runtime(), (uint64_t)(uintptr_t)entry->pub.image,
+-                                       entry->alias_full_demand, entry->alias_full_count, read)) return 0;
++                                       entry->alias_full_demand, entry->alias_full_count, read)) return vk_exec_graphics_trace_result("vk_texture_alias_sample_capture_locked", 9893, (0), 1);
+     int status = image_alias_read_capture_locked(&entry->t, entry, alias, shape, force, 0, failure);
+-    if (status <= 0) return status;
++    if (status <= 0) return vk_exec_graphics_trace_result("vk_texture_alias_sample_capture_locked", 9895, (status), 1);
+     (*alias)->receiver_registration = record->handle.id;
+     *sample = (VkTextureSample){.registration = record->handle.id, .native_slot = native};
+     slot_result_view(slot, entry, &sample->view, &sample->has_view);
+-    return 1;
++    return vk_exec_graphics_trace_result("vk_texture_alias_sample_capture_locked", 9899, (1), 1);
+ }
+ 
+ static int image_alias_sample_receiver_locked(int logical, const VkTextureAliasRead *alias) {
+@@ -9911,7 +9911,7 @@
+ }
+ 
+ int vk_texture_alias_sample_current_locked(int logical, VkTextureAliasRead *alias) {
+-    return image_alias_sample_receiver_locked(logical, alias) && vk_texture_alias_read_current(alias);
++    return vk_exec_graphics_trace_result("vk_texture_alias_sample_current_locked", 9914, (image_alias_sample_receiver_locked(logical, alias) && vk_texture_alias_read_current(alias)), 1);
+ }
+ 
+ static void image_alias_pool_member_locked(uint64_t pool, int native, VkAliasPoolMember visit, void *opaque) {

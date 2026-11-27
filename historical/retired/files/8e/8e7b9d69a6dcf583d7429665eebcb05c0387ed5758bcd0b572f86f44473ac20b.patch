@@ -1,0 +1,405 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4452,19 +4452,54 @@
+     return VK_TEXTURE_BINDING_SOURCE;
+ }
+ 
++typedef struct {
++    const char *reason;
++    uint32_t id, kind, kinds, selected_kinds, gone, source, native;
++    uint64_t token_live, token_installed, registration, entered_generation, recorded_generation;
++    RcRegistryPosition origin, next;
++    VkImage image;
++    VkImageView view;
++    VkTextureGpuReceiptTrace gpu;
++    int proof_cached, owner;
++} PoolTraceMember;
++typedef struct {
++    unsigned count, total, publish, prepared;
++    uint32_t visible, due, groups, requested;
++    uint64_t edge;
++    PoolTraceMember members[24];
++} PoolDecisionTrace;
++static _Thread_local PoolDecisionTrace *pool_decision_trace;
++static _Thread_local PoolTraceMember *pool_trace_member;
++
++static int pool_trace_refused(const char *reason, uint32_t kind) {
++    if (pool_trace_member) {
++        pool_trace_member->reason = reason;
++        pool_trace_member->kind = kind;
++    }
++    return 0;
++}
++
+ // A live GPU producer can have no immutable CPU material. Claim this as a distinct native provider only
+ // for the synchronized descriptor and receiver view; the ordinary scope and source proofs still run.
+ static int pool_gpu_binding(uint32_t id, uint32_t kind, VkImage expected, RcRegistryPosition *until) {
+     if (!graphics_pool_restore) return 0;
+     VkTextureSample sample;
+-    if (!vk_texture_pool_gpu_sample_locked(id, expected, &sample)) return 0;
++    if (!vk_texture_pool_gpu_sample_locked(id, expected, &sample, pool_trace_member ? &pool_trace_member->gpu : NULL)) return 0;
+     TextureImagePublication *images = pool_member_installed_images();
+-    if (!images || !view_of.klen || in_fbl(graphics_pool_restore->ex, expected)) return -1;
++    if (!images) { pool_trace_refused("gpu installed publication absent", kind); return -1; }
++    if (!view_of.klen) { pool_trace_refused("gpu view cache absent", kind); return -1; }
++    if (in_fbl(graphics_pool_restore->ex, expected)) { pool_trace_refused("gpu feedback layout", kind); return -1; }
+     const uint32_t index = kind * VK_POOL_TEX + id;
+     ViewKey key;
+-    if (!texture_view_key(sample.image, &sample.view, sample.has_view, pool_kind_type(kind), 0, &key) ||
+-        (VkImageView)nvn_hm_get(&view_of, &key) != PL.view[index] ||
+-        !vk_texture_pool_gpu_hold_locked(images, index, &sample)) return -1;
++    if (!texture_view_key(sample.image, &sample.view, sample.has_view, pool_kind_type(kind), 0, &key)) {
++        pool_trace_refused("gpu view shape", kind); return -1;
++    }
++    if ((VkImageView)nvn_hm_get(&view_of, &key) != PL.view[index]) {
++        pool_trace_refused("gpu installed view differs", kind); return -1;
++    }
++    if (!vk_texture_pool_gpu_hold_locked(images, index, &sample)) {
++        pool_trace_refused("gpu lifetime hold refused", kind); return -1;
++    }
+     RcRegistryPosition read = vk_exec_resource_position();
+     *until = (RcRegistryPosition){read.scene, read.ordinal + 1};
+     static uint32_t logged;
+@@ -4480,7 +4515,7 @@
+ static int pool_slot_binding_receipt(uint32_t id,uint32_t kinds,RcRegistryPosition *next) {
+     // A positionless refresh or earlier producer can leave a current source unavailable. Recheck it at
+     // the actual read before sealing that slot. A stand-in from maintenance carries no source receipt.
+-    if (PL.registration_gone[id] == POOL_SOURCE_REFUSED) return 0;
++    if (PL.registration_gone[id] == POOL_SOURCE_REFUSED) return pool_trace_refused("source refused", UINT32_MAX);
+     const PoolSlot *slot = &PL.ps[id];
+     int canonical = kinds && slot->selected.canonical && (slot->selected_kinds & kinds) == kinds;
+     if (canonical) {
+@@ -4490,16 +4525,16 @@
+         uint32_t epoch = vk_texture_epoch();
+         pool_member_checks++;
+         pool_member_invalidate(id);
+-        if (!generation || !position.scene) return 0;
++        if (!generation || !position.scene) return pool_trace_refused("canonical generation or scene", UINT32_MAX);
+         for (uint32_t k = 0; k < VK_POOL_KINDS; k++) if (kinds >> k & 1) {
+             uint32_t descriptor = k * VK_POOL_TEX + id;
+-            if (!PL.image[descriptor]) return 0;
++            if (!PL.image[descriptor]) return pool_trace_refused("canonical has no installed image", k);
+             RcRegistryPosition part = {0};
+-            if (pool_selected_schedule(slot, descriptor, &part) != VK_TEXTURE_BINDING_SOURCE) return 0;
++            if (pool_selected_schedule(slot, descriptor, &part) != VK_TEXTURE_BINDING_SOURCE) return pool_trace_refused("canonical source schedule", k);
+             if (part.scene && (!edge.scene || rc_registry_position_compare(part, edge) < 0)) edge = part;
+         }
+         if (generation != pool_member_generation() ||
+-            authority != rc_registry_authority_epoch(rc_registry_runtime()) || epoch != vk_texture_epoch()) return 0;
++            authority != rc_registry_authority_epoch(rc_registry_runtime()) || epoch != vk_texture_epoch()) return pool_trace_refused("canonical changed during proof", UINT32_MAX);
+         pool_association_detach(id);
+         pool_member[id] = (PoolMemberReceipt){.generation = generation, .authority = authority, .token = PL.tok[id],
+             .kinds = kinds, .source = 1, .source_epoch = epoch, .origin = position, .next = edge};
+@@ -4520,13 +4555,13 @@
+                 VkTextureSampleStatus status = vk_texture_history_flat3d_locked((int)id, &child, NULL);
+                 if (status == VK_TEXTURE_SAMPLE_READY) {
+                     expected = child->image;
+-                    if (flat3d_pool_consuming && !image) return 0;
++                    if (flat3d_pool_consuming && !image) return pool_trace_refused("historical flat image missing", k);
+                     const TextureImagePublication *installed = image ? pool_member_installed_images() : NULL;
+                     if (installed && !vk_texture_history_flat3d_installed_locked((int)id, installed,
+-                                                              k * VK_POOL_TEX + id, expected)) return 0;
++                                                              k * VK_POOL_TEX + id, expected)) return pool_trace_refused("historical flat ownership", k);
+                 } else expected = VK_NULL_HANDLE;
+             }
+-            if (image && image != expected) return 0;
++            if (image && image != expected) return pool_trace_refused("historical image differs", k);
+         }
+         PoolMemberReceipt *receipt = &pool_member[id];
+         *receipt = (PoolMemberReceipt){.generation = pool_member_generation(), .kinds = kinds,
+@@ -4536,7 +4571,7 @@
+         return 1;
+     }
+     int grouped=pool_association_member(id,kinds);
+-    if(grouped>=0){if(next)*next=(RcRegistryPosition){0};return grouped;}
++    if(grouped>=0){if(next)*next=(RcRegistryPosition){0};return grouped ? grouped : pool_trace_refused("association unqualified", UINT32_MAX);}
+     PoolMemberReceipt *receipt=&pool_member[id];
+     RcRegistryPosition position=vk_exec_resource_position(),edge={0};
+     uint64_t generation=pool_member_generation();
+@@ -4549,15 +4584,17 @@
+        ((!receipt->source && !receipt->native) || (receipt->source_epoch==epoch && position.scene==receipt->origin.scene &&
+         rc_registry_position_compare(position,receipt->origin)>=0 &&
+         (!receipt->next.scene || rc_registry_position_compare(position,receipt->next)<0)))) {
++        if (pool_trace_member) pool_trace_member->proof_cached = 1;
+         pool_member_hits++;if(next)*next=receipt->next;return 1;
+     }
+     pool_member_checks++;pool_member_invalidate(id);
+     vk_pool_frontier_set(&pool_frontier,id,0);
+-    if(!generation || !position.scene)return 0;
++    if(!generation || !position.scene)return pool_trace_refused("native generation or scene", UINT32_MAX);
+     uint32_t source=0,native=0,uses_legacy=0;
+     for(uint32_t k=0;k<VK_POOL_KINDS;k++)if(kinds>>k&1) {
+         VkImage image=PL.image[(size_t)k*VK_POOL_TEX+id];RcRegistryPosition part={0};
+         if(image) {
++            if (pool_trace_member) memset(&pool_trace_member->gpu, 0, sizeof pool_trace_member->gpu);
+             int gpu = pool_gpu_binding(id, k, image, &part);
+             if (gpu < 0) return 0;
+             if (gpu) native = 1;
+@@ -4565,7 +4602,7 @@
+                 int proof = slot->selected.registration && (slot->selected_kinds >> k & 1) ?
+                     pool_selected_schedule(slot, k * VK_POOL_TEX + id, &part) :
+                     vk_texture_binding_schedule_locked(pool_native_slot((int)id), image, &part);
+-                if (!proof) return 0;
++                if (!proof) return pool_trace_refused(slot->selected.registration && (slot->selected_kinds >> k & 1) ? "selected binding schedule" : "ordinary binding schedule", k);
+                 source |= (proof & VK_TEXTURE_BINDING_SOURCE) != 0;
+                 uses_legacy |= (proof & VK_TEXTURE_BINDING_LEGACY) != 0;
+             }
+@@ -4574,7 +4611,7 @@
+     }
+     if(generation!=pool_member_generation() || token!=pool_slot_token((int)id) ||
+        ((source || native) && (authority!=rc_registry_authority_epoch(rc_registry_runtime()) || epoch!=vk_texture_epoch())) ||
+-       (uses_legacy && (!legacy || legacy!=rc_registry_authority_epoch(rc_registry_runtime()))))return 0;
++       (uses_legacy && (!legacy || legacy!=rc_registry_authority_epoch(rc_registry_runtime()))))return pool_trace_refused("native changed during proof", UINT32_MAX);
+     *receipt=(PoolMemberReceipt){.generation=generation,.authority=authority,.token=token,
+         .legacy_authority=uses_legacy?legacy:0,.kinds=kinds,.source=source,.native=native,
+         .source_epoch=(source || native)?epoch:0,.origin=position,.next=edge};
+@@ -4756,15 +4793,48 @@
+     for (unsigned i = 0; i < pending; ++i) {
+         uint32_t id = pool_frontier_work[i];
+         uint64_t token = pool_slot_token(id);
+-        int installed = token == PL.tok[id] && !PL.registration_gone[id] &&
+-                        pool_slot_binding_receipt(id, PL.kinds, NULL);
++        PoolTraceMember observed = {.id = id, .kind = UINT32_MAX, .kinds = PL.kinds, .token_live = token,
++                                    .token_installed = PL.tok[id], .selected_kinds = PL.ps[id].selected_kinds,
++                                    .registration = PL.ps[id].selected.registration, .gone = PL.registration_gone[id],
++                                    .entered_generation = pool_member_generation(), .owner = -1};
++        PoolTraceMember *previous = pool_trace_member;
++        if (pool_decision_trace) pool_trace_member = &observed;
++        int installed;
++        if (token != PL.tok[id]) installed = pool_trace_refused("installed token changed", UINT32_MAX);
++        else if (PL.registration_gone[id]) installed = pool_trace_refused("installed registration unavailable", UINT32_MAX);
++        else installed = pool_slot_binding_receipt(id, PL.kinds, NULL);
+         for (uint32_t k = 0; installed && k < VK_POOL_KINDS; ++k) if (PL.kinds >> k & 1) {
+             uint32_t descriptor = k * VK_POOL_TEX + id;
+             VkImage image = PL.image[descriptor];
+-            if (image && !vk_texture_publication_contains_image_locked(images, descriptor, image)) installed = 0;
+-        }
++            if (image && !vk_texture_publication_contains_image_locked(images, descriptor, image)) {
++                observed.owner = 0;
++                installed = pool_trace_refused("exact descriptor owner absent after binding receipt", k);
++            }
++        }
++        pool_trace_member = previous;
+         if (installed) pool_member_schedule(id);
+-        else pool_member_invalidate(id);
++        else {
++            if (pool_decision_trace) {
++                const PoolMemberReceipt *member = &pool_member[id];
++                observed.source = member->source;
++                observed.native = member->native;
++                observed.origin = member->origin;
++                observed.next = member->next;
++                observed.recorded_generation = member->generation;
++                if (observed.kind < VK_POOL_KINDS) {
++                    uint32_t descriptor = observed.kind * VK_POOL_TEX + id;
++                    observed.image = PL.image[descriptor];
++                    observed.view = PL.view[descriptor];
++                    if (observed.owner < 0 && observed.image)
++                        observed.owner = vk_texture_publication_contains_image_locked(images, descriptor, observed.image);
++                }
++                PoolDecisionTrace *diag = pool_decision_trace;
++                diag->total++;
++                if (diag->count < sizeof diag->members / sizeof diag->members[0])
++                    diag->members[diag->count++] = observed;
++            }
++            pool_member_invalidate(id);
++        }
+     }
+ }
+ 
+@@ -4779,18 +4849,31 @@
+         rc_registry_position_open(rc_registry_runtime(),position);
+     RWT_REGION_CALL(RWT_REGION_TEXTURE_LOCK, vk_texture_lock());
+     int count=pool_visible_slots();
+-    if(valid)valid=pool_frontier_prepare(PL.kinds,count);
++    PoolDecisionTrace *diag = pool_decision_trace;
++    if (diag) {
++        diag->publish = valid ? 0 : 1;
++        diag->visible = count;
++    }
++    if(valid) {
++        valid=pool_frontier_prepare(PL.kinds,count);
++        if (diag && !valid) diag->publish |= 2;
++    }
+     if (valid && graphics_pool_restore) pool_order_renew_installed(position);
++    if (diag) {
++        diag->due = pool_frontier.count;
++        diag->groups = pool_association_frontier.count;
++        diag->edge = pool_frontier.count ? pool_frontier.deadline[pool_frontier.ids[0]] : 0;
++    }
+     if(valid && pool_frontier.count) {
+         uint64_t edge=pool_frontier.deadline[pool_frontier.ids[0]];
+-        if(edge<=position.ordinal)valid=0;
++        if(edge<=position.ordinal) { valid=0; if (diag) diag->publish |= 4; }
+         else next=(RcRegistryPosition){position.scene,edge};
+     }
+-    if(valid && pool_association_frontier.count)valid=0;
++    if(valid && pool_association_frontier.count) { valid=0; if (diag) diag->publish |= 8; }
+     if(authority!=rc_registry_authority_epoch(rc_registry_runtime()) || mapping!=mem_mapping_serial() ||
+        (pool_legacy_count && legacy!=rc_registry_authority_epoch(rc_registry_runtime())) ||
+        protection!=mem_protection_serial() || slots!=vk_texture_slots_gen() ||
+-       epoch!=vk_texture_epoch() || samplers!=vk_sampler_gen())valid=0;
++       epoch!=vk_texture_epoch() || samplers!=vk_sampler_gen()) { valid=0; if (diag) diag->publish |= 16; }
+     vk_texture_unlock();
+     if(!valid)position=(RcRegistryPosition){0};
+     __atomic_store_n(&pool_order.scene,position.scene,__ATOMIC_RELAXED);
+@@ -9238,6 +9321,19 @@
+                 for (int i = 0; i < PL.nsets; i++)
+                     if (!PL.set_prepare_refs[i] && PL.set_fence[i] == ex->fence) useful = 1;
+             }
++            if (!useful) {
++                static unsigned capacity_logs;
++                if (capacity_logs++ < 6) {
++                    rt_log("vk: pool capacity refusal %llu/%llu kinds %#x next %d sets %d current %d sealed %d prefix %d "
++                           "covered %d prior %llu waited %llu completed %llu",
++                           (unsigned long long)read.scene, (unsigned long long)read.ordinal, kinds, next, PL.nsets,
++                           PL.cur, PL.sealed, allow_prefix, covered_prefix, (unsigned long long)prior,
++                           (unsigned long long)waited_scene, (unsigned long long)vk_sync_fence_done());
++                    for (int i = 0; i < PL.nsets; i++)
++                        rt_log("vk: pool capacity set %d fence %llu refs %u", i,
++                               (unsigned long long)PL.set_fence[i], PL.set_prepare_refs[i]);
++                }
++            }
+             plat_mutex_unlock(&pool_mt);
+             if (!useful) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+             VkSyncProgressResult progress = vk_exec_graphics_pool_progress(ex, prior);
+@@ -9251,10 +9347,15 @@
+         }
+ 
+         GraphicsPoolRestore request = {.ex = ex, .kinds = kinds, .read = read, .target_set = next};
++        PoolDecisionTrace census = {.requested = kinds};
+         if (!current) {
++            PoolDecisionTrace *previous_census = pool_decision_trace;
++            pool_decision_trace = &census;
+             graphics_pool_restore = &request;
+             pool_sync(ex);
+             graphics_pool_restore = NULL;
++            pool_decision_trace = previous_census;
++            census.prepared = 1;
+         }
+         request.base = graphics_pool_snapshot(ex, kinds);
+         uint32_t missing = PL.set_registration_gone[PL.cur];
+@@ -9276,6 +9377,35 @@
+             grant->held = 1;
+             PL.set_prepare_refs[PL.cur]++;
+             *out = grant;
++        }
++        if (!*out && (!request.restore || !eligible)) {
++            static unsigned census_logs;
++            if (census_logs++ < 6) {
++                rt_log("vk: pool decision census %llu/%llu requested %#x physical %#x generation %llu "
++                       "eligible %d missing %u/%u restore %d deferred %d refreshed %u publish-mask %#x "
++                       "visible %u frontier %u groups %u edge %llu refusal count %u of %u",
++                       (unsigned long long)read.scene, (unsigned long long)read.ordinal, kinds, PL.kinds,
++                       (unsigned long long)request.base.generation, eligible, missing, reason, request.restore != NULL,
++                       vk_texture_deferred(), census.prepared, census.publish, census.visible, census.due,
++                       census.groups, (unsigned long long)census.edge, census.count, census.total);
++                for (unsigned i = 0; i < census.count; ++i) {
++                    const PoolTraceMember *t = &census.members[i];
++                    rt_log("vk: pool decision member %u kind %u reason %s requested %#x inspected %#x selected %#x "
++                           "owner %d cached receipt %d native %u source %u gone %u token %llu/%llu selected registration %llu "
++                           "generation %llu/%llu origin %llu/%llu limit %llu/%llu image %p view %p",
++                           t->id, t->kind, t->reason ? t->reason : "(none)", kinds, t->kinds, t->selected_kinds, t->owner,
++                           t->proof_cached, t->native, t->source, t->gone, (unsigned long long)t->token_live,
++                           (unsigned long long)t->token_installed, (unsigned long long)t->registration,
++                           (unsigned long long)t->entered_generation, (unsigned long long)t->recorded_generation,
++                           (unsigned long long)t->origin.scene, (unsigned long long)t->origin.ordinal,
++                           (unsigned long long)t->next.scene, (unsigned long long)t->next.ordinal,
++                           (void *)t->image, (void *)t->view);
++                    rt_log("vk: pool decision GPU phase %u flags %#llx history %d native slot %d registration %llu "
++                           "actual image %p producer %llu/%llu", t->gpu.phase, (unsigned long long)t->gpu.flags,
++                           t->gpu.history, t->gpu.native, (unsigned long long)t->gpu.registration, (void *)t->gpu.actual,
++                           (unsigned long long)t->gpu.producer.scene, (unsigned long long)t->gpu.producer.ordinal);
++                }
++            }
+         }
+         if (!*out && !request.restore && !missing && eligible && !vk_texture_deferred() && !pool_order_current()) {
+             static unsigned log_count;
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8468,29 +8468,54 @@
+     return 1;
+ }
+ 
+-int vk_texture_pool_gpu_sample_locked(int logical, VkImage expected, VkTextureSample *sample) {
+-    if (!expected) return 0;
++int vk_texture_pool_gpu_sample_locked(int logical, VkImage expected, VkTextureSample *sample,
++                                      VkTextureGpuReceiptTrace *trace) {
++    if (!expected) { if (trace) trace->phase = 1; return 0; }
+     const RcRegistryPosition read = vk_exec_resource_position();
+-    if (!rc_registry_position_valid(read) || read.ordinal == UINT64_MAX) return 0;
++    if (!rc_registry_position_valid(read) || read.ordinal == UINT64_MAX) {
++        if (trace) trace->phase = 2;
++        return 0;
++    }
+     const TextureRegistration *history;
+     int native;
+-    if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT || native < 0)
++    int state = texture_registration_resolve(logical, &history, &native);
++    if (trace) { trace->history = state; trace->native = native; }
++    if (state != VK_TEXTURE_REGISTRATION_CURRENT || native < 0) {
++        if (trace) trace->phase = 3;
+         return 0;
++    }
+     const TexSlot *slot = &tslots[native];
+     const TextureRegistration *record = slot->registration;
+     const Tex *entry = texture_binding_entry(slot, native);
+-    if (!record || slot->finalized || !entry || entry->t.serial != record->descriptor.serial ||
+-        entry->t.L.size != record->descriptor.L.size || entry->pub.image != expected || !entry->pub.gpu_owned ||
+-        entry->material || !entry->alloc || entry->bound_to || entry->image_device_count || from_storage(entry) ||
+-        entry->pub.gone || entry->released || entry->retiring || entry->superseded || entry->overwritten ||
+-        !(entry->pub.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || entry->pub.skip ||
+-        (entry->image_host_backing && !mem_backing_current(entry->image_host_backing))) return 0;
++    if (trace) {
++        trace->registration = record ? record->handle.id : 0;
++        trace->actual = entry ? entry->pub.image : NULL;
++        trace->producer = entry ? entry->native_write : (RcRegistryPosition){0};
++    }
++    uint64_t flags = (!record ? 1u : 0) | (slot->finalized ? 2u : 0) | (!entry ? 4u : 0);
++    if (!flags) {
++        flags = (entry->t.serial != record->descriptor.serial ? 8u : 0) |
++                (entry->t.L.size != record->descriptor.L.size ? 16u : 0) |
++                (entry->pub.image != expected ? 32u : 0) | (!entry->pub.gpu_owned ? 64u : 0) |
++                (entry->material ? 128u : 0) | (!entry->alloc ? 256u : 0) | (entry->bound_to ? 512u : 0) |
++                (entry->image_device_count ? 1024u : 0) | (from_storage(entry) ? 2048u : 0) |
++                (entry->pub.gone ? 4096u : 0) | (entry->released ? 8192u : 0) |
++                (entry->retiring ? 16384u : 0) | (entry->superseded ? 32768u : 0) |
++                (entry->overwritten ? 65536u : 0) | (!(entry->pub.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ? 131072u : 0) |
++                (entry->pub.skip ? 262144u : 0);
++        if (!flags && entry->image_host_backing && !mem_backing_current(entry->image_host_backing)) flags = 524288u;
++    }
++    if (flags) { if (trace) trace->phase = 4, trace->flags = flags; return 0; }
+     TexKey receiver;
+     make_key(&record->descriptor, &receiver);
+-    if (!same_but_swizzle(&receiver, &entry->key)) return 0;
++    if (!same_but_swizzle(&receiver, &entry->key)) { if (trace) trace->phase = 5; return 0; }
+     const RcRegistryPosition producer = entry->native_write;
+-    if (!rc_registry_position_valid(producer) || rc_registry_position_compare(producer, read) >= 0 ||
+-        (producer.scene != read.scene && !rc_registry_position_handed(rc_registry_runtime(), producer))) return 0;
++    if (!rc_registry_position_valid(producer)) { if (trace) trace->phase = 6; return 0; }
++    if (rc_registry_position_compare(producer, read) >= 0) { if (trace) trace->phase = 7; return 0; }
++    if (producer.scene != read.scene && !rc_registry_position_handed(rc_registry_runtime(), producer)) {
++        if (trace) trace->phase = 8;
++        return 0;
++    }
+     *sample = (VkTextureSample){.image = &entry->pub, .registration = record->handle.id, .native_slot = native};
+     slot_result_view(slot, entry, &sample->view, &sample->has_view);
+     return 1;
+--- a/runtime/texture_resource.h
++++ b/runtime/texture_resource.h
+@@ -131,7 +131,14 @@
+     VkTextureReadKey receiver, VkImage expected, const VkTexImage **source, view_t *, int *has_view,
+     RcRegistryPosition *next_read);
+ // Live GPU-native producer. Its actual writer must precede the read, and its published pool view must still match.
+-int vk_texture_pool_gpu_sample_locked(int logical, VkImage expected, VkTextureSample *);
++typedef struct {
++    unsigned phase;
++    uint64_t flags, registration;
++    RcRegistryPosition producer;
++    VkImage actual;
++    int history, native;
++} VkTextureGpuReceiptTrace;
++int vk_texture_pool_gpu_sample_locked(int logical, VkImage expected, VkTextureSample *, VkTextureGpuReceiptTrace *);
+ int vk_texture_pool_gpu_hold_locked(TextureImagePublication *, uint32_t descriptor, const VkTextureSample *);
+ int vk_texture_pool_gpu_layout_current(const TextureImagePublication *, const VkImage *feedback, uint32_t count);
+ // Indexed physical ownership only. The caller must still prove the selected source at its read position.

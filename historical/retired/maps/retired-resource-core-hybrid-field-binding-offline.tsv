@@ -1,0 +1,8 @@
+resource-core-hybrid-field-binding-offline/check_binding.c	files/a0/a0cc9ff8d868a85bbe363dad49f57b9c864b7294abd4afcf2455b12c6cc657d0.c
+resource-core-hybrid-field-binding-offline/check_binding.ps1	files/5f/5feb404b099481a44cbf50cad88bfd2590e11b30135e0129fedfe835294da021.ps1
+resource-core-hybrid-field-binding-offline/declares-under-test.inc	files/8b/8b533c1d4a781cf9d8f36c34f8e6a5c68655b1051f526e4b3f6ee854c0f197a9.inc
+resource-core-hybrid-field-binding-offline/lane/runtime/vk_exec_draw.c	files/74/747952ee2149fc4093a5dda3ef93961af8389eeefd1e6e054c6540e2be9ebb81.c
+resource-core-hybrid-field-binding-offline/lane/runtime/vk_native_effect_history.inc	files/df/dfa8d0b4e5a66c321b56f74ca51047e5ad19469a740ab4d4e183189fc06be2af.inc
+resource-core-hybrid-field-binding-offline/lane/runtime/vk_native_output_order.inc	files/8f/8f6bb6fa2f7b5f28a716e6f9887c51031d6416751d9d093bcaf8a94062358513.inc
+resource-core-hybrid-field-binding-offline/lane/runtime/vk_texture_uses.h	files/7e/7e54b10a10df6f2bfd27bd5f891e1b10ac07ed8a72016ffee493031232ebbb95.h
+resource-core-hybrid-field-binding-offline/publication-under-test.inc	files/87/8788796ec7ca292b447ca8fd7c2b946e42193613b84f8cbc9daa676590a53558.inc

@@ -1,0 +1,160 @@
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -3515,6 +3515,41 @@
+            before->interval.address + before->interval.range.size == after->interval.address;
+ }
+ 
++static _Thread_local int alias_failure_trace;
++
++int rc_registry_native_image_trace_scope(int enabled) {
++    int previous = alias_failure_trace;
++    alias_failure_trace = enabled;
++    return previous;
++}
++
++typedef struct { unsigned recorded; RcRegistryPosition read; } AliasFailureTrace;
++
++static int trace_native_image_writer(RcRegistry *r, uint32_t i, void *opaque) {
++    AliasFailureTrace *trace = opaque;
++    const Writer *w = &r->writers[i];
++    if (trace->recorded++ >= 12) return 1;
++    rt_log("image alias521 writer index %u id %llu state/kind/guard %u/%u/%u pos %llu/%llu visibility %llu/%llu "
++           "image %llx addr %llx map %llu backing %llu+%llx/%llx native %llu/%llu missed %llu/%llu->%llu/%llu "
++           "forgotten/conflict/projected/unordered/bound %d/%d/%u/%u/%u association count %u",
++        i, (unsigned long long)w->id, w->state, w->kind, w->guard, (unsigned long long)w->position.scene,
++        (unsigned long long)w->position.ordinal, (unsigned long long)w->visibility_latest.scene,
++        (unsigned long long)w->visibility_latest.ordinal, (unsigned long long)w->image, (unsigned long long)w->image_address,
++        (unsigned long long)w->image_mapping, (unsigned long long)w->interval.range.backing,
++        (unsigned long long)w->interval.range.offset, (unsigned long long)w->interval.range.size,
++        (unsigned long long)w->native_output.scene, (unsigned long long)w->native_output.ordinal,
++        (unsigned long long)w->native_unprojected.scene, (unsigned long long)w->native_unprojected.ordinal,
++        (unsigned long long)w->native_unprojected_latest.scene, (unsigned long long)w->native_unprojected_latest.ordinal,
++        w->image_forgotten,w->native_conflict,w->native_projected,w->native_unordered,w->native_bound_whole,w->image_count);
++    unsigned steps = 0;
++    for (const NativeImageProjection *p = w->native_projection; p && steps++ < 5; p=p->next)
++        rt_log("image alias521 projected writer %llu output %llu/%llu confirmed %u physically-bound %u spans %u first %llx-%llx",
++            (unsigned long long)w->id, (unsigned long long)p->output.scene, (unsigned long long)p->output.ordinal,
++            p->confirmed, p->physically_bound, p->count, (unsigned long long)(p->count ? p->spans[0].begin : 0),
++            (unsigned long long)(p->count ? p->spans[0].end : 0));
++    return 0;
++}
++
+ static RcRegistryResult native_image_fragments(RcRegistry *r, const RcInterval *demands, uint32_t count,
+     RcRegistryPosition read, uint64_t image, RcRegistryNativeImageFragment *out, uint32_t capacity,
+     uint32_t *fragment_count) {
+@@ -3533,11 +3568,27 @@
+             overlaps(r, &r->authority, r->authority.root, remaining, native_projection_select, &slice);
+             slice.range.size = slice.end - slice.range.offset;
+             const Writer *held = writer_of(r, slice.binding.hold);
+-            if (!slice.winner || slice.ambiguous || !slice.winner->confirmed || slice.winner->physically_bound ||
+-                !held || held->image_forgotten ||
+-                (image && slice.binding.image != image) ||
+-                (slice.winner->output.scene != read.scene && rc_registry_position_compare(slice.winner->output, r->handed) > 0) ||
+-                authority_overlaps(r, slice.range, native_projection_blocker, &slice)) {
++            unsigned failure = !slice.winner ? 1 : slice.ambiguous ? 2 : !slice.winner->confirmed ? 3 :
++                slice.winner->physically_bound ? 4 : !held ? 5 : held->image_forgotten ? 6 :
++                (image && slice.binding.image != image) ? 7 :
++                (slice.winner->output.scene != read.scene && rc_registry_position_compare(slice.winner->output, r->handed) > 0) ? 8 :
++                authority_overlaps(r, slice.range, native_projection_blocker, &slice) ? 9 : 0;
++            if (failure) {
++                if (alias_failure_trace) {
++                    rt_log("image alias521 registry reject gate %u read %llu/%llu demand %u/%u at %llx mapping %llu "
++                           "backing %llu+%llx/%llx winner %llx held %llu/%u output %llu/%llu handed %llu/%llu used %u",
++                        failure, (unsigned long long)read.scene, (unsigned long long)read.ordinal, i,count,
++                        (unsigned long long)demands[i].address, (unsigned long long)demands[i].mapping,
++                        (unsigned long long)slice.range.backing, (unsigned long long)slice.range.offset,
++                        (unsigned long long)slice.range.size, (unsigned long long)slice.binding.image,
++                        (unsigned long long)slice.binding.hold.id, slice.binding.hold.index,
++                        (unsigned long long)(slice.winner ? slice.winner->output.scene : 0),
++                        (unsigned long long)(slice.winner ? slice.winner->output.ordinal : 0),
++                        (unsigned long long)r->handed.scene,(unsigned long long)r->handed.ordinal,used);
++                    AliasFailureTrace trace = {.read=read};
++                    overlaps(r,&r->authority,r->authority.root,slice.range,trace_native_image_writer,&trace);
++                    rt_log("image alias521 registry overlapping writers %u",trace.recorded);
++                }
+                 result = RC_REGISTRY_BLOCKED;
+                 break;
+             }
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -7996,6 +7996,9 @@
+     return view;
+ }
+ 
++extern int rc_registry_native_image_trace_scope(int enabled);
++static _Thread_local int image_alias_trace_enabled;
++
+ static int image_alias_capture_sources(VkTextureAliasRead *alias) {
+     for (uint32_t i = 0; i < alias->fragment_count; i++) {
+         const RcRegistryNativeImageFragment *f = &alias->fragments[i];
+@@ -8006,7 +8009,17 @@
+             if (known == IMAGE_ALIAS_MAX_SOURCES) return 0;
+             const Tex *e = nvn_hm_get(&alias_fragment_owners, &image);
+             ImageAliasSource *source = &alias->sources[known];
+-            if (!image_alias_source_current(e) || !image_alias_material_layout(e, &source->layout)) return 0;
++            if (!image_alias_source_current(e) || !image_alias_material_layout(e, &source->layout)) {
++                if (image_alias_trace_enabled)
++                    rt_log("image alias521 fragment provider unavailable image %p entry %p addr %llx native %llu/%llu "
++                           "demand %u captured-sources %u mapping %llu backing %llu+%llx/%llx; exact source %d",
++                        (void *)image,(const void *)e,(unsigned long long)(e ? e->pub.addr : 0),
++                        (unsigned long long)f->output.scene, (unsigned long long)f->output.ordinal, f->demand, alias->source_count,
++                        (unsigned long long)f->interval.mapping,(unsigned long long)f->interval.range.backing,
++                        (unsigned long long)f->interval.range.offset,(unsigned long long)f->interval.range.size,
++                        image_alias_source_current(e));
++                return 0;
++            }
+             source->stage_offset = (alias->stage_bytes + 15) & ~UINT64_C(15);
+             source->workspace_offset = alias->workspace_bytes;
+             source->guest_bytes = e->t.L.size;
+@@ -9836,14 +9849,47 @@
+     if (!record || slot->finalized || !entry || !entry->alias_fragment_owner) return 0;
+     TexKey receiver;
+     make_key(&record->descriptor, &receiver);
+-    if (!same_but_swizzle(&receiver, &entry->key) || entry->t.L.size != record->descriptor.L.size ||
+-        !(entry->pub.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || entry->released || entry->retiring ||
+-        entry->superseded || entry->overwritten) return -1;
++    const char *setting = cfg_get("NX2NAVI_ALIAS_521_TRACE_SLOT");
++    const int trace = setting && *setting && (int)strtol(setting,NULL,10)==logical;
++    unsigned rejected = (!same_but_swizzle(&receiver, &entry->key) ? 1 : 0) |
++        (entry->t.L.size != record->descriptor.L.size ? 2 : 0) |
++        (!(entry->pub.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ? 4 : 0) | (entry->released ? 8 : 0) |
++        (entry->retiring ? 16 : 0) | (entry->superseded ? 32 : 0) | (entry->overwritten ? 64 : 0);
+     RcRegistryPosition read = vk_exec_resource_position();
++    if (trace) {
++        rt_log("image alias521 receiver read %llu/%llu logical/native %d/%d reg%llu object %llu/material %llu "
++               "receiver %llx/%llx shape %ux%u layers %u levels %u format %#x, "
++               "actual %llx/%llx shape %ux%u layers %u levels %u format %#x vkfmt %d image %p "
++               "early-bitmask %#x gpu/bound/privateowner %u/%u/%u private/device intervals %u/%u full fragments %u "
++               "source position %llu/%llu raw alloc %p view %d",
++            (unsigned long long)read.scene,(unsigned long long)read.ordinal,logical,native,
++            (unsigned long long)record->handle.id, (unsigned long long)record->descriptor.serial,
++            (unsigned long long)entry->t.serial,(unsigned long long)(uintptr_t)record->descriptor.mem,
++            (unsigned long long)record->descriptor.L.size,record->descriptor.d.width,record->descriptor.d.height,
++            record->descriptor.L.layers,record->descriptor.d.levels,record->descriptor.d.format,
++            (unsigned long long)entry->pub.addr,(unsigned long long)entry->t.L.size,entry->pub.width,entry->pub.height,
++            entry->pub.layers,entry->pub.levels,entry->t.d.format,entry->pub.format,(void *)entry->pub.image,
++            rejected,entry->pub.gpu_owned,entry->pub.bound,entry->alias_fragment_owner,entry->image_private_mapping_count,
++            entry->image_device_count,entry->alias_full_count,(unsigned long long)entry->native_write.scene,
++            (unsigned long long)entry->native_write.ordinal,(void *)entry->alloc,record->has_view);
++    }
++    if (rejected) return -1;
+     if (!force && entry->alias_full_count && image_alias_source_current(entry) &&
+         rc_registry_native_image_covers(rc_registry_runtime(), (uint64_t)(uintptr_t)entry->pub.image,
+                                        entry->alias_full_demand, entry->alias_full_count, read)) return 0;
+-    int status = image_alias_read_capture_locked(&entry->t, entry, alias, shape, force, 0, NULL);
++    VkTextureAliasFailure refused = {0};
++    int previous = trace ? rc_registry_native_image_trace_scope(1) : 0;
++    image_alias_trace_enabled = trace;
++    int status = image_alias_read_capture_locked(&entry->t, entry, alias, shape, force, 0, &refused);
++    image_alias_trace_enabled = 0;
++    if (trace) {
++        rc_registry_native_image_trace_scope(previous);
++        rt_log("image alias521 capture logical %d force %d result %d phase %d registry %d first interval "
++               "addr %llx mapping %llu backing %llu+%llx/%llx",
++            logical,force,status,refused.phase,refused.status,(unsigned long long)refused.receiver.address,
++            (unsigned long long)refused.receiver.mapping,(unsigned long long)refused.receiver.range.backing,
++            (unsigned long long)refused.receiver.range.offset,(unsigned long long)refused.receiver.range.size);
++    }
+     if (status <= 0) return status;
+     (*alias)->receiver_registration = record->handle.id;
+     *sample = (VkTextureSample){.registration = record->handle.id, .native_slot = native};

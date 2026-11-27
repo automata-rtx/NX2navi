@@ -1,0 +1,10 @@
+diagnostic-next7-d32-bound-clear-alias/archive-overlay/runtime/resource_core_registry.c	files/6b/6b20e1ba9e5cf316cff1a787e979684bea5cfb986c45777f0a89e1a3a873e517.c
+diagnostic-next7-d32-bound-clear-alias/archive-overlay/runtime/resource_core_registry.h	files/c6/c64c7b66a75a4c7c8b8556f621ba4a013e35ec0750912d776bae4f361528bee0.h
+diagnostic-next7-d32-bound-clear-alias/archive-overlay/runtime/texture_resource.h	files/7d/7de06a0fe41007e2d97045e0785202cd6de85ea09036f85a5bc68f5506f8b53b.h
+diagnostic-next7-d32-bound-clear-alias/archive-overlay/runtime/vk.h	files/40/40121e9c20505ca11e227d2e3880839867100c8b0f8ec8667be1429c64160f0b.h
+diagnostic-next7-d32-bound-clear-alias/archive-overlay/runtime/vk_exec.c	files/80/80c6696462dd4dea69ff81cb159a1c02470e1847616ae94d1c4f2838665003b0.c
+diagnostic-next7-d32-bound-clear-alias/archive-overlay/runtime/vk_exec_probe.c	files/a2/a27ae4f29b9e0182ed22952a40903802f0e2b09a0800af1e13ab4cc53100998d.c
+diagnostic-next7-d32-bound-clear-alias/archive-overlay/runtime/vk_exec_xfer.c	files/e7/e73a92090431a827da6913317da05f3a31085aac6a8289eaabaa96e29e0fa313.c
+diagnostic-next7-d32-bound-clear-alias/archive-overlay/runtime/vk_texture.c	files/9c/9ca8efef252287ebedb606a354b65f9ac8376d140289efdce4d13430571a97a8.c
+diagnostic-next7-d32-bound-clear-alias/mode20.patch	files/bb/bb06e4c268c0792e59504935dd287972f9aad83b41acbd2d8534649731c245af.patch
+diagnostic-next7-d32-bound-clear-alias/run_probe.py	files/bf/bfa9a0098bcae1c9d3c410f431926dc5b43c9bb67924a3a6f2496b39c6e8c73e.py

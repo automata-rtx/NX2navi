@@ -1,0 +1,1204 @@
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -7820,6 +7820,18 @@
+     return hold;
+ }
+ 
++VkMemoryImageHold *vk_mem_image_hold_retain_exact(VkMemoryImageHold *hold, VkImage image) {
++    if (!hold || !image) return NULL;
++    plat_rmutex_lock(&cmd_lock);
++    const int exact = hold->image == image && hold->readers && !hold->binding_pending;
++    if (exact) {
++        if (hold->readers == UINT32_MAX) rt_fatal("vk: native image reader retain exhausted");
++        hold->readers++;
++    }
++    plat_rmutex_unlock(&cmd_lock);
++    return exact ? hold : NULL;
++}
++
+ int vk_mem_image_hold_retired(const VkMemoryImageHold *hold) {
+     plat_rmutex_lock(&cmd_lock);
+     int retired = hold->detached;
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -6616,6 +6616,7 @@
+     TextureUseNode material;
+     const tex_t *pin;
+     VkMemoryImageHold *raw;
++    VkTextureAliasRead *seed;
+ };
+ 
+ static int present_source_retain(VkTexturePresentSource *source, const VkTexImage *image, const Tex *entry) {
+@@ -6646,6 +6647,15 @@
+         }
+     }
+     unlock();
++    return source;
++}
++
++VkTexturePresentSource *vk_texture_present_retain_held_image(VkMemoryImageHold *hold, VkImage exact) {
++    VkMemoryImageHold *owned = vk_mem_image_hold_retain_exact(hold, exact);
++    if (!owned) return NULL;
++    VkTexturePresentSource *source = calloc(1, sizeof *source);
++    if (source) source->raw = owned;
++    else vk_mem_image_release(owned);
+     return source;
+ }
+ 
+@@ -6685,6 +6695,8 @@
+         content_defer_instance(instance);
+         unlock();
+         if (reclaim) resource_core_budget_progress();
++    } else if (source->seed) {
++        vk_texture_alias_read_cancel(source->seed);
+     } else {
+         vk_mem_image_release(source->raw);
+         nvn_texture_pin_release(source->pin);
+@@ -8112,7 +8124,7 @@
+     VkMemoryImageHold *target_hold, *predecessor_hold;
+     VkImage predecessor;
+     uint64_t predecessor_serial, predecessor_revision, placement_bytes;
+-    uint8_t predecessor_dormant, target_created, target_replaced, uploaded;
++    uint8_t predecessor_dormant, target_created, target_replaced, uploaded, upload_canceled;
+     VkPreparedStaging staging;
+     VmaAllocation allocation;
+     RcBudgetTicket workspace_ticket;
+@@ -8221,8 +8233,10 @@
+ }
+ 
+ static void image_alias_upload_canceled(void *opaque, int may_have_executed) {
++    VkTextureAliasRead *alias = opaque;
+     (void)may_have_executed;
+-    image_alias_upload_completed(opaque);
++    __atomic_store_n(&alias->upload_canceled, 1, __ATOMIC_RELEASE);
++    image_alias_upload_completed(alias);
+ }
+ 
+ const RcInterval *vk_texture_alias_read_intervals(const VkTextureAliasRead *alias, uint32_t *count) {
+@@ -8924,6 +8938,17 @@
+     return alias && (alias->target_hold || alias->predecessor) && alias->uploaded && alias->result.image == image &&
+         (alias->target_replaced ? vk_texture_render_target_load_current(image, alias->result.addr) :
+          vk_texture_alias_read_current(alias));
++}
++
++VkTexturePresentSource *vk_texture_present_retain_alias_image(VkTextureAliasRead *seed, VkImage exact) {
++    const VkTexImage *image = vk_texture_alias_target_image(seed);
++    // The selected operation already proved its LOAD while its read was open.
++    // Retaining that owned placement later must not re-read today's registration.
++    if (!image || !exact || image->image != exact || (!seed->allocation && !seed->target_hold) ||
++        __atomic_load_n(&seed->upload_canceled, __ATOMIC_ACQUIRE)) return NULL;
++    VkTexturePresentSource *source = calloc(1, sizeof *source);
++    if (source) source->seed = vk_texture_alias_read_retain(seed);
++    return source;
+ }
+ 
+ const VkTexImage *vk_texture_alias_target_image(const VkTextureAliasRead *alias) {
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -673,6 +673,8 @@
+ typedef struct VkMemoryImageHold VkMemoryImageHold;
+ VkMemoryImageHold *vk_mem_image_hold(VkImage image);
+ VkMemoryImageHold *vk_mem_image_hold_retain(VkMemoryImageHold *);
++// The caller owns a live hold. Verify the immutable VkImage before extending its lifetime.
++VkMemoryImageHold *vk_mem_image_hold_retain_exact(VkMemoryImageHold *, VkImage exact);
+ int vk_mem_image_hold_retired(const VkMemoryImageHold *);
+ int vk_mem_image_held(VkImage image);
+ void vk_defer_image_owned_view(VkImage image, VkImageView view);
+@@ -842,6 +844,9 @@
+ VkTexturePresentSource *vk_texture_present_capture(const tex_t *, VkTexImage *selected);
+ // Fork the physical owner of a live target, before handing its exact image and a view to composition.
+ VkTexturePresentSource *vk_texture_present_retain_image(const VkTexImage *selected, VkImage exact);
++// Extend an established physical placement lease, including an older retained frame. The caller
++// proves descriptor/view generation and actual queue order before selecting the image.
++VkTexturePresentSource *vk_texture_present_retain_held_image(VkMemoryImageHold *, VkImage exact);
+ void vk_texture_present_release(VkTexturePresentSource *);
+ // Capture the explicit transfer image at the ordered read horizon, without resolving or uploading a replacement.
+ VkTexturePresentSource *vk_texture_transfer_read_capture(const tex_t *, VkTexImage *);
+@@ -870,6 +875,8 @@
+ void vk_texture_alias_depth_clear_written(const tex_t *, VkImage, const NVNcopyRegion *);
+ VkImage vk_texture_alias_probe_receiver_image(const tex_t *);
+ typedef struct VkTextureAliasRead VkTextureAliasRead;
++// Receives the actual initialized LOAD receipt and retains its allocation at its original scope.
++VkTexturePresentSource *vk_texture_present_retain_alias_image(VkTextureAliasRead *, VkImage exact);
+ typedef enum {
+     VK_TEXTURE_ALIAS_ORDER, VK_TEXTURE_ALIAS_MAPPING, VK_TEXTURE_ALIAS_LAYOUT, VK_TEXTURE_ALIAS_COVERAGE,
+     VK_TEXTURE_ALIAS_OWNER, VK_TEXTURE_ALIAS_CAPACITY
+--- a/tests/present_source_check.py
++++ b/tests/present_source_check.py
+@@ -98,6 +98,25 @@
+     assert(tex_lock && e->pub.image && e->pub.preserve_pool_bytes);
+     return handed_current;
+ }
++struct VkTextureAliasRead {
++    VkTexImage image;
++    VmaAllocation allocation;
++    VkMemoryImageHold *target_hold;
++    uint32_t owners;
++    uint8_t uploaded, upload_canceled;
++};
++VkTextureAliasRead *vk_texture_alias_read_retain(VkTextureAliasRead *seed) {
++    assert(seed && seed->owners);
++    seed->owners++;
++    return seed;
++}
++void vk_texture_alias_read_cancel(VkTextureAliasRead *seed) {
++    assert(seed && seed->owners);
++    seed->owners--;
++}
++const VkTexImage *vk_texture_alias_target_image(const VkTextureAliasRead *seed) {
++    return seed && seed->uploaded ? &seed->image : NULL;
++}
+ void resource_core_budget_progress(void) { assert(!tex_lock && !cmd_lock); budget_progress++; }
+ ''' + section(uses, 'enum { TEXTURE_USE_BUCKETS', 'static TextureUseNode *texture_use_find') + functions(
+         uses, 'texture_use_retain_instance', 'texture_use_unlink'
+@@ -244,12 +263,12 @@
+         'physical_origin_fill_overlaps', 'image_alias_placement_inputs_valid', 'image_alias_placement_provider_locked',
+         'physical_image_alias_range', 'image_alias_preplacement_locked', 'physical_origin_begin_image', 'physical_origin_end_image',
+         'vk_mem_bind_image_alias', 'vk_mem_image_alias_overlaps', 'vk_mem_image_hold', 'vk_mem_image_held',
+-        'vk_mem_image_release', 'destroy_dead', 'collect_locked_out', 'collect_locked', 'defer_notify', 'defer',
++        'vk_mem_image_hold_retain_exact', 'vk_mem_image_release', 'destroy_dead', 'collect_locked_out', 'collect_locked', 'defer_notify', 'defer',
+         'vk_defer_image_reclaim', 'vk_defer_image_notify', 'vk_mem_image_destroy_completed',
+         'vk_defer_view', 'vk_defer_image_owned_view', 'vk_mem_collect'
+     ) + functions(content, 'content_defer_instance_mode', 'content_defer_instance') + section(
+         tex, 'static Tex *texture_get_locked(', 'void vk_texture_present_release('
+-    ) + function(tex, 'vk_texture_present_release') + '\n' + r'''
++    ) + functions(tex, 'vk_texture_present_release', 'vk_texture_present_retain_alias_image') + '\n' + r'''
+ static void drain_native_images_at_shutdown(VkCtx *c) {
+     shutdown_draining = 1;
+ ''' + shutdown_images + r'''
+@@ -294,22 +313,49 @@
+     handed_current = 0; // a later alias winner changes this proof, not the earlier captured native users
+     assert(!vk_texture_present_capture(&guest, &refused) && !refused.image);
+     assert(a->raw == b->raw && !a->pin && a->raw->readers == 2 && vk_mem_image_held(owner.pub.image));
++    unsigned previous_lookups = lookup_calls;
++    assert(!vk_texture_present_retain_held_image(a->raw, HANDLE(VkImage, 199)));
++    assert(!vk_texture_present_retain_held_image(a->raw, VK_NULL_HANDLE));
++    assert(!vk_texture_present_retain_held_image(NULL, owner.pub.image));
++    assert(lookup_calls == previous_lookups && a->raw->readers == 2);
+     deferred(&owner, 101);
+     assert(ndead == 1 && dead->image_hold == a->raw && a->raw->detached && !image_holds.n);
++    VkTexturePresentSource *sdk = vk_texture_present_retain_held_image(a->raw, owner.pub.image);
++    assert(sdk && sdk->raw == a->raw && sdk->raw->readers == 3 && lookup_calls == previous_lookups);
+     assert(vk_mem_reclaim_pending() == 101 && retire_requests == 1);
+     done_seq = next_seq;
+     scene_done = 40;
+     vk_mem_collect();
+     assert(ndead == 1 && !image_destroys && vk_mem_reclaim_pending() == 101);
+     vk_texture_present_release(b);
+-    assert(!budget_progress && a->raw->readers == 1);
++    assert(!budget_progress && a->raw->readers == 2);
+     vk_mem_collect();
+     assert(ndead == 1 && !image_destroys);
+     vk_texture_present_release(a);
++    assert(!budget_progress && sdk->raw->readers == 1);
++    vk_mem_collect();
++    assert(ndead == 1 && !image_destroys);
++    vk_texture_present_release(sdk);
+     assert(budget_progress == 1 && !image_readers);
+     vk_mem_collect();
+     vk_mem_collect();
+     assert(!ndead && !vk_mem_reclaim_pending() && image_destroys == 1 && last_destroyed == 301);
++}
++
++static void capture_seed(void) {
++    VkTextureAliasRead seed = {.image.image=HANDLE(VkImage, 504),.owners=1};
++    assert(!vk_texture_present_retain_alias_image(&seed, seed.image.image) && seed.owners==1);
++    seed.uploaded=1;
++    assert(!vk_texture_present_retain_alias_image(&seed, seed.image.image) && seed.owners==1);
++    seed.allocation=HANDLE(VmaAllocation, 604);
++    assert(!vk_texture_present_retain_alias_image(&seed, HANDLE(VkImage, 505)) && seed.owners==1);
++    VkTexturePresentSource *held=vk_texture_present_retain_alias_image(&seed, seed.image.image);
++    assert(held && held->seed==&seed && !held->raw && seed.owners==2);
++    vk_texture_alias_read_cancel(&seed); // caller cancels its own prepared draw reference
++    seed.upload_canceled=1; // actual native upload fate distinguishes an unsent contents producer
++    assert(seed.owners==1 && !vk_texture_present_retain_alias_image(&seed, seed.image.image));
++    vk_texture_present_release(held); // this independent native consumer releases scene ownership
++    assert(!seed.owners);
+ }
+ 
+ static void capture_alias(void) {
+@@ -521,6 +567,7 @@
+     (void)pins_freed;
+     ctx.timeline = HANDLE(VkSemaphore, 9);
+     capture_raw();
++    capture_seed();
+     capture_alias();
+     capture_material();
+     capture_pinned();
+--- a/runtime/vk_dlaa.c
++++ b/runtime/vk_dlaa.c
+@@ -583,6 +583,117 @@
+     VkNgxImage present_alpha[2];
+     VmaAllocation present_alpha_mem[2];
+ } D = {.mv_ok = -1, .cfg_seen = ~0u};
++typedef struct {
++    VkTexImage image;
++    VkMemoryImageHold *native;
++    VkTextureAliasRead *seed;
++    const tex_t *pin;
++    uint32_t refs;
++    int canceled;
++    RcBudgetTicket metadata;
++} DlaaTargetOwner;
++
++enum { DLAA_TARGET_COLOR, DLAA_TARGET_DEPTH, DLAA_TARGET_IDS, DLAA_TARGET_COUNT };
++static DlaaTargetOwner *frame_targets[DLAA_TARGET_COUNT];
++
++static int dlaa_target_valid(const DlaaTargetOwner *owner) {
++    return !owner || !__atomic_load_n(&owner->canceled, __ATOMIC_ACQUIRE);
++}
++
++static DlaaTargetOwner *dlaa_target_capture(const VkExecTarget *selected, VkTextureAliasRead *seed) {
++    if (!selected->exact_snapshot || !selected->tex || !selected->img || !selected->image ||
++        selected->img->image != selected->image || selected->img->gone || selected->bc_backing ||
++        (seed && !vk_texture_alias_target_current(seed, selected->image))) return NULL;
++    const tex_t *pin = nvn_texture_pin_acquire(selected->tex);
++    if (!pin) return NULL;
++    void *storage = NULL;
++    RcBudgetTicket metadata = {0};
++    if (vk_replay_metadata_allocate(sizeof(DlaaTargetOwner), 1, RC_BUDGET_TEXTURE, &metadata, &storage) != VK_SUCCESS) {
++        nvn_texture_pin_release(pin);
++        return NULL;
++    }
++    // Caller owns the exact admitted native image while this reference is acquired. The frame never
++    // dereferences the pass's copied metadata or the mutable registration entry after adoption.
++    DlaaTargetOwner *owner = storage;
++    *owner = (DlaaTargetOwner){.image = *selected->img, .pin = pin, .refs = 1, .metadata = metadata};
++    if (seed) owner->seed = vk_texture_alias_read_retain(seed);
++    else owner->native = vk_mem_image_hold(selected->image);
++    // A recorded use can survive later retirement of the original image cache entry.
++    owner->image.gone = 1;
++    return owner;
++}
++
++static void dlaa_target_release(void *opaque) {
++    DlaaTargetOwner *owner = opaque;
++    if (!owner || __atomic_sub_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL)) return;
++    if (owner->native) vk_mem_image_release(owner->native);
++    vk_texture_alias_read_cancel(owner->seed);
++    nvn_texture_pin_release(owner->pin);
++    RcBudgetTicket metadata = owner->metadata;
++    vk_replay_metadata_free(owner, &metadata);
++}
++
++static void dlaa_target_cancel(void *opaque, int may_have_executed) {
++    (void)may_have_executed;
++    DlaaTargetOwner *owner = opaque;
++    __atomic_store_n(&owner->canceled, 1, __ATOMIC_RELEASE);
++    dlaa_target_release(owner);
++}
++
++static void dlaa_target_use_cancel(void *opaque, int may_have_executed) {
++    (void)may_have_executed;
++    dlaa_target_release(opaque);
++}
++
++static void dlaa_target_record(VkExec *ex, DlaaTargetOwner *owner, int publishes) {
++    if (!owner) return;
++    if (!__atomic_add_fetch(&owner->refs, 1, __ATOMIC_RELAXED))
++        rt_fatal("dlaa: prepared target owner reference count exhausted");
++    vk_completion_add_owned(ex->fence, dlaa_target_release,
++        publishes ? dlaa_target_cancel : dlaa_target_use_cancel, owner);
++}
++
++static VkExecTarget dlaa_owned_target(const VkExecTarget *selected, DlaaTargetOwner *owner) {
++    VkExecTarget target = *selected;
++    if (owner) {
++        target.img = &owner->image;
++        target.tex = owner->pin;
++    }
++    return target;
++}
++
++static void dlaa_frame_target_set(unsigned slot, DlaaTargetOwner *owner) {
++    dlaa_target_release(frame_targets[slot]);
++    frame_targets[slot] = owner;
++}
++
++static void dlaa_frame_targets_close(void) {
++    if (frame_targets[DLAA_TARGET_COLOR]) D.color.img = NULL, D.color.tex = NULL;
++    if (frame_targets[DLAA_TARGET_DEPTH]) D.depth.img = NULL, D.depth.tex = NULL;
++    if (frame_targets[DLAA_TARGET_IDS]) D.ids.img = NULL, D.ids.tex = NULL;
++    for (unsigned i = 0; i < DLAA_TARGET_COUNT; ++i) dlaa_frame_target_set(i, NULL);
++}
++
++static int dlaa_targets_armed(void) {
++    return D.armed && dlaa_target_valid(frame_targets[DLAA_TARGET_COLOR]) &&
++           dlaa_target_valid(frame_targets[DLAA_TARGET_DEPTH]);
++}
++
++static VkTexturePresentSource *dlaa_present_target(const DlaaTargetOwner *owner, VkImage exact) {
++    if (!owner || !dlaa_target_valid(owner) || owner->image.image != exact) return NULL;
++    return owner->seed ? vk_texture_present_retain_alias_image(owner->seed, exact) :
++        vk_texture_present_retain_held_image(owner->native, exact);
++}
++
++static int dlaa_selected_image_matches(const VkTexImage *current, const VkTexImage *selected,
++                                         const DlaaTargetOwner *owner) {
++    if (!owner) return current == selected;
++    return dlaa_target_valid(owner) && current && !current->gone && selected == &owner->image &&
++        current->image == selected->image && current->addr == selected->addr && current->format == selected->format &&
++        current->width == selected->width && current->height == selected->height && current->aspect == selected->aspect &&
++        current->samples == selected->samples && current->levels == selected->levels && current->layers == selected->layers;
++}
++
+ static uint64_t size_generation;
+ 
+ struct VkDlaaHudSource {
+@@ -722,7 +833,10 @@
+     fg_forget_size();
+     if (!vk_dlssg_active() && !vk_fg_active() && !vk_ngxfg_on()) return;
+     static unsigned depth_refusals;
+-    VkTexturePresentSource *owner = vk_texture_present_retain_image(depth->img, depth->image);
++    const DlaaTargetOwner *selected = frame_targets[DLAA_TARGET_DEPTH];
++    VkTexturePresentSource *owner = selected && depth->img == &selected->image ?
++        dlaa_present_target(selected, depth->image) :
++        vk_texture_present_retain_image(depth->img, depth->image);
+     if (!owner) {
+         if (depth_refusals++ < 8)
+             rt_log("dlaa: frame generation input unavailable for frame %llu, exact depth image %p could not be retained",
+@@ -1449,6 +1563,8 @@
+ 
+ void vk_dlaa_size_shutdown(void) {
+     if (!vk_ctx() || vk_device_is_lost()) return;
++    vk_dlaa_swap_img = NULL, vk_dlaa_swap_view = VK_NULL_HANDLE, vk_dlaa_swap_output = VK_NULL_HANDLE;
++    dlaa_frame_targets_close();
+     fg_forget_size();
+     for (int i = 0; i < DLSS_SIZES; ++i) {
+         struct Size *e = &D.sizes[i];
+@@ -2171,7 +2287,8 @@
+     // The class mask needs the G-buffer at the scene size; otherwise bindings 4-7 get the mask images as stand-ins
+     // (the shader returns before reading them with bias 0).
+     const VkExecTarget *ids = &D.ids;
+-    int use = bias > 0 && D.ids_ok && ids->image && ids->width == w && ids->height == h && !ids->is3d;
++    int use = bias > 0 && D.ids_ok && dlaa_target_valid(frame_targets[DLAA_TARGET_IDS]) &&
++        ids->image && ids->width == w && ids->height == h && !ids->is3d;
+     VkImageView iv = use ? vk_exec_target_view(ids->img, ids->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT,
+                                                ids->level, ids->base_layer, 1, 0)
+                          : e->mask_view;
+@@ -2948,7 +3065,11 @@
+ 
+ static int evaluate(VkExec *ex, const VkExecTarget *dst, const VkDlaaSceneEffects *effects, int early) {
+     const VkExecTarget *t = &D.color, *z = &D.depth;
++    if (!dlaa_targets_armed()) return 0;
++    const DlaaTargetOwner *destination = !dst ? frame_targets[DLAA_TARGET_COLOR] : NULL;
+     if (!dst) dst = t;
++    // Writing a pending seed needs its own vendor output claim and physical publication.
++    if (destination && destination->seed && vk_texture_alias_target_replacement(destination->seed)) return 0;
+     uint32_t w = t->width, h = t->height, ow = dst->width, oh = dst->height;
+     if (early) wide_picture(&ow, &oh);
+     const int fsr = use_fsr();
+@@ -2979,6 +3100,10 @@
+         D.reset = 1, D.why[0]++, e->chars_ok = 0;
+         __atomic_store_n(&size_changed, 1, __ATOMIC_RELEASE);
+     }
++    dlaa_target_record(ex, frame_targets[DLAA_TARGET_COLOR], 0);
++    dlaa_target_record(ex, frame_targets[DLAA_TARGET_DEPTH], 0);
++    if (D.ids_ok && dlaa_target_valid(frame_targets[DLAA_TARGET_IDS]))
++        dlaa_target_record(ex, frame_targets[DLAA_TARGET_IDS], 0);
+     VkImageView zv = vk_exec_target_view(z->img, z->format, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, z->level,
+                                          z->base_layer, 1, 0);
+     float jx = D.jit_used ? D.ux : 0.0f, jy = D.jit_used ? D.uy : 0.0f;
+@@ -3483,7 +3608,9 @@
+     if (target) {
+         if (!texture || target != source) return;
+         target_format = texture->format;
+-        target_owner = vk_texture_present_retain_image(texture, target);
++        const DlaaTargetOwner *owner = frame_targets[DLAA_TARGET_COLOR];
++        target_owner = owner && texture == &owner->image ? dlaa_present_target(owner, target) :
++            vk_texture_present_retain_image(texture, target);
+         if (!target_owner) return;
+     } else {
+         if (!reconstruction || reconstruction->out != source ||
+@@ -3554,13 +3681,18 @@
+     uint64_t scene = ex->tex[NVN_STAGE_FS][0], bloom = ex->tex[NVN_STAGE_FS][1];
+     if (!scene || (with_bloom && !bloom)) return 0;
+     vk_texture_lock();
+-    int match = vk_texture_current_registration_locked(NVN_HANDLE_TEX(scene), NULL, NULL) == D.color.img;
++    const VkTexImage *selected = vk_texture_current_registration_locked(NVN_HANDLE_TEX(scene), NULL, NULL);
++    int match = dlaa_selected_image_matches(selected, D.color.img, frame_targets[DLAA_TARGET_COLOR]);
+     if (match && with_bloom) {
+         const VkTexImage *b = vk_texture_current_registration_locked(NVN_HANDLE_TEX(bloom), NULL, NULL);
+         match = b && b->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && b->width < D.color.width && b->height < D.color.height;
+     }
+     vk_texture_unlock();
+     return match;
++}
++
++int vk_dlaa_swap_matches(const VkTexImage *selected) {
++    return vk_dlaa_swap_img && dlaa_selected_image_matches(selected, vk_dlaa_swap_img, frame_targets[DLAA_TARGET_COLOR]);
+ }
+ 
+ int vk_dlaa_swap_active(const VkExec *ex) {
+@@ -3668,7 +3800,7 @@
+                          const VkDlaaSceneEffects *effects) {
+     if (!dl_active()) return 0;
+     vk_exec_hooks_wait();
+-    if (!D.armed || D.gbuf || (D.done && !D.early) || sw != D.color.width || sh != D.color.height ||
++    if (!dlaa_targets_armed() || D.gbuf || (D.done && !D.early) || sw != D.color.width || sh != D.color.height ||
+         dst->image == D.color.image || dst->width < sw || dst->height < sh)
+         return 0;
+     vk_exec_hook_turn();
+@@ -3766,15 +3898,16 @@
+             z->width == c->width;
+         return decision;
+     }
++    const int armed = dlaa_targets_armed();
+     const int scene = z->image && z->format == VK_FORMAT_D32_SFLOAT && z->width >= DLAA_SCENE_MIN_W;
+     // A half-size effects buffer must not replace the armed light/depth pair.
+-    if (n >= 3 && scene && !(D.armed && (z->width < D.color.width || z->height < D.color.height)))
++    if (n >= 3 && scene && !(armed && (z->width < D.color.width || z->height < D.color.height)))
+         decision.action = DLAA_PASS_GBUFFER;
+     else if ((D.gbuf || !dlaa_deferred) && n == 1 && c->image && scene_color(c->format) && scene &&
+         c->width == z->width && c->height == z->height &&
+-        (!D.armed || (c->width >= D.color.width && c->height >= D.color.height)) && c->samples <= 1 && !c->is3d)
++        (!armed || (c->width >= D.color.width && c->height >= D.color.height)) && c->samples <= 1 && !c->is3d)
+         decision.action = DLAA_PASS_ARM;
+-    if (decision.action || !D.armed) return decision;
++    if (decision.action || !armed) return decision;
+     if (before_bloom && !dlaa_deferred && !use_fsr() && n == 2 && !z->image &&
+         c->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && targets.color[1].format == c->format &&
+         c->width == targets.color[1].width && c->height == targets.color[1].height &&
+@@ -3824,18 +3957,111 @@
+     return work;
+ }
+ 
+-void vk_dlaa_pass(VkExec *ex) {
+-    if (!dl_active()) return;
++struct VkDlaaPreparedObserver {
++    RcRegistryPosition read;
++    VkExecTarget color, depth;
++    DlaaTargetOwner *color_owner, *depth_owner;
++    RcBudgetTicket metadata;
++    DlaaPassAction action;
++    int stores_ids;
++};
++
++static int dlaa_pass_stores_ids(DlaaPassAction action, const VkExecTarget *c, const VkExecTarget *z) {
++    return action == DLAA_PASS_GBUFFER && c->image && c->format == VK_FORMAT_R8G8B8A8_UNORM &&
++        c->width == z->width && c->height == z->height && c->samples <= 1 && !c->is3d &&
++        (!D.ids_ok || !dlaa_target_valid(frame_targets[DLAA_TARGET_IDS]) || c->width >= D.ids.width);
++}
++
++static int dlaa_observer_target_same(const VkExecTarget *a, const VkExecTarget *b) {
++    return a->exact_snapshot == b->exact_snapshot && a->tex == b->tex && a->img == b->img &&
++        a->image == b->image && a->format == b->format && a->view_type == b->view_type &&
++        a->aspect == b->aspect && a->level == b->level && a->base_layer == b->base_layer &&
++        a->layers == b->layers && a->width == b->width && a->height == b->height &&
++        a->samples == b->samples && a->is3d == b->is3d && a->bc_backing == b->bc_backing;
++}
++
++static int dlaa_observer_current(const VkExec *ex, DlaaPassTargets targets, const VkDlaaPreparedObserver *prepared) {
++    if (!prepared || ex->fence != prepared->read.scene ||
++        rc_registry_position_compare(prepared->read, vk_exec_resource_position()) ||
++        !dlaa_observer_target_same(&prepared->color, &targets.color[0]) ||
++        !dlaa_observer_target_same(&prepared->depth, targets.depth)) return 0;
++    // G-buffer and scene arm are selected before any output-sized resolve decision.
++    DlaaPassAction action = dlaa_pass_select(ex, targets, NULL).action;
++    return action == prepared->action &&
++        prepared->stores_ids == dlaa_pass_stores_ids(action, &targets.color[0], targets.depth);
++}
++
++int vk_dlaa_prepared_observer_current(const VkExec *ex, const VkExecGraphicsPassShape *shape,
++                                    const VkDlaaPreparedObserver *prepared) {
++    const DlaaPassTargets targets = {shape->color, &shape->depth, shape->pass_ncolor, shape->pass_w, shape->pass_layers};
++    return dlaa_observer_current(ex, targets, prepared);
++}
++
++void vk_dlaa_prepared_observer_cancel(VkDlaaPreparedObserver **in_out) {
++    VkDlaaPreparedObserver *prepared = *in_out;
++    *in_out = NULL;
++    if (!prepared) return;
++    dlaa_target_release(prepared->color_owner);
++    dlaa_target_release(prepared->depth_owner);
++    RcBudgetTicket metadata = prepared->metadata;
++    vk_replay_metadata_free(prepared, &metadata);
++}
++
++int vk_dlaa_prepare_observer(const VkExec *ex, const VkExecGraphicsPassShape *shape, VkTextureAliasRead *seed,
++                            VkDlaaPreparedObserver **out) {
++    *out = NULL;
++    RcRegistryPosition read = vk_exec_resource_position();
++    if (!read.scene || !read.ordinal || read.scene != ex->fence || shape->in_pass) return 0;
++    const DlaaPassTargets targets = {shape->color, &shape->depth, shape->pass_ncolor, shape->pass_w, shape->pass_layers};
++    const DlaaPassAction action = dlaa_pass_select(ex, targets, NULL).action;
++    if (action != DLAA_PASS_GBUFFER && action != DLAA_PASS_ARM) return 0;
++    const VkExecTarget *c = &shape->color[0], *z = &shape->depth;
++    const int stores_ids = dlaa_pass_stores_ids(action, c, z);
++
++    RcBudgetTicket metadata = {0};
++    void *storage = NULL;
++    if (vk_replay_metadata_allocate(sizeof(VkDlaaPreparedObserver), 1, RC_BUDGET_TEXTURE, &metadata, &storage) != VK_SUCCESS)
++        return 0;
++    VkDlaaPreparedObserver *prepared = storage;
++    *prepared = (VkDlaaPreparedObserver){.read = read, .color = *c, .depth = *z, .metadata = metadata,
++        .action = action, .stores_ids = stores_ids};
++    if (stores_ids || action == DLAA_PASS_ARM) {
++        prepared->color_owner = dlaa_target_capture(c, seed);
++        if (!prepared->color_owner) goto unavailable;
++    }
++    if (action == DLAA_PASS_ARM) {
++        prepared->depth_owner = dlaa_target_capture(z, NULL);
++        if (!prepared->depth_owner) goto unavailable;
++    }
++    *out = prepared;
++    return 1;
++
++unavailable:
++    vk_dlaa_prepared_observer_cancel(&prepared);
++    return 0;
++}
++
++static int dlaa_pass_execute(VkExec *ex, VkDlaaPreparedObserver *prepared) {
++    if (!dl_active()) return prepared == NULL;
+     const DlaaPassTargets targets = {ex->color, &ex->depth, ex->pass_ncolor, ex->pass_w, ex->pass_layers};
+     const VkExecTarget *c = &targets.color[0], *z = targets.depth;
+     unsigned out[2], scene[2];
+     const unsigned *size = NULL;
+-    if (!D.early && !D.done) {
++    if (!prepared && !D.early && !D.done) {
+         // Ocarina takes sizes from this frame. Other supported patch sets have an explicit output size.
+         res_sizes(out, scene);
+         size = out;
+     }
++    if (prepared && !dlaa_observer_current(ex, targets, prepared)) return 0;
+     const DlaaPassDecision decision = dlaa_pass_select(ex, targets, size);
++    const int stores_ids = dlaa_pass_stores_ids(decision.action, c, z);
++    DlaaTargetOwner *color = NULL, *depth = NULL;
++    if (prepared) {
++        color = prepared->color_owner;
++        depth = prepared->depth_owner;
++        prepared->color_owner = NULL;
++        prepared->depth_owner = NULL;
++    }
+     if (decision.second_scene) F.second++, F.second_img = c->image;
+     if (decision.one_color) F.one_n++, F.one_w = c->width, F.one_h = c->height, F.one_fmt = c->format;
+     if (decision.wrong_shape && D.shape_logged < 8)
+@@ -3843,7 +4069,7 @@
+                                  c->width, c->height, D.color.width, D.color.height);
+     switch (decision.action) {
+     case DLAA_PASS_NONE: case DLAA_PASS_NEEDS_OUTPUT:
+-        return;
++        return 1;
+     case DLAA_PASS_COMPOSITE:
+         vk_exec_hook_turn();
+         D.composite = c->image;
+@@ -3854,7 +4080,7 @@
+             vk_dlaa_swap_view = D.last->out_view;
+             vk_dlaa_swap_output = D.last->out;
+         }
+-        return;
++        return 1;
+     case DLAA_PASS_GBUFFER:
+         if (!dlaa_deferred)
+             rt_log("dlaa: a G-buffer pass (%d colour targets, depth %ux%u, target 0 format %d): the deferred frame shape",
+@@ -3863,25 +4089,34 @@
+         D.armed = 0;
+         dlaa_deferred = 1;
+         // Keep the largest matching object-class buffer for the character bias mask.
+-        if (c->image && c->format == VK_FORMAT_R8G8B8A8_UNORM && c->width == z->width && c->height == z->height &&
+-            c->samples <= 1 && !c->is3d && (!D.ids_ok || c->width >= D.ids.width))
+-            D.ids = *c, D.ids_ok = 1;
+-        return;
++        if (stores_ids) {
++            dlaa_frame_target_set(DLAA_TARGET_IDS, color);
++            D.ids = dlaa_owned_target(c, color);
++            D.ids_ok = 1;
++            dlaa_target_record(ex, color, 1);
++        }
++        return 1;
+     case DLAA_PASS_ARM: {
+-        int first = !D.armed;
+-        D.color = *c, D.depth = *z, D.armed = 1;
++        int first = !dlaa_targets_armed();
++        dlaa_frame_target_set(DLAA_TARGET_COLOR, color);
++        dlaa_frame_target_set(DLAA_TARGET_DEPTH, depth);
++        D.color = dlaa_owned_target(c, color);
++        D.depth = dlaa_owned_target(z, depth);
++        D.armed = 1;
++        dlaa_target_record(ex, color, 1);
++        dlaa_target_record(ex, depth, 1);
+         static int told;
+         if (first && !told++)
+             rt_log("dlaa: first scene armed: light target %ux%u format %d, depth %ux%u", c->width, c->height, (int)c->format,
+                    z->width, z->height);
+         if (first) mask_snapshot(ex);
+-        return;
++        return 1;
+     }
+     case DLAA_PASS_BLOOM:
+         vk_exec_hook_turn();
+         if (evaluate(ex, NULL, NULL, 1)) D.done = D.ended = 1;
+         else D.early = 0;
+-        return;
++        return 1;
+     case DLAA_PASS_NATIVE_OUTPUT: {
+         static int told;
+         if (!told++)
+@@ -3895,16 +4130,27 @@
+     vk_exec_hook_turn();
+     if (decision.action == DLAA_PASS_DEFER_WAIT) {
+         D.ended = 1;
+-        return;
++        return 1;
+     }
+     if (decision.action == DLAA_PASS_ENCODE) {
+         if (evaluate(ex, NULL, NULL, 0)) D.ended = D.done = 1;
+-        return;
++        return 1;
+     }
+     if (evaluate(ex, c, NULL, 0)) {
+         D.done = D.up = 1;
+         if (decision.action != DLAA_PASS_DEFER_OUTPUT) D.ended = 1;
+     }
++    return 1;
++}
++
++void vk_dlaa_pass(VkExec *ex) {
++    (void)dlaa_pass_execute(ex, NULL);
++}
++
++int vk_dlaa_pass_prepared(VkExec *ex, VkDlaaPreparedObserver **in_out) {
++    if (!*in_out || !dlaa_pass_execute(ex, *in_out)) return 0;
++    vk_dlaa_prepared_observer_cancel(in_out);
++    return 1;
+ }
+ 
+ // NX2NAVI_DLSS, read at each present (the menu switches it live): the scene size of the mode (resolution.c) and the
+@@ -3979,6 +4225,7 @@
+     D.swap_size = NULL;
+     vk_dlaa_swap_img = NULL, vk_dlaa_swap_view = VK_NULL_HANDLE, vk_dlaa_swap_output = VK_NULL_HANDLE;
+     post_frame_end();
++    dlaa_frame_targets_close();
+     D.early = D.promoted = 0, D.composite = VK_NULL_HANDLE;
+     dlss_mode();
+     preset_check();
+--- a/runtime/vk_dlaa.h
++++ b/runtime/vk_dlaa.h
+@@ -75,7 +75,15 @@
+ // frame (vk_dlaa_frame).
+ typedef struct VkExec VkExec;
+ void vk_dlaa_pass(VkExec *ex);
++int vk_dlaa_swap_matches(const VkTexImage *selected);
+ typedef struct VkExecGraphicsPassShape VkExecGraphicsPassShape;
++typedef struct VkDlaaPreparedObserver VkDlaaPreparedObserver;
++// Only an exact G-buffer or scene arm admits a receipt. Recording consumes a successful receipt once.
++int vk_dlaa_prepare_observer(const VkExec *, const VkExecGraphicsPassShape *, VkTextureAliasRead *color_seed,
++                            VkDlaaPreparedObserver **);
++int vk_dlaa_prepared_observer_current(const VkExec *, const VkExecGraphicsPassShape *, const VkDlaaPreparedObserver *);
++int vk_dlaa_pass_prepared(VkExec *, VkDlaaPreparedObserver **);
++void vk_dlaa_prepared_observer_cancel(VkDlaaPreparedObserver **);
+ enum {
+     VK_DLAA_GRAPHICS_PASS_HOOK = 1 << 0,
+     VK_DLAA_GRAPHICS_PASS_TONEMAP = 1 << 1,
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -9031,7 +9031,7 @@
+     if (img_out) *img_out = selected;
+     if (vk_exec_recording_failed()) return;
+     if (h && !storage && vk_dlaa_swap_img && vk_dlaa_swap_active(ex) &&
+-        vk_texture_current_registration_locked(NVN_HANDLE_TEX(h), NULL, NULL) == vk_dlaa_swap_img)
++        vk_dlaa_swap_matches(vk_texture_current_registration_locked(NVN_HANDLE_TEX(h), NULL, NULL)))
+         {
+             vk_dlaa_swap_use(ex);
+             out->imageView = vk_dlaa_swap_view, out->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -934,6 +934,8 @@
+     uint32_t barrier_pass;
+     int barrier_was_open;
+     int check_selected_hooks;
++    uint32_t selected_hook_work;
++    VkDlaaPreparedObserver *observer;
+     int reopen;
+     int activated;
+ };
+@@ -980,7 +982,10 @@
+ static uint32_t graphics_pass_selected_hooks(const VkExec *ex, const VkExecGraphicsPassShape *shape) {
+     // Contact shadow retains its separate compatibility route when explicitly active.
+     const uint32_t contact = vk_contact_strength() ? (1u << 16) : 0;
+-    return contact | vk_dlaa_graphics_pass_work(ex, shape);
++    uint32_t work = vk_dlaa_graphics_pass_work(ex, shape);
++    // Reusing an already open, exact pass cannot publish its begin-time observation again.
++    if (shape->in_pass) work &= ~VK_DLAA_GRAPHICS_PASS_OBSERVE;
++    return contact | work;
+ }
+ 
+ static int has_image(const VkImage *list, int n, VkImage img);
+@@ -1000,6 +1005,7 @@
+ void vk_exec_graphics_pass_cancel(VkExecGraphicsPass **out) {
+     VkExecGraphicsPass *pass = *out;
+     if (!pass) return;
++    vk_dlaa_prepared_observer_cancel(&pass->observer);
+     for (unsigned i = 0; i < 9; ++i) {
+         vk_texture_target_loan_release(pass->loan[i]);
+         if (i < 8) vk_mem_image_release(pass->standin[i]);
+@@ -1020,6 +1026,7 @@
+     LOAD_ATTACHMENT_VIEW,
+     LOAD_ATTACHMENT_FEEDBACK,
+     LOAD_ATTACHMENT_HOOK_WORK = 0x100000,
++    LOAD_ATTACHMENT_HOOK_OBSERVER = 0x200000,
+ };
+ 
+ static VkExecGraphicsPassResult graphics_attachment_failure(VkExecPreparationFailure *failure,
+@@ -1158,7 +1165,12 @@
+         const uint32_t work = graphics_pass_selected_hooks(ex, shape);
+         if (work) {
+             detail = LOAD_ATTACHMENT_HOOK_WORK | (int)work;
+-            goto compatibility;
++            if (work != VK_DLAA_GRAPHICS_PASS_OBSERVE || first_seed == 8 || !allow_ordered ||
++                shape->in_pass || (rw_chunk && rw_chunk->idx)) goto compatibility;
++            detail = LOAD_ATTACHMENT_HOOK_OBSERVER;
++            if (!vk_dlaa_prepare_observer(ex, shape, pass->bindings[0].load_seed, &pass->observer))
++                goto compatibility;
++            pass->selected_hook_work = work;
+         }
+     }
+     *out = pass;
+@@ -1355,8 +1367,9 @@
+     if (pass->hook_cb && (ex->cb != pass->hook_cb || ex->pass_serial != pass->hook_pass ||
+         ex->tonemap_extent.width != shape->tonemap_extent.width || ex->tonemap_extent.height != shape->tonemap_extent.height ||
+         ex->hud_alpha_attachment != shape->hud_alpha_attachment)) return 0;
+-    if (!pass->hook_cb && (pass->check_selected_hooks ? graphics_pass_selected_hooks(ex, shape) != 0 :
+-        graphics_pass_hooks_active())) return 0;
++    if (!pass->hook_cb && (pass->check_selected_hooks ?
++        graphics_pass_selected_hooks(ex, shape) != pass->selected_hook_work : graphics_pass_hooks_active())) return 0;
++    if (pass->observer && !vk_dlaa_prepared_observer_current(ex, shape, pass->observer)) return 0;
+     if (shape->in_pass && !ex->in_pass) return 0;
+     if (ex->in_pass && !pass->reopen) {
+         int projected_noatt = pass->barrier_cb && shape->pass_noatt;
+@@ -1710,7 +1723,9 @@
+ static void pass_begin(VkExec *ex, VkExecGraphicsPass *admitted) {
+     if (ex->in_pass) return;
+     if (admitted && (vk_texture_deferred() || vk_exec_recording_failed())) return;
+-    if (admitted && admitted->check_selected_hooks && graphics_pass_selected_hooks(ex, &admitted->shape)) {
++    if (admitted && admitted->check_selected_hooks &&
++        (graphics_pass_selected_hooks(ex, &admitted->shape) != admitted->selected_hook_work ||
++         (admitted->selected_hook_work && (!admitted->observer || (rw_chunk && rw_chunk->idx))))) {
+         vk_exec_required_graphics_unavailable(ex, 0, "selected LOAD pass hook changed before rendering");
+         return;
+     }
+@@ -1743,8 +1758,17 @@
+         if (!admitted) {
+             vk_contact_pass_begin(ex);
+             vk_dlaa_pass(ex);   // DLAA runs before the bloom chain's first pass (vk_dlaa.c)
+-        }
+-        if (!admitted && vk_exec_recording_failed()) return;
++        } else if (admitted->check_selected_hooks) {
++            if (graphics_pass_selected_hooks(ex, &admitted->shape) != admitted->selected_hook_work) {
++                vk_exec_required_graphics_unavailable(ex, 0, "selected LOAD vendor work changed at recording turn");
++                return;
++            }
++            if (admitted->observer && !vk_dlaa_pass_prepared(ex, &admitted->observer)) {
++                vk_exec_required_graphics_unavailable(ex, 0, "selected LOAD scene observer changed before recording");
++                return;
++            }
++        }
++        if (vk_exec_recording_failed()) return;
+     }
+     // Learned targets (VkTexImage.fb_learned) are attached in the feedback layout
+     VkImage want[9];
+--- a/tests/seeded_pass_hook_check.py
++++ b/tests/seeded_pass_hook_check.py
+@@ -19,6 +19,11 @@
+ 
+     begin = function(source, "pass_begin")
+     assert begin.index("graphics_pass_selected_hooks") < begin.index("resource_targets_forget")
++    begin_order = ("vk_exec_hooks_wait()", "vk_dlaa_pass_prepared(ex, &admitted->observer)", "vkCmdBeginRendering")
++    assert sorted(begin.index(name) for name in begin_order) == [begin.index(name) for name in begin_order]
++    assert "vk_dlaa_prepare_observer(" not in begin
++    cancel = function(source, "vk_exec_graphics_pass_cancel")
++    assert cancel.index("vk_dlaa_prepared_observer_cancel") < cancel.index("vk_texture_alias_read_cancel")
+     prefix = r'''
+ #include <assert.h>
+ #include <stdio.h>
+@@ -36,6 +41,10 @@
+ static struct VkTextureAliasRead seed;
+ static struct VkTextureTargetLoan loan;
+ static uint32_t work;
++static struct {unsigned idx;} later_chunk = {1}, *rw_chunk;
++struct VkDlaaPreparedObserver { VkImage image; unsigned active; };
++static struct VkDlaaPreparedObserver observer;
++static int observers, observer_admission_failed, observer_scope_changed;
+ static int sdk=1, contact, opens, loans, stopped, predecessor_dormant=1, predecessor_resumes, peer_resolves;
+ static VkImage inspected;
+ static const RcInterval mapped = {0x80004000,3,{4,0x4000,0x2000}};
+@@ -47,6 +56,29 @@
+     inspected=shape->color[0].image;
+     assert(shape->pass_ncolor==(unsigned)ex->rt.n && shape->pass_w==128 && shape->pass_h==64);
+     return work;
++}
++int vk_dlaa_prepare_observer(const VkExec *ex,const VkExecGraphicsPassShape *shape,VkTextureAliasRead *actual_seed,
++    VkDlaaPreparedObserver **out) {
++    assert(work==VK_DLAA_GRAPHICS_PASS_OBSERVE && ex->fence==5 && !observer.active &&
++           !shape->in_pass && actual_seed==&seed && shape->color[0].image==seed.image.image && seed.refs==2);
++    *out=NULL;
++    if(observer_admission_failed) return 0;
++    observer=(VkDlaaPreparedObserver){.image=shape->color[0].image,.active=1};
++    *out=&observer;
++    observers++;
++    return 1;
++}
++int vk_dlaa_prepared_observer_current(const VkExec *ex,const VkExecGraphicsPassShape *shape,
++    const VkDlaaPreparedObserver *actual) {
++    return ex->fence==5 && !observer_scope_changed && actual==&observer && actual->active &&
++           shape->color[0].image==actual->image;
++}
++void vk_dlaa_prepared_observer_cancel(VkDlaaPreparedObserver **out) {
++    if(!*out) return;
++    assert(*out==&observer && observer.active && seed.refs==2 && observers>0);
++    observer.active=0;
++    *out=NULL;
++    observers--;
+ }
+ int vk_sync_stopping(void) { return stopped; }
+ volatile int32_t vk_lost;
+@@ -139,8 +171,38 @@
+     work=VK_DLAA_GRAPHICS_PASS_OBSERVE;
+     assert(!vk_exec_graphics_pass_current(&ex,selected));
+     vk_exec_graphics_pass_cancel(&selected);
+-    const uint32_t kinds[]={VK_DLAA_GRAPHICS_PASS_OBSERVE,VK_DLAA_GRAPHICS_PASS_HOOK,
+-                            VK_DLAA_GRAPHICS_PASS_TONEMAP,VK_DLAA_GRAPHICS_PASS_HUD};
++    assert(graphics_pass_capture(&ex,1,0,seeds,&selected,&failure)==VK_EXEC_GRAPHICS_PASS_READY);
++    assert(selected->selected_hook_work==VK_DLAA_GRAPHICS_PASS_OBSERVE && selected->observer==&observer &&
++           selected->bindings[0].load_seed==&seed && !opens && observers==1 && vk_exec_graphics_pass_current(&ex,selected));
++    observer_scope_changed=1;
++    assert(!vk_exec_graphics_pass_current(&ex,selected));
++    observer_scope_changed=0;
++    work=VK_DLAA_GRAPHICS_PASS_HOOK;
++    assert(!vk_exec_graphics_pass_current(&ex,selected));
++    vk_exec_graphics_pass_cancel(&selected);
++    assert(!selected && !observers && seed.refs==1);
++    work=VK_DLAA_GRAPHICS_PASS_OBSERVE;
++    rw_chunk=&later_chunk;
++    failure=(VkExecPreparationFailure){0};
++    assert(graphics_pass_capture(&ex,1,0,seeds,&selected,&failure)==VK_EXEC_GRAPHICS_PASS_UNAVAILABLE);
++    assert(!selected && !opens && !observers && (unsigned)failure.detail==(LOAD_ATTACHMENT_HOOK_WORK|work));
++    rw_chunk=NULL;
++    observer_admission_failed=1;
++    failure=(VkExecPreparationFailure){0};
++    assert(graphics_pass_capture(&ex,1,0,seeds,&selected,&failure)==VK_EXEC_GRAPHICS_PASS_UNAVAILABLE);
++    assert(!selected && !opens && !observers && (unsigned)failure.detail==LOAD_ATTACHMENT_HOOK_OBSERVER);
++    observer_admission_failed=0;
++    // Already open and using the same native attachments: no repeat begin observer.
++    ex.in_pass=1;
++    ex.pass_ncolor=2; ex.pass_w=128; ex.pass_h=64; ex.pass_layers=1; ex.pass_samples=1;
++    resolve_target_image(&receiver,&ex.rt.cview[0],0,0,&seed.image,0,&ex.color[0]);
++    resolve_target_image(&peer_texture,&ex.rt.cview[1],0,0,&loan.image,0,&ex.color[1]);
++    failure=(VkExecPreparationFailure){0};
++    assert(graphics_pass_capture(&ex,1,0,seeds,&selected,&failure)==VK_EXEC_GRAPHICS_PASS_READY);
++    assert(!selected->observer && !observers && vk_exec_graphics_pass_current(&ex,selected));
++    vk_exec_graphics_pass_cancel(&selected);
++    ex.in_pass=0;
++    const uint32_t kinds[]={VK_DLAA_GRAPHICS_PASS_HOOK,VK_DLAA_GRAPHICS_PASS_TONEMAP,VK_DLAA_GRAPHICS_PASS_HUD};
+     for (unsigned i=0;i<sizeof kinds/sizeof *kinds;i++) {
+         work=kinds[i]; failure=(VkExecPreparationFailure){0};
+         assert(graphics_pass_capture(&ex,1,0,seeds,&selected,&failure)==VK_EXEC_GRAPHICS_PASS_UNAVAILABLE);
+@@ -177,11 +239,13 @@
+     env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))
+     runtime = ROOT / "runtime"
+     vma = cc.parent.parent / "include" / "vma"
++    overlay = os.getenv("SEEDED_PASS_CHECK_CLANG_OVERLAY")
++    compiler_scope = ["-ivfsoverlay", overlay] if overlay else []
+     with tempfile.TemporaryDirectory(prefix="seeded-pass-hooks-") as tmp:
+         c = Path(tmp) / "check.c"
+         exe = c.with_suffix(".exe")
+         c.write_text(prefix + extracted + cases, encoding="utf-8")
+-        subprocess.run([str(cc), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
++        subprocess.run([str(cc), *compiler_scope, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
+                         "-fsanitize=undefined", "-fsanitize-trap=undefined", f"-I{runtime}", f"-I{vma}",
+                         str(c), "-o", str(exe)], env=env, check=True)
+         subprocess.run([str(exe)], env=env, check=True)
+--- a/tests/temporal_size_check.py
++++ b/tests/temporal_size_check.py
+@@ -60,7 +60,7 @@
+     VkDlaaCamera fg_cam;
+     float fg_jx, fg_jy;
+     uint64_t presents, fg_at, evals, why[3];
+-    int failed, reset, early, previous_early, preset, preset_dirty, fg_fresh, fg_reset, fg_cam_ok;
++    int failed, reset, early, previous_early, preset, preset_dirty, fg_fresh, fg_reset, fg_cam_ok, ids_ok;
+ } D;
+ static struct { VkDlaaHudSource *open; } hud_sources;
+ static uint64_t size_generation;
+@@ -557,6 +557,21 @@
+ uint64_t perf_mark_begin(void) { return 1; }
+ void perf_mark_end(int kind, uint64_t start, uint64_t bytes) { assert(kind == PERF_M_NGX && start && !bytes); }
+ #define RESOURCE_IMAGE_SCOPE(name, f) (void)(f)
++// This fixture executes the ordinary SR/FG path. The prepared target ownership
++// and its native cancellation are exercised independently by the target receipt fixture.
++typedef struct { VkTexImage image; } DlaaTargetOwner;
++enum { DLAA_TARGET_COLOR, DLAA_TARGET_DEPTH, DLAA_TARGET_IDS };
++static DlaaTargetOwner *frame_targets[3];
++static void dlaa_frame_targets_close(void) {
++    for (unsigned i=0;i<3;i++) assert(frame_targets[i]==NULL);
++}
++static void dlaa_target_record(VkExec *ex,DlaaTargetOwner *owner,int publishes) {
++    assert(ex && !owner && !publishes);
++}
++static int dlaa_target_valid(const DlaaTargetOwner *owner) { return owner == NULL; }
++static VkTexturePresentSource *dlaa_present_target(const DlaaTargetOwner *owner,VkImage image) {
++    (void)owner;(void)image;assert(0);return NULL;
++}
+ ''' + motion + generation + features + r'''
+ 
+ static void attempt_size(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) {
+--- a/tests/tensor_effect_outputs_check.py
++++ b/tests/tensor_effect_outputs_check.py
+@@ -78,7 +78,11 @@
+ static struct {RcSourceRange ranges[8];RcRegistryWrite tickets[8];unsigned count;RcRegistryPosition position;} emitted;
+ static void resource_effects_add(void*c,RcSourceRange r,RcSourceRange full,RcRegistryWriterKind kind){(void)c;assert(rc_range_equal(r,full)&&kind==RC_REGISTRY_IMAGE);unsigned i=emitted.count++;assert(i<8);emitted.ranges[i]=r;assert(rc_registry_write_begin_at(registry,r,kind,emitted.position,&emitted.tickets[i])==RC_REGISTRY_OK);}
+ static struct {VkExecTarget color,depth;int armed,gbuf,done,early,composite,up,promoted,ended;uint64_t early_outputs,full_size_outputs,evals;} D;
+-static struct {VkImage color;struct {unsigned width,height;} size;} post;
++enum { POST_COLOR };
++typedef struct {struct {VkImage image;} member[1];struct {unsigned width,height;} size;} DlaaPostImages;
++static struct {DlaaPostImages *frame;} post;
++static int post_current(DlaaPostImages *images){return images!=NULL;}
++static void post_scene_use(VkExec *ex,DlaaPostImages *images){assert(ex&&images);}
+ static unsigned copy_count,write_count,owned_count,storage_count,prepare_count,events[64],event_count,barriers,evaluate_count,blits;
+ static int active=1,mutate_hook,evaluate_result;
+ static void rt_log(const char*s,...){(void)s;}
+@@ -100,8 +104,8 @@
+ static void vk_exec_barrier(VkExec*e){assert(e);}
+ static void blit_scene(VkCommandBuffer cb,VkImage s,unsigned sw,unsigned sh,VkImage d,unsigned dw,unsigned dh){assert(cb&&s&&d&&sw&&sh&&dw&&dh);blits++;}
+ static int vk_dlaa_hudless_wanted;
+-static void hudless(VkExec *ex,VkImage s,VkImage d,const VkTexImage *texture,unsigned w,unsigned h)
+-{(void)ex;(void)s;(void)d;(void)texture;(void)w;(void)h;}
++static void hudless(VkExec *ex,VkImage s,VkImage d,const VkTexImage *texture,void *reconstruction,unsigned w,unsigned h)
++{(void)reconstruction;(void)ex;(void)s;(void)d;(void)texture;(void)w;(void)h;}
+ static struct { int forward_pending; } hud_sources;
+ '''
+ 
+@@ -111,6 +115,7 @@
+ body += function(draw, 'fallback_destination_locked') + function(draw, 'effect_emit') + function(draw, 'effect_tensor_outputs')
+ body += function(dlaa, 'edge_fill')
+ body += r'''
++static int dlaa_targets_armed(void){return D.armed;}
+ static int evaluate(VkExec*ex,const VkExecTarget*out,const VkDlaaSceneEffects*effects,int early){assert(out->image&&!early);evaluate_count++;edge_fill(ex->cb,&D.color,&D.depth,-0.25f,-0.25f,effects);return evaluate_result;}
+ '''
+ body += function(dlaa, 'vk_dlaa_scene_upscale')
+--- /dev/null
++++ b/tests/prepared_temporal_owner_check.py
+@@ -0,0 +1,223 @@
++
++"""Exercise the admitted temporal native target receipts independently of SDK execution."""
++import os
++import shutil
++from pathlib import Path
++import subprocess
++import tempfile
++
++root = Path(__file__).resolve().parents[1]
++path = Path(os.getenv("PREPARED_TEMPORAL_CHECK_SOURCE", root / "runtime/vk_dlaa.c"))
++text = path.read_text(encoding="utf-8")
++owners = text[text.index("typedef struct {\n    VkTexImage image;\n    VkMemoryImageHold *native;"):text.index("static uint64_t size_generation;")]
++
++observer = text[text.index("struct VkDlaaPreparedObserver {"):text.index("static int dlaa_pass_execute(")]
++consume = text[text.index("int vk_dlaa_pass_prepared("):text.index("// NX2NAVI_DLSS, read at each present")]
++
++STUBS = r'''
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++typedef uint64_t VkImage;
++typedef struct { int refs; } tex_t;
++typedef struct {
++    VkImage image;
++    uint64_t addr;
++    unsigned format,width,height,aspect,samples,levels,layers,gone;
++} VkTexImage;
++typedef struct { VkImage image; int refs; } VkMemoryImageHold;
++typedef struct { VkImage image; int refs, current; } VkTextureAliasRead;
++typedef struct { VkImage image; } VkTexturePresentSource;
++typedef struct { int active; } RcBudgetTicket;
++enum { VK_SUCCESS, RC_BUDGET_TEXTURE };
++typedef struct {
++    VkImage image,bc_backing;
++    int exact_snapshot;
++    const tex_t *tex;
++    const VkTexImage *img;
++    uint32_t format,view_type,aspect,level,base_layer,layers,width,height,samples,is3d;
++} VkExecTarget;
++
++typedef struct { uint64_t fence; } VkExec;
++typedef struct {
++    VkExecTarget color[8],depth;
++    unsigned pass_ncolor,pass_w,pass_layers,in_pass;
++} VkExecGraphicsPassShape;
++typedef struct { uint64_t scene,ordinal; } RcRegistryPosition;
++typedef enum { DLAA_PASS_NONE, DLAA_PASS_GBUFFER, DLAA_PASS_ARM, DLAA_PASS_OUTPUT } DlaaPassAction;
++typedef struct { const VkExecTarget *color,*depth; unsigned n,w,layers; } DlaaPassTargets;
++typedef struct { DlaaPassAction action; } DlaaPassDecision;
++typedef struct VkDlaaPreparedObserver VkDlaaPreparedObserver;
++enum { VK_FORMAT_R8G8B8A8_UNORM=4 };
++static RcRegistryPosition ordered;
++static DlaaPassAction selected_action;
++static RcRegistryPosition vk_exec_resource_position(void) { return ordered; }
++static int rc_registry_position_compare(RcRegistryPosition a,RcRegistryPosition b) {
++    return a.scene!=b.scene || a.ordinal!=b.ordinal;
++}
++static DlaaPassDecision dlaa_pass_select(const VkExec *ex,DlaaPassTargets targets,const unsigned *o) {
++    assert(ex&&targets.color&&targets.depth&&!o);
++    return (DlaaPassDecision){selected_action};
++}
++static struct { VkExecTarget color, depth, ids; int armed,ids_ok; } D;
++static VkMemoryImageHold base={27,0};
++static VkTexturePresentSource present;
++static int output_refs, seed_before_transfer, raw_before_transfer, metadata_live, refuse_metadata;
++static struct {
++    void (*complete)(void *);
++    void (*cancel)(void *,int);
++    void *arg;
++} native[4];
++static unsigned count;
++
++static int vk_replay_metadata_allocate(size_t size,int clear,int producer,RcBudgetTicket *ticket,void **out) {
++    assert(size&&clear&&producer==RC_BUDGET_TEXTURE&&!ticket->active);
++    if(refuse_metadata)return 1;
++    *out=calloc(1,size);assert(*out);ticket->active=1;metadata_live++;return VK_SUCCESS;
++}
++static void vk_replay_metadata_free(void *allocation,RcBudgetTicket *ticket) {
++    assert(ticket->active&&metadata_live);ticket->active=0;metadata_live--;free(allocation);
++}
++static const tex_t *nvn_texture_pin_acquire(const tex_t *t) { ((tex_t*)t)->refs++; return t; }
++static void nvn_texture_pin_release(const tex_t *t) { assert(t&&t->refs>0); ((tex_t*)t)->refs--; }
++static VkMemoryImageHold *vk_mem_image_hold(VkImage image) { assert(image==base.image); base.refs++; return &base; }
++static void vk_mem_image_release(VkMemoryImageHold *hold) { assert(hold&&hold->refs>0); hold->refs--; }
++static int vk_texture_alias_target_current(VkTextureAliasRead *seed,VkImage image) {
++    return seed&&seed->current&&seed->image==image;
++}
++static VkTextureAliasRead *vk_texture_alias_read_retain(VkTextureAliasRead *seed) {
++    assert(seed&&seed->refs>0);seed->refs++;return seed;
++}
++static void vk_texture_alias_read_cancel(VkTextureAliasRead *seed) {
++    if(seed){assert(seed->refs>0);seed->refs--;}
++}
++static VkTexturePresentSource *vk_texture_present_retain_alias_image(VkTextureAliasRead *seed,VkImage exact) {
++    assert(seed&&seed->refs>0&&exact==seed->image);seed_before_transfer=seed->refs;output_refs++;
++    present.image=exact;return &present;
++}
++static VkTexturePresentSource *vk_texture_present_retain_held_image(VkMemoryImageHold *hold,VkImage exact) {
++    assert(hold&&hold->refs>0&&exact==hold->image);raw_before_transfer=hold->refs;output_refs++;
++    present.image=exact;return &present;
++}
++static void vk_completion_add_owned(uint64_t fence,void (*complete)(void *),void (*cancel)(void *,int),void *arg) {
++    assert(fence==5&&count<sizeof native/sizeof native[0]);
++    native[count].complete=complete;native[count].cancel=cancel;native[count++].arg=arg;
++}
++static void rt_fatal(const char *msg) { assert(msg);abort(); }
++'''
++
++EXECUTE = r'''
++static VkExecGraphicsPassShape current_shape;
++static int executed;
++static int dlaa_pass_execute(VkExec *ex,VkDlaaPreparedObserver *p) {
++    if(!vk_dlaa_prepared_observer_current(ex,&current_shape,p))return 0;
++    assert(p->action==DLAA_PASS_ARM&&p->color_owner&&p->depth_owner);
++    dlaa_frame_target_set(DLAA_TARGET_COLOR,p->color_owner);
++    dlaa_frame_target_set(DLAA_TARGET_DEPTH,p->depth_owner);
++    p->color_owner=p->depth_owner=NULL;
++    executed++;
++    return 1;
++}
++'''
++
++TEST = r'''
++int main(void){
++    tex_t pin={0};
++    VkTexImage selected={.image=17,.addr=4096,.format=4,.width=1280,.height=720,.aspect=1,.samples=1,.levels=1,.layers=1};
++    VkExecTarget target={.image=17,.exact_snapshot=1,.tex=&pin,.img=&selected};
++    VkTextureAliasRead seed={17,1,1};
++    const VkExec ex={.fence=5};
++    assert(!dlaa_target_capture(&target,NULL)==0 || base.refs); // A raw test uses its actual allocated image below.
++    DlaaTargetOwner *held=dlaa_target_capture(&target,&seed);
++    assert(held&&pin.refs==1&&seed.refs==2&&!base.refs&&metadata_live==1);
++    D.color=dlaa_owned_target(&target,held);
++    dlaa_frame_target_set(DLAA_TARGET_COLOR,held);
++    D.armed=1;
++    assert(dlaa_targets_armed()&&D.color.img!=&selected&&D.color.img->gone);
++    const VkTexImage before=selected;
++    selected.image=19;
++    assert(D.color.img->image==17&&dlaa_selected_image_matches(&before,D.color.img,held));
++    assert(!dlaa_selected_image_matches(&selected,D.color.img,held));
++    dlaa_target_record((VkExec*)&ex,held,1);
++    vk_texture_alias_read_cancel(&seed); // original prepared pass cancels its own acquisition
++    assert(seed.refs==1&&pin.refs==1&&count==1);
++    assert(dlaa_present_target(held,17)&&output_refs==1&&seed_before_transfer==1);
++    assert(!dlaa_present_target(held,19));
++    dlaa_frame_targets_close();
++    assert(seed.refs==1&&pin.refs==1&&!D.color.img); // recording is still the allocation owner
++    native[0].complete(native[0].arg);
++    assert(!seed.refs&&!pin.refs&&!metadata_live);
++
++    selected.image=27;target.image=27;
++    DlaaTargetOwner *raw=dlaa_target_capture(&target,NULL);
++    assert(raw&&pin.refs==1&&base.refs==1);
++    D.color=dlaa_owned_target(&target,raw);
++    dlaa_frame_target_set(DLAA_TARGET_COLOR,raw);
++    dlaa_target_record((VkExec*)&ex,raw,0);
++    dlaa_target_record((VkExec*)&ex,raw,1);
++    assert(dlaa_present_target(raw,27)&&output_refs==2&&raw_before_transfer==1);
++    native[1].cancel(native[1].arg,0);
++    assert(dlaa_targets_armed()&&dlaa_present_target(raw,27)); // Canceling a reader keeps the prior source.
++    native[2].cancel(native[2].arg,0);
++    assert(!dlaa_targets_armed()&&!dlaa_present_target(raw,27)&&base.refs==1&&pin.refs==1);
++    dlaa_frame_targets_close();
++    assert(!base.refs&&!pin.refs&&!metadata_live);
++
++    seed.refs=1;seed.current=0;
++    selected.image=17;target.image=17;
++    assert(!dlaa_target_capture(&target,&seed)&&seed.refs==1&&!pin.refs);
++    seed.current=1;refuse_metadata=1;
++    assert(!dlaa_target_capture(&target,&seed)&&seed.refs==1&&!pin.refs&&!metadata_live);
++
++    refuse_metadata=0;
++    VkExecGraphicsPassShape shape={.color={target},.depth={.image=27,.exact_snapshot=1,.tex=&pin},.pass_ncolor=1};
++    VkTexImage depth=selected;depth.image=27;shape.depth.img=&depth;
++    VkDlaaPreparedObserver *prepared=NULL;
++    ordered=(RcRegistryPosition){5,8};
++    selected_action=DLAA_PASS_OUTPUT;
++    assert(!vk_dlaa_prepare_observer(&ex,&shape,&seed,&prepared)&&!prepared&&!metadata_live);
++    selected_action=DLAA_PASS_ARM;
++    shape.in_pass=1;
++    assert(!vk_dlaa_prepare_observer(&ex,&shape,&seed,&prepared)&&!prepared&&!metadata_live);
++    shape.in_pass=0;
++    assert(vk_dlaa_prepare_observer(&ex,&shape,&seed,&prepared));
++    assert(prepared&&metadata_live==3&&seed.refs==2&&base.refs==1&&pin.refs==2&&!executed);
++    assert(vk_dlaa_prepared_observer_current(&ex,&shape,prepared));
++    ++ordered.ordinal;
++    assert(!vk_dlaa_prepared_observer_current(&ex,&shape,prepared));
++    --ordered.ordinal;
++    shape.depth.base_layer=1;
++    assert(!vk_dlaa_prepared_observer_current(&ex,&shape,prepared));
++    shape.depth.base_layer=0;
++    selected_action=DLAA_PASS_GBUFFER;
++    assert(!vk_dlaa_prepared_observer_current(&ex,&shape,prepared));
++    assert(!vk_dlaa_pass_prepared((VkExec*)&ex,&prepared)&&prepared&&!executed);
++    vk_dlaa_prepared_observer_cancel(&prepared);
++    assert(!prepared&&!metadata_live&&seed.refs==1&&!base.refs&&!pin.refs);
++    vk_dlaa_prepared_observer_cancel(&prepared);
++    selected_action=DLAA_PASS_ARM;
++    assert(vk_dlaa_prepare_observer(&ex,&shape,&seed,&prepared));
++    current_shape=shape;
++    assert(vk_dlaa_pass_prepared((VkExec*)&ex,&prepared)&&!prepared&&executed==1);
++    assert(!vk_dlaa_pass_prepared((VkExec*)&ex,&prepared)&&executed==1);
++    assert(metadata_live==2&&seed.refs==2&&base.refs==1&&pin.refs==2);
++    dlaa_frame_targets_close();
++    assert(!metadata_live&&seed.refs==1&&!base.refs&&!pin.refs);
++    puts("prepared temporal target: exact seed/raw adoption, immutable view identity, native fate and cancel passed");
++}
++'''.replace("    assert(!dlaa_target_capture(&target,NULL)==0 || base.refs); // A raw test uses its actual allocated image below.\n", "")
++
++compiler = os.getenv("CC") or shutil.which("clang")
++if not compiler:
++    raise SystemExit("Clang is required (set CC)")
++cc = Path(shutil.which(compiler) or compiler).resolve()
++env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))
++with tempfile.TemporaryDirectory(prefix="temporal-target-owner-") as directory:
++    c = Path(directory) / "check.c"
++    out = c.with_suffix(".exe")
++    c.write_text(STUBS + owners + observer + EXECUTE + consume + TEST, encoding="utf-8")
++    subprocess.run([str(cc), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
++                    "-fsanitize=undefined", "-fsanitize-trap=all", str(c), "-o", str(out)], env=env, check=True)
++    subprocess.run([str(out)], env=env, check=True)

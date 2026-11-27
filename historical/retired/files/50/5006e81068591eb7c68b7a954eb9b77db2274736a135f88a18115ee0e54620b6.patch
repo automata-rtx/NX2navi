@@ -1,0 +1,23 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8695,6 +8695,20 @@
+                          texture_registration_source_attach(&tslots[native], (Tex *)out->image);
+     }
+     out->native_slot = native;
++    if (result == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED && logical == 9981) {
++        const TexSlot *slot = &tslots[native];
++        const Tex *failure = texture_source_entry_locked(native);
++        RcRegistryPosition read = vk_exec_resource_position();
++        rt_log("vk: slot9981 selected sample %llu/%llu logical %d native %d registration %llu object %llu "
++               "flags %#x historical %d canonical source %d blocked %d source refusal %u/%u at %llu/%llu",
++               (unsigned long long)read.scene, (unsigned long long)read.ordinal, logical, native,
++               (unsigned long long)texture_slot_registration(native), (unsigned long long)slot->t.serial,
++               flags, historical, failure ? failure->source_canonical : 0, failure ? failure->source_blocked : 0,
++               failure ? failure->source_refusal : 0, failure ? failure->source_refusal_result : 0,
++               (unsigned long long)(failure ? failure->source_refusal_position.scene : 0),
++               (unsigned long long)(failure ? failure->source_refusal_position.ordinal : 0));
++        texture_source_report_locked(logical);
++    }
+     return result;
+ }
+ 

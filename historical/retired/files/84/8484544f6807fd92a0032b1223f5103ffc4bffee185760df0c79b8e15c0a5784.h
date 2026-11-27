@@ -1,0 +1,97 @@
+#pragma once
+
+#include "fresh_deps.h"
+
+// Reverse dependencies belong to the desired named projection. Physical publications retain native views
+// independently and never receive dirtiness for a later authored or source cut.
+typedef struct {
+    FreshDeps *ranges;
+    uint32_t nodes[VK_POOL_TEX][2];
+    uint64_t mapping, protection, bytes, images, content, schedule;
+} TextureTableWatch;
+
+enum { TABLE_REGION_SHIFT = 21, TABLE_REGION_COUNT = RT_ADDRESS_LIMIT >> TABLE_REGION_SHIFT };
+
+static void texture_table_watch_regions(uint32_t first, uint32_t last, void *opaque) {
+    TextureTableWatch *watch = opaque;
+    if (first >= TABLE_REGION_COUNT || last >= TABLE_REGION_COUNT || last < first) {
+        fresh_deps_mark_all(watch->ranges);
+        return;
+    }
+    for (uint32_t region = first; region <= last; region++)
+        fresh_deps_observe_mapping(watch->ranges, region, 0);
+}
+
+static void texture_table_watch_address(uint64_t address, void *opaque) {
+    if (address >= RT_ADDRESS_LIMIT) return;
+    uint32_t region = (uint32_t)(address >> TABLE_REGION_SHIFT);
+    texture_table_watch_regions(region, region, opaque);
+}
+
+static void texture_table_watch_range(TextureTableWatch *watch, RcSourceRange range) {
+    if (range.backing != 1) return;
+    if (!range.size || range.offset >= RT_ADDRESS_LIMIT || range.size > RT_ADDRESS_LIMIT - range.offset) {
+        fresh_deps_mark_all(watch->ranges);
+        return;
+    }
+    texture_table_watch_regions(range.offset >> TABLE_REGION_SHIFT,
+        (range.offset + range.size - 1) >> TABLE_REGION_SHIFT, watch);
+}
+
+static void texture_table_watch_changes(TextureTableWatch *watch) {
+    int complete = mem_mapping_events(&watch->mapping, texture_table_watch_regions, watch);
+    complete &= mem_protection_events(&watch->protection, texture_table_watch_regions, watch);
+    complete &= vk_mem_dependency_events_locked(&watch->bytes, texture_table_watch_regions, watch);
+    complete &= vk_texture_table_source_changes_locked(&watch->images, texture_table_watch_address, watch);
+    RcRegistry *registry = rc_registry_runtime();
+    const uint64_t content_end = rc_registry_change_position(registry);
+    const uint64_t schedule_end = rc_registry_schedule_change_position(registry);
+    if (watch->content > content_end || watch->schedule > schedule_end) complete = 0;
+    while (complete && watch->content < content_end) {
+        RcRegistryChange events[64];
+        int overrun = 0;
+        uint32_t n = rc_registry_changes(registry, &watch->content, events,
+            content_end - watch->content < 64 ? (uint32_t)(content_end - watch->content) : 64, &overrun);
+        if (overrun || !n) { complete = 0; break; }
+        for (uint32_t i = 0; i < n; i++) texture_table_watch_range(watch, events[i].range);
+    }
+    while (complete && watch->schedule < schedule_end) {
+        RcRegistryScheduleChange events[64];
+        int overrun = 0;
+        uint32_t n = rc_registry_schedule_changes(registry, &watch->schedule, events,
+            schedule_end - watch->schedule < 64 ? (uint32_t)(schedule_end - watch->schedule) : 64, &overrun);
+        if (overrun || !n) { complete = 0; break; }
+        for (uint32_t i = 0; i < n; i++) texture_table_watch_range(watch, events[i].range);
+    }
+    if (!complete) {
+        watch->content = content_end;
+        watch->schedule = schedule_end;
+        fresh_deps_mark_all(watch->ranges);
+    }
+}
+
+static void texture_table_watch_scene(TextureTableWatch *watch, uint32_t epoch) {
+    uint32_t count;
+    const uint32_t *regions = fresh_deps_regions(watch->ranges, &count);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t observed;
+        const uint32_t region = regions[i];
+        int tracked = vk_mem_dependency_region_locked(region, epoch, &observed);
+        fresh_deps_observe(watch->ranges, region, observed, tracked);
+    }
+}
+
+static int texture_table_watch_set(TextureTableWatch *watch, uint32_t id, RcSourceRange authored, RcSourceRange resolved) {
+    RcSourceRange ranges[] = {authored, resolved};
+    if (rc_range_equal(authored, resolved)) ranges[1] = (RcSourceRange){0};
+    for (uint32_t i = 0; i < 2; i++) {
+        uint32_t *node = &watch->nodes[id][i];
+        fresh_deps_remove(watch->ranges, *node);
+        *node = 0;
+        if (!rc_range_valid(ranges[i])) continue;
+        *node = fresh_deps_add(watch->ranges, (uintptr_t)id + 1, ranges[i].offset, ranges[i].size);
+        if (!*node) return 0;
+        fresh_deps_clean(watch->ranges, *node);
+    }
+    return 1;
+}

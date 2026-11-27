@@ -1,0 +1,221 @@
+diff --git a/tests/native_image_baseline_check.py b/tests/native_image_baseline_check.py
+index 0aab248..19f258b 100644
+--- a/tests/native_image_baseline_check.py
++++ b/tests/native_image_baseline_check.py
+@@ -31,9 +31,10 @@ def main(root=TESTS.parent, memory_path=None):
+     include = Path(os.environ.get("VMA_INCLUDE", cc.parent.parent / "include/vma"))
+     memory = (memory_path or runtime / "vk_memory.c").read_text(encoding="utf-8")
+     start = memory.index("#define IMAGE_ALIAS_BASELINE_LIMIT ")
+-    end = memory.index("int vk_mem_bind_image_alias(", start)
++    end = memory.index("VkMemImageAliasPlacement vk_mem_bind_image_alias(", start)
+     origin = "\n".join((definition(memory, "physical_origin_initialize"),
+-                        definition(memory, "pool_device_span"), memory[start:end]))
++                        definition(memory, "pool_device_span"),
++                        definition(memory, "pool_image_alias_provider_locked"), memory[start:end]))
+     env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))
+     with tempfile.TemporaryDirectory(prefix="native-image-baseline-") as temporary:
+         directory = Path(temporary)
+diff --git a/tests/native_image_baseline_fixture.c b/tests/native_image_baseline_fixture.c
+index 3074680..b54a0a5 100644
+--- a/tests/native_image_baseline_fixture.c
++++ b/tests/native_image_baseline_fixture.c
+@@ -81,7 +81,7 @@ struct VkMemoryImageHold {
+ };
+ static PlatOnce cmd_once;
+ static PlatRMutex cmd_lock;
+-static int command_depth, driver_calls, placements;
++static int command_depth, driver_calls, placements, remap_in_driver;
+ static VkMemoryImageHold *image_holds;
+ static VkResult driver_result;
+ static RcRegistryResult capture(VkMemImageAliasBaseline **out);
+@@ -89,11 +89,6 @@ static void cmd_init(void *arg) { (void)arg; }
+ void plat_once(PlatOnce *once, void (*fn)(void *), void *arg) { (void)once; fn(arg); }
+ void plat_rmutex_lock(PlatRMutex *lock) { assert(lock == &cmd_lock && !command_depth++ && !map_lock_depth); }
+ void plat_rmutex_unlock(PlatRMutex *lock) { assert(lock == &cmd_lock && command_depth-- == 1); }
+-static PoolRec *pool_image_alias_acquire(uint64_t addr, uint64_t size, const VkMemSpan *span) {
+-    assert(addr == 0x1010 && size == 32 && span->alloc == physical.alloc && span->alloc_offset == 16);
+-    pool_native_acquire(&physical);
+-    return &physical;
+-}
+ void vmaGetAllocationInfo(VmaAllocator allocator, VmaAllocation allocation, VmaAllocationInfo *out) {
+     assert(allocator == context.vma && allocation == physical.alloc);
+     *out = (VmaAllocationInfo){.deviceMemory = (VkDeviceMemory)(uintptr_t)22, .offset = 64, .size = physical.size};
+@@ -132,6 +127,8 @@ VkResult vmaBindImageMemory2(VmaAllocator allocator, VmaAllocation allocation,
+     VkMemImageAliasBaseline *owner = NULL;
+     assert(capture(&owner) == RC_REGISTRY_OK && !owner);
+     driver_calls++;
++    if (remap_in_driver)
++        assert(rc_backing_map_replace(pool_backings, window.map, guest + 16, 32, physical.backing, 16) == RC_BACKING_OK);
+     return driver_result;
+ }
+ #include "origin_bind_extract.h"
+@@ -231,34 +228,33 @@ static void poison_and_borrow(void) {
+     open_origin(0, 131);
+     complete_origin();
+     VkMemImageAliasBaseline *owner = NULL;
+-    PhysicalOriginBinding binding;
+-    assert(physical_origin_begin_image(&physical, 16, 32, &binding));
++    PhysicalOriginBinding binding = {NULL, 16, 48};
++    // Simulate a bind reservation that predates the placement policy, then its rollback.
++    physical.physical_origin_pending = &binding;
+     assert(capture(&owner) == RC_REGISTRY_OK && !owner);
+     physical_origin_end_image(&physical, &binding, 0);
+     assert(!physical.physical_origin_poison_count && !physical.physical_origin_pending);
+     assert(capture(&owner) == RC_REGISTRY_OK && owner);
+-    assert(!physical_origin_begin_image(&physical, 16, 32, &binding));
++    assert(!physical_origin_image_allowed(&physical, 16, 48));
++    assert(physical_origin_image_allowed(&physical, 128, 131));
+     assert(!physical.physical_origin_pending && vk_mem_image_alias_baseline_current(owner));
+-    assert(physical_origin_begin_image(&physical, 128, 3, &binding));
+-    physical_origin_end_image(&physical, &binding, 1);
+-    assert(vk_mem_image_alias_baseline_current(owner));
+     vk_mem_image_alias_baseline_release(&owner);
+-    assert(physical_origin_begin_image(&physical, 16, 32, &binding));
++
++    // A real previous bind recorded in this physical incarnation poisons only its original range.
++    physical.physical_origin_pending = &binding;
+     physical_origin_end_image(&physical, &binding, 1);
+     assert(capture(&owner) == RC_REGISTRY_OK && owner);
+-    const RcRegistryBufferSpan *spans;
+-    uint32_t count;
+-    spans = vk_mem_image_alias_baseline_spans(owner, &count);
+-    assert(count == 2 && spans[0].native.offset == 0 && spans[0].interval.range.size == 16);
+-    assert(spans[1].native.offset == 48 && spans[1].interval.range.size == 80);
+-    assert(physical_origin_begin_image(&physical, 20, 4, &binding));
+-    physical_origin_end_image(&physical, &binding, 1);
+-    assert(vk_mem_image_alias_baseline_current(owner));
+-    assert(!physical_origin_begin_image(&physical, 48, 4, &binding));
++    uint32_t n;
++    const RcRegistryBufferSpan *out = vk_mem_image_alias_baseline_spans(owner, &n);
++    assert(n == 2 && out[0].native.offset == 0 && out[0].interval.range.size == 16);
++    assert(out[1].native.offset == 48 && out[1].interval.range.size == 80);
++    assert(physical_origin_image_allowed(&physical, 16, 48));
++    assert(!physical_origin_image_allowed(&physical, 47, 49));
+     vk_mem_image_alias_baseline_release(&owner);
+     assert(release_calls == 2);
+     close_origin();
+ }
++
+ static void remap_rejects_recycled_identity(void) {
+     open_origin(1, 131);
+     complete_origin();
+@@ -274,40 +270,86 @@ static void remap_rejects_recycled_identity(void) {
+     assert(capture(&owner) == RC_REGISTRY_STALE && !owner);
+     close_origin();
+ }
+-static void exercise_real_bind_rollback(void) {
++static const VkMemoryRequirements placement_requirements = {.size = 32, .alignment = 16, .memoryTypeBits = 1};
++
++static VkMemSpan selected_placement(void) {
++    return (VkMemSpan){.buffer = physical.buf, .alloc = physical.alloc, .offset = 16, .alloc_offset = 16, .avail = 115};
++}
++
++static void physical_placement_preserves_recorded_and_completed_fill(void) {
+     open_origin(0, 131);
+-    complete_origin();
+-    const VkMemSpan selected = {.buffer = physical.buf, .alloc = physical.alloc, .alloc_offset = 16};
++    physical_origin_initialize(&physical);
++    const VkMemSpan selected = selected_placement();
+     const VkImage image = (VkImage)(uintptr_t)29;
+-    VkMemImageAliasBaseline *owner = NULL;
++    VkResult native = VK_ERROR_UNKNOWN;
+     driver_calls = placements = 0;
++    assert(!submitted && !completed);
++    assert(vk_mem_image_alias_preplacement(guest + 16, &placement_requirements, &selected, mapping, map_count) ==
++        VK_MEM_IMAGE_ALIAS_PRIVATE_PRESERVE);
++    assert(vk_mem_bind_image_alias(image, guest + 16, &placement_requirements, &selected, mapping, map_count, &native) ==
++        VK_MEM_IMAGE_ALIAS_PRIVATE_PRESERVE && native == VK_SUCCESS);
++    assert(!driver_calls && !placements && !image_holds && physical.refs == 1 && !release_calls);
++
++    submitted = completed = actual_recorded;
++    VkMemImageAliasBaseline *owner = NULL;
+     assert(capture(&owner) == RC_REGISTRY_OK && owner);
+-    assert(!vk_mem_bind_image_alias(image, guest + 16, 32, &selected));
+-    assert(!driver_calls && !placements && !image_holds && physical.refs == 2 && release_calls == 1);
++    assert(vk_mem_bind_image_alias(image, guest + 16, &placement_requirements, &selected, mapping, map_count, &native) ==
++        VK_MEM_IMAGE_ALIAS_PRIVATE_PRESERVE && native == VK_SUCCESS);
++    assert(!driver_calls && !placements && !image_holds && physical.refs == 2);
++    assert(vk_mem_image_alias_baseline_current(owner) && !physical.physical_origin_poison_count);
+     vk_mem_image_alias_baseline_release(&owner);
+ 
++    const VkMemSpan tail = {.buffer = physical.buf, .alloc = physical.alloc, .offset = 128, .alloc_offset = 128, .avail = 3};
++    const VkMemoryRequirements tail_requirements = {.size = 3, .alignment = 16, .memoryTypeBits = 1};
++    assert(vk_mem_image_alias_preplacement(guest + 128, &tail_requirements, &tail, mapping, map_count) ==
++        VK_MEM_IMAGE_ALIAS_DIRECT);
++    assert(release_calls == 1);
++    close_origin();
++}
++
++static void exercise_real_bind_rollback(void) {
++    open_origin(0, 131); // A genuinely uninitialized physical allocation.
++    const VkMemSpan selected = selected_placement();
++    const VkImage image = (VkImage)(uintptr_t)29;
++    VkResult native;
++    driver_calls = placements = 0;
++    assert(vk_mem_image_alias_preplacement(guest + 16, &placement_requirements, &selected, mapping, map_count) ==
++        VK_MEM_IMAGE_ALIAS_DIRECT);
+     driver_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+-    assert(!vk_mem_bind_image_alias(image, guest + 16, 32, &selected));
+-    assert(driver_calls == 1 && !placements && !image_holds && physical.refs == 1);
++    assert(vk_mem_bind_image_alias(image, guest + 16, &placement_requirements, &selected, mapping, map_count, &native) ==
++        VK_MEM_IMAGE_ALIAS_FAILED && native == driver_result);
++    assert(driver_calls == 1 && !placements && !image_holds && physical.refs == 1 && release_calls == 1);
+     assert(!physical.physical_origin_poison_count && !physical.physical_origin_pending);
+-    assert(capture(&owner) == RC_REGISTRY_OK && owner);
+-    vk_mem_image_alias_baseline_release(&owner);
+ 
+     driver_result = VK_SUCCESS;
+-    assert(vk_mem_bind_image_alias(image, guest + 16, 32, &selected));
++    assert(vk_mem_bind_image_alias(image, guest + 16, &placement_requirements, &selected, mapping, map_count, &native) ==
++        VK_MEM_IMAGE_ALIAS_DIRECT && native == VK_SUCCESS);
+     assert(driver_calls == 2 && placements == 1 && physical.refs == 2 && !image_holds->binding_pending);
+-    assert(physical.physical_origin_poison_count == 1 && !physical.physical_origin_pending);
+-    assert(capture(&owner) == RC_REGISTRY_OK && owner);
+-    uint32_t count;
+-    const RcRegistryBufferSpan *spans = vk_mem_image_alias_baseline_spans(owner, &count);
+-    assert(count == 2 && spans[0].interval.range.size == 16 && spans[1].native.offset == 48);
+-    vk_mem_image_alias_baseline_release(&owner);
++    assert(!physical.physical_origin_poison_count && !physical.physical_origin_pending);
+     plat_rmutex_lock(&cmd_lock);
+     image_placement_remove(image_holds);
+     free(nvn_hm_del(&image_holds, &image));
+     plat_rmutex_unlock(&cmd_lock);
+     destroy_rec(&context, &physical);
+-    assert(release_calls == 6 && !placements && !image_holds);
++    assert(release_calls == 2 && !placements && !image_holds);
++    close_origin();
++}
++
++static void driver_failure_requires_current_mapping(void) {
++    open_origin(1, 131);
++    const VkMemSpan selected = selected_placement();
++    const VkImage image = (VkImage)(uintptr_t)29;
++    VkResult native;
++    driver_calls = placements = 0;
++    remap_in_driver = 1;
++    driver_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++    assert(vk_mem_bind_image_alias(image, guest + 16, &placement_requirements, &selected, mapping, map_count, &native) ==
++        VK_MEM_IMAGE_ALIAS_STALE && native == driver_result);
++    assert(driver_calls == 1 && !placements && !image_holds && physical.refs == 1 && release_calls == 1);
++    assert(!physical.physical_origin_poison_count && !physical.physical_origin_pending);
++    assert(vk_mem_image_alias_preplacement(guest + 16, &placement_requirements, &selected, mapping, map_count) ==
++        VK_MEM_IMAGE_ALIAS_STALE);
++    remap_in_driver = 0;
+     close_origin();
+ }
+ 
+@@ -410,11 +452,13 @@ int main(void) {
+     fill_and_fragment();
+     poison_and_borrow();
+     remap_rejects_recycled_identity();
++    physical_placement_preserves_recorded_and_completed_fill();
+     exercise_real_bind_rollback();
++    driver_failure_requires_current_mapping();
+     one_affine_15_mib_extent();
+     multi_native_run_leaves_image_only();
+     nonaffine_current_same_provider_leaves_image_only();
+     mixed_registry_physical_identity();
+-    puts("physical image baseline: eight fill, bind, poison, remap, layout and real mixed-registry controls passed");
++    puts("physical image baseline: ten fill, bind, poison, remap, layout and real mixed-registry controls passed");
+     return 0;
+ }

@@ -1,0 +1,688 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -5657,6 +5657,9 @@
+                            VkTextureAliasRead **, const VkTexturePresentSource **);
+ static VkImageView alias_sample_view_locked(VkTextureAliasRead *, const VkTexImage *, const view_t *, int, uint16_t);
+ 
++static void direct_source_terminal(VkExec *, int, uint32_t, const GfxShaderRes *, uint64_t, unsigned, int,
++                                   VkTextureSampleStatus, const VkTextureSample *);
++
+ // Returns whether the image bound was made without its top mip levels (texture detail, VkTexImage.skip).
+ static int tex_info_full_sample(VkExec *ex, int stage, uint32_t member, const GfxShaderRes *r, uint64_t h,
+                                 int storage, int separate, VkDescriptorImageInfo *out, VkImage *image, int demanded,
+@@ -5730,6 +5733,7 @@
+                 if (demanded && vk_texture_sample_wait_gpa_locked(ex, logical)) return 0;
+                 if (selected) selected->refused = 1;
+                 if (demanded) {
++                    direct_source_terminal(ex, stage, member, r, h, flags, prepared, status, &sample);
+                     vk_exec_sample_source_refused(ex, logical);
+                     return 0;
+                 }
+@@ -5737,7 +5741,10 @@
+             if (demanded && (status == VK_TEXTURE_SAMPLE_UNAVAILABLE || status == VK_TEXTURE_SAMPLE_PREPARE ||
+                              status == VK_TEXTURE_SAMPLE_DEFERRED)) {
+                 if (selected) selected->refused = 1;
+-                if (!vk_texture_deferred()) vk_exec_sample_source_refused(ex, logical);
++                if (!vk_texture_deferred()) {
++                    direct_source_terminal(ex, stage, member, r, h, flags, prepared, status, &sample);
++                    vk_exec_sample_source_refused(ex, logical);
++                }
+                 return 0;
+             }
+             if (status == VK_TEXTURE_SAMPLE_UNBACKED && selected)
+@@ -12614,15 +12621,103 @@
+     return VK_EXEC_GRAPHICS_READY;
+ }
+ 
++typedef struct {
++    RcRegistryPosition read;
++    int logical, status, composed, final;
++    unsigned flags;
++    uint64_t pool, registration;
++    VkTextureAliasFailure proof;
++} DirectSelectionTrace;
++
++static _Thread_local struct {
++    DirectSelectionTrace items[128];
++    unsigned next;
++    RcRegistryPosition dispatch;
++    const char *dispatch_path;
++} direct_selection_trace;
++
++static void direct_selection_log(DirectSelectionTrace *trace) {
++    direct_selection_trace.items[direct_selection_trace.next++ % 128] = *trace;
++}
++
++static void direct_dispatch_log(const char *path) {
++    if (!cfg_bool("NX2NAVI_DIRECT_SOURCE_PROOF_TRACE")) return;
++    direct_selection_trace.dispatch = vk_exec_resource_position();
++    direct_selection_trace.dispatch_path = path;
++}
++
++void vk_texture_direct_source_proof_locked(int logical, int native, RcRegistryPosition);
++
++static void direct_source_terminal(VkExec *ex, int stage, uint32_t member, const GfxShaderRes *resource,
++    uint64_t handle, unsigned flags, int prepared, VkTextureSampleStatus status, const VkTextureSample *sample) {
++    if (!cfg_bool("NX2NAVI_DIRECT_SOURCE_PROOF_TRACE")) return;
++    static unsigned emitted;
++    if (__atomic_exchange_n(&emitted, 1, __ATOMIC_RELAXED)) return;
++    const RcRegistryPosition read = vk_exec_resource_position();
++    const int logical = NVN_HANDLE_TEX(handle);
++    const VkExecGraphicsDraw *draw = graphics_current;
++    const ComputeSamples *compute = effect_current ? effect_current->compute_samples : NULL;
++    const char *path = !rc_registry_position_compare(read, direct_selection_trace.dispatch) &&
++        direct_selection_trace.dispatch_path ? direct_selection_trace.dispatch_path : "no-dispatch-selector-in-read";
++    rt_log("vk: direct-source-bind read %llu/%llu open %d scope %llu op %llu program %llu pool %llu slot %d/%d "
++           "stage %d member %u shader-slot %d type %#x exact %d compare %d flags %#x required %d status %d "
++           "prepared %d canonical/projected/historical %d/%d/%d registration %llu "
++           "compute %d ordered %d effect %d selected-compute %u path %s "
++           "graphics %d compatibility %d selected-graphics %u render %d swap %d motion %d",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++           rc_registry_position_open(rc_registry_runtime(), read),
++           (unsigned long long)vk_texture_registration_scope_token(),
++           (unsigned long long)ex->resource_op, (unsigned long long)(ex->prog ? ex->prog->serial : 0),
++           (unsigned long long)vk_exec_texture_pool(), logical, sample->native_slot, stage, member,
++           resource->slot, resource->type,
++           resource->exact, twin_compare_resource(resource), flags, !!(flags & VK_TEXTURE_READ_REQUIRED), status,
++           prepared, sample->canonical, sample->projected, sample->historical, (unsigned long long)sample->registration,
++           stage == NVN_STAGE_CS, dispatch_current != NULL, effect_current != NULL, compute ? compute->count : 0, path,
++           draw != NULL, draw && draw->compatibility, draw ? draw->sample_count : 0, ex->in_pass,
++           vk_dlaa_swap_img != VK_NULL_HANDLE, ex->dc && ex->dc->mo_ovr_on);
++    unsigned joined = 0;
++    for (unsigned i = 0, size = direct_selection_trace.next < 128 ? direct_selection_trace.next : 128; i < size; ++i) {
++        const DirectSelectionTrace *p = &direct_selection_trace.items[(direct_selection_trace.next - 1 - i) % 128];
++        if (p->pool != vk_exec_texture_pool() || p->logical != logical || rc_registry_position_compare(p->read, read))
++            continue;
++        const RcRegistryNativeImageFailure *c = &p->proof.coverage;
++        rt_log("vk: direct-source-selection registration %llu flags %#x source %d compose %d final %d "
++               "proof %d/%d coverage %d/%d backing %llu:%#llx+%#llx writer %llu/%llu blocker %llu/%llu",
++               (unsigned long long)p->registration, p->flags, p->status, p->composed, p->final,
++               p->proof.phase, p->proof.status, c->gate, c->cause, (unsigned long long)c->interval.range.backing,
++               (unsigned long long)c->interval.range.offset, (unsigned long long)c->interval.range.size,
++               (unsigned long long)c->selected_output.scene, (unsigned long long)c->selected_output.ordinal,
++               (unsigned long long)c->blocking_output.scene, (unsigned long long)c->blocking_output.ordinal);
++        if (++joined == 8) break;
++    }
++    if (!joined) rt_log("vk: direct-source-selection no matching ordinary preparation at bound read");
++    vk_texture_direct_source_proof_locked(logical, sample->native_slot, read);
++}
++
+ static VkTextureSampleStatus graphics_select_sample_locked(int logical, unsigned flags, VkTextureSample *sample,
+     VkTextureAliasRead **alias, VkTexImage *alias_shape, VkTextureAliasFailure *failure) {
+     VkTextureSampleStatus status = vk_texture_select_sample_locked(logical, flags, sample);
++    const int observe = cfg_bool("NX2NAVI_DIRECT_SOURCE_PROOF_TRACE");
++    DirectSelectionTrace trace = {.status = status, .composed = -2};
+     // These exact materials already carry ordered source proof.
+-    if (status == VK_TEXTURE_SAMPLE_ABSENT || sample->historical ||
+-        (status == VK_TEXTURE_SAMPLE_READY && (sample->canonical || sample->projected))) return status;
+-    int composed = vk_texture_alias_sample_capture_locked(logical, alias, sample, alias_shape, 0, failure);
+-    if (composed < 0) return VK_TEXTURE_SAMPLE_UNAVAILABLE;
+-    return composed > 0 ? VK_TEXTURE_SAMPLE_READY : status;
++    if (status != VK_TEXTURE_SAMPLE_ABSENT && !sample->historical &&
++        !(status == VK_TEXTURE_SAMPLE_READY && (sample->canonical || sample->projected))) {
++        VkTextureAliasFailure *proof = failure ? failure : observe ? &trace.proof : NULL;
++        trace.composed = vk_texture_alias_sample_capture_locked(logical, alias, sample, alias_shape, 0, proof);
++        if (observe && failure) trace.proof = *failure;
++    }
++    const VkTextureSampleStatus final = trace.composed == -1 ? VK_TEXTURE_SAMPLE_UNAVAILABLE :
++        trace.composed > 0 ? VK_TEXTURE_SAMPLE_READY : status;
++    if (observe) {
++        trace.read = vk_exec_resource_position();
++        trace.pool = vk_exec_texture_pool();
++        trace.logical = logical;
++        trace.flags = flags;
++        trace.registration = sample->registration;
++        trace.final = final;
++        direct_selection_log(&trace);
++    }
++    return final;
+ }
+ 
+ static GraphicsSample *graphics_retained_sample(VkExecGraphicsDraw *draw, const GfxShader *shader,
+@@ -18931,8 +19026,12 @@
+     }
+     // SMAA composition can fall through to the guest shader after checking replacement inputs.
+     // Keep the complete compatibility path for that family and for the named tensor stand-in.
+-    if ((vk_aa_mode() != VK_AA_GAME && vk_aa_role(cs_guest_hash(ex->prog)) != VK_AA_ROLE_NONE) || !native_tensor(ex))
++    const int aa_role = vk_aa_mode() != VK_AA_GAME && vk_aa_role(cs_guest_hash(ex->prog)) != VK_AA_ROLE_NONE;
++    if (aa_role || !native_tensor(ex)) {
++        direct_dispatch_log(aa_role ? "compat-aa-role" : "compat-tensor-role");
+         return VK_EXEC_DISPATCH_COMPAT;
++    }
++    direct_dispatch_log("ordered-selecting");
+ 
+     if (!ex->dc) ex->dc = dc;
+     const prog_t *program = ex->prog;
+@@ -18984,7 +19083,10 @@
+         vk_mem_span_capture_release(&hold);
+         vk_exec_dispatch_effect_cancel(&images);
+         if (effect == VK_EXEC_DISPATCH_EFFECT_STOPPED) return VK_EXEC_DISPATCH_STOPPED;
+-        if (effect == VK_EXEC_DISPATCH_EFFECT_COMPAT) return VK_EXEC_DISPATCH_COMPAT;
++        if (effect == VK_EXEC_DISPATCH_EFFECT_COMPAT) {
++            direct_dispatch_log("compat-effect-selection");
++            return VK_EXEC_DISPATCH_COMPAT;
++        }
+         rt_fatal("vk: invalid ordered compute effect preparation result");
+     }
+     if (!shader || !images) {
+@@ -18998,8 +19100,10 @@
+         .read_position = vk_exec_resource_position()};
+     if (!rc_registry_position_valid(dispatch->read_position) || !dispatch_read_current(ex, dispatch)) {
+         vk_exec_dispatch_cancel(dispatch);
++        direct_dispatch_log("compat-read-not-current");
+         return VK_EXEC_DISPATCH_COMPAT;
+     }
++    direct_dispatch_log("ordered-native");
+     return VK_EXEC_DISPATCH_NATIVE;
+ }
+ 
+@@ -20238,12 +20342,17 @@
+     }
+ }
+ 
++const char *vk_mem_widen_host_input_branch(void);
++void vk_mem_widen_argument_observe(const VkMemSpanCapture *, const VkMemSpan *, const VkMemSpan *);
++
+ static VkExecHostInputResult graphics_widen_capture(VkExecGraphicsScratch *grant, const VkMemSpan *span,
+-                                                   const VkMemSpanCapture *hold) {
++                                                   const VkMemSpanCapture *hold, const char **branch) {
+     uint64_t address = grant->widen_draw->ibuf, count = (uint64_t)grant->widen_draw->count;
++    *branch = "capture-input";
+     if (!span || span->alloc || !hold || !address || count > UINT64_MAX - address)
+         return VK_EXEC_HOST_INPUT_UNSUPPORTED;
+     RcRegistryPosition read = vk_exec_resource_position();
++    *branch = "capture-position";
+     if (!rc_registry_position_valid(read) || read.scene != grant->owner->fence || read.ordinal != grant->ordinal * 2)
+         return VK_EXEC_HOST_INPUT_STALE;
+ 
+@@ -20252,8 +20361,10 @@
+     VkUsnapLease lease;
+     const uint8_t *snapshot = vk_usnap_map();
+     if (snapshot && vk_usnap_find_lease_at(address, count, 1, read, &descriptor, &lease)) {
++        *branch = "snapshot-before";
+         if (!vk_mem_span_capture_current(hold, span)) return VK_EXEC_HOST_INPUT_STALE;
+         graphics_widen_bytes(out, snapshot + descriptor.offset, count, grant->widen_restart);
++        *branch = "snapshot-after";
+         if (!vk_usnap_lease_valid_at(&lease, read) || !vk_mem_span_capture_current(hold, span))
+             return VK_EXEC_HOST_INPUT_STALE;
+     } else {
+@@ -20275,16 +20386,22 @@
+ 
+         VkExecHostInputRead source = {0};
+         VkExecHostInputResult result = vk_exec_host_input_begin(hold, span, address, count, read, &source);
+-        if (result != VK_EXEC_HOST_INPUT_READY) return result;
++        if (result != VK_EXEC_HOST_INPUT_READY) {
++            *branch = vk_mem_widen_host_input_branch();
++            return result;
++        }
+         if (!source.bytes) rt_fatal("vk: ready byte index input has no retained bytes");
++        *branch = "protection-before";
+         if (!stable || !mem_protection_range_unchanged(address, count, protection)) {
+             vk_exec_host_input_cancel(&source);
+             return frozen && protection ? VK_EXEC_HOST_INPUT_STALE : VK_EXEC_HOST_INPUT_UNSUPPORTED;
+         }
+         graphics_widen_bytes(out, source.bytes, count, grant->widen_restart);
+         result = vk_exec_host_input_finish(&source);
++        *branch = vk_mem_widen_host_input_branch();
+         if (result == VK_EXEC_HOST_INPUT_UNSUPPORTED) return VK_EXEC_HOST_INPUT_STALE;
+         if (result != VK_EXEC_HOST_INPUT_READY) return result;
++        *branch = "protection-after";
+         if (!mem_protection_range_unchanged(address, count, protection)) return VK_EXEC_HOST_INPUT_STALE;
+     }
+     vk_mem_count(span->cls, VK_MUSE_CPU_READ, count);
+@@ -20299,10 +20416,12 @@
+ }
+ 
+ static VkExecHostInputResult graphics_widen_import(VkExecGraphicsDraw *draw, const VkMemSpan *span,
+-                                                  VkExecGraphicsScratch *grant) {
++                                                  VkExecGraphicsScratch *grant, const char **branch) {
+     const p_draw_idx *indices = grant->widen_draw;
+     uint64_t count = (uint64_t)indices->count;
++    *branch = "import-before";
+     if (!graphics_widen_import_current(draw, span, indices)) return VK_EXEC_HOST_INPUT_STALE;
++    *branch = "import-cpu-visible";
+     if (!vk_mem_cpu_visible_span(span, indices->ibuf, count)) return VK_EXEC_HOST_INPUT_BLOCKED;
+ 
+     const VkMemSpanCapture *hold = draw->index_hold;
+@@ -20310,6 +20429,7 @@
+     // A selected mirror retains the native provider. The host borrow needs its original direct import.
+     if (!hold || draw->index.buffer != span->buffer) {
+         import = vk_mem_span_capture(indices->ibuf, count, span);
++        *branch = "import-capture";
+         if (!import) return VK_EXEC_HOST_INPUT_STALE;
+         hold = import;
+     }
+@@ -20322,8 +20442,10 @@
+         graphics_widen_bytes(out, read.bytes, count, grant->widen_restart);
+         result = vk_exec_host_input_finish(&read);
+     }
++    *branch = vk_mem_widen_host_input_branch();
+     vk_mem_span_capture_release(&import);
+     if (result != VK_EXEC_HOST_INPUT_READY) return result;
++    *branch = "import-after";
+     if (!graphics_widen_import_current(draw, span, indices)) return VK_EXEC_HOST_INPUT_STALE;
+     vk_mem_count(span->cls, VK_MUSE_CPU_READ, count);
+     return VK_EXEC_HOST_INPUT_READY;
+@@ -20385,12 +20507,20 @@
+         if (ready != VK_EXEC_GRAPHICS_READY) return ready;
+     }
+ 
++    const char *branch = native ? "native-readback" : "compat-input";
+     VkExecHostInputResult source = selected == VK_EXEC_GRAPHICS_COMPAT ? VK_EXEC_HOST_INPUT_UNSUPPORTED :
+-        native ? graphics_widen_native(ex, draw, grant) : graphics_widen_capture(grant, &draw->index, draw->index_hold);
++        native ? graphics_widen_native(ex, draw, grant) : graphics_widen_capture(grant, &draw->index, draw->index_hold, &branch);
++    const char *initial_branch = branch;
++    const VkExecHostInputResult initial = source;
++    int used_import = 0;
+     if (source == VK_EXEC_HOST_INPUT_UNSUPPORTED && ordered) {
+-        if (selected == VK_EXEC_GRAPHICS_READY && !vk_mem_lookup(indices->ibuf, (uint64_t)indices->count, &import))
++        if (selected == VK_EXEC_GRAPHICS_READY && !vk_mem_lookup(indices->ibuf, (uint64_t)indices->count, &import)) {
+             source = VK_EXEC_HOST_INPUT_STALE;
+-        else source = graphics_widen_import(draw, &import, grant);
++            branch = "import-lookup";
++        } else {
++            used_import = 1;
++            source = graphics_widen_import(draw, &import, grant, &branch);
++        }
+     }
+     if (source == VK_EXEC_HOST_INPUT_READY) {
+         draw->widened_index = grant;
+@@ -20401,6 +20531,21 @@
+     if (source == VK_EXEC_HOST_INPUT_UNSUPPORTED && !ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+     if (source == VK_EXEC_HOST_INPUT_STOPPED || vk_sync_stopping() || vk_device_is_lost() ||
+         vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
++    if (cfg_bool("NX2NAVI_WIDEN_INDEX_TRACE")) {
++        static unsigned reported;
++        if (__atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED) < 4) {
++            const RcRegistryPosition read = vk_exec_resource_position();
++            rt_log("vk: index-widen refusal read=%llu/%llu original=%llu/%llu program=%llu "
++                   "address=%#llx count=%d mode=%d restart=%d selected=%d native=%d ordered=%d "
++                   "initial=%d/%s result=%d/%s import=%d scratch-bytes=%llu pass=%d",
++                (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                (unsigned long long)draw->read_position.scene, (unsigned long long)draw->read_position.ordinal,
++                (unsigned long long)draw->program_serial, (unsigned long long)indices->ibuf,
++                indices->count, indices->itype, draw->restart, selected, native, ordered,
++                initial, initial_branch, source, branch, used_import, (unsigned long long)bytes, ex->in_pass);
++            vk_mem_widen_argument_observe(draw->index_hold, &draw->index, used_import ? &import : NULL);
++        }
++    }
+     return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_MAPPING,
+         source == VK_EXEC_HOST_INPUT_STALE ? VK_EXEC_GRAPHICS_INVALIDATED : VK_EXEC_GRAPHICS_UNAVAILABLE,
+         source, VK_MUSE_IB);
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -4507,10 +4507,59 @@
+     }
+ }
+ 
++static _Thread_local const char *widen_host_input_branch;
++
++const char *vk_mem_widen_host_input_branch(void) {
++    return widen_host_input_branch ? widen_host_input_branch : "host-unknown";
++}
++
++void vk_mem_widen_argument_observe(const VkMemSpanCapture *capture, const VkMemSpan *selected,
++                                   const VkMemSpan *imported) {
++    if (!capture) {
++        rt_log("vk: index-widen provider absent held capture; import buffer %p offset %#llx class %d",
++            imported ? (void *)imported->buffer : NULL, (unsigned long long)(imported ? imported->offset : 0),
++            imported ? imported->cls : -1);
++        return;
++    }
++    plat_mutex_lock_shared(&pool_lock);
++    const PoolRec *window = capture->window;
++    const pidx_ent *found = pidx_find(&pool_index, capture->address, capture->size);
++    RcInterval first = {0};
++    uint32_t count = 0;
++    if (capture->device_count) first = capture->device_intervals[0];
++    else {
++        const RcInterval *ranges = mem_backing_intervals(capture->host ? capture->host : window->host_backing, &count);
++        for (uint32_t i = 0; i < count; ++i) if (ranges[i].address <= capture->address &&
++            capture->address - ranges[i].address < ranges[i].range.size) {
++            first = ranges[i];
++            first.range.offset += capture->address - first.address;
++            break;
++        }
++    }
++    rt_log("vk: index-widen provider address=%#llx+%#llx capture-buffer=%p/%#llx selected-buffer=%p/%#llx "
++           "import-buffer=%p/%#llx class=%d/%d native=%d span-current=%d same-window=%d "
++           "pool-kind=%d pool-state=%d capture-inc=%llu pool-inc=%llu import-scene=%llu/%llu map=%llu/%llu/%#llx",
++        (unsigned long long)capture->address, (unsigned long long)capture->size,
++        (void *)capture->selected.buffer, (unsigned long long)capture->selected.offset,
++        (void *)selected->buffer, (unsigned long long)selected->offset,
++        imported ? (void *)imported->buffer : NULL, (unsigned long long)(imported ? imported->offset : 0),
++        selected->cls, imported ? (int)imported->cls : -1, capture->native_input,
++        span_capture_match(capture, selected), !!found && found->buf == window, window->kind, window->mstate,
++        (unsigned long long)capture->mirror_incarnation, (unsigned long long)window->mirror_incarnation,
++        (unsigned long long)capture->import_mirror_scene, (unsigned long long)mirror_import_scene(window),
++        (unsigned long long)first.mapping, (unsigned long long)first.range.backing,
++        (unsigned long long)first.range.offset);
++    plat_mutex_unlock_shared(&pool_lock);
++}
++
+ static VkExecHostInputResult host_input_current(const HostInputRead *read) {
++    widen_host_input_branch = "host-current-stopped";
+     if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_HOST_INPUT_STOPPED;
+-    if (rc_registry_position_compare(read->position, vk_exec_resource_position()) ||
+-        !vk_mem_span_capture_current(read->span, NULL)) return VK_EXEC_HOST_INPUT_STALE;
++    widen_host_input_branch = "host-current-position";
++    if (rc_registry_position_compare(read->position, vk_exec_resource_position())) return VK_EXEC_HOST_INPUT_STALE;
++    widen_host_input_branch = "host-current-span";
++    if (!vk_mem_span_capture_current(read->span, NULL)) return VK_EXEC_HOST_INPUT_STALE;
++    widen_host_input_branch = "host-current-registry";
+     return host_input_result(rc_registry_gpu_capture_read_at(rc_registry_runtime(), read->producer,
+                                                              read->ranges, read->count, read->position));
+ }
+@@ -4526,18 +4575,22 @@
+ static VkExecHostInputResult host_input_begin(const VkMemSpanCapture *span, const VkMemSpan *selected,
+                                               uint64_t address, uint64_t size, RcRegistryPosition position,
+                                               VkExecHostInputRead *out, int logical_pointer) {
++    widen_host_input_branch = "host-begin-range";
+     if (!out || out->opaque || out->bytes || !span || !selected || !size || size > UINT64_MAX - address ||
+         address < span->address || address - span->address >= span->size ||
+         size > span->size - (address - span->address) || !rc_registry_position_valid(position))
+         return VK_EXEC_HOST_INPUT_UNSUPPORTED;
+     if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_HOST_INPUT_STOPPED;
+     const PoolRec *pool = span->window;
++    widen_host_input_branch = "host-begin-provider";
+     if (pool->kind != POOL_IMPORT || (!logical_pointer && (pool->smap || span->mirror_incarnation)) ||
+         selected->alloc || nvn_gpu_only(address) ||
+         (selected->cls != VK_MCLS_HOST_CACHED && selected->cls != VK_MCLS_HOST_UNC))
+         return VK_EXEC_HOST_INPUT_UNSUPPORTED;
+-    if (!vk_mem_span_capture_current(span, selected) ||
+-        rc_registry_position_compare(position, vk_exec_resource_position())) return VK_EXEC_HOST_INPUT_STALE;
++    widen_host_input_branch = "host-begin-span";
++    if (!vk_mem_span_capture_current(span, selected)) return VK_EXEC_HOST_INPUT_STALE;
++    widen_host_input_branch = "host-begin-position";
++    if (rc_registry_position_compare(position, vk_exec_resource_position())) return VK_EXEC_HOST_INPUT_STALE;
+     const MemBackingCapture *mapping = span->host ? span->host : pool->host_backing;
+     uint32_t mapped;
+     const RcInterval *intervals = mem_backing_intervals(mapping, &mapped);
+@@ -4554,11 +4607,14 @@
+     for (uint32_t i = 0; i < count; i++) read->ranges[i] = clipped[i].range;
+     free(clipped);
+     read->count = host_input_range_normalize(read->ranges, count);
++    widen_host_input_branch = "host-begin-registry";
+     VkExecHostInputResult result = host_input_result(rc_registry_gpu_capture_begin(rc_registry_runtime(), read->ranges,
+                                                                                     read->count, &read->producer));
+     if (result == VK_EXEC_HOST_INPUT_READY) result = host_input_current(read);
+-    if (result == VK_EXEC_HOST_INPUT_READY && !mem_backing_read_hold_at(mapping, address, size))
++    if (result == VK_EXEC_HOST_INPUT_READY && !mem_backing_read_hold_at(mapping, address, size)) {
++        widen_host_input_branch = "host-begin-cpu-read-hold";
+         result = vk_mem_span_capture_current(span, selected) ? VK_EXEC_HOST_INPUT_BLOCKED : VK_EXEC_HOST_INPUT_STALE;
++    }
+     if (result != VK_EXEC_HOST_INPUT_READY) { host_input_dispose(read); return result; }
+     read->mapped = 1;
+     *out = (VkExecHostInputRead){(const uint8_t *)(uintptr_t)address, read};
+@@ -8330,10 +8386,59 @@
+         rc_registry_position_open(rc_registry_runtime(), read);
+ }
+ 
++typedef struct {
++    RcRegistryPosition read;
++    uint64_t address, bytes, backing, mapping, backing_offset, publication, native_offset, init, fill, submitted, completed;
++    uintptr_t buffer;
++    uint32_t poison, count;
++    int unknown, result;
++    const char *reason;
++} DirectRawTrace;
++static _Thread_local struct {
++    DirectRawTrace items[64];
++    unsigned next;
++} direct_raw_trace;
++
++static void direct_raw_trace_emit(const DirectRawTrace *stamp, const char *prefix) {
++    rt_log("vk: direct-source-raw-%s read %llu/%llu guest %#llx+%#llx backing %llu:%#llx mapping %llu "
++           "publication %llu buffer %#llx+%#llx initialized %#llx fill %llu submitted %llu completed %llu "
++           "poison %u unknown %d intersection %u status %d reason %s",
++           prefix, (unsigned long long)stamp->read.scene, (unsigned long long)stamp->read.ordinal,
++           (unsigned long long)stamp->address, (unsigned long long)stamp->bytes,
++           (unsigned long long)stamp->backing, (unsigned long long)stamp->backing_offset,
++           (unsigned long long)stamp->mapping, (unsigned long long)stamp->publication,
++           (unsigned long long)stamp->buffer, (unsigned long long)stamp->native_offset,
++           (unsigned long long)stamp->init, (unsigned long long)stamp->fill, (unsigned long long)stamp->submitted,
++           (unsigned long long)stamp->completed, stamp->poison, stamp->unknown, stamp->count, stamp->result, stamp->reason);
++}
++
++void vk_mem_direct_raw_trace_join(RcRegistryPosition read, uint64_t address, uint64_t bytes) {
++    unsigned joined = 0;
++    for (unsigned i = 0, size = direct_raw_trace.next < 64 ? direct_raw_trace.next : 64; i < size; ++i) {
++        const DirectRawTrace *p = &direct_raw_trace.items[(direct_raw_trace.next - 1 - i) % 64];
++        if (p->address == address && p->bytes == bytes && !rc_registry_position_compare(p->read, read)) {
++            direct_raw_trace_emit(p, "actual");
++            if (++joined == 8) break;
++        }
++    }
++    if (!joined) rt_log("vk: direct-source-raw-actual no baseline capture for this placement and original read");
++}
++
+ static void image_alias_baseline_trace(RcRegistryPosition read, uint64_t address, uint64_t bytes,
+     const RcInterval *mapping, const PoolRec *pool, const VkMemSpan *native, uint64_t submitted, uint64_t completed,
+-    uint32_t count, RcRegistryResult result, const char *reason) {
+-    if (!cfg_bool("NX2NAVI_IMAGE_BASELINE_TRACE")) return;
++    uint32_t count, RcRegistryResult result, const char *reason, int dry) {
++    if (dry || cfg_bool("NX2NAVI_DIRECT_SOURCE_PROOF_TRACE")) {
++        DirectRawTrace stamp = {.read = read, .address = address, .bytes = bytes, .backing = mapping->range.backing,
++            .mapping = mapping->mapping, .backing_offset = mapping->range.offset,
++            .publication = pool ? pool->publication : 0, .native_offset = native->offset,
++            .init = pool ? pool->physical_origin_bytes : 0, .fill = pool ? pool->physical_origin_upload : 0,
++            .submitted = submitted, .completed = completed, .buffer = (uintptr_t)native->buffer,
++            .poison = pool ? pool->physical_origin_poison_count : 0, .count = count,
++            .unknown = pool ? pool->physical_origin_unknown : 0, .result = result, .reason = reason};
++        if (dry) direct_raw_trace_emit(&stamp, "physical");
++        else direct_raw_trace.items[direct_raw_trace.next++ % 64] = stamp;
++    }
++    if (dry || !cfg_bool("NX2NAVI_IMAGE_BASELINE_TRACE")) return;
+     static uint32_t entries;
+     if (__atomic_fetch_add(&entries, 1, __ATOMIC_RELAXED) >= 128) return;
+     rt_log("vk: image baseline read %llu/%llu guest %#llx+%#llx backing %llu mapping %llu "
+@@ -8433,11 +8538,18 @@
+         rt_fatal("vk: native image baseline lost its retired capacity charge");
+ }
+ 
+-RcRegistryResult vk_mem_image_alias_baseline_capture(uint64_t address, uint64_t bytes, const RcInterval *mapping,
+-    uint32_t count, RcRegistryPosition read, VkMemImageAliasBaseline **out) {
+-    if (!out || *out || !address || !bytes || bytes > UINT64_MAX - address || !mapping || !count ||
++static RcRegistryResult image_alias_baseline_capture(uint64_t address, uint64_t bytes, const RcInterval *mapping,
++    uint32_t count, RcRegistryPosition read, VkMemImageAliasBaseline **out, RcRegistryBufferSpan *dry_spans,
++    uint32_t *dry_count) {
++    const int dry = dry_spans != NULL;
++    if ((!dry && (!out || *out)) || !address || !bytes || bytes > UINT64_MAX - address || !mapping || !count ||
+         !rc_registry_position_valid(read) || (read.ordinal & 1)) return RC_REGISTRY_INVALID;
+-    if (!image_alias_baseline_read_current(read) || vk_device_is_lost()) return RC_REGISTRY_STALE;
++    if ((!dry && !image_alias_baseline_read_current(read)) || vk_device_is_lost()) {
++        if (cfg_bool("NX2NAVI_DIRECT_SOURCE_PROOF_TRACE"))
++            image_alias_baseline_trace(read, address, bytes, mapping, NULL, &(VkMemSpan){0},
++                0, 0, 0, RC_REGISTRY_STALE, "read-not-open-or-device-lost", dry);
++        return RC_REGISTRY_STALE;
++    }
+ 
+     // This is a read-only watermark query. It never submits or waits for an initialization.
+     uint64_t submitted, completed;
+@@ -8475,7 +8587,13 @@
+             }
+         }
+     }
+-    image_alias_baseline_trace(read, address, bytes, mapping, provider, &native, submitted, completed, used, result, reason);
++    image_alias_baseline_trace(read, address, bytes, mapping, provider, &native, submitted, completed, used, result, reason, dry);
++    if (dry) {
++        *dry_count = result == RC_REGISTRY_OK ? used : 0;
++        memcpy(dry_spans, spans, *dry_count * sizeof *spans);
++        plat_mutex_unlock_shared(&pool_lock);
++        return result;
++    }
+     if (result == RC_REGISTRY_OK && used) {
+         pool_native_acquire(window);
+         if (window != provider) pool_native_acquire(provider);
+@@ -8513,6 +8631,20 @@
+     }
+     *out = owner;
+     return RC_REGISTRY_OK;
++}
++
++RcRegistryResult vk_mem_image_alias_baseline_capture(uint64_t address, uint64_t bytes, const RcInterval *mapping,
++    uint32_t count, RcRegistryPosition read, VkMemImageAliasBaseline **out) {
++    return image_alias_baseline_capture(address, bytes, mapping, count, read, out, NULL, NULL);
++}
++
++static _Thread_local RcRegistryBufferSpan dry_baseline_spans[IMAGE_ALIAS_BASELINE_LIMIT];
++
++const RcRegistryBufferSpan *vk_mem_direct_raw_trace_probe(uint64_t address, uint64_t bytes,
++    const RcInterval *mapping, uint32_t count, RcRegistryPosition read, uint32_t *used, RcRegistryResult *result) {
++    *used = 0;
++    *result = image_alias_baseline_capture(address, bytes, mapping, count, read, NULL, dry_baseline_spans, used);
++    return dry_baseline_spans;
+ }
+ 
+ const RcRegistryBufferSpan *vk_mem_image_alias_baseline_spans(const VkMemImageAliasBaseline *owner, uint32_t *count) {
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8864,6 +8864,24 @@
+     VkMemImageAliasBaseline **prepared_baseline;
+ } ImageAliasReceiver;
+ 
++static _Thread_local int direct_source_probe;
++void vk_mem_direct_raw_trace_join(RcRegistryPosition, uint64_t address, uint64_t bytes);
++const RcRegistryBufferSpan *vk_mem_direct_raw_trace_probe(uint64_t address, uint64_t bytes,
++    const RcInterval *mapping, uint32_t count, RcRegistryPosition read, uint32_t *used, RcRegistryResult *result);
++
++static void direct_source_coverage(const char *route, const VkTextureAliasRead *alias, RcRegistryResult status,
++    const RcRegistryNativeImageFailure *detail, uint32_t raw) {
++    rt_log("vk: direct-source-coverage %s status %d demands %u fragments %u raw %u "
++           "gate/cause %d/%d demand %u missing %llu:%#llx+%#llx selected %llu/%llu image %#llx "
++           "blocking %llu/%llu owner %llu/%u",
++           route, status, alias->demand_count, alias->fragment_count, raw, detail->gate, detail->cause, detail->demand,
++           (unsigned long long)detail->interval.range.backing, (unsigned long long)detail->interval.range.offset,
++           (unsigned long long)detail->interval.range.size, (unsigned long long)detail->selected_output.scene,
++           (unsigned long long)detail->selected_output.ordinal, (unsigned long long)detail->selected.image,
++           (unsigned long long)detail->blocking_output.scene, (unsigned long long)detail->blocking_output.ordinal,
++           (unsigned long long)detail->blocker.id, detail->blocker.index);
++}
++
+ static int image_alias_read_prepare_locked(const ImageAliasReceiver *receiver, const Tex *target_entry,
+     VkTextureAliasRead **out, VkTexImage *shape, int force, int target, VkTextureAliasFailure *failure) {
+     const tex_t *t = receiver->texture;
+@@ -8920,7 +8938,7 @@
+     }
+     // Physical padding alone does not make a prospective registration depend on an image
+     // producer. An actual retained RAW receipt can independently establish its source.
+-    if (prospective && !alias->baseline && !rc_registry_native_image_has_prior_projection(
++    if (prospective && !alias->baseline && !direct_source_probe && !rc_registry_native_image_has_prior_projection(
+             rc_registry_runtime(), alias->demands, alias->demand_count, read)) {
+         image_alias_release(alias);
+         return 0;
+@@ -8928,6 +8946,24 @@
+     RcRegistryNativeImageFailure *detail = failure ? &failure->coverage : NULL;
+     RcRegistryResult coverage = rc_registry_native_image_snapshot_mixed(rc_registry_runtime(), alias->demands,
+         alias->demand_count, NULL, 0, read, alias->fragments, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->fragment_count, detail);
++    if (direct_source_probe && !out) {
++        direct_source_coverage("image-only", alias, coverage, detail, 0);
++        vk_mem_direct_raw_trace_join(read, alias->result.addr, alias->guest_bytes);
++        RcRegistryResult raw_status;
++        uint32_t raw_count;
++        const RcRegistryBufferSpan *raw = vk_mem_direct_raw_trace_probe(alias->result.addr, alias->guest_bytes,
++            alias->receiver_mapping, alias->mapping_count, read, &raw_count, &raw_status);
++        if (raw_status == RC_REGISTRY_OK && raw_count) {
++            *detail = (RcRegistryNativeImageFailure){0};
++            coverage = rc_registry_native_image_snapshot_mixed(rc_registry_runtime(), alias->demands,
++                alias->demand_count, raw, raw_count, read, alias->fragments, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS,
++                &alias->fragment_count, detail);
++            direct_source_coverage("mixed-read-only", alias, coverage, detail, raw_count);
++        } else rt_log("vk: direct-source-coverage mixed skipped raw-status %d raw-count %u", raw_status, raw_count);
++        image_alias_release(alias);
++        return coverage == RC_REGISTRY_OK ? 1 : image_alias_refuse(failure, VK_TEXTURE_ALIAS_COVERAGE,
++            coverage, detail->interval.mapping ? detail->interval : mapped);
++    }
+     if (coverage == RC_REGISTRY_BLOCKED && out) {
+         // The existing image-only path needs no raw provider. An uncovered part can
+         // proceed only with a positive native allocation and initialization receipt.
+@@ -11244,7 +11280,7 @@
+         } else if (!image_alias_sample_recipe(record, &receiver)) {
+             if (projected)
+                 status = image_alias_refuse(failure, VK_TEXTURE_ALIAS_LAYOUT, RC_REGISTRY_UNSUPPORTED, mapping[0]);
+-        } else if (projected) {
++        } else if (projected || direct_source_probe) {
+             status = image_alias_read_prepare_locked(&receiver, NULL, alias, shape, 1, 0, failure);
+         } else if (alias) {
+             VkMemImageAliasBaseline *baseline = NULL;
+@@ -11954,7 +11990,15 @@
+ 
+ static const VkTexImage *texture_by_slot_locked(int id, view_t *view, int *has_view, VkTextureSampleStatus *status);
+ 
++// Borrowed under the texture lock from the failing compatibility selection to its terminal caller.
++static _Thread_local struct {
++    const Tex *entry;
++    RcRegistryPosition read;
++    int native;
++} direct_source_miss;
++
+ VkTextureSampleStatus vk_texture_resolve_sample_locked(int logical, unsigned flags, VkTextureSample *out) {
++    direct_source_miss.entry = NULL;
+     *out = (VkTextureSample){.native_slot = -1};
+     int native;
+     int historical = texture_history_sample_locked(logical, out, &native, 1);
+@@ -12341,6 +12385,48 @@
+     return image;
+ }
+ 
++void vk_texture_direct_source_proof_locked(int logical, int id, RcRegistryPosition read) {
++    const Tex *entry = direct_source_miss.native == id && !rc_registry_position_compare(direct_source_miss.read, read)
++        ? direct_source_miss.entry : NULL;
++    direct_source_miss.entry = NULL;
++    if (id < 0 || id >= ntslots || tslots[id].logical_id != logical || tslots[id].pool_owner != vk_exec_texture_pool()) {
++        rt_log("vk: direct-source-placement no current receipt for logical/native %d/%d", logical, id);
++        return;
++    }
++    const TexSlot *slot = &tslots[id];
++    const TextureRegistration *record = slot->registration;
++    const tex_t *d = record ? &record->descriptor : &slot->t;
++    const Tex *receiver = entry ? entry : image_alias_sample_entry_locked(slot, id);
++    const VkTexImage *image = receiver ? &receiver->pub : &(VkTexImage){0};
++    const RcInterval mapping = receiver && receiver->image_private_mapping_count ?
++        receiver->image_private_mapping[0] : (RcInterval){0};
++    rt_log("vk: direct-source-placement exact-protected-refusal %d receipt %llu publication %llu object %llu/%llu "
++           "guest %#llx+%#llx guest-format %#x image %p format %u %ux%u mip/layer/sample %u/%u/%u "
++           "owner %d preserve %d whole-demand %u holds %u current %d stale %d "
++           "released/retiring/superseded/overwritten/gone %d/%d/%d/%d/%d "
++           "image-out %llu/%llu mapping %llu backing %llu:%#llx+%#llx",
++           entry != NULL, (unsigned long long)(record ? record->handle.id : 0),
++           (unsigned long long)(record ? record->publication : 0), (unsigned long long)d->serial,
++           (unsigned long long)(receiver ? receiver->t.serial : 0), (unsigned long long)(uintptr_t)d->mem,
++           (unsigned long long)d->L.size, d->d.format, (void *)image->image, image->format, image->width, image->height,
++           image->levels, image->layers, image->samples, receiver && receiver->alias_fragment_owner,
++           image->preserve_pool_bytes, receiver ? receiver->alias_full_count : 0,
++           receiver ? receiver->image_mapped_hold_count : 0, receiver && image_alias_placement_current(receiver),
++           receiver && record && image_alias_sample_entry_stale(receiver, record),
++           receiver && receiver->released, receiver && receiver->retiring, receiver && receiver->superseded,
++           receiver && receiver->overwritten, image->gone, (unsigned long long)(receiver ? receiver->native_write.scene : 0),
++           (unsigned long long)(receiver ? receiver->native_write.ordinal : 0), (unsigned long long)mapping.mapping,
++           (unsigned long long)mapping.range.backing, (unsigned long long)mapping.range.offset,
++           (unsigned long long)mapping.range.size);
++    VkTextureAliasFailure proof = {0};
++    direct_source_probe = 1;
++    const int inspected = vk_texture_alias_sample_inspect_locked(logical, read, 0, &proof);
++    direct_source_probe = 0;
++    rt_log("vk: direct-source-inspection result %d phase/status %d/%d ordinal-open %d registration %llu material %llu",
++           inspected, proof.phase, proof.status, rc_registry_position_open(rc_registry_runtime(), read),
++           (unsigned long long)proof.registration, (unsigned long long)proof.material_serial);
++}
++
+ static const VkTexImage *texture_by_slot_locked(int id, view_t *view, int *has_view, VkTextureSampleStatus *status) {
+     if (id < 0 || id >= ntslots || !tslots[id].used) return NULL;
+     TexSlot *s = &tslots[id];
+@@ -12365,7 +12451,14 @@
+     }
+     Tex *e = owned ? owned : s->ce;
+     if (e && !preserve_pool_contents_current(e)) {
+-        if (status) *status = VK_TEXTURE_SAMPLE_UNAVAILABLE;
++        if (status) {
++            *status = VK_TEXTURE_SAMPLE_UNAVAILABLE;
++            if (cfg_bool("NX2NAVI_DIRECT_SOURCE_PROOF_TRACE")) {
++                direct_source_miss.entry = e;
++                direct_source_miss.read = vk_exec_resource_position();
++                direct_source_miss.native = id;
++            }
++        }
+         return NULL;
+     }
+     if (e) content_use(e);

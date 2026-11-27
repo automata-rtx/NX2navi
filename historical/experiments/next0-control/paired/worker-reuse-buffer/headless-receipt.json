@@ -1,0 +1,19 @@
+{
+  "source_sha256": "c3ca45d4d51c3162975876e32827db60f82a2a3b1bc2bd9a3ab39ee7df4bda1e",
+  "production_translation_unit_compiled": true,
+  "sanitizer_differential_pass": true,
+  "fixture_timings": [
+    "regions=220 lookups=1148 clustered=0 repeated=0/10 us/submission old: 11.760 11.256 11.155 12.770 12.699 indexed: 12.349 12.964 12.462 12.418 13.578",
+    "regions=220 lookups=1148 clustered=0 repeated=4/10 us/submission old: 8.561 9.402 9.597 8.229 9.223 indexed: 11.611 11.028 12.789 12.826 12.112",
+    "regions=220 lookups=1148 clustered=0 repeated=8/10 us/submission old: 5.355 5.054 5.623 6.099 5.398 indexed: 11.086 11.049 12.275 10.351 11.956",
+    "regions=220 lookups=1148 clustered=1 repeated=0/10 us/submission old: 13.969 12.028 13.353 14.964 13.251 indexed: 20.705 21.158 22.642 25.474 19.695",
+    "regions=220 lookups=1148 clustered=1 repeated=4/10 us/submission old: 7.811 7.584 7.304 7.552 7.284 indexed: 15.059 11.816 13.504 12.500 12.976",
+    "regions=220 lookups=1148 clustered=1 repeated=8/10 us/submission old: 4.843 3.853 4.486 5.012 4.263 indexed: 10.161 10.998 10.056 12.800 11.512",
+    "regions=362 lookups=1619 clustered=0 repeated=0/10 us/submission old: 17.878 20.419 17.756 19.067 18.923 indexed: 19.710 18.943 17.516 16.938 20.369",
+    "regions=362 lookups=1619 clustered=0 repeated=4/10 us/submission old: 14.369 13.760 13.665 17.500 15.714 indexed: 21.121 19.566 20.908 21.926 20.047",
+    "regions=362 lookups=1619 clustered=0 repeated=8/10 us/submission old: 8.001 8.201 7.852 7.558 6.953 indexed: 17.604 17.102 17.789 15.187 15.430",
+    "regions=362 lookups=1619 clustered=1 repeated=0/10 us/submission old: 17.610 18.260 18.576 19.964 20.235 indexed: 26.019 24.660 26.991 29.656 26.805",
+    "regions=362 lookups=1619 clustered=1 repeated=4/10 us/submission old: 14.175 13.364 12.751 13.503 11.831 indexed: 23.716 22.726 21.630 23.174 21.159",
+    "regions=362 lookups=1619 clustered=1 repeated=8/10 us/submission old: 7.314 6.797 8.519 8.597 8.355 indexed: 17.177 17.789 18.921 17.800 19.962"
+  ]
+}

@@ -1,0 +1,464 @@
+diff --git a/runtime/vk_exec_draw.c b/runtime/vk_exec_draw.c
+index 9a4246b..0449866 100644
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -118,6 +118,7 @@ static void *grow(void *p, int *cap, size_t elem) {
+ }
+ 
+ typedef struct EffectDeclaration EffectDeclaration;
++typedef struct ComputeSamples ComputeSamples;
+ static _Thread_local EffectDeclaration *effect_current;
+ static _Thread_local VkExecDispatch *dispatch_current;
+ static VkExecBufferScratchReceipt *buffer_scratch_recording(const VkExec *ex);
+@@ -201,7 +202,7 @@ struct VkExecBufferScratchReceipt {
+     uint64_t program_serial;
+     uint32_t opcode, indirect_offset;
+     float support_input[3];
+-    int exposed, support_ready, ubo_materialized;
++    int exposed, support_ready, ubo_materialized, collecting;
+     UboMergePlan ubo;
+ };
+ 
+@@ -233,6 +234,7 @@ static void graphics_ubo_merges_release(VkExecGraphicsScratch *);
+ static void ubo_merges_release(UboMergePlan *);
+ static int ubo_merges_initialize(VkExec *, const UboMergePlan *, uint8_t *map);
+ static int ubo_merges_record_native(VkExec *, const UboMergePlan *, VkBuffer, VkDeviceSize, int *recorded);
++static int dispatch_materialize_ubo_merges(VkExec *, const VkPipeInfo *);
+ static int graphics_ubo_merge_record_native(VkExec *, VkExecGraphicsScratch *);
+ static struct { uint64_t ubo_max, ubo_align, sbo_max, sbo_align; } LIM;
+ static void limits_init(void);
+@@ -1239,6 +1241,10 @@ static void buffer_scratch_expose(VkExec *ex, VkExecBufferScratchReceipt *receip
+     receipt->exposed = 1;
+ }
+ 
++static void buffer_scratch_end_collection(VkExecBufferScratchReceipt **receipt) {
++    if (*receipt) (*receipt)->collecting = 0;
++}
++
+ static void buffer_scratch_cancel(VkExecBufferScratchReceipt **scratch_receipt) {
+     VkExecBufferScratchReceipt *receipt = *scratch_receipt;
+     if (!receipt) return;
+@@ -3262,11 +3268,12 @@ static int uniform_buffer_descriptor(VkExec *ex, unsigned stage, unsigned slot,
+         if (merge) {
+             cx->pb_spoiled = 1;
+             VkDeviceSize offset = receipt->start + merge->offset;
+-            if (offset % alignment || !receipt->ubo_materialized || !graphics_ubo_merge_current(ex, merge)) {
++            if (offset % alignment || (!receipt->collecting && !receipt->ubo_materialized) ||
++                !graphics_ubo_merge_current(ex, merge)) {
+                 uniform_input_refused(ex, required, VK_USNAP_RESOLVE_MAPPING_STALE);
+                 return 0;
+             }
+-            buffer_scratch_expose(ex, receipt);
++            if (!receipt->collecting) buffer_scratch_expose(ex, receipt);
+             *out = (VkDescriptorBufferInfo){receipt->chunk.buf, offset, merge->bytes};
+             if (bytes && !merge->native_count) *bytes = receipt->chunk.map + offset;
+             count_use(cx, VK_MCLS_SCRATCH, use, size);
+@@ -3332,7 +3339,7 @@ static VkDescriptorBufferInfo ubo_info_for(VkExec *ex, int st, int slot, int req
+         VkExecBufferScratchReceipt *receipt = buffer_scratch_recording(ex);
+         const uint8_t *bytes = buffer_scratch_view(receipt, NVN_STAGE_CS, &captured);
+         if (bytes) {
+-            buffer_scratch_expose(ex, receipt);
++            if (!receipt->collecting) buffer_scratch_expose(ex, receipt);
+             effect_uniform_record(ex, st, slot, captured, bytes);
+             return captured;
+         }
+@@ -3468,6 +3475,7 @@ typedef struct {
+ } EffectImageCapture;
+ struct VkExecDispatchImages {
+     SelectedStorageWriters *selected_writers;
++    ComputeSamples *samples;
+     int opaque_storage_effects;
+     EffectImageCapture *images;
+     uint32_t count;
+@@ -3527,6 +3535,7 @@ typedef struct {
+     VkDlaaSceneEffects scene;
+ } EffectFallbackCapture;
+ struct EffectDeclaration {
++    ComputeSamples *compute_samples;
+     ResourceCommandEffects *commands;
+     VkExecStoragePhase *storage_phase;
+     EffectStorageCapture *mfb_task_buffer;
+@@ -5417,6 +5426,7 @@ static int twin_compare_resource(const GfxShaderRes *resource) {
+     return (resource->type & 0x400) && !resource->separate &&
+         (type == VK_IMAGE_VIEW_TYPE_2D || type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+ }
++static int compute_sample(VkExec *, const GfxShaderRes *, uint64_t, VkTextureSample *, VkTextureAliasRead **);
+ static const VkTextureSample *graphics_sample(VkExec *, const GfxShaderRes *, uint64_t, VkTextureSample *,
+                                                VkTextureAliasRead **);
+ static VkImageView alias_sample_view_locked(VkTextureAliasRead *, const VkTexImage *, const view_t *, int, uint16_t);
+@@ -5460,7 +5470,9 @@ static int tex_info_full_sample(VkExec *ex, const GfxShaderRes *r, uint64_t h, i
+                 *cache = (VkTextureSample){0};
+                 cache = NULL;
+             }
+-            if (graphics_sample(ex, r, h, &sample, &alias)) {
++            int prepared = compute_sample(ex, r, h, &sample, &alias);
++            if (prepared < 0) return 0;
++            if (prepared || graphics_sample(ex, r, h, &sample, &alias)) {
+                 status = VK_TEXTURE_SAMPLE_READY;
+             } else if (cache && cache->canonical) {
+                 sample = *cache;
+@@ -9032,7 +9044,7 @@ static VkDescriptorBufferInfo support_descriptor(VkExec *ex) {
+         } else if (memcmp(receipt->support_input, in, sizeof in)) {
+             vk_exec_required_graphics_unavailable(ex, receipt->opcode, "prepared compute support inputs changed");
+         }
+-        buffer_scratch_expose(ex, receipt);
++        if (!receipt->collecting) buffer_scratch_expose(ex, receipt);
+         return view;
+     }
+     VkExecGraphicsScratch *grant = graphics_payload_bound;
+@@ -9461,6 +9473,8 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
+         vk_exec_required_graphics_unavailable(ex, buffer_scratch->opcode, "prepared compute buffer layout changed");
+         return;
+     }
++    VkExecBufferScratchReceipt *collection __attribute__((cleanup(buffer_scratch_end_collection))) = buffer_scratch;
++    if (collection) collection->collecting = 1;
+     int compare = twin_dispatch && twin_may_bind(info);
+     TwinPlan *twins_to_prepare __attribute__((cleanup(twin_bind_cleanup))) = NULL;
+     if (compare) twin_capture = &twins_to_prepare;
+@@ -9665,11 +9679,22 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
+             return;
+         }
+     }
++    // Resolving sampled inputs may still request an ordered prefix. Keep work unissued until
++    // every descriptor source is known, then materialize the uniform bytes before publication.
++    if (buffer_scratch && !dispatch_materialize_ubo_merges(ex, info)) {
++        binding_manifest_cancel(ex);
++        if (!vk_sync_stopping() && !vk_device_is_lost() && !vk_exec_recording_failed())
++            vk_exec_required_graphics_unavailable(ex, buffer_scratch->opcode, "retained compute uniform fragments changed");
++        PC_END(cx, prep_bind_start);
++        return;
++    }
+     if (!twin_plan_record(ex, twins_to_prepare)) {
+         binding_manifest_cancel(ex);
+         PC_END(cx, prep_bind_start);
+         return;
+     }
++    buffer_scratch_end_collection(&collection);
++    if (buffer_scratch) buffer_scratch_expose(ex, buffer_scratch);
+     // Acquire native-owner and actual-batch holds before installing any descriptor bytes.
+     if (prepared) prepared_publish_images(ex, prepared);
+     binding_manifest_publish(ex);
+@@ -10436,6 +10461,14 @@ typedef struct {
+     int stage, member, seen;
+ } GraphicsSample;
+ 
++struct ComputeSamples {
++    RcRegistryPosition read;
++    RcBudgetTicket budget;
++    const VkPipeInfo *info;
++    uint32_t count, capacity;
++    GraphicsSample entries[];
++};
++
+ typedef struct {
+     const GfxShader *shader;
+     VkPipeline pipeline;
+@@ -11637,6 +11670,57 @@ static void graphics_sample_release(GraphicsSample *sample) {
+     vk_texture_present_release(sample->hold);
+ }
+ 
++static void compute_samples_release(ComputeSamples **out) {
++    ComputeSamples *samples = *out;
++    if (!samples) return;
++    *out = NULL;
++    for (uint32_t i = 0; i < samples->count; ++i) graphics_sample_release(&samples->entries[i]);
++    RcBudgetTicket budget = samples->budget;
++    vk_replay_metadata_free(samples, &budget);
++}
++
++static int compute_samples_current_locked(const VkExec *ex, const ComputeSamples *samples) {
++    if (rc_registry_position_compare(samples->read, vk_exec_resource_position()) ||
++        samples->read.scene != ex->fence) return 0;
++    for (uint32_t i = 0; i < samples->count; ++i) {
++        const GraphicsSample *sample = &samples->entries[i];
++        if (ex->tex[NVN_STAGE_CS][sample->resource->slot + sample->member] != sample->handle ||
++            !graphics_sample_shape_current(sample)) return 0;
++    }
++    return 1;
++}
++
++static int compute_samples_current(const VkExec *ex, const VkPipeInfo *info, const ComputeSamples *samples) {
++    if (!samples) return 1;
++    vk_texture_lock();
++    int current = samples->info == info && compute_samples_current_locked(ex, samples);
++    vk_texture_unlock();
++    return current;
++}
++
++static int compute_sample(VkExec *ex, const GfxShaderRes *resource, uint64_t handle,
++                           VkTextureSample *out, VkTextureAliasRead **alias) {
++    const ComputeSamples *samples = effect_current ? effect_current->compute_samples : NULL;
++    if (!samples) return 0;
++    for (uint32_t i = 0; i < samples->count; ++i) {
++        const GraphicsSample *sample = &samples->entries[i];
++        if (sample->resource != resource || sample->handle != handle) continue;
++        if (rc_registry_position_compare(samples->read, vk_exec_resource_position()) ||
++            !sample->image.image || !graphics_sample_shape_current(sample)) {
++            vk_exec_required_graphics_unavailable(ex, effect_current->opcode, "retained compute sample changed");
++            return -1;
++        }
++        *out = sample->sample;
++        out->image = &sample->image;
++        if (sample->alias) {
++            *alias = sample->alias;
++            vk_texture_alias_read_use(*alias, ex->fence);
++        }
++        return 1;
++    }
++    return 0;
++}
++
+ static int graphics_prune_samples(VkExecGraphicsDraw *draw, int invalidated) {
+     uint32_t kept = 0;
+     for (uint32_t i = 0; i < draw->sample_count; ++i) {
+@@ -17107,11 +17191,6 @@ static int dispatch_materialize_ubo_merges(VkExec *ex, const VkPipeInfo *info) {
+ static int dispatch_bind_selected_resources(VkExec *ex, uint32_t opcode, const GfxShader *shader,
+                                               const VkPipeInfo *info) {
+     VkExecDispatch *dispatch = dispatch_current;
+-    if (dispatch && !dispatch_materialize_ubo_merges(ex, info)) {
+-        if (!vk_sync_stopping() && !vk_device_is_lost() && !vk_exec_recording_failed())
+-            vk_exec_required_graphics_unavailable(ex, opcode, "retained compute uniform fragments changed");
+-        return 0;
+-    }
+     VkExecPoolGrant *local_pool = NULL;
+     if (!dispatch) {
+         VkExecGraphicsResult ready = VK_EXEC_GRAPHICS_READY;
+@@ -17640,6 +17719,182 @@ int vk_exec_dispatch_uniform_gpa_blocker(VkExec *ex, const VkExecDispatch *dispa
+     return 0;
+ }
+ 
++static int dispatch_needs_sample_cohort(const VkExec *ex, const VkExecDispatch *dispatch) {
++    if (!__atomic_load_n(&LIM.ubo_max, __ATOMIC_ACQUIRE)) limits_init();
++    for (uint32_t i = 0; i < dispatch->info->n_bindings; ++i) {
++        const VkPipeBinding *binding = &dispatch->info->bindings[i];
++        if (binding->kind != GFX_RES_UBO || binding->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
++            binding->stage != GFX_STAGE_CS || !binding->res) continue;
++        for (uint32_t j = 0; j < (binding->count ? binding->count : 1); ++j) {
++            unsigned slot = (unsigned)binding->res->slot + j;
++            if (slot < 3 || slot - 3 >= 18) continue;
++            const p_bind_buf *bound = &ex->ubo[NVN_STAGE_CS][slot - 3];
++            uint64_t size = bound->size < LIM.ubo_max ? bound->size : LIM.ubo_max;
++            VkUsnapResolveResult result = vk_usnap_resolve_at(bound->addr, size, LIM.ubo_align,
++                                                             dispatch->read_position, NULL, NULL);
++            if (result == VK_USNAP_RESOLVE_ORDERED_PRODUCER || result == VK_USNAP_RESOLVE_SOURCE_ADVANCED) return 1;
++        }
++    }
++    return 0;
++}
++
++static uint32_t compute_sample_members(const VkPipeBinding *binding) {
++    if (binding->kind != GFX_RES_TEX || binding->stage != GFX_STAGE_CS || !binding->res ||
++        binding->res->pool || binding->res->slot < 0 || binding->res->slot >= 128 ||
++        binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
++        binding->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) return 0;
++    uint32_t count = binding->count ? binding->count : 1;
++    uint32_t available = 128 - binding->res->slot;
++    return count < available ? count : available;
++}
++
++static int compute_sample_selected(const VkExecDispatchImages *selection, const GfxShaderRes *resource,
++                                   uint64_t handle, uint32_t member) {
++    const ComputeSamples *samples = selection->samples;
++    for (uint32_t i = 0; i < samples->count; ++i)
++        if (samples->entries[i].resource == resource && samples->entries[i].member == (int)member) return 1;
++    for (uint32_t i = 0; i < selection->count; ++i) {
++        const EffectImageCapture *image = &selection->images[i];
++        if (image->sampled && image->resource == resource && image->handle == handle) return 1;
++    }
++    return 0;
++}
++
++static VkExecGraphicsResult compute_samples_select(VkExec *ex, VkExecDispatch *dispatch,
++    RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
++    VkExecDispatchImages *selection = dispatch->selection;
++    if (vk_texture_deferred()) return VK_EXEC_GRAPHICS_READY;
++    if (!selection->samples) {
++        if (!dispatch_needs_sample_cohort(ex, dispatch) || vk_dlaa_swap_img || ex->dc->mo_ovr_on)
++            return VK_EXEC_GRAPHICS_READY;
++        uint32_t count = 0;
++        for (uint32_t i = 0; i < dispatch->info->n_bindings; ++i) {
++            const VkPipeBinding *binding = &dispatch->info->bindings[i];
++            uint32_t members = compute_sample_members(binding);
++            for (uint32_t j = 0; j < members; ++j)
++                count += ex->tex[NVN_STAGE_CS][binding->res->slot + j] != 0;
++        }
++        if (!count) return VK_EXEC_GRAPHICS_READY;
++        RcBudgetTicket budget = {0};
++        void *memory = NULL;
++        VkResult result = vk_replay_metadata_allocate(sizeof(ComputeSamples) + count * sizeof(GraphicsSample),
++                                                      1, RC_BUDGET_BUFFER, &budget, &memory);
++        if (result != VK_SUCCESS) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        selection->samples = memory;
++        *selection->samples = (ComputeSamples){.info = dispatch->info, .read = dispatch->read_position,
++                                               .budget = budget, .capacity = count};
++    }
++    ComputeSamples *samples = selection->samples;
++    vk_texture_lock();
++    VkExecGraphicsResult result = samples->info == dispatch->info && compute_samples_current_locked(ex, samples) ?
++        VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_INVALIDATED;
++    for (uint32_t i = 0; result == VK_EXEC_GRAPHICS_READY && i < dispatch->info->n_bindings; ++i) {
++        const VkPipeBinding *binding = &dispatch->info->bindings[i];
++        const GfxShaderRes *resource = binding->res;
++        uint32_t members = compute_sample_members(binding);
++        for (uint32_t j = 0; j < members; ++j) {
++            uint64_t handle = ex->tex[NVN_STAGE_CS][resource->slot + j];
++            if (!handle || compute_sample_selected(selection, resource, handle, j)) continue;
++            if (samples->count == samples->capacity) {
++                result = VK_EXEC_GRAPHICS_INVALIDATED;
++                break;
++            }
++            int logical = NVN_HANDLE_TEX(handle);
++            unsigned flags = resource->exact || !twin_compare_resource(resource) ? VK_TEXTURE_READ_FORCE_COMPAT : 0;
++            GraphicsSample picked = {.shader = dispatch->shader, .resource = resource, .stage = NVN_STAGE_CS,
++                                     .member = (int)j, .handle = handle};
++            VkTextureSampleStatus status = graphics_select_sample_locked(logical, flags, &picked.sample,
++                &picked.alias, &picked.image, NULL);
++            if (status == VK_TEXTURE_SAMPLE_PREPARE || status == VK_TEXTURE_SAMPLE_FALLBACK ||
++                status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED)
++                status = vk_texture_resolve_sample_locked(logical, flags | VK_TEXTURE_READ_REQUIRED, &picked.sample);
++            if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED) {
++                if (graphics_sample_wait(ex, logical, attempted, pending)) {
++                    result = VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                    break;
++                }
++                continue; // The existing binder owns refusal when a provisional prefix was unavailable.
++            }
++            if (status == VK_TEXTURE_SAMPLE_UNAVAILABLE || status == VK_TEXTURE_SAMPLE_GONE) {
++                result = VK_EXEC_GRAPHICS_UNAVAILABLE;
++                break;
++            }
++            // Legacy substitutions still resolve and may defer in the descriptor collection pass.
++            if (status == VK_TEXTURE_SAMPLE_DEFERRED && vk_texture_deferred()) vk_texture_deferred_take();
++            if (status != VK_TEXTURE_SAMPLE_READY) continue;
++            if (picked.alias) {
++                picked.image.image = VK_NULL_HANDLE; // The prospective plan is admitted after all selected dependencies.
++            } else {
++                const VkTexImage *image = picked.sample.image;
++                if (!image || (resource->exact && image->skip) ||
++                    (res_view_type(resource->type) == VK_IMAGE_VIEW_TYPE_3D && image->type == VK_IMAGE_TYPE_2D)) continue;
++                picked.image = *image;
++                picked.token = picked.sample.registration || picked.sample.historical ? 0 : token_of(handle);
++                if (!graphics_sample_shape_current(&picked)) {
++                    if (!picked.sample.canonical && !picked.sample.historical) continue;
++                    result = VK_EXEC_GRAPHICS_INVALIDATED;
++                    break;
++                }
++                if (!picked.sample.historical) {
++                    picked.hold = vk_texture_present_retain_image(image, image->image);
++                    if (!picked.hold) {
++                        if (!picked.sample.canonical) continue;
++                        result = VK_EXEC_GRAPHICS_UNAVAILABLE;
++                        break;
++                    }
++                }
++            }
++            picked.sample.image = NULL;
++            samples->entries[samples->count++] = picked;
++        }
++    }
++    vk_texture_unlock();
++    if (result != VK_EXEC_GRAPHICS_READY && result != VK_EXEC_GRAPHICS_NEEDS_ORDERED)
++        compute_samples_release(&dispatch->selection->samples);
++    return result;
++}
++
++typedef struct {
++    const VkExec *ex;
++    const ComputeSamples *samples;
++} ComputeSamplesRead;
++
++static int compute_aliases_current(void *opaque) {
++    const ComputeSamplesRead *read = opaque;
++    return compute_samples_current(read->ex, read->samples->info, read->samples);
++}
++
++static VkExecGraphicsResult compute_aliases_prepare(VkExec *ex, ComputeSamples *samples) {
++    if (!samples) return VK_EXEC_GRAPHICS_READY;
++    VkTextureAliasRead *aliases[VK_EXEC_ALIAS_READ_LIMIT];
++    const VkTexImage *images[VK_EXEC_ALIAS_READ_LIMIT];
++    GraphicsSample *pending[VK_EXEC_ALIAS_READ_LIMIT];
++    uint32_t count = 0;
++    for (uint32_t i = 0; i < samples->count; ++i) {
++        GraphicsSample *sample = &samples->entries[i];
++        if (!sample->alias || sample->image.image) continue;
++        if (count == VK_EXEC_ALIAS_READ_LIMIT) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        pending[count] = sample;
++        aliases[count++] = sample->alias;
++    }
++    if (!count) return VK_EXEC_GRAPHICS_READY;
++    ComputeSamplesRead read = {.ex = ex, .samples = samples};
++    VkExecRestoreResult result = vk_exec_prepare_alias_texture_read(ex, aliases, count, compute_aliases_current, &read, images);
++    if (result == VK_EXEC_RESTORE_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
++    if (result == VK_EXEC_RESTORE_STALE) return VK_EXEC_GRAPHICS_INVALIDATED;
++    if (result != VK_EXEC_RESTORE_READY) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    vk_texture_lock();
++    int current = compute_samples_current_locked(ex, samples);
++    for (uint32_t i = 0; current && i < count; ++i) {
++        GraphicsSample *sample = pending[i];
++        sample->image = *images[i];
++        current = alias_sample_view_locked(sample->alias, &sample->image, &sample->sample.view,
++                                            sample->sample.has_view, sample->resource->type) != VK_NULL_HANDLE;
++    }
++    vk_texture_unlock();
++    return current ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_UNAVAILABLE;
++}
++
+ VkExecGraphicsResult vk_exec_dispatch_prepare_native_inputs(VkExec *ex, VkExecDispatch *dispatch,
+     RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+     if (pending) *pending = NULL;
+@@ -17652,12 +17907,21 @@ VkExecGraphicsResult vk_exec_dispatch_prepare_native_inputs(VkExec *ex, VkExecDi
+     const GfxShader *shader = dispatch->shader;
+     const RcEffectProgram *program = dispatch->info->compute_effect_shader == shader ? gfx_shader_effects(shader) : NULL;
+     const p_dispatch *direct = dispatch->opcode == OP_DISPATCH ? dispatch->payload : NULL;
+-    VkExecGraphicsResult result = selected_storage_writers_prepare(ex, dispatch->info, 1, shader, program, direct,
+-                                                                    &dispatch->selection->selected_writers);
++    VkExecGraphicsResult result = compute_samples_select(ex, dispatch, attempted, pending);
++    if (result == VK_EXEC_GRAPHICS_READY)
++        result = selected_storage_writers_prepare(ex, dispatch->info, 1, shader, program, direct,
++                                                   &dispatch->selection->selected_writers);
+     if (result == VK_EXEC_GRAPHICS_READY) result = dispatch_device_pointers_prepare(ex, dispatch);
+     if (result == VK_EXEC_GRAPHICS_READY && dispatch->info->pool)
+         result = vk_exec_pool_prepare_info(ex, vk_exec_pool_shader_kinds(dispatch->shader), &dispatch->pool_grant,
+                                            1, 1, attempted, pending, NULL);
++    if (result == VK_EXEC_GRAPHICS_READY)
++        result = compute_aliases_prepare(ex, dispatch->selection->samples);
++    if (result == VK_EXEC_GRAPHICS_READY && dispatch->info->pool && !vk_exec_pool_grant_current(ex, dispatch->pool_grant)) {
++        vk_exec_pool_grant_release(&dispatch->pool_grant);
++        return VK_EXEC_GRAPHICS_INVALIDATED;
++    }
++    if (result == VK_EXEC_GRAPHICS_INVALIDATED) compute_samples_release(&dispatch->selection->samples);
+     if (result == VK_EXEC_GRAPHICS_READY)
+         result = dispatch_read_current(ex, dispatch) ? dispatch_first_write_prepare(ex, &dispatch->selection->write_plan)
+                                                     : VK_EXEC_GRAPHICS_UNAVAILABLE;
+@@ -17671,6 +17935,7 @@ VkExecGraphicsResult vk_exec_dispatch_prepare_native_inputs(VkExec *ex, VkExecDi
+ void vk_exec_dispatch_validate(const VkExec *ex, VkExecDispatch *dispatch, uint32_t opcode, const void *payload) {
+     if (!dispatch_inputs_match(ex, dispatch, opcode, payload) || !dispatch->selection || !dispatch->info ||
+         !dispatch_device_pointers_current(dispatch->selection) || !compute_ubo_merges_current(ex, dispatch->scratch) ||
++        !compute_samples_current(ex, dispatch->info, dispatch->selection->samples) ||
+         !rc_registry_position_valid(dispatch->read_position) || dispatch->read_position.scene != ex->fence ||
+         dispatch->read_position.ordinal != (ex->resource_next + 1) * 2 ||
+         (!shader_skipped(dispatch->shader) && (!dispatch->info->pool || pool_on()) &&
+@@ -20230,6 +20495,7 @@ void vk_exec_dispatch_effect_cancel(VkExecDispatchImages **out) {
+         vk_texture_present_release(receipt->images[i].read_hold);
+     }
+     free(receipt->images);
++    compute_samples_release(&receipt->samples);
+     device_storage_pointers_free(receipt->pointer_sources, receipt->pointer_count);
+     selected_storage_writers_release(&receipt->selected_writers);
+     free(receipt);
+@@ -20591,6 +20857,7 @@ void *vk_exec_effects_declare_dispatch(VkExec *ex,uint32_t opcode,const void *pa
+     d->selected_writers = receipt->selected_writers;
+     d->selected_writers_owned = 1;
+     const int opaque = receipt->opaque_storage_effects;
++    d->compute_samples = receipt->samples;
+     free(receipt);
+     EffectDeclaration *old=effect_current;effect_current=NULL;
+     ResourceCommandEffects *previous=resource_effects_enter(NULL);
+@@ -20897,6 +21164,7 @@ void vk_exec_effects_release(void *declaration) {
+     resource_effects_release(d->commands);
+     vk_exec_buffer_transfer_release(d->buffer_transfer);
+     buffer_scratch_cancel(&d->buffer_scratch);
++    compute_samples_release(&d->compute_samples);
+     if (!d->pointer_sources_borrowed) device_storage_pointers_free(d->pointer_sources, d->pointer_count);
+     for (int st = 0; st < 8; st++) {
+         EffectInputCapture *capture = d->capture[st];

@@ -1,0 +1,5 @@
+diagnostic-next7-graphics-slot/native-slot-input.patch	files/7e/7e5f75f14eaec854078d88c614d2cce109ae5a7367d1eb9c4a0ffbfce6152fcb.patch
+diagnostic-next7-graphics-slot/probe-only.patch	files/96/96ea54374668e674371a7bf8d41c1d079aa47876a59c81dee8e2750843b7a79f.patch
+diagnostic-next7-graphics-slot/source-checkpoint.zip/probe-only.patch	files/96/96ea54374668e674371a7bf8d41c1d079aa47876a59c81dee8e2750843b7a79f.patch
+diagnostic-next7-graphics-slot/source-checkpoint.zip/runtime/vk_exec.c	files/1c/1ceafe4945b4ac246de4b0dad83382f745e22b5b956dc1fc632ddc93752f6146.c
+diagnostic-next7-graphics-slot/source-checkpoint.zip/runtime/vk_exec_draw.c	files/24/24dd08f66faf2bb8cb5c270efe0c7fd1a0511375ff009bbd3659bea94d1b9d56.c

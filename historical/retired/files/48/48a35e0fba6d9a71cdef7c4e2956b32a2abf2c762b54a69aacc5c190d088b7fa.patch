@@ -1,0 +1,255 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2580,7 +2580,243 @@
+     return 0;
+ }
+ 
++static int test_same_format_clear_view_alias(const GfxBackend *b, uint8_t *guest, int mode) {
++    const int raw = mode != 23;
++    enum { PAGE = 0x10000, DONOR_W = 32, DONOR_H = 31, RECEIVER_SIDE = 64, BYTES = 4096,
++           BOX_X = 5, BOX_Y = 13, BOX_W = 8, BOX_H = 8, PADDING = 90, GUARD_BYTES = 16 };
++    const uint32_t cleared_word = UINT32_C(0x801e0380);  // B10G11R11 for exact {.5, 1, 2}
++    const uint32_t copied_word = UINT32_C(0x681c03c0);   // B10G11R11 for exact {1, .5, .25}
++    pool_t physical = {.magic = NVN_POOL_MAGIC, .flags = 0x189, .size = PAGE,
++        .mem = (uint8_t *)(uintptr_t)RT_GPU_VA_BASE, .game_mem = guest + 0xa00000};
++    pool_t virtual = {.magic = NVN_POOL_MAGIC, .flags = 0x2a1, .size = PAGE, .span = PAGE,
++        .mem = (uint8_t *)(uintptr_t)(RT_GPU_VA_BASE + PAGE)};
++    pool_t cpu = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .size = 0x100000,
++        .mem = guest + 0x800000, .game_mem = guest + 0x800000};
++    CHECK(b->pool_init(&physical, &physical) && b->pool_init(&virtual, &virtual) && b->pool_init(&cpu, &cpu),
++          "physical, GPU-only virtual and independent CPU fixture pools");
++    pool_t staging = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .size = PAGE,
++        .mem = guest + 0xc00000, .game_mem = guest + 0xc00000};
++    if (raw) {
++        CHECK(b->pool_init(&staging, &staging), "independent host staging pool for raw upload and verification");
++        if (vk_mirror_on)
++            CHECK(vk_mem_mirror_probe((uintptr_t)staging.mem), "installed actual host staging mirror before native transfer");
++    }
++    const nvn_mapping_t map = {(const NVNmemoryPool *)(const void *)&physical, 0, 0, PAGE};
++    CHECK(b->pool_map_virtual(&virtual, 1, &map), "map GPU-only donor and receiver to one real backing");
++
++    const uint64_t offset = raw ? 0x4000 : 0;
++    tex_t earlier, donor, copy, receiver;
++    init_tex(&earlier, &virtual, offset, NVN_FORMAT_R8);
++    init_tex(&donor, &virtual, offset, NVN_FORMAT_R11G11B10F);
++    init_tex(&copy, &cpu, 0x40000, NVN_FORMAT_R11G11B10F);
++    init_tex(&receiver, &virtual, offset, NVN_FORMAT_R8);
++    earlier.serial = nvn_new_serial();
++    earlier.d.width = 128;
++    earlier.d.height = 32;
++    donor.serial = nvn_new_serial();
++    donor.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
++    donor.d.width = DONOR_W;
++    donor.d.height = DONOR_H;
++    copy.serial = nvn_new_serial();
++    copy.d.width = BOX_W;
++    copy.d.height = BOX_H;
++    receiver.serial = nvn_new_serial();
++    receiver.d.width = receiver.d.height = RECEIVER_SIDE;
++    nvn_tex_layout(&earlier.d, &earlier.L);
++    nvn_tex_layout(&donor.d, &donor.L);
++    nvn_tex_layout(&copy.d, &copy.L);
++    nvn_tex_layout(&receiver.d, &receiver.L);
++    CHECK(earlier.L.size == BYTES && donor.L.size == BYTES && receiver.L.size == BYTES &&
++          donor.L.size > DONOR_W * DONOR_H * 4 && receiver.mem == donor.mem && donor.mem == earlier.mem,
++          "donor has real physical padding seen by a differently shaped cold receiver");
++
++    uint8_t *initial = raw ? staging.mem + 0x1000 : cpu.mem + 0x10000;
++    for (unsigned i = 0; i < BYTES; i++) initial[i] = raw ? (uint8_t)(150u + i * 37u % 25u) : PADDING;
++    memset(initial - GUARD_BYTES, 0x59, GUARD_BYTES);
++    memset(initial + BYTES, 0x71, GUARD_BYTES);
++    b->guest_written((uintptr_t)(initial - GUARD_BYTES), BYTES + 2 * GUARD_BYTES);
++    uint32_t cleared[DONOR_W * DONOR_H], copied[BOX_W * BOX_H];
++    for (unsigned i = 0; i < DONOR_W * DONOR_H; i++) cleared[i] = cleared_word;
++    for (unsigned i = 0; i < BOX_W * BOX_H; i++) copied[i] = copied_word;
++    CHECK(!nvn_swizzle(&copy.d, 0, 0, copied, BOX_W * 4, copy.mem), "exact independent packed T2T source");
++    b->guest_written((uintptr_t)copy.mem, copy.L.size);
++    uint8_t guest_reference[BYTES], receiver_reference[BYTES];
++    memcpy(guest_reference, initial, sizeof guest_reference);
++    CHECK(!nvn_texels_box(&donor.d, 0, 0, 0, 0, 0, DONOR_W * 4, DONOR_H,
++                         guest_reference, cleared, DONOR_W * 4, 0),
++          "project only the donor's meaningful clear rows");
++    CHECK(!nvn_texels_box(&donor.d, 0, 0, BOX_X * 4, BOX_Y, 0, BOX_W * 4, BOX_H,
++                         guest_reference, copied, BOX_W * 4, 0),
++          "overlay only the copied sub-box in the donor layout");
++    CHECK(!nvn_deswizzle(&receiver.d, 0, 0, guest_reference, receiver_reference, RECEIVER_SIDE),
++          "recover every cold receiver texel from physically normalized prior bytes");
++    unsigned padding = 0;
++    for (unsigned i = 0; i < BYTES; i++) {
++        const uint8_t value = receiver_reference[i];
++        padding += raw ? value >= 150 && value < 175 : value == PADDING;
++    }
++    CHECK(padding == BYTES - DONOR_W * DONOR_H * 4, "exact padding remains supplied solely by earlier native bytes");
++
++    const NVNcopyRegion donor_full = {0, 0, 0, DONOR_W, DONOR_H, 1};
++    const view_t identity = {.set_levels = 1, .nlevels = 1, .set_layers = 1, .nlayers = 1,
++        .set_format = 1, .format = NVN_FORMAT_R11G11B10F, .set_target = 1, .target = NVN_TEXTURE_TARGET_2D};
++    const p_clear_tex clear = {.tex = &donor, .view = identity, .has_view = 1, .r = donor_full,
++        .mask = 0xf, .c.f = {0.5f, 1.0f, 2.0f, 1.0f}};
++    const p_copy_b2t seed = {.src = (uintptr_t)initial, .tex = &earlier, .r = {0, 0, 0, 128, 32, 1}};
++    const p_copy_t2t update = {.src = &copy, .dst = &donor,
++        .sr = {0, 0, 0, BOX_W, BOX_H, 1}, .dr = {BOX_X, BOX_Y, 0, BOX_W, BOX_H, 1}};
++    _Alignas(8) uint8_t stream[1024];
++    uint8_t *q = put(stream, OP_BEGIN, NULL, 0);
++    const p_copy_b2b seed_raw = {(uintptr_t)(initial - GUARD_BYTES), (uintptr_t)(donor.mem - GUARD_BYTES),
++                                BYTES + 2 * GUARD_BYTES};
++    q = raw ? put(q, OP_COPY_B2B, &seed_raw, sizeof seed_raw) : put(q, OP_COPY_B2T, &seed, sizeof seed);
++    uint64_t writes, composed, after_seed, after_clear, after_copy, ignored;
++    vk_texture_alias_probe_counts(&writes, &composed);
++    uint64_t seed_scene = 0;
++    if (raw) {
++        vk_exec_buffer_transfer_probe_arm(1);
++        put(q, OP_END, NULL, 0);
++        const uint64_t handle = (uintptr_t)stream;
++        seed_scene = b->submit(&handle, 1);
++        CHECK(seed_scene && b->fence_wait(seed_scene, 5000000000ull), "complete the raw native seed prefix");
++    } else {
++        CHECK(xf_submit(b, stream, q), "full initial image writer defines even the later donor's padding");
++    }
++    if (raw) {
++        const VkBufferTransferProbeStats copied = vk_exec_buffer_transfer_probe_stats();
++        vk_exec_buffer_transfer_probe_arm(0);
++        CHECK(copied.copies == 1 && copied.legs == 1 && copied.bytes == BYTES + 2 * GUARD_BYTES && !copied.partial,
++              "one initial typed B2B: copies %llu, legs %llu, bytes %llu, partial %llu",
++              (unsigned long long)copied.copies, (unsigned long long)copied.legs,
++              (unsigned long long)copied.bytes, (unsigned long long)copied.partial);
++        VkMemSpan span, backing;
++        CHECK(vk_mem_lookup((uintptr_t)donor.mem - GUARD_BYTES, BYTES + 2 * GUARD_BYTES, &span) &&
++              span.buffer && span.alloc && span.cls == VK_MCLS_DEVICE && span.offset == offset - GUARD_BYTES &&
++              vk_mem_lookup((uintptr_t)physical.mem + offset - GUARD_BYTES, BYTES + 2 * GUARD_BYTES, &backing) &&
++              backing.cls == VK_MCLS_DEVICE && backing.buffer == span.buffer && backing.alloc == span.alloc &&
++              backing.offset == span.offset,
++              "virtual and physical transfer addresses select the same affine CPU-invisible VkBuffer");
++        VkMemSpan declared;
++        VkMemSpanCapture *hold = NULL;
++        RcRegistryBufferLocation location = {0};
++        RcInterval *intervals = NULL;
++        const int captured = vk_mem_span_native_input(seed_raw.dst, seed_raw.size, 0, &declared, &hold) == RC_REGISTRY_OK &&
++            declared.buffer == span.buffer && vk_mem_span_buffer_location(hold, &declared, &location);
++        const uint32_t mapped = captured ? vk_mem_span_input_intervals(hold, seed_raw.dst, seed_raw.size, &intervals) : 0;
++        const RcInterval normalized = mapped == 1 ? intervals[0] : (RcInterval){0};
++        free(intervals);
++        vk_mem_span_capture_release(&hold);
++        CHECK(captured && location.allocation && !location.incarnation && location.offset == span.offset &&
++              mapped == 1 && normalized.mapping && normalized.range.backing &&
++              normalized.range.offset == span.offset && normalized.range.size == seed_raw.size,
++              "fixed pool seed has an exact non-mirror publication and affine mapped backing interval");
++
++        // Invalidate the original host copy first. Read the actual physical seed back via an independent host span.
++        memset(initial - GUARD_BYTES, 0x26, BYTES + 2 * GUARD_BYTES);
++        b->guest_written((uintptr_t)(initial - GUARD_BYTES), BYTES + 2 * GUARD_BYTES);
++        uint8_t *verify = staging.mem + 0x4000;
++        memset(verify, 0xac, BYTES + 2 * GUARD_BYTES);
++        b->guest_written((uintptr_t)verify, BYTES + 2 * GUARD_BYTES);
++        const p_copy_b2b verify_seed = {(uintptr_t)physical.mem + offset - GUARD_BYTES,
++                                        (uintptr_t)verify, BYTES + 2 * GUARD_BYTES};
++        q = put(stream, OP_BEGIN, NULL, 0);
++        q = put(q, OP_COPY_B2B, &verify_seed, sizeof verify_seed);
++        CHECK(xf_submit(b, stream, q), "read back the exact GPU-only initial copy through the physical address");
++        b->guest_read((uintptr_t)verify, BYTES + 2 * GUARD_BYTES);
++        for (unsigned i = 0; i < BYTES + 2 * GUARD_BYTES; i++) {
++            uint8_t expected = i < GUARD_BYTES ? 0x59 : i >= BYTES + GUARD_BYTES ? 0x71 :
++                               (uint8_t)(150u + (i - GUARD_BYTES) * 37u % 25u);
++            CHECK(verify[i] == expected, "GPU-only seed byte %#x is %#x, expected %#x", i, verify[i], expected);
++        }
++        printf("probe-vkexec: raw-only donor seed completed VkBuffer %p allocation %p publication %llu incarnation %llu "
++               "offset %#llx bytes %u scene %llu mapping %llu backing %llu; old CPU upload poisoned, physical readback exact\n",
++               (void *)span.buffer, (void *)span.alloc, (unsigned long long)location.allocation,
++               (unsigned long long)location.incarnation, (unsigned long long)span.offset, BYTES + 2 * GUARD_BYTES,
++               (unsigned long long)seed_scene, (unsigned long long)normalized.mapping,
++               (unsigned long long)normalized.range.backing);
++        fflush(stdout);
++    }
++    vk_texture_alias_probe_counts(&after_seed, &ignored);
++    CHECK(after_seed == writes + !raw && !vk_texture_alias_probe_receiver_image(&donor) &&
++          (!raw || !vk_texture_alias_probe_receiver_image(&earlier)),
++          "%s initial source had the expected image authority", raw ? "raw-only" : "projected");
++    if (!raw) CHECK(vk_texture_alias_probe_receiver_image(&earlier), "earlier image owns the green padding proof");
++
++    q = put(stream, OP_BEGIN, NULL, 0);
++    q = put(q, OP_CLEAR_TEX, &clear, sizeof clear);
++    CHECK(xf_submit(b, stream, q), "queued full packed-color ClearTexture with explicit identity view");
++    vk_texture_alias_probe_counts(&after_clear, &ignored);
++    const VkImage donor_image = vk_texture_alias_probe_receiver_image(&donor);
++    CHECK(donor_image, "ordinary clear selected an actual GPU-only native donor");
++    q = put(stream, OP_BEGIN, NULL, 0);
++    q = put(q, OP_COPY_T2T, &update, sizeof update);
++    CHECK(xf_submit(b, stream, q), "later 8x8 CopyTextureToTexture and Vulkan completion");
++    vk_texture_alias_probe_counts(&after_copy, &ignored);
++    CHECK(vk_texture_alias_probe_receiver_image(&donor) == donor_image, "later regional copy kept the same native donor");
++    printf("probe-vkexec: identity-view ClearTexture actual VkImage %p regional T2T retained it, writers %llu/%llu/%llu/%llu\n",
++        (void *)donor_image, (unsigned long long)writes, (unsigned long long)after_seed,
++        (unsigned long long)after_clear, (unsigned long long)after_copy);
++    if (mode == 26) {
++        uint8_t *target = staging.mem + 0x7000;
++        memset(target - GUARD_BYTES, 0xa5, BYTES + GUARD_BYTES);
++        memset(target + BYTES, 0x5a, GUARD_BYTES);
++        b->guest_written((uintptr_t)(target - GUARD_BYTES), BYTES + 2 * GUARD_BYTES);
++        const p_copy_b2b mixed = {(uintptr_t)donor.mem, (uintptr_t)target, BYTES};
++        q = put(stream, OP_BEGIN, NULL, 0);
++        q = put(q, OP_COPY_B2B, &mixed, sizeof mixed);
++        vk_exec_buffer_transfer_probe_arm(1);
++        CHECK(xf_submit(b, stream, q), "complete the ordinary typed B2B from mixed image/physical producer bytes");
++        const VkBufferTransferProbeStats transfer = vk_exec_buffer_transfer_probe_stats();
++        vk_exec_buffer_transfer_probe_arm(0);
++        b->guest_read((uintptr_t)(target - GUARD_BYTES), BYTES + 2 * GUARD_BYTES);
++        CHECK(transfer.copies == 1 && transfer.legs && transfer.bytes == BYTES && !transfer.partial,
++              "one public typed B2B copied all %u original bytes", BYTES);
++        for (unsigned i = 0; i < BYTES; ++i)
++            CHECK(target[i] == guest_reference[i], "mixed B2B destination byte %#x actual %#x expected %#x",
++                  i, target[i], guest_reference[i]);
++        for (unsigned i = 0; i < GUARD_BYTES; ++i)
++            CHECK((target - GUARD_BYTES)[i] == 0xa5 && target[BYTES + i] == 0x5a, "typed B2B destination guard %u", i);
++        CHECK(vk_texture_alias_probe_receiver_image(&donor) == donor_image,
++              "ordered buffer transfer leaves the newer independently placed image intact");
++        printf("probe-vkexec: ordinary B2B copied %u exact mixed bytes from two native image producers "
++               "and %u original device-buffer bytes; %u destination guards intact\n", BYTES, padding, 2 * GUARD_BYTES);
++    } else {
++        CHECK(!test_current_alias_sample(b, &cpu, &receiver, receiver_reference, mode, donor_image),
++              "prospective direct sampled receiver spans cleared, copied and prior padding bytes");
++    }
++    if (raw) {
++        uint8_t *guards = cpu.mem + 0x60000;
++        memset(guards, 0xac, 2 * GUARD_BYTES);
++        b->guest_written((uintptr_t)guards, 2 * GUARD_BYTES);
++        const p_copy_b2b before = {(uintptr_t)(donor.mem - GUARD_BYTES), (uintptr_t)guards, GUARD_BYTES};
++        const p_copy_b2b after = {(uintptr_t)(donor.mem + BYTES), (uintptr_t)(guards + GUARD_BYTES), GUARD_BYTES};
++        q = put(stream, OP_BEGIN, NULL, 0);
++        q = put(q, OP_COPY_B2B, &before, sizeof before);
++        q = put(q, OP_COPY_B2B, &after, sizeof after);
++        CHECK(xf_submit(b, stream, q), "independent native transfers read both raw guards");
++        b->guest_read((uintptr_t)guards, 2 * GUARD_BYTES);
++        for (unsigned i = 0; i < GUARD_BYTES; i++)
++            CHECK(guards[i] == 0x59 && guards[GUARD_BYTES + i] == 0x71, "untouched raw guard byte %u", i);
++        printf("probe-vkexec: raw-only source produced %u %s bytes and preserved %u independent native guard bytes\\n",
++               padding, mode == 26 ? "copied" : "sampled", 2 * GUARD_BYTES);
++    }
++    CHECK(after_clear == after_seed + 1 && after_copy == after_clear + 1,
++          "actual clear and later copy each projected exactly one meaningful native producer");
++    b->texture_release(&receiver);
++    b->texture_release(&copy);
++    b->texture_release(&donor);
++    b->texture_release(&earlier);
++    if (raw) b->pool_fini(&staging);
++    b->pool_fini(&cpu);
++    b->pool_fini(&virtual);
++    b->pool_fini(&physical);
++    printf("probe-vkexec: identity-view ClearTexture + regional T2T + %s verified %u bytes (%u preserved padding)\n",
++           mode == 26 ? "ordinary B2B" : "direct prospective sample", BYTES, padding);
++    return 0;
++}
++
+ static int test_current_image_alias(const GfxBackend *b, uint8_t *guest, int mode) {
++    if (mode == 23 || mode == 24 || mode == 26) return test_same_format_clear_view_alias(b, guest, mode);
+     int canceled_load = mode == 9 || mode == 13;
+     const int dormant_load = mode == 16;
+     const int mrt_load = mode == 15;
+@@ -3194,7 +3430,7 @@
+     const char *alias_setting = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS");
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+-    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 22);
++    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 26);
+     if (current_alias_only && current_alias == 20) {
+         bad = test_current_bound_d32_alias(b, guest);
+     } else if (current_alias_only) {

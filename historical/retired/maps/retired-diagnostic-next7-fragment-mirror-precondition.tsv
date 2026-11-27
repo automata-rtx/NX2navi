@@ -1,0 +1,4 @@
+diagnostic-next7-fragment-mirror-precondition/archive-overlay/runtime/vk.h	files/fc/fc798f48381d293d35692c16c415e70402c90815a44ac0d4437117cbe1ee7522.h
+diagnostic-next7-fragment-mirror-precondition/archive-overlay/runtime/vk_memory.c	files/63/637d4a8d7b33882e7c7fe37c57d781def76531308708953ef702263460e828a3.c
+diagnostic-next7-fragment-mirror-precondition/probe-only.patch	files/60/6058f6524c9c4050ed1f3095733a3362bc9603a19e795739cfcedb8d27b4d27d.patch
+diagnostic-next7-fragment-mirror-precondition/run_correctness.py	files/8c/8c3368204b26ff06eb8322b93efae6302aa0b5028c8be2392e73e36ae2b9c991.py

@@ -1,0 +1,39 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -9015,6 +9015,18 @@
+     return 1;
+ }
+ 
++static const Tex *image_alias_sample_entry_locked(const TexSlot *slot, int native) {
++    const Tex *entry = texture_binding_entry(slot, native);
++    if (entry || !slot->registration) return entry;
++    // A newly seen registration can have an exact independently placed image before descriptor lookup
++    // cached the slot. Select that immutable registration's own descriptor and serial without mutating it.
++    const tex_t *descriptor = &slot->registration->descriptor;
++    TexKey key;
++    make_key(descriptor, &key);
++    entry = nvn_hm_get(&by_key, &key);
++    return entry && entry->t.serial == descriptor->serial ? entry : NULL;
++}
++
+ int vk_texture_alias_sample_capture_locked(int logical, VkTextureAliasRead **alias, VkTextureSample *sample,
+                                            VkTexImage *shape, int force) {
+     const TextureRegistration *history;
+@@ -9022,7 +9034,7 @@
+     if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT || native < 0) return 0;
+     const TexSlot *slot = &tslots[native];
+     const TextureRegistration *record = slot->registration;
+-    const Tex *entry = texture_binding_entry(slot, native);
++    const Tex *entry = image_alias_sample_entry_locked(slot, native);
+     if (!record || slot->finalized || !entry || !entry->alias_fragment_owner) return 0;
+     TexKey receiver;
+     make_key(&record->descriptor, &receiver);
+@@ -9043,7 +9055,7 @@
+     if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT || native < 0)
+         return 0;
+     const TexSlot *slot = &tslots[native];
+-    const Tex *entry = texture_binding_entry(slot, native);
++    const Tex *entry = image_alias_sample_entry_locked(slot, native);
+     return slot->registration && !slot->finalized && slot->registration->handle.id == alias->receiver_registration &&
+         entry && entry->t.serial == alias->receiver->serial;
+ }

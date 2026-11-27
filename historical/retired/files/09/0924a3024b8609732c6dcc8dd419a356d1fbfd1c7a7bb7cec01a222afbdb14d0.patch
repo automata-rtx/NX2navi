@@ -1,0 +1,190 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -2799,15 +2799,31 @@
+     return 1;
+ }
+ 
++static int trace_startup_uniform(RcRegistryPosition read) {
++    return read.scene <= 10 && read.ordinal <= 1400 && rt_knob("PROBE_ORDERED_UNIFORM_ORIGIN", "0") == 1;
++}
++
+ static int uniform_native_update_descriptor(VkExec *ex, uint64_t addr, uint64_t size, uint64_t alignment,
+                                             RcRegistryPosition read, int use, VkDescriptorBufferInfo *out) {
+     if (read.scene != ex->fence) return 0;
+-    VkMemSpan span;
++    VkMemSpan span = {0};
+     VkMemSpanCapture *capture = NULL;
+-    if (vk_mem_span_native_input(addr, size, 0, &span, &capture) != RC_REGISTRY_OK) return 0;
+-    int valid = span.buffer && span.avail >= size && span.offset % alignment == 0 &&
+-        vk_exec_uniform_update_native(ex, addr, size, &span, capture) == VK_EXEC_UNIFORM_UPDATE_READY &&
+-        vk_mem_span_record_input(capture, &span);
++    const int trace = trace_startup_uniform(read);
++    RcRegistryResult native = vk_mem_span_native_input(addr, size, 0, &span, &capture);
++    if (native != RC_REGISTRY_OK) {
++        if (trace) rt_log("vk: ordered uniform candidate scene %llu/%llu guest %#llx+%#llx native result %d",
++            (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)addr,
++            (unsigned long long)size, native);
++        return 0;
++    }
++    int aligned = span.buffer && span.avail >= size && span.offset % alignment == 0;
++    VkExecUniformUpdateRead update = aligned ? vk_exec_uniform_update_native(ex, addr, size, &span, capture)
++                                             : VK_EXEC_UNIFORM_UPDATE_NONE;
++    int valid = aligned && update == VK_EXEC_UNIFORM_UPDATE_READY && vk_mem_span_record_input(capture, &span);
++    if (trace) rt_log("vk: ordered uniform candidate scene %llu/%llu guest %#llx+%#llx alignment %llu native %p+%#llx available %#llx class %d hold %p update %d recorded %d",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)addr, (unsigned long long)size,
++        (unsigned long long)alignment, (void *)span.buffer, (unsigned long long)span.offset,
++        (unsigned long long)span.avail, span.cls, (void *)capture, update, valid);
+     if (valid) {
+         vk_exec_record_native_input_provider(ex, &capture);
+         *out = (VkDescriptorBufferInfo){span.buffer, span.offset, size};
+@@ -2921,8 +2937,15 @@
+         if (!b->addr) return zero_info(max);
+         uint64_t size = b->size < max ? b->size : max;
+         const uint8_t *bytes;
+-        if (!uniform_buffer_descriptor(ex, b->addr, size, align, required, VK_MUSE_UBO, &bi, &bytes))
++        if (!uniform_buffer_descriptor(ex, b->addr, size, align, required, VK_MUSE_UBO, &bi, &bytes)) {
++            RcRegistryPosition read = vk_exec_resource_position();
++            if (required && trace_startup_uniform(read))
++                rt_log("vk: ordered uniform required slot scene %llu/%llu program %llu stage %d shader cbuf %d guest slot %d addr %#llx bound size %#llx chosen size %#llx",
++                    (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                    (unsigned long long)(ex->prog ? ex->prog->serial : 0), st, slot, slot - 3,
++                    (unsigned long long)b->addr, (unsigned long long)b->size, (unsigned long long)size);
+             return (VkDescriptorBufferInfo){0};
++        }
+         if (required && bytes) effect_uniform_record(ex, st, slot, bi, bytes);
+         return bi;
+     }
+@@ -3372,6 +3395,11 @@
+ 
+ static VkExecUniformUpdateRead upd_resolve(const VkExec *ex, uint64_t address, uint64_t bytes,
+                                          const VkMemSpan *span, const VkMemSpanCapture *hold, void *out) {
++    RcRegistryPosition read_pos = vk_exec_resource_position();
++    int trace = trace_startup_uniform(read_pos);
++    if (trace) rt_log("vk: ordered uniform UpdateUniform journal scene %llu/%llu journal scene %llu entries %u watched %d",
++        (unsigned long long)read_pos.scene, (unsigned long long)read_pos.ordinal,
++        (unsigned long long)UPD.fence, UPD.n, UPD.watched);
+     if (UPD.fence != ex->fence || !UPD.n || !bytes || bytes > UINT64_MAX - address) return VK_EXEC_UNIFORM_UPDATE_NONE;
+     uint32_t top = vk_exec_upd_top(UPD.n);
+     RcInterval *ranges = NULL;
+@@ -3387,6 +3415,10 @@
+         }
+         result = upd_match(entry, span, ranges, count, address, bytes, &offset);
+         if (result == VK_EXEC_UNIFORM_UPDATE_NONE) continue;
++        if (trace) rt_log("vk: ordered uniform UpdateUniform match %d source write %llu/%llu original guest %#llx..%#llx actual buffer %p offset %#llx segments %u",
++            result, (unsigned long long)entry->written.scene, (unsigned long long)entry->written.ordinal,
++            (unsigned long long)entry->lo, (unsigned long long)entry->hi, (void *)entry->span.buffer,
++            (unsigned long long)offset, entry->count);
+         if (result == VK_EXEC_UNIFORM_UPDATE_READY) {
+             RcRegistryPosition read = vk_exec_resource_position();
+             if (!UPD.watched || !vk_mem_span_capture_current(hold, span) ||
+@@ -18468,6 +18500,10 @@
+ static void effect_declaration_finish(EffectDeclaration *d) {
+     effect_validate_command_inputs(d);
+     if(d->gpa_unknown)effect_stats.unknown_gpa_commands++;
++    if (trace_startup_uniform(d->position))
++        rt_log("vk: ordered uniform declaration effects %llu/%llu op %u gpa_unknown %d gpa_count %u native transfer %d storage phase %d",
++           (unsigned long long)d->position.scene, (unsigned long long)d->position.ordinal, d->opcode,
++           d->gpa_unknown, d->gpa_count, d->buffer_transfer != NULL, d->storage_phase != NULL);
+     if(d->gpa_unknown || d->gpa_count || d->gpa_declared)
+         d->gpa=vk_gpa_write_begin_at(d->gpa_effects,d->gpa_count,!d->gpa_unknown,d->position);
+ }
+@@ -18480,6 +18516,9 @@
+     *inputs=NULL;
+     EffectDeclaration *d=effect_declaration_new(ex,position);
+     d->opcode=opcode;
++    if (trace_startup_uniform(position))
++        rt_log("vk: ordered uniform declaration %llu/%llu op %u %s exact-dispatch",
++            (unsigned long long)position.scene, (unsigned long long)position.ordinal, opcode, nvn_op_name(opcode));
+     d->native_bindings=1;
+     d->buffer_scratch=buffer_scratch_adopt(scratch_receipt, ex, opcode, payload, selected, position);
+     d->images=receipt->images;d->image_count=receipt->count;d->write_plan=receipt->write_plan;
+@@ -18600,6 +18639,9 @@
+     }
+     EffectDeclaration *d = effect_declaration_new(ex, position);
+     d->opcode=opcode;
++    if (trace_startup_uniform(position))
++        rt_log("vk: ordered uniform declaration %llu/%llu op %u %s",
++            (unsigned long long)position.scene, (unsigned long long)position.ordinal, opcode, nvn_op_name(opcode));
+     d->native_bindings=graphics && graphics_current && !graphics_current->compatibility && !graphics_current->fallback;
+     if (graphics && graphics_current && !graphics_current->compatibility && graphics_current->pointer_count) {
+         if (graphics_device_inputs_pending(graphics_current))
+--- a/runtime/vk_usnap.c
++++ b/runtime/vk_usnap.c
+@@ -1673,7 +1673,14 @@
+     RcRegistryGpuReadEvidence evidence;
+     RcRegistryResult result = region_permission(r, addr, n, read, &evidence);
+     if (result == RC_REGISTRY_CAPACITY) return VK_USNAP_RESOLVE_NO_CAPACITY;
+-    if (evidence == RC_GPU_CAPTURE_EARLIER_BUFFER) return VK_USNAP_RESOLVE_ORDERED_PRODUCER;
++    if (evidence == RC_GPU_CAPTURE_EARLIER_BUFFER) {
++        if (read.scene <= 10 && read.ordinal <= 1400 && rt_knob("PROBE_ORDERED_UNIFORM_ORIGIN", "0") == 1)
++            rt_log("vk: ordered uniform capture %llu/%llu guest %#llx+%#llx original snapshot %p+%#llx region %#llx..%#llx capture %llu disposition %d",
++                (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)addr,
++                (unsigned long long)n, U.arena ? (void *)U.arena->buf : NULL, (unsigned long long)off,
++                (unsigned long long)r->lo, (unsigned long long)r->hi, (unsigned long long)U.capture, result);
++        return VK_USNAP_RESOLVE_ORDERED_PRODUCER;
++    }
+     if (evidence == RC_GPU_CAPTURE_EARLIER_VISIBLE) return VK_USNAP_RESOLVE_SOURCE_ADVANCED;
+     if (result == RC_REGISTRY_STALE) return VK_USNAP_RESOLVE_MAPPING_STALE;
+     if (result != RC_REGISTRY_OK || !U.arena) return VK_USNAP_RESOLVE_UNAVAILABLE;
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -4,6 +4,7 @@
+ #include <limits.h>
+ #ifndef RC_REGISTRY_SINGLE_THREADED
+ #include "platform/platform.h"
++#include "host.h"
+ #endif
+ 
+ // Two interval treaps index registrations and writer authority independently. Generated identities determine
+@@ -1929,7 +1930,9 @@
+ 
+ typedef struct {
+     RcRegistryPosition read;
+-    int blocked, ordered, classify;
++    int blocked, ordered, classify, trace;
++    RcSourceRange request;
++    uint32_t traced;
+ } GpuCaptureBlocker;
+ 
+ static int gpu_capture_live_blocker(RcRegistry *r, uint32_t i, void *data) {
+@@ -1938,6 +1941,22 @@
+     int positioned = rc_registry_position_valid(writer->position);
+     int earlier = positioned && rc_registry_position_compare(writer->position, blocker->read) < 0;
+     if (writer->state == WRITE_PENDING && positioned && !earlier) return 0;
++#ifndef RC_REGISTRY_SINGLE_THREADED
++    if (blocker->trace && blocker->traced++ < 32) {
++        RcSourceRange requested = blocker->request, written = writer->interval.range;
++        uint64_t lo = requested.offset > written.offset ? requested.offset : written.offset;
++        uint64_t read_end = requested.offset + requested.size, write_end = written.offset + written.size;
++        uint64_t hi = read_end < write_end ? read_end : write_end;
++        rt_log("vk: ordered uniform writer read %llu/%llu requested %llu:%#llx+%#llx writer %llu/%llu id %llu span %llu:%#llx+%#llx overlap %#llx+%#llx state %d kind %d earlier %d unordered %d guard %d full %d origin %p",
++           (unsigned long long)blocker->read.scene, (unsigned long long)blocker->read.ordinal,
++           (unsigned long long)requested.backing, (unsigned long long)requested.offset, (unsigned long long)requested.size,
++           (unsigned long long)writer->position.scene, (unsigned long long)writer->position.ordinal,
++           (unsigned long long)writer->id, (unsigned long long)written.backing, (unsigned long long)written.offset,
++           (unsigned long long)written.size, (unsigned long long)lo, (unsigned long long)(hi > lo ? hi - lo : 0),
++           writer->state, writer->kind, earlier, writer->unordered, writer->guard,
++           lo == requested.offset && hi == read_end, (void *)writer->diagnostic_origin);
++    }
++#endif
+     blocker->blocked = 1;
+     blocker->ordered &= earlier && !writer->unordered && !writer->guard && writer->kind == RC_REGISTRY_BUFFER &&
+         (writer->state == WRITE_PENDING || writer->state == WRITE_SUBMITTED);
+@@ -1958,9 +1977,16 @@
+     else if (!capture->active) result = RC_REGISTRY_INVALID;
+     else if (r->stats.fail_closed || !read_position_open(r, read)) result = RC_REGISTRY_BLOCKED;
+     GpuCaptureBlocker blocker = {.read = read, .ordered = 1, .classify = evidence != NULL};
++#ifndef RC_REGISTRY_SINGLE_THREADED
++    blocker.trace = blocker.classify && read.scene <= 10 && read.ordinal <= 1400 &&
++        rt_knob("PROBE_ORDERED_UNIFORM_ORIGIN", "0") == 1;
++#endif
+     for (uint32_t i = 0; i < count && result == RC_REGISTRY_OK; i++) {
+         if (!gpu_capture_covers(capture, ranges[i])) result = RC_REGISTRY_INVALID;
+-        else if (authority_overlaps(r, ranges[i], gpu_capture_live_blocker, &blocker)) result = RC_REGISTRY_BLOCKED;
++        else {
++            blocker.request = ranges[i];
++            if (authority_overlaps(r, ranges[i], gpu_capture_live_blocker, &blocker)) result = RC_REGISTRY_BLOCKED;
++        }
+     }
+     if (result == RC_REGISTRY_OK && blocker.blocked) {
+         result = RC_REGISTRY_BLOCKED;

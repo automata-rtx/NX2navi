@@ -1,0 +1,135 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -9062,6 +9062,39 @@
+ 
+ int vk_texture_alias_sample_current_locked(int logical, VkTextureAliasRead *alias) {
+     return image_alias_sample_receiver_locked(logical, alias) && vk_texture_alias_read_current(alias);
++}
++
++static void image_alias_pool_member_locked(uint64_t pool, int native, VkAliasPoolMember visit, void *opaque) {
++    const int logical = vk_texture_pool_logical_locked(pool, native);
++    if (logical < 0) return;
++    const TextureRegistration *history;
++    int selected;
++    if (texture_registration_resolve(logical, &history, &selected) != VK_TEXTURE_REGISTRATION_CURRENT ||
++        selected != native) return;
++    const TexSlot *slot = &tslots[native];
++    const Tex *entry = image_alias_sample_entry_locked(slot, native);
++    if (!entry || !entry->alias_fragment_owner || !slot->registration || slot->finalized) return;
++    VkTextureSample sample = {.image = &entry->pub, .registration = slot->registration->handle.id, .native_slot = native};
++    slot_result_view(slot, entry, &sample.view, &sample.has_view);
++    visit(logical, &sample, opaque);
++}
++
++void vk_texture_alias_pool_members_locked(uint64_t pool, VkAliasPoolMember visit, void *opaque) {
++    if (!slot_next || !alias_fragment_owners.n) return;
++    uint64_t visited[AGEN_N / 64] = {0};
++    for (uint32_t i = 0; i < alias_fragment_owners.cap; ++i) {
++        const Tex *entry = alias_fragment_owners.vals[i];
++        if (!entry) continue;
++        const uint32_t bucket = agen_idx(entry->pub.addr);
++        const uint64_t bit = UINT64_C(1) << (bucket % 64);
++        if (visited[bucket / 64] & bit) continue;
++        visited[bucket / 64] |= bit;
++        for (int native = bucket_head[bucket]; native >= 0; native = slot_next[native])
++            image_alias_pool_member_locked(pool, native, visit, opaque);
++        for (int group = bucket_ghead[bucket]; group >= 0; group = grp[group].gnext)
++            for (int native = grp[group].pub.head; native >= 0; native = slot_next[native])
++                image_alias_pool_member_locked(pool, native, visit, opaque);
++    }
+ }
+ 
+ int vk_texture_alias_published_current_locked(int logical, VkTextureAliasRead *alias, RcRegistryPosition read) {
+--- a/runtime/texture_resource.h
++++ b/runtime/texture_resource.h
+@@ -82,6 +82,8 @@
+ int vk_texture_alias_sample_capture_locked(int logical, VkTextureAliasRead **, VkTextureSample *, VkTexImage *shape, int force);
+ int vk_texture_alias_sample_current_locked(int logical, VkTextureAliasRead *);
+ int vk_texture_alias_published_current_locked(int logical, VkTextureAliasRead *, RcRegistryPosition read);
++typedef void (*VkAliasPoolMember)(int logical, const VkTextureSample *, void *);
++void vk_texture_alias_pool_members_locked(uint64_t pool, VkAliasPoolMember, void *);
+ VkTextureAliasRead *vk_texture_publication_alias_locked(const TextureImagePublication *, uint32_t descriptor, VkImage);
+ int vk_texture_publication_retain_alias_locked(TextureImagePublication *, uint32_t descriptor, VkImage, VkTextureAliasRead *);
+ 
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -10815,6 +10815,25 @@
+     return VK_EXEC_GRAPHICS_READY;
+ }
+ 
++static void graphics_pool_plan_dynamic_alias(int logical, const VkTextureSample *sample, void *opaque) {
++    GraphicsPoolRestore *request = opaque;
++    if (request->aliases->refused || pool_alias_member(request->aliases, (uint32_t)logical)) return;
++    const TextureImagePublication *images = pool_member_installed_images();
++    uint32_t needed = 0;
++    int stale_reconstruction = 0;
++    for (uint32_t k = 0; k < VK_POOL_KINDS; ++k) if (request->kinds >> k & 1) {
++        ViewKey key;
++        if (!texture_view_key(sample->image, &sample->view, sample->has_view, pool_kind_type(k), 0, &key)) continue;
++        const uint32_t index = k * VK_POOL_TEX + logical;
++        const VkImage image = PL.image[index];
++        VkTextureAliasRead *alias = vk_texture_publication_alias_locked(images, index, image);
++        if (alias && vk_texture_alias_published_current_locked(logical, alias, request->read)) continue;
++        needed |= 1u << k;
++        stale_reconstruction |= alias != NULL;
++    }
++    if (needed) pool_need_alias_locked(request, (uint32_t)logical, (uint32_t)__builtin_ctz(needed), stale_reconstruction);
++}
++
+ static int graphics_pool_alias_pending(const PoolAliases *aliases) {
+     for (uint32_t i = 0; i < aliases->count; ++i)
+         if (!aliases->members[i].installed) return 1;
+@@ -10849,6 +10868,7 @@
+                                                .native_slot = member->sample.native_slot};
+         PL.ps[id].selected_kinds = member->kinds;
+         PL.tok[id] = pool_slot_token((int)id);
++        pool_sample_availability(id, 0);
+         for (uint32_t k = 0; k < VK_POOL_KINDS; ++k)
+             if (views[i][k]) pool_set_image(k, id, member->image.image, views[i][k]);
+         member->installed = 1;
+@@ -10856,6 +10876,16 @@
+     if (exact) {
+         pool_flush();
+         PL.set_synced[PL.cur] = PL.logn;
++        if (PL.set_registration_gone[PL.cur] && !PL.registration_gone[PL.set_registration_gone[PL.cur] - 1]) {
++            PL.set_registration_gone[PL.cur] = 0;
++            PL.set_registration_missing[PL.cur] = 0;
++            if (PL.registration_gone_count)
++                for (uint32_t id = 0; id < (uint32_t)PL.registration_live; ++id) if (PL.registration_gone[id]) {
++                    PL.set_registration_gone[PL.cur] = id + 1;
++                    PL.set_registration_missing[PL.cur] = PL.registration_gone[id];
++                    break;
++                }
++        }
+     }
+     vk_texture_unlock();
+     return exact;
+@@ -10882,6 +10912,18 @@
+         RcRegistryPosition read = vk_exec_resource_position();
+         if (!rc_registry_position_valid(read)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+         plat_mutex_lock(&pool_mt);
++        GraphicsPoolRestore request = {.ex = ex, .kinds = kinds, .read = read, .indices = indices, .aliases = &aliases};
++        if (!indices) {
++            // A per-invocation shader can reach every current member in its declared kinds. Discover exact
++            // projected owners before legacy group/receipt shortcuts, even when the physical set is still cold.
++            vk_texture_lock();
++            vk_texture_alias_pool_members_locked(ex->tex_pool, graphics_pool_plan_dynamic_alias, &request);
++            vk_texture_unlock();
++        }
++        if (aliases.refused) {
++            plat_mutex_unlock(&pool_mt);
++            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        }
+         // A still installed physical set can answer these exact members even when an unrelated
+         // member prevents the aggregate order certificate.
+         if (indices && !graphics_pool_alias_pending(&aliases) && !vk_texture_deferred() && PL.cur_fence == ex->fence) {
+@@ -10922,8 +10964,7 @@
+             continue;
+         }
+ 
+-        GraphicsPoolRestore request = {.ex = ex, .kinds = kinds, .read = read, .target_set = next,
+-                                       .indices = indices, .aliases = &aliases};
++        request.target_set = next;
+         graphics_pool_restore = &request;
+         if (!current) pool_sync(ex);
+         if (aliases_pending && aliases.count && aliases.members[aliases.count - 1].image.image) {

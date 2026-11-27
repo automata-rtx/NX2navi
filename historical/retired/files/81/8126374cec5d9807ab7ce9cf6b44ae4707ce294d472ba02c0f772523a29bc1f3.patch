@@ -1,0 +1,181 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -1304,6 +1304,9 @@
+     // from the start of the set's descriptors. VK_NULL_HANDLE: the set is written with VkWriteDescriptorSet structs.
+     VkDescriptorUpdateTemplate tpl[2];
+     int pool;                              // a stage indexes the texture or sampler pool: bind set 2 (the pools)
++    // Owned compute source whose bytes exactly match the successfully created native shader module.
++    // A definite-effect analysis of any other source cannot describe this pipeline.
++    const GfxShader *compute_effect_shader;
+ } VkPipeInfo;
+ // One descriptor of the packed array a descriptor update template reads (VkPipeInfo.tpl), 24 bytes for every type; the
+ // bytes a type leaves unused are zero, so equal descriptors compare equal byte for byte.
+--- a/runtime/vk_pipeline.c
++++ b/runtime/vk_pipeline.c
+@@ -2602,7 +2602,8 @@
+ }
+ 
+ // early_ok: a fragment shader whose pipeline has no alpha to coverage (spirv_pool_mark)
+-static VkShaderModule make_module_status(const uint32_t *w, uint64_t words, int early_ok, VkResult *status) {
++static VkShaderModule make_module_status(const uint32_t *w, uint64_t words, int early_ok, VkResult *status,
++                                         int *exact_source) {
+     const uint32_t *orig_w = w;   // for the log of a module the marks cannot take
+     uint64_t orig_words = words, fixed_n = 0;
+     uint32_t *fixed = spirv_fixup(w, words, &fixed_n);
+@@ -2670,6 +2671,9 @@
+     VkShaderModule m = VK_NULL_HANDLE;
+     VkResult r = pipe_budget_enter_native() ? vkCreateShaderModule(P.device, &ci, NULL, &m)
+                                            : VK_ERROR_INITIALIZATION_FAILED;
++    if (exact_source)
++        *exact_source = r == VK_SUCCESS && m && words == orig_words &&
++                        (w == orig_w || memcmp(w, orig_w, ci.codeSize) == 0);
+     free(fixed);
+     vk_device_lost_check(r, "creating a pipeline shader module");
+     if (status) *status = r;
+@@ -2677,7 +2681,7 @@
+ }
+ 
+ static VkShaderModule make_module(const uint32_t *w, uint64_t words, int early_ok) {
+-    return make_module_status(w, words, early_ok, NULL);
++    return make_module_status(w, words, early_ok, NULL, NULL);
+ }
+ 
+ // ---- descriptor layouts
+@@ -5837,7 +5841,9 @@
+ // A compute pipeline for cs in layout l; VK_NULL_HANDLE on failure. No lock needed (P.cache is driver-synchronised).
+ // cached_only (needs P.cache_control): from P.cache or the driver's own disk cache, never compiled; VK_NULL_HANDLE when
+ // neither holds it (the driver returns VK_PIPELINE_COMPILE_REQUIRED, a success code, with no pipeline).
+-static VkPipeline compute_create_admitted(const GfxShader *cs, const Layout *l, int cached_only, VkResult *status) {
++static VkPipeline compute_create_admitted(const GfxShader *cs, const Layout *l, int cached_only,
++                                          VkResult *status, int *exact_effects) {
++    if (exact_effects) *exact_effects = 0;
+     uint64_t words;
+     const uint32_t *code = gfx_shader_spirv(cs, &words);
+     uint64_t ow = 0;
+@@ -5846,7 +5852,9 @@
+     uint32_t *fog = spirv_fog_keep_froxels(code, words);
+     if (fog) free(over), over = fog, code = fog;
+     VkResult result;
+-    VkShaderModule m = make_module_status(code, words, 0, &result);
++    int exact_module = 0;
++    VkShaderModule m = make_module_status(code, words, 0, &result,
++                                          exact_effects && !over ? &exact_module : NULL);
+     if (!m) {
+         if (status) *status = result == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : result;
+         free(over);
+@@ -5873,6 +5881,7 @@
+     result = pipe_create(2, &ci, &pipe);
+     if (result != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+     if (status) *status = !pipe && result == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : result;
++    if (exact_effects) *exact_effects = pipe && exact_module;
+     plat_crash_context(NULL);
+     if (pipe) fb_note(FB_COMPUTE, &fb);
+     cc_hit = !pipe ? -1 : pb_last ? 1
+@@ -5892,12 +5901,13 @@
+     return !cached_only && words > 512u * 1024u ? GATE_BIG_MB : PIPE_BUDGET_MB;
+ }
+ 
+-static VkPipeline compute_create(const GfxShader *cs, const Layout *l, int cached_only) {
++static VkPipeline compute_create(const GfxShader *cs, const Layout *l, int cached_only, int *exact_effects) {
++    if (exact_effects) *exact_effects = 0;
+     uint64_t words = 0;
+     (void)gfx_shader_spirv(cs, &words);
+     int owned = pipe_budget_begin(compute_budget_mb(words, cached_only));
+     if (owned < 0) return VK_NULL_HANDLE;
+-    VkPipeline pipe = compute_create_admitted(cs, l, cached_only, NULL);
++    VkPipeline pipe = compute_create_admitted(cs, l, cached_only, NULL, exact_effects);
+     pipe_budget_end(owned);
+     return pipe;
+ }
+@@ -6440,7 +6450,7 @@
+ }
+ 
+ static Pipe *compute_publish_locked(const ComputeKey *key, uint64_t hash, VkPipeline pipeline,
+-                                    const Layout *layout, const Bindings *bindings) {
++                                    const Layout *layout, const Bindings *bindings, int exact_effects) {
+     Pipe *p = pipe_add(key, sizeof *key, hash, pipeline, layout, bindings, VK_PIPELINE_BIND_POINT_COMPUTE, 0);
+     if (p && pipeline && p->info.n_bindings != bindings->n) {
+         // pipe_add inserted this record at the head under this lock. Do not publish an incomplete descriptor layout.
+@@ -6449,6 +6459,7 @@
+         free(p);
+         return NULL;
+     }
++    if (p && pipeline && exact_effects) p->info.compute_effect_shader = key->cs;
+     return p;
+ }
+ 
+@@ -6508,7 +6519,7 @@
+     Layout *layout = compute_layout(cs, &bindings, &why);
+     if (!layout) {
+         if (!pipe_budget_stopped()) {
+-            compute_publish_locked(&key, hash, VK_NULL_HANDLE, NULL, NULL);
++            compute_publish_locked(&key, hash, VK_NULL_HANDLE, NULL, NULL, 0);
+             P.stats.failures++;
+         }
+         plat_mutex_unlock(&P.lock);
+@@ -6523,7 +6534,8 @@
+     uint64_t perf = perf_begin();
+     double started = now_ms();
+     VkResult native_result;
+-    VkPipeline made = compute_create_admitted(cs, layout, 0, &native_result);
++    int exact_effects;
++    VkPipeline made = compute_create_admitted(cs, layout, 0, &native_result, &exact_effects);
+     double elapsed = now_ms() - started;
+     int hit = cc_hit;
+     perf_end(PERF_PIPE, perf);
+@@ -6536,7 +6548,7 @@
+         if (made && !vk_device_is_lost()) vkDestroyPipeline(P.device, made, NULL);
+         return compute_stopped(pending);
+     }
+-    Pipe *p = compute_publish_locked(&key, hash, made, made ? layout : NULL, made ? &bindings : NULL);
++    Pipe *p = compute_publish_locked(&key, hash, made, made ? layout : NULL, made ? &bindings : NULL, exact_effects);
+     if (p && made) {
+         cf_note(elapsed, hit);
+         P.stats.compute++;
+@@ -6807,7 +6819,8 @@
+         }
+         double t0 = now_ms();
+         own_cache = own;   // without one the build goes into P.cache as before
+-        VkPipeline pipe = compute_create(cs, l, 0);
++        int exact_effects;
++        VkPipeline pipe = compute_create(cs, l, 0, &exact_effects);
+         own_cache = VK_NULL_HANDLE;
+         double ms = now_ms() - t0;
+         gate_leave(held);
+@@ -6826,7 +6839,7 @@
+         }
+         Pipe *e = NULL;
+         if (pipe && !pipe_find(&k, sizeof k, h) &&
+-            (e = compute_publish_locked(&k, h, pipe, l, &B))) {
++            (e = compute_publish_locked(&k, h, pipe, l, &B, exact_effects))) {
+             e->pre = 1;
+             P.stats.compute++;
+         } else if (pipe) {   // The ready record could not be published.
+@@ -6914,7 +6927,8 @@
+     } else if (LB.idle) {
+         plat_thread_priority(PLAT_PRIO_NORMAL);
+     }
+-    VkPipeline pipe = compute_create(cs, l, big);
++    int exact_effects;
++    VkPipeline pipe = compute_create(cs, l, big, &exact_effects);
+     gate_leave(held);
+     double ms = now_ms() - t0;
+     int compiled = pipe && cc_hit != 1, kept = 0;
+@@ -6929,7 +6943,7 @@
+     if (pipe && pipe_find(&k, sizeof k, h)) {
+         vkDestroyPipeline(P.device, pipe, NULL);
+         have = 1;
+-    } else if (pipe && keep && (e = compute_publish_locked(&k, h, pipe, l, &B))) {
++    } else if (pipe && keep && (e = compute_publish_locked(&k, h, pipe, l, &B, exact_effects))) {
+         e->pre = 1, kept = 1;
+         P.stats.compute++;
+     } else if (pipe) {
+@@ -7723,7 +7737,7 @@
+             Layout *l = compute_layout(sh, &B, &why);
+             lb_unlock();
+             double t0 = now_ms();
+-            VkPipeline pipe = l ? compute_create(sh, l, 0) : VK_NULL_HANDLE;
++            VkPipeline pipe = l ? compute_create(sh, l, 0, NULL) : VK_NULL_HANDLE;
+             if (pipe) vkDestroyPipeline(P.device, pipe, NULL);
+             if (!pipe_budget_stopped()) lb_count(2, pipe ? 3 : 2, now_ms() - t0);
+         } else if (st == GFX_STAGE_VS || st == GFX_STAGE_FS) {

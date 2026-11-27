@@ -1,0 +1,4 @@
+diagnostic-next7-field-texture-source/archive-overlay/runtime/vk_texture.c	files/2c/2cf86e06c408c0ad95921d6a637cf4689bc85ea47ec7ab918b88843cc1122d0c.c
+diagnostic-next7-field-texture-source/probe-only.patch	files/60/605db0b0aa3613c836ebf9edc88a80acd2be926986c1b5eb2a63a67c98a108ab.patch
+diagnostic-next7-field-texture-source/run_correctness.py	files/19/19a0786c851c5ad76712fd3767ac8c3d51cf34539b38cdc237eb2dff4aa82884.py
+diagnostic-next7-field-texture-source/terminal_report.py	files/59/59e4f06195c1a73678e25ad5c6c12ea03807eca4292793cdd7d2aac56e0eddcf.py

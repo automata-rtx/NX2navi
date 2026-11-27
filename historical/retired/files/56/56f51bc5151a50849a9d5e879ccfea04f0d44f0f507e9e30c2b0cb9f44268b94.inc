@@ -1,0 +1,106 @@
+static int cpu_sample_binding(const VkPipeBinding *binding) {
+    return binding->kind == GFX_RES_TEX && binding->res->type == 3 &&
+        (binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+         binding->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+}
+
+static int cpu_sample_draw_candidate(const VkExec *ex, const VkPipeInfo *info) {
+    if (info->bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS || vk_dlaa_swap_img ||
+        ex->dc->mo_ovr_on || ex->dc->sf_mvprev || ex->tonemap_extent.width) return 0;
+    int candidate = 0;
+    vk_texture_lock();
+    for (uint32_t i = 0; !candidate && i < info->n_bindings; i++) {
+        const VkPipeBinding *binding = &info->bindings[i];
+        if (!cpu_sample_binding(binding)) continue;
+        int stage = nvn_stage_of(binding->stage);
+        uint32_t count = binding->count ? binding->count : 1;
+        for (uint32_t k = 0; !candidate && k < count; k++) {
+            int64_t slot = (int64_t)binding->res->slot + k;
+            uint64_t handle = slot >= 0 && slot < 128 ? ex->tex[stage][slot] : 0;
+            candidate = handle && vk_cpu_sample_candidate_locked(NVN_HANDLE_TEX(handle));
+        }
+    }
+    vk_texture_unlock();
+    return candidate;
+}
+
+static void cpu_sample_draw_release(DrawCtx *draw) {
+    if (!draw->cpu_sample_count) return;
+    vk_texture_lock();
+    for (uint32_t i = 0; i < draw->cpu_sample_count; i++)
+        vk_cpu_sample_release_locked(&draw->cpu_samples[i].read);
+    vk_texture_unlock();
+    draw->cpu_sample_count = 0;
+}
+
+static VkTextureSampleStatus cpu_sample_bind_locked(VkExec *ex, const VkPipeBinding *binding, uint64_t handle,
+    uint32_t descriptor, VkDescSlot *out) {
+    if (!handle || !cpu_sample_binding(binding)) return VK_TEXTURE_SAMPLE_FALLBACK;
+    VkTextureSample sample;
+    VkCpuSampleRead read;
+    VkTextureSampleStatus status = vk_cpu_sample_prepare_locked(NVN_HANDLE_TEX(handle), &sample, &read);
+    if (status != VK_TEXTURE_SAMPLE_READY) return status;
+    VkImage actual = VK_NULL_HANDLE;
+    read.view = get_view_actual(ex, sample.image, &sample.view, sample.has_view, binding->res->type, 0, &actual, 1);
+    if (!read.view || actual != read.image || (ex->nfbl && in_fbl(ex, actual))) {
+        vk_cpu_sample_release_locked(&read);
+        return VK_TEXTURE_SAMPLE_UNAVAILABLE;
+    }
+    VkSampler sampler = binding->res->separate ? VK_NULL_HANDLE : vk_sampler_by_id_locked((int)(handle >> 20 & 0xfff));
+    if (!sampler && !binding->res->separate) sampler = Z.samp;
+    *out = (VkDescSlot){.image = {sampler, read.view, VK_IMAGE_LAYOUT_GENERAL}};
+    DrawCtx *draw = ex->dc;
+    if (draw->cpu_sample_count == draw->cpu_sample_capacity) {
+        uint32_t capacity = draw->cpu_sample_capacity ? draw->cpu_sample_capacity * 2 : 4;
+        CpuDrawSample *samples = realloc(draw->cpu_samples, capacity * sizeof *samples);
+        if (!samples) rt_fatal("vk: allocating direct CPU sample receipts");
+        draw->cpu_samples = samples;
+        draw->cpu_sample_capacity = capacity;
+    }
+    draw->cpu_samples[draw->cpu_sample_count++] = (CpuDrawSample){.read = read, .descriptor = descriptor};
+    draw->bind_images[descriptor] = actual;
+    return VK_TEXTURE_SAMPLE_READY;
+}
+
+static void cpu_sample_before_draw(const VkExec *ex) {
+    const DrawCtx *draw = ex->dc;
+    if (!draw->cpu_sample_count) return;
+    int recordable = 1;
+    vk_texture_lock();
+    for (uint32_t i = 0; recordable && i < draw->cpu_sample_count; i++) {
+        const CpuDrawSample *binding = &draw->cpu_samples[i];
+        recordable = draw->bind_images[binding->descriptor] == binding->read.image &&
+            draw->bind_d[binding->descriptor].image.imageView == binding->read.view &&
+            draw->bind_d[binding->descriptor].image.imageLayout == VK_IMAGE_LAYOUT_GENERAL &&
+            vk_cpu_sample_recordable_locked(&binding->read);
+    }
+    vk_texture_unlock();
+    if (!recordable) rt_fatal("vk: recorded descriptor lost its acquired CPU sample version");
+}
+
+static void cpu_sample_draw_issued(VkExec *ex) {
+    DrawCtx *draw = ex->dc;
+    if (!draw->cpu_sample_count) return;
+    static uint64_t reported_frame = UINT64_MAX;
+    static unsigned reports;
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if ((__atomic_load_n(&reports, __ATOMIC_RELAXED) < 4 || !(frame % 60)) &&
+        __atomic_exchange_n(&reported_frame, frame, __ATOMIC_RELAXED) != frame &&
+        __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 512) {
+        const VkCpuSampleRead *read = &draw->cpu_samples[0].read;
+        RcRegistryPosition position = read->position;
+        static const char *const material_paths[] = {"reuse", "upload", "restore"};
+        rt_log("resource-core cpu-sample issued frame=%llu scene=%llu ordinal=%llu slot=%d serial=%llu "
+               "registration=%llu backing=%#llx offset=%#llx address=%#llx mapping=%llu version=%llu "
+               "image=%#llx view=%#llx instance=%llu upload=%llu fence=%llu format=BC4_UNORM block_bytes=8 reads=%u "
+               "producer=clear capture=tracked-hold material=%s",
+            (unsigned long long)frame, (unsigned long long)position.scene, (unsigned long long)position.ordinal,
+            read->slot, (unsigned long long)read->serial, (unsigned long long)read->registration,
+            (unsigned long long)(uintptr_t)read->backing_buffer, (unsigned long long)read->backing_offset,
+            (unsigned long long)read->address, (unsigned long long)read->mapping, (unsigned long long)read->version.id,
+            (unsigned long long)(uintptr_t)read->image, (unsigned long long)(uintptr_t)read->view,
+            (unsigned long long)read->instance, (unsigned long long)read->upload,
+            (unsigned long long)vk_exec_recording_fence(), draw->cpu_sample_count, material_paths[read->material_path]);
+    }
+    cpu_sample_draw_release(draw);
+}

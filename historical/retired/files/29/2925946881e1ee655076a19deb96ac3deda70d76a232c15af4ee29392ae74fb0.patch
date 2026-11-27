@@ -1,0 +1,60 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8907,6 +8907,29 @@
+     return 0;
+ }
+ 
++static RcRegistryResult image_alias_probe_capture_limit(const VkTextureAliasRead *alias,
++    const VkTextureAliasFailure *failure, const char *reason, const VkTexImage *donor,
++    uint64_t donor_stage, uint64_t donor_guest) {
++    if (failure)
++        rt_log("vk: image alias capture capacity read=%llu/%llu reason=%s sources=%u source_limit=%u fragments=%u "
++               "demands=%u raw_copies=%u stage=%llu workspace=%llu byte_limit=%u receiver=%ux%ux%u "
++               "receiver_levels=%u receiver_layers=%u receiver_format=%u receiver_guest=%llu receiver_upload=%llu "
++               "donor=%p donor_size=%ux%ux%u donor_levels=%u donor_layers=%u donor_format=%u "
++               "donor_stage=%llu donor_guest=%llu demand=%u output=%llu/%llu",
++               (unsigned long long)alias->read.scene, (unsigned long long)alias->read.ordinal, reason,
++               alias->source_count, IMAGE_ALIAS_MAX_SOURCES, alias->fragment_count, alias->demand_count,
++               alias->buffer_count, (unsigned long long)alias->stage_bytes, (unsigned long long)alias->workspace_bytes,
++               VK_TEXTURE_ALIAS_MAX_BYTES, alias->result.width, alias->result.height, alias->result.depth,
++               alias->result.levels, alias->result.layers, (unsigned)alias->result.format,
++               (unsigned long long)alias->guest_bytes, (unsigned long long)alias->receiver_layout.bytes,
++               donor ? (void *)donor->image : NULL, donor ? donor->width : 0, donor ? donor->height : 0,
++               donor ? donor->depth : 0, donor ? donor->levels : 0, donor ? donor->layers : 0,
++               donor ? (unsigned)donor->format : 0, (unsigned long long)donor_stage, (unsigned long long)donor_guest,
++               failure->coverage.demand, (unsigned long long)failure->coverage.selected_output.scene,
++               (unsigned long long)failure->coverage.selected_output.ordinal);
++    return RC_REGISTRY_CAPACITY;
++}
++
+ static RcRegistryResult image_alias_capture_sources(VkTextureAliasRead *alias, int retain, VkTextureAliasFailure *failure) {
+     uint32_t raw = 0;
+     for (uint32_t i = 0; i < alias->fragment_count; i++)
+@@ -8949,8 +8972,11 @@
+                 failure->coverage = (RcRegistryNativeImageFailure){.interval = failure->receiver,
+                     .selected = f->binding, .selected_output = f->output, .demand = f->demand};
+             }
+-            if (known == IMAGE_ALIAS_MAX_SOURCES) return RC_REGISTRY_CAPACITY;
+             const Tex *entry = owner ? owner->entry : nvn_hm_get(&bound_alias_owners, &image);
++            if (known == IMAGE_ALIAS_MAX_SOURCES)
++                return image_alias_probe_capture_limit(alias, failure, "distinct-source-count",
++                    entry ? &entry->pub : owner ? &owner->image : NULL, 0,
++                    entry ? entry->t.L.size : owner ? owner->guest_bytes : 0);
+             ImageAliasSource *source = &alias->sources[known];
+             if (owner ? (entry ? !image_alias_source_current(entry) : !owner->allocation) :
+                 !image_alias_bound_depth_current(entry, image)) return RC_REGISTRY_STALE;
+@@ -8964,8 +8990,12 @@
+             source->stage_offset = (alias->stage_bytes + 15) & ~UINT64_C(15);
+             source->workspace_offset = alias->workspace_bytes;
+             if (source->stage_offset > VK_TEXTURE_ALIAS_MAX_BYTES ||
+-                source->layout.bytes > VK_TEXTURE_ALIAS_MAX_BYTES - source->stage_offset ||
+-                source->guest_bytes > VK_TEXTURE_ALIAS_MAX_BYTES - alias->workspace_bytes) return RC_REGISTRY_CAPACITY;
++                source->layout.bytes > VK_TEXTURE_ALIAS_MAX_BYTES - source->stage_offset)
++                return image_alias_probe_capture_limit(alias, failure, "combined-source-staging", shape,
++                    source->layout.bytes, source->guest_bytes);
++            if (source->guest_bytes > VK_TEXTURE_ALIAS_MAX_BYTES - alias->workspace_bytes)
++                return image_alias_probe_capture_limit(alias, failure, "combined-guest-workspace", shape,
++                    source->layout.bytes, source->guest_bytes);
+             alias->stage_bytes = source->stage_offset + source->layout.bytes;
+             alias->workspace_bytes += source->guest_bytes;
+             source->image = *shape;

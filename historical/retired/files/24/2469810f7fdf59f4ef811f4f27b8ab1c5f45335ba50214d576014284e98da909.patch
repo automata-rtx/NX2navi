@@ -1,0 +1,145 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -13761,6 +13761,123 @@
+     return pool_prepare_indices(ex,kinds,out,ordered,allow_prefix,attempted,pending,pass,NULL,NULL);
+ }
+ 
++
++static void graphics_probe_comparison_indices(VkExec *ex, VkExecGraphicsDraw *draw,
++    const GfxShader *const shaders[3], VkExecGraphicsResult result) {
++    static int observed;
++    const VkExecPreparationFailure *failure = vk_exec_graphics_failure(draw);
++    if (observed || result != VK_EXEC_GRAPHICS_UNAVAILABLE || !failure ||
++        failure->owner != VK_EXEC_PREPARATION_POOL_IMAGE || failure->reason != VK_EXEC_PREPARATION_ATTACHMENT ||
++        failure->role != 10 || !shaders[1]) return;
++    observed = 1;
++    const RcRegistryPosition read = draw->read_position;
++    uint64_t words = 0;
++    const uint32_t *spirv = gfx_shader_spirv(shaders[1], &words);
++    if (!spirv || words > SIZE_MAX / sizeof *spirv) return;
++    uint8_t digest[32];
++    char hash[65];
++    rt_sha256(spirv, words * sizeof *spirv, digest);
++    for (unsigned i = 0; i < sizeof digest; i++) snprintf(hash + i * 2, 3, "%02x", digest[i]);
++    const char *expected = "8099fdf9d804279027c38a437846ea8ddfb561910a73231ee4808697ab8b58f8";
++    const int selected_module = !strcmp(hash, expected);
++    const uint32_t other_kinds = vk_exec_pool_shader_kinds(shaders[0]) | vk_exec_pool_shader_kinds(shaders[2]);
++    const uint32_t fs_kinds = vk_exec_pool_shader_kinds(shaders[1]);
++    rt_log("vk: comparison selector module read=%llu/%llu program=%llu op=%d source-sha256=%s "
++           "attested=%d fs-kinds=%#x other-kinds=%#x refused-slot=%u robust-storage-align=%llu",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++        (unsigned long long)(ex->prog ? ex->prog->serial : 0), draw->opcode, hash, selected_module,
++        fs_kinds, other_kinds, failure->slot, (unsigned long long)vk_caps.storage_write_alignment);
++    if (!selected_module || other_kinds || fs_kinds != (1u << 10) ||
++        rc_registry_position_compare(read, vk_exec_resource_position()) ||
++        !rc_registry_provisional_read_current(rc_registry_runtime(), read)) return;
++    const GfxShaderRes *ssbo, *textures;
++    const int buffers = gfx_shader_resources(shaders[1], GFX_RES_SSBO, &ssbo);
++    const int count = gfx_shader_resources(shaders[1], GFX_RES_TEX, &textures);
++    const GfxShaderRes *selector = NULL;
++    unsigned tex_pool = 0, sampler_pool = 0;
++    for (int i = 0; i < buffers; i++) {
++        if (ssbo[i].set == 0 && ssbo[i].binding == 21 && !(ssbo[i].flags & 1)) selector = &ssbo[i];
++    }
++    for (int i = 0; i < count; i++) {
++        if (textures[i].pool == 1)
++            tex_pool += textures[i].binding == 23 && textures[i].type == 0x403 && textures[i].separate &&
++                        textures[i].count == VK_POOL_TEX ? 1u : 2u;
++        if (textures[i].pool == 2)
++            sampler_pool += textures[i].binding == 24 && textures[i].count == VK_POOL_SAMP ? 1u : 2u;
++    }
++    if (!selector || tex_pool != 1 || sampler_pool != 1) {
++        rt_log("vk: comparison selector input stage=selected-bindings tex=%u sampler=%u binding21=%d",
++            tex_pool, sampler_pool, selector != NULL);
++        return;
++    }
++    const p_bind_buf *bound = effect_storage_fixed(ex, NVN_STAGE_FS, selector);
++    EffectStorageCapture source = {0};
++    const unsigned limit = 1u << 20;
++    if (!bound || bound->size > limit ||
++        !effect_storage_capture_span(selector, bound->addr, bound->size, VK_MEM_MIRROR_EXISTING, &source)) {
++        rt_log("vk: comparison selector input stage=exact-native-span set=0 binding=21 addr=0x%llx size=0x%llx",
++            (unsigned long long)(bound ? bound->addr : 0), (unsigned long long)(bound ? bound->size : 0));
++        return;
++    }
++    const RcInterval range = source.mapped[0];
++    VkExecHostInputRead host = {0};
++    const int robust = vk_caps.storage_write_alignment && !(source.size & 3);
++    const int geometry = source.size <= limit && !(source.addr & 3) && !(source.size & 3) &&
++        source.addr <= bound->addr && source.size >= bound->addr - source.addr &&
++        source.size - (bound->addr - source.addr) == bound->size;
++    VkExecHostInputResult available = geometry && source.visible ?
++        vk_exec_host_input_begin(source.native, &source.span, source.addr, source.size, read, &host)
++        : VK_EXEC_HOST_INPUT_UNSUPPORTED;
++    uint8_t texture_slots[VK_POOL_TEX / 8] = {0};
++    uint8_t sampler_slots[VK_POOL_SAMP / 8] = {0};
++    if (available == VK_EXEC_HOST_INPUT_READY) {
++        for (uint64_t offset = 0; offset < source.size; offset += sizeof(uint32_t)) {
++            uint32_t handle;
++            memcpy(&handle, host.bytes + offset, sizeof handle);
++            uint32_t texture = handle & UINT32_C(0xfffff), sampler = handle >> 20;
++            if (texture >= VK_POOL_TEX) texture = VK_POOL_TEX - 1;
++            if (sampler >= VK_POOL_SAMP) sampler = VK_POOL_SAMP - 1;
++            texture_slots[texture / 8] |= 1u << (texture % 8);
++            sampler_slots[sampler / 8] |= 1u << (sampler % 8);
++        }
++        available = vk_exec_host_input_finish(&host);
++    }
++    if (robust) {
++        texture_slots[0] |= 1u;
++        sampler_slots[0] |= 1u;
++    }
++    const int complete = available == VK_EXEC_HOST_INPUT_READY && robust &&
++        !rc_registry_position_compare(read, vk_exec_resource_position()) &&
++        vk_mem_span_capture_current(source.native, &source.span);
++    const int included = complete && failure->slot < VK_POOL_TEX &&
++        (texture_slots[failure->slot / 8] >> (failure->slot % 8) & 1);
++    rt_log("vk: comparison selector input stage=host-read read=%llu/%llu set=0 binding=21 address=0x%llx "
++           "size=0x%llx buffer=%p offset=0x%llx mapping=%llu backing=%llu visible=%u provider=%u geometry=%d "
++           "status=%d gate=%s full-possible-set=%d refused-slot=%u included=%d",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)source.addr,
++        (unsigned long long)source.size, (void *)source.span.buffer, (unsigned long long)source.span.offset,
++        (unsigned long long)range.mapping, (unsigned long long)range.range.backing, source.visible, source.span.cls,
++        geometry, available, host.refusal ? host.refusal : "none", complete, failure->slot, included);
++    vk_mem_span_capture_release(&source.native);
++    free(source.mapped);
++    if (!complete) return;
++    const char *output = getenv("NX2NAVI_COMPARE_INDEX_INVENTORY_FILE");
++    if (!output || !*output) output = "comparison-index-inventory.tsv";
++    FILE *file = fopen(output, "wb");
++    if (!file) return;
++    fprintf(file, "# compare-index-inventory-v1\tread=%llu/%llu\tshader=%s\tset=0\tbinding=21\t"
++        "bytes=0x%llx\trefused=%u\tincluded=%d\nclass\tid\n",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, hash,
++        (unsigned long long)source.size, failure->slot, included);
++    for (uint32_t i = 0; i < VK_POOL_TEX; i++)
++        if (texture_slots[i / 8] >> (i % 8) & 1) fprintf(file, "texture\t%u\n", i);
++    for (uint32_t i = 0; i < VK_POOL_SAMP; i++)
++        if (sampler_slots[i / 8] >> (i % 8) & 1) fprintf(file, "sampler\t%u\n", i);
++    const int written = !ferror(file);
++    const int closed = !fclose(file);
++    rt_log("vk: comparison selector inventory complete=%d path=%s", written && closed, output);
++}
++
+ static VkExecGraphicsResult graphics_pool_prepare_whole(VkExec *ex, uint32_t kinds, VkExecGraphicsDraw *draw,
+     int allow_prefix, RcRegistryPosition attempted, VkExecGpaSampleScope **pending, VkExecGraphicsPass *pass) {
+     VkExecPreparationFailure failure;
+@@ -13920,6 +14037,7 @@
+         if (result == VK_EXEC_GRAPHICS_UNAVAILABLE && selected_failure.owner) failure = selected_failure;
+     }
+     if (failure.owner) vk_exec_graphics_failure_set(draw, &failure);
++    graphics_probe_comparison_indices(ex, draw, shaders, result);
+     int consumed = result == VK_EXEC_GRAPHICS_READY && draw->pool_grant && draw->pool_grant->finite;
+     vk_exec_pool_index_inputs_commit(draw, consumed);
+     return result;
+@@ -14481,7 +14599,9 @@
+     // them at the original read while the earlier prefix can still be handed.
+     result = graphics_required_device_inputs(ex, draw);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+-    return graphics_pool_prepare_whole(ex, kinds, draw, 1, prepare->attempted, prepare->pending, NULL);
++    result = graphics_pool_prepare_whole(ex, kinds, draw, 1, prepare->attempted, prepare->pending, NULL);
++    graphics_probe_comparison_indices(ex, draw, shaders, result);
++    return result;
+ }
+ 
+ static int prepare_draw_phase(VkExec *, int, int32_t, int, int, int, GraphicsCompatibilityPool *);

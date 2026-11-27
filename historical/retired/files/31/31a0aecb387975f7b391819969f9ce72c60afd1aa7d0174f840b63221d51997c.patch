@@ -1,0 +1,40 @@
+--- a/runtime/mesh_fb_probe.c
++++ b/runtime/mesh_fb_probe.c
+@@ -389,11 +389,11 @@
+     static uint32_t picture[TEX_W * TEX_H];
+     uint32_t texels[PIXELS], read[PIXELS];
+     const uint32_t canceled = vk_exec_probe_mfb_storage_canceled();
+-    for (unsigned cancel = 0; cancel < 2; ++cancel) {
+-        tex_t storage[TARGETS];
+-        VkImage prior[TARGETS];
++    tex_t fixtures[2][TARGETS];
++    for (unsigned round = 0; round < 2; ++round) {
++        tex_t *storage = fixtures[round];
+         for (unsigned t = 0; t < TARGETS; ++t) {
+-            const uint64_t off = 0x100000 + cancel * 0x30000 + t * 0x10000;
++            const uint64_t off = 0x100000 + round * 0x30000 + t * 0x10000;
+             storage[t] = (tex_t){.magic = NVN_TEX_MAGIC, .pool = pool, .pool_flags = pool->flags, .off = off,
+                 .mem = pool->mem + off, .serial = nvn_new_serial()};
+             storage[t].d.target = NVN_TEXTURE_TARGET_2D;
+@@ -406,14 +406,19 @@
+             CHECK(!nvn_swizzle(&storage[t].d, 0, 0, texels, SIDE * 4, storage[t].mem), "pack storage target %u", t);
+             b->guest_written((uintptr_t)storage[t].mem, storage[t].L.size);
+         }
+-        // Initialize the whole fixture before the first upload observes the host write-watch region.
++    }
++    // Both rounds share one host write-watch region. Seed all inputs before observing that region.
++    for (unsigned cancel = 0; cancel < 2; ++cancel) {
++        tex_t *storage = fixtures[cancel];
++        VkImage prior[TARGETS];
+         for (unsigned t = 0; t < TARGETS; ++t) {
+             b->read_texels(&storage[t], NULL, &all, (uint8_t *)read, SIDE * 4, sizeof read);
+             for (unsigned i = 0; i < PIXELS; ++i)
+                 CHECK(read[i] == seed + t * PIXELS + i, "storage target %u original texel %u reached its native image", t, i);
+             const VkTexImage *image = vk_texture_get(&storage[t]);
+             CHECK(image && image->image && !image->gpu_owned && (image->usage & VK_IMAGE_USAGE_STORAGE_BIT),
+-                  "storage target %u starts immutable with real storage usage", t);
++                  "storage round %u target %u starts immutable with real storage usage (image %p, owned %d, usage %#x)",
++                  cancel, t, image ? (void *)image->image : NULL, image ? image->gpu_owned : -1, image ? image->usage : 0);
+             prior[t] = image->image;
+             vk_texture_register(30 + t, &storage[t], NULL);
+         }

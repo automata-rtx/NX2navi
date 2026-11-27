@@ -1,0 +1,36 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -7259,6 +7259,13 @@
+     return NULL;
+ }
+ 
++static VkTextureSampleStatus graphics_sample_query_locked(int native, VkTextureSample *sample) {
++    VkTextureSampleStatus status = vk_texture_sample_query_locked(native, sample);
++    // The read-only provider fills the image and view. Keep the same exact native slot as the lookup.
++    if (status == VK_TEXTURE_SAMPLE_READY) sample->native_slot = native;
++    return status;
++}
++
+ static VkExecGraphicsResult graphics_feedback_select(VkExec *ex, VkExecGraphicsDraw *draw,
+     const VkExecGraphicsPassShape *shape, int ordered, RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+     int mode = vk_ctx()->feedback;
+@@ -7285,7 +7292,7 @@
+             int native = registered_slot_locked(logical);
+             if (historical == VK_TEXTURE_REGISTRATION_ABSENT || (!historical && native < 0)) continue;
+             VkTextureSampleStatus status = VK_TEXTURE_SAMPLE_FALLBACK;
+-            if (!historical && !resource->exact) status = vk_texture_sample_query_locked(native, &sample);
++            if (!historical && !resource->exact) status = graphics_sample_query_locked(native, &sample);
+             if (ordered && status != VK_TEXTURE_SAMPLE_READY)
+                 status = vk_texture_resolve_sample_locked(logical,
+                     VK_TEXTURE_READ_REQUIRED | (resource->exact ? VK_TEXTURE_READ_FORCE_COMPAT : 0), &sample);
+@@ -7305,10 +7312,6 @@
+                 (res_view_type(resource->type) == VK_IMAGE_VIEW_TYPE_3D && sample.image->type == VK_IMAGE_TYPE_2D)) {
+                 outcome = ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+                 break;
+-            }
+-            if (!ordered) {
+-                // Derive the qualified read key without promoting the query into an allocating lookup.
+-                sample.native_slot = native;
+             }
+             ViewKey key;
+             if (texture_view_key(sample.image, &sample.view, sample.has_view, resource->type, 0, &key)) {

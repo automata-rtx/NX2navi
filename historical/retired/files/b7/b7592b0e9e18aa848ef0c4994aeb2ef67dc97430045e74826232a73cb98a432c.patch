@@ -1,0 +1,106 @@
+diff --git a/runtime/vk_exec.c b/runtime/vk_exec.c
+index 3ce574d..7bf5a84 100644
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -945,6 +945,32 @@ static int target_same(const VkExecTarget *a, const VkExecTarget *b) {
+          a->bc_backing == b->bc_backing && a->bc_address == b->bc_address && a->bc_level == b->bc_level));
+ }
+ 
++int vk_exec_graphics_pass_reopen_match(const VkExecGraphicsPass *before, const VkExecGraphicsPass *after) {
++    if (!before || !after || before->fence != after->fence || memcmp(&before->rt, &after->rt, sizeof before->rt))
++        return 0;
++    const VkExecGraphicsPassShape *a = &before->shape, *b = &after->shape;
++    if (!a->in_pass || b->in_pass ||
++        memcmp(a->pass_color, b->pass_color, sizeof a->pass_color) || a->pass_depth != b->pass_depth ||
++        a->pass_stencil != b->pass_stencil || memcmp(a->pipe_color_fmt, b->pipe_color_fmt, sizeof a->pipe_color_fmt) ||
++        a->pipe_depth_fmt != b->pipe_depth_fmt || a->pass_w != b->pass_w || a->pass_h != b->pass_h ||
++        a->pass_layers != b->pass_layers || a->pass_scale != b->pass_scale || a->pass_ncolor != b->pass_ncolor ||
++        a->pass_samples != b->pass_samples || a->pass_noatt != b->pass_noatt ||
++        a->tonemap_extent.width != b->tonemap_extent.width || a->tonemap_extent.height != b->tonemap_extent.height ||
++        a->hud_alpha_attachment != b->hud_alpha_attachment || a->feedback_count != b->feedback_count ||
++        a->fbl_mask != b->fbl_mask || memcmp(a->feedback_images, b->feedback_images, sizeof a->feedback_images) ||
++        memcmp(a->feedback_aspects, b->feedback_aspects, sizeof a->feedback_aspects)) return 0;
++    for (unsigned i = 0; i < 8; ++i)
++        if (!target_same(&a->color[i], &b->color[i]) || a->color[i].exact_snapshot != b->color[i].exact_snapshot)
++            return 0;
++    return target_same(&a->depth, &b->depth) && a->depth.exact_snapshot == b->depth.exact_snapshot;
++}
++
++int vk_exec_graphics_pass_reopen_allowed(const VkExecGraphicsPass *pass) {
++    return pass && pass->shape.in_pass && !pass->hook_cb && !pass->barrier_cb &&
++        !pass->shape.tonemap_extent.width && !pass->shape.tonemap_extent.height &&
++        !pass->shape.hud_alpha_attachment;
++}
++
+ static int graphics_pass_hooks_active(void) {
+     return vk_contact_strength() || vk_dlaa_available() || vk_dlaa_swap_img;
+ }
+diff --git a/runtime/vk_exec.h b/runtime/vk_exec.h
+index 71a1975..38f9114 100644
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -318,6 +318,8 @@ VkExecGraphicsPassResult vk_exec_graphics_pass_capture_seeded(VkExec *, int allo
+ // pass without running hooks or recording. Activate only after the caller has closed the prior pass.
+ VkExecGraphicsPassResult vk_exec_graphics_pass_capture_reopen(VkExec *ex, int allow_ordered, VkExecGraphicsPass **out);
+ const VkExecGraphicsPassShape *vk_exec_graphics_pass_shape(const VkExecGraphicsPass *pass);
++int vk_exec_graphics_pass_reopen_match(const VkExecGraphicsPass *before, const VkExecGraphicsPass *after);
++int vk_exec_graphics_pass_reopen_allowed(const VkExecGraphicsPass *pass);
+ int vk_exec_graphics_pass_current(const VkExec *ex, const VkExecGraphicsPass *pass);
+ int vk_exec_graphics_pass_activate(VkExec *ex, VkExecGraphicsPass *pass);
+ void vk_exec_graphics_pass_cancel(VkExecGraphicsPass **pass);
+diff --git a/runtime/vk_exec_draw.c b/runtime/vk_exec_draw.c
+index 3517713..de43574 100644
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -12154,6 +12154,10 @@ static int graphics_draw_activate(VkExec *ex, VkExecGraphicsDraw *draw, VkExecPo
+         vk_exec_required_graphics_unavailable(ex, draw->opcode, "graphics draw activation has no Ready receipt");
+         return 0;
+     }
++    if (!graphics_ubo_merge_record_for_draw(ex, draw)) {
++        vk_exec_required_graphics_unavailable(ex, draw->opcode, "ordered uniform native fragments could not be copied before rendering");
++        return 0;
++    }
+     if (!graphics_vertices_record(ex, draw)) return 0;
+     if (draw->exact_index) {
+         if (!vk_mem_span_record_input(draw->index_hold, &draw->index)) {
+@@ -12169,10 +12173,6 @@ static int graphics_draw_activate(VkExec *ex, VkExecGraphicsDraw *draw, VkExecPo
+         }
+         vk_exec_record_native_input_provider(ex, &draw->indirect_hold);
+     }
+-    if (!graphics_ubo_merge_record_for_draw(ex, draw)) {
+-        vk_exec_required_graphics_unavailable(ex, draw->opcode, "ordered uniform native fragments could not be copied before rendering");
+-        return 0;
+-    }
+     draw->activated = 1;
+     if (draw->opcode == OP_DRAW_MESH_IND) {
+         if (!draw->exact_indirect) {
+@@ -17617,17 +17617,9 @@ static int graphics_ubo_merge_record_native(VkExec *ex, VkExecGraphicsScratch *g
+ 
+ static int graphics_ubo_merge_record_for_draw(VkExec *ex, VkExecGraphicsDraw *draw) {
+     if (!draw || !graphics_ubo_merge_has_native(draw->scratch)) return 1;
+-    if (!draw->pass) return 0;
+-    const VkExecGraphicsPassShape *before = vk_exec_graphics_pass_shape(draw->pass);
+-    if (!before) return 0;
+-    int current = vk_exec_graphics_pass_current(ex, draw->pass);
+-    if (!ex->in_pass && current) return graphics_ubo_merge_record_native(ex, draw->scratch);
+-    if ((ex->in_pass && !current) || (!ex->in_pass && !before->in_pass)) return 0;
+-    if (!before || before->tonemap_extent.width || before->tonemap_extent.height || before->hud_alpha_attachment)
+-        return 0;
+-    VkExecGraphicsPassShape expected = *before;
+-    expected.in_pass = 0;
+-    expected.feedback_dirty = 0;
++    if (!draw->pass || !vk_exec_graphics_pass_current(ex, draw->pass)) return 0;
++    if (!ex->in_pass) return graphics_ubo_merge_record_native(ex, draw->scratch);
++    if (!vk_exec_graphics_pass_reopen_allowed(draw->pass)) return 0;
+ 
+     // Copy commands cannot be recorded inside rendering. Close with STORE, materialize the admitted
+     // uniform pieces, then capture the same targets and feedback layout for a LOAD reopen.
+@@ -17636,7 +17628,7 @@ static int graphics_ubo_merge_record_for_draw(VkExec *ex, VkExecGraphicsDraw *dr
+     VkExecGraphicsPass *resumed = NULL;
+     if (vk_exec_graphics_pass_capture_seeded(ex, 1, draw->attachment_seeds, &resumed) != VK_EXEC_GRAPHICS_PASS_READY ||
+         !resumed || !vk_exec_graphics_pass_current(ex, resumed) ||
+-        memcmp(&expected, vk_exec_graphics_pass_shape(resumed), sizeof expected)) {
++        !vk_exec_graphics_pass_reopen_match(draw->pass, resumed)) {
+         vk_exec_graphics_pass_cancel(&resumed);
+         return 0;
+     }

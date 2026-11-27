@@ -1,0 +1,382 @@
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -31,6 +31,11 @@
+     uint32_t refs, unresolved, active;
+     uint8_t unknown, prefix_bad, prefix_active;
+ } ImageProducer;
++typedef struct { uint64_t begin, end; } ForeignSpan;
++typedef struct {
++    uint32_t refs, count;
++    ForeignSpan spans[];
++} ForeignCoverage;
+ typedef struct {
+     Interval interval;
+     uint64_t id, submission, producer_order, foreign_order;
+@@ -39,6 +44,8 @@
+     uint8_t state, kind, unordered, kinds;
+     uint64_t image;
+     uint64_t image_address, image_mapping;
++    ForeignCoverage *foreign_coverage;
++    uint64_t foreign_address;
+     ImageProducer *image_positions;
+     uint32_t image_count, image_capacity, image_dirty;
+     uint8_t image_incomplete, image_forgotten, guard;
+@@ -68,6 +75,7 @@
+     uint32_t key_capacity, free_record, free_writer, free_scope, free_capture, retired_head, retired_scan;
+     uint32_t guards, unresolved_guard;
+     uint32_t source_span_count;
++    uint32_t foreign_span_count;
+     uint64_t clock, oldest_scope, newest_scope, guard, authority_epoch, ordered_epoch;
+     RcRegistryPosition declared, handed;
+     Tree registrations, authority;
+@@ -202,6 +210,36 @@
+     return root;
+ }
+ typedef int (*IntervalVisit)(RcRegistry *, uint32_t, void *);
++
++static uint32_t foreign_span_first(const ForeignCoverage *coverage, uint64_t begin) {
++    uint32_t lo = 0, hi = coverage->count;
++    while (lo < hi) {
++        uint32_t at = lo + (hi - lo) / 2;
++        if (coverage->spans[at].end <= begin) lo = at + 1;
++        else hi = at;
++    }
++    return lo;
++}
++
++static ForeignSpan writer_foreign_span(const Writer *writer, RcSourceRange range) {
++    RcSourceRange whole = writer->interval.range;
++    uint64_t begin = range.offset > whole.offset ? range.offset : whole.offset;
++    uint64_t end = range.offset + range.size;
++    uint64_t whole_end = whole.offset + whole.size;
++    if (end > whole_end) end = whole_end;
++    return (ForeignSpan){writer->foreign_address + (begin - whole.offset),
++                         writer->foreign_address + (end - whole.offset)};
++}
++
++static int writer_overlaps(const Writer *writer, RcSourceRange range) {
++    if (!rc_range_overlap(writer->interval.range, range)) return 0;
++    const ForeignCoverage *coverage = writer->foreign_coverage;
++    if (!coverage) return 1;
++    ForeignSpan span = writer_foreign_span(writer, range);
++    uint32_t first = foreign_span_first(coverage, span.begin);
++    return first < coverage->count && coverage->spans[first].begin < span.end;
++}
++
+ static int overlaps(RcRegistry *r, Tree *tree, uint32_t root, RcSourceRange range,
+                     IntervalVisit visit, void *data) {
+     if (!root) return 0;
+@@ -211,7 +249,8 @@
+     if (n->range.backing > range.backing) return overlaps(r, tree, n->left, range, visit, data);
+     Interval *left = node(tree, n->left);
+     if (left && left->max_end > range.offset && overlaps(r, tree, n->left, range, visit, data)) return 1;
+-    if (rc_range_overlap(n->range, range) && visit(r, root, data)) return 1;
++    if ((tree == &r->authority ? writer_overlaps(&r->writers[root], range) : rc_range_overlap(n->range, range)) &&
++        visit(r, root, data)) return 1;
+     if (n->range.offset < range.offset + range.size)
+         return overlaps(r, tree, n->right, range, visit, data);
+     return 0;
+@@ -237,8 +276,9 @@
+         if (spans[at].offset + spans[at].size <= range.offset) lo = at + 1;
+         else hi = at;
+     }
+-    return lo < query->source->source_span_count && rc_range_overlap(range, spans[lo]) &&
+-           query->visit(r, i, query->data);
++    for (; lo < query->source->source_span_count && rc_range_overlap(range, spans[lo]); ++lo)
++        if (writer_overlaps(writer, spans[lo])) return query->visit(r, i, query->data);
++    return 0;
+ }
+ 
+ static int source_authority_overlaps(RcRegistry *r, const Record *e, IntervalVisit visit, void *data) {
+@@ -640,6 +680,26 @@
+         }
+     }
+     return freed;
++}
++
++static ForeignCoverage *foreign_coverage_alloc(RcRegistry *r, uint32_t count) {
++    // A readback shape has its own storage bound, independent of pending writer identities.
++    uint32_t limit = r->capacity.records * 32;
++    if (limit > (1u << 20)) limit = 1u << 20;
++    if (!count || count > limit - r->foreign_span_count) return NULL;
++    ForeignCoverage *coverage = malloc(sizeof *coverage + (size_t)count * sizeof *coverage->spans);
++    if (coverage) {
++        coverage->refs = 1;
++        coverage->count = count;
++        r->foreign_span_count += count;
++    }
++    return coverage;
++}
++
++static void foreign_coverage_release(RcRegistry *r, ForeignCoverage *coverage) {
++    if (!coverage || --coverage->refs) return;
++    r->foreign_span_count -= coverage->count;
++    free(coverage);
+ }
+ 
+ RcRegistry *rc_registry_create(RcRegistryConfig c) {
+@@ -671,7 +731,10 @@
+ }
+ void rc_registry_destroy(RcRegistry *r) {
+     if (!r) return;
+-    if (r->writers) for (uint32_t i = 1; i <= r->capacity.writers; ++i) free(r->writers[i].image_positions);
++    if (r->writers) for (uint32_t i = 1; i <= r->capacity.writers; ++i) {
++        free(r->writers[i].image_positions);
++        foreign_coverage_release(r, r->writers[i].foreign_coverage);
++    }
+     if (r->records) for (uint32_t i = 1; i <= r->capacity.records; ++i) free(r->records[i].source_spans);
+     free(r->records); free(r->writers); free(r->scopes); free(r->captures); free(r->changes); free(r->schedule_changes);
+     free(r->keys); free(r->scratch); free(r);
+@@ -1821,6 +1884,7 @@
+ static void free_writer(RcRegistry *r, uint32_t i) {
+     Writer *w = &r->writers[i];
+     image_positions_clear(r, w);
++    foreign_coverage_release(r, w->foreign_coverage);
+     --*writer_state_count(r, w->state);
+     --*writer_kind_count(r, w->kind);
+     if (w->guard) {
+@@ -2241,7 +2305,7 @@
+     if (w->state != WRITE_FOREIGN) return 0;
+     // Different providers or unordered effects cannot spread their uncertainty into a buffer copy's coverage.
+     // Keep those overlapping intervals independent, so a valid buffer proof can recover bytes outside an image.
+-    if (g->merge && (g->merge->kinds != w->kinds || g->merge->unordered != w->unordered)) return 0;
++    if (g->merge && (w->foreign_coverage || g->merge->kinds != w->kinds || g->merge->unordered != w->unordered)) return 0;
+     const RcRegistryVisibility *p = g->proof;
+     if (p && ((w->kinds & ~p->writer_kinds) || w->producer_order > p->horizon ||
+         (p->mode == RC_REGISTRY_VISIBILITY_COMPLETED ? w->foreign_order > p->horizon :
+@@ -2270,6 +2334,10 @@
+         w->foreign_order = identity(r);
+         if (!w->foreign_order) w->foreign_order = UINT64_MAX;
+         w->unordered = !w->submission;
++        if (w->foreign_coverage) {
++            writer_set_state(r, w, WRITE_FOREIGN);
++            return;
++        }
+         // Remove before changing bounds. Adjacent foreign spans have identical unknown CPU authority, so their
+         // union is exact too. Pending and held producers retain independent identities and cancellation rights.
+         r->authority.root = erase_node(&r->authority, r->authority.root, index);
+@@ -2331,6 +2399,8 @@
+     original.image_positions = NULL; original.image_count = original.image_capacity = original.image_dirty = 0;
+     original.image_incomplete = 0; original.image = original.image_address = original.image_mapping = 0;
+     original.guard = 0; original.guard_next = original.guard_prev = 0;
++    original.foreign_coverage = NULL;
++    original.foreign_address = 0;
+     return original;
+ }
+ static int completion_valid(const Writer *w, const RcRegistryWriteCompletion *completion, int precise) {
+@@ -2370,23 +2440,24 @@
+     finish_writer_locked(r, i, 0, 0);
+ }
+ 
+-static uint64_t readback_gaps(RcRegistry *r, RcInterval target, const RcSourceRange *visible, uint32_t count,
+-                              const Writer *provenance) {
+-    uint64_t begin = target.address, end = begin + target.range.size, cursor = begin, gaps = 0;
+-    for (uint32_t i = 0; i <= count && cursor < end; ++i) {
+-        uint64_t offset = i < count ? visible[i].offset : end;
+-        if (offset > end) offset = end;
++static uint64_t readback_foreign_spans(uint64_t begin, uint64_t end, const RcSourceRange *visible,
++                                      uint32_t count, ForeignSpan *out) {
++    uint64_t cursor = begin, spans = 0;
++    for (uint32_t i = 0; i < count && cursor < end; ++i) {
++        uint64_t offset = visible[i].offset;
++        if (offset >= end) break;
+         if (offset > cursor) {
+-            gaps++;
+-            if (provenance)
+-                complete_uncertain(r, provenance, (RcSourceRange){target.range.backing,
+-                    target.range.offset + (cursor - begin), offset - cursor});
+-        }
+-        if (i == count || offset == end) break;
+-        uint64_t covered = visible[i].offset + visible[i].size;
++            if (out) out[spans] = (ForeignSpan){cursor, offset};
++            spans++;
++        }
++        uint64_t covered = offset + visible[i].size;
+         if (covered > cursor) cursor = covered;
+     }
+-    return gaps;
++    if (cursor < end) {
++        if (out) out[spans] = (ForeignSpan){cursor, end};
++        spans++;
++    }
++    return spans;
+ }
+ 
+ RcRegistryResult rc_registry_image_hold_readback(RcRegistry *r, uint64_t image, const RcRegistryImageWriteExtent *targets,
+@@ -2400,12 +2471,9 @@
+             return RC_REGISTRY_INVALID;
+         prior_end = range->offset + range->size;
+     }
+-    Writer local[2];
+-    Writer *old = count <= sizeof local / sizeof *local ? local : malloc((size_t)count * sizeof *old);
+-    if (!old) return RC_REGISTRY_CAPACITY;
+     lock_registry(r);
+     RcRegistryResult result = RC_REGISTRY_OK;
+-    uint64_t gaps = 0;
++    uint64_t begin = UINT64_MAX, end = 0;
+     for (uint32_t i = 0; i < count && result == RC_REGISTRY_OK; ++i) {
+         const RcRegistryImageWriteExtent *target = &targets[i];
+         Writer *w = writer_of(r, target->hold);
+@@ -2419,24 +2487,37 @@
+         for (uint32_t j = 0; j < i; ++j)
+             if (targets[j].hold.index == target->hold.index) { result = RC_REGISTRY_INVALID; break; }
+         if (result != RC_REGISTRY_OK) break;
+-        old[i] = completion_provenance(w);
+-        gaps += readback_gaps(r, target->interval, visible, visible_count, NULL);
+-    }
+-    if (result == RC_REGISTRY_OK && gaps > (uint64_t)r->capacity.writers - r->stats.writers + count)
+-        result = RC_REGISTRY_CAPACITY;
+-    if (result == RC_REGISTRY_OK && gaps > (UINT64_MAX - r->clock) / 2)
+-        result = RC_REGISTRY_EXHAUSTED;
++        if (target->interval.address < begin) begin = target->interval.address;
++        uint64_t finish = target->interval.address + target->interval.range.size;
++        if (finish > end) end = finish;
++    }
++    ForeignCoverage *coverage = NULL;
++    if (result == RC_REGISTRY_OK) {
++        uint64_t gaps = readback_foreign_spans(begin, end, visible, visible_count, NULL);
++        if (gaps > UINT32_MAX) result = RC_REGISTRY_CAPACITY;
++        else if (gaps && count > UINT64_MAX - r->clock) result = RC_REGISTRY_EXHAUSTED;
++        else if (gaps && !(coverage = foreign_coverage_alloc(r, (uint32_t)gaps))) result = RC_REGISTRY_CAPACITY;
++        if (coverage) readback_foreign_spans(begin, end, visible, visible_count, coverage->spans);
++    }
+     if (result == RC_REGISTRY_OK) {
+         for (uint32_t i = 0; i < count; ++i) {
++            const RcRegistryImageWriteExtent *target = &targets[i];
++            uint32_t index = target->hold.index;
++            Writer *w = &r->writers[index];
+             // The adapter reports actual changed bytes separately while the original mapping is held.
+-            invalidate_topology(r, old[i].interval.range);
+-            free_writer(r, targets[i].hold.index);
+-        }
+-        for (uint32_t i = 0; i < count; ++i)
+-            readback_gaps(r, targets[i].interval, visible, visible_count, &old[i]);
+-    }
++            invalidate_topology(r, w->interval.range);
++            uint32_t first = coverage ? foreign_span_first(coverage, target->interval.address) : 0;
++            if (coverage && first < coverage->count &&
++                coverage->spans[first].begin < target->interval.address + target->interval.range.size) {
++                coverage->refs++;
++                w->foreign_coverage = coverage;
++                w->foreign_address = target->interval.address;
++                finish_writer_locked(r, index, 0, 0);
++            } else free_writer(r, index);
++        }
++    }
++    foreign_coverage_release(r, coverage);
+     unlock_registry(r);
+-    if (old != local) free(old);
+     return result;
+ }
+ 
+@@ -2586,34 +2667,86 @@
+     unlock_registry(r);
+     return result;
+ }
++static uint32_t foreign_subtract(const Writer *writer, RcSourceRange range, ForeignSpan *out) {
++    const ForeignCoverage *coverage = writer->foreign_coverage;
++    ForeignSpan clear = writer_foreign_span(writer, range);
++    uint64_t lower = writer->foreign_address, upper = lower + writer->interval.range.size;
++    uint32_t count = 0;
++    for (uint32_t i = foreign_span_first(coverage, lower);
++         i < coverage->count && coverage->spans[i].begin < upper; ++i) {
++        ForeignSpan span = coverage->spans[i];
++        if (span.begin < lower) span.begin = lower;
++        if (span.end > upper) span.end = upper;
++        if (span.begin < clear.begin) {
++            uint64_t end = span.end < clear.begin ? span.end : clear.begin;
++            if (out) out[count] = (ForeignSpan){span.begin, end};
++            count++;
++        }
++        if (span.end > clear.end) {
++            uint64_t begin = span.begin > clear.end ? span.begin : clear.end;
++            if (out) out[count] = (ForeignSpan){begin, span.end};
++            count++;
++        }
++    }
++    return count;
++}
++
+ static RcRegistryResult reconcile_locked(RcRegistry *r, RcSourceRange range, const RcRegistryVisibility *proof) {
+     Gather g = {.proof = proof};
+     overlaps(r, &r->authority, r->authority.root, range, gather_foreign, &g);
+     if (proof) r->stats.visibility_retained += g.retained;
+     uint32_t splits = 0, removed = 0;
+     uint64_t end = range.offset + range.size;
++    ForeignCoverage *local[4] = {0}, **updated = NULL;
++    RcRegistryResult result = RC_REGISTRY_OK;
+     for (uint32_t j = 0; j < g.count; j++) {
+-        RcSourceRange old = r->writers[r->scratch[j]].interval.range;
++        const Writer *w = &r->writers[r->scratch[j]];
++        RcSourceRange old = w->interval.range;
+         uint64_t old_end = old.offset + old.size;
+-        if (old.offset < range.offset && old_end > end) splits++;
++        if (w->foreign_coverage) {
++            if (!updated) {
++                updated = g.count <= sizeof local / sizeof *local ? local : calloc(g.count, sizeof *updated);
++                if (!updated) { result = RC_REGISTRY_CAPACITY; goto done; }
++            }
++            uint32_t count = foreign_subtract(w, range, NULL);
++            if (!count) removed++;
++            else {
++                updated[j] = foreign_coverage_alloc(r, count);
++                if (!updated[j]) { result = RC_REGISTRY_CAPACITY; goto done; }
++                foreign_subtract(w, range, updated[j]->spans);
++            }
++        } else if (old.offset < range.offset && old_end > end) splits++;
+         else if (range.offset <= old.offset && end >= old_end) removed++;
+     }
+     if (splits > r->capacity.writers - r->stats.writers + removed) {
+-        r->stats.reconcile_capacity++;
+-        return RC_REGISTRY_CAPACITY;
+-    }
+-    if (UINT64_MAX - r->clock < splits) { poison(r); return RC_REGISTRY_EXHAUSTED; }
++        result = RC_REGISTRY_CAPACITY;
++        goto done;
++    }
++    if (UINT64_MAX - r->clock < splits) {
++        poison(r);
++        result = RC_REGISTRY_EXHAUSTED;
++        goto done;
++    }
+     // Release completely covered entries first, and erase their scratch indices before split allocation reuses them.
+     for (uint32_t j = 0; j < g.count; j++) {
+-        uint32_t i = r->scratch[j]; RcSourceRange old = r->writers[i].interval.range;
+-        if (range.offset <= old.offset && end >= old.offset + old.size) {
++        uint32_t i = r->scratch[j];
++        const Writer *w = &r->writers[i];
++        RcSourceRange old = w->interval.range;
++        if (w->foreign_coverage ? !updated[j] : range.offset <= old.offset && end >= old.offset + old.size) {
+             free_writer(r, i); r->scratch[j] = 0;
+         }
+     }
+     for (uint32_t j = 0; j < g.count; j++) {
+         uint32_t i = r->scratch[j];
+         if (!i) continue;
+-        Writer *w = &r->writers[i]; RcSourceRange old = w->interval.range;
++        Writer *w = &r->writers[i];
++        if (w->foreign_coverage) {
++            foreign_coverage_release(r, w->foreign_coverage);
++            w->foreign_coverage = updated[j];
++            updated[j] = NULL;
++            continue;
++        }
++        RcSourceRange old = w->interval.range;
+         uint64_t old_end = old.offset + old.size;
+         r->authority.root = erase_node(&r->authority, r->authority.root, i);
+         if (old.offset < range.offset && old_end > end) {
+@@ -2636,7 +2769,13 @@
+     }
+     if (g.count) invalidate(r, range);
+     if (proof) r->stats.visibility_removed += g.count;
+-    return RC_REGISTRY_OK;
++done:
++    if (result == RC_REGISTRY_CAPACITY) r->stats.reconcile_capacity++;
++    if (updated) {
++        for (uint32_t j = 0; j < g.count; ++j) foreign_coverage_release(r, updated[j]);
++        if (updated != local) free(updated);
++    }
++    return result;
+ }
+ RcRegistryResult rc_registry_reconcile_cpu(RcRegistry *r, RcSourceRange range) {
+     if (!r || !rc_range_valid(range)) return RC_REGISTRY_INVALID;

@@ -1,0 +1,50 @@
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -3360,6 +3360,34 @@
+ }
+ 
+ static void finish_writer_locked(RcRegistry *r, uint32_t index, int cpu_visible, int notify);
++typedef struct { RcSourceRange range; RcRegistryPosition read; } NativeImageOverlap;
++
++static int native_projection_overlaps_read(RcRegistry *r, uint32_t i, void *data) {
++    const NativeImageOverlap *query = data;
++    const Writer *writer = &r->writers[i];
++    const uint64_t end = query->range.offset + query->range.size;
++    for (const NativeImageProjection *p = writer->native_projection; p; p = p->next) {
++        if (rc_registry_position_compare(p->output, query->read) >= 0) continue;
++        uint32_t first = native_projection_first(p, query->range.offset);
++        if (first < p->count && p->spans[first].begin < end) return 1;
++    }
++    return 0;
++}
++
++int rc_registry_native_image_has_prior_projection(RcRegistry *r, const RcInterval *ranges, uint32_t count,
++                                                   RcRegistryPosition read) {
++    if (!r || !ranges || !count || !rc_registry_position_valid(read)) return 0;
++    lock_registry(r);
++    int prior = 0;
++    for (uint32_t i = 0; i < count && !prior && r->native_projection_spans; ++i) {
++        if (!native_projected_interval(ranges[i])) continue;
++        NativeImageOverlap query = {ranges[i].range, read};
++        prior = overlaps(r, &r->authority, r->authority.root, query.range, native_projection_overlaps_read, &query);
++    }
++    unlock_registry(r);
++    return prior;
++}
++
+ RcRegistryResult rc_registry_image_hold_release_extents(RcRegistry *r, const RcRegistryWrite *holds, uint32_t count,
+                                                         int cpu_visible) {
+     if (!r || !holds || !count) return RC_REGISTRY_INVALID;
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -513,6 +513,10 @@
+ // validates its actual mapping and LOAD operation before committing a new output.
+ int rc_registry_native_image_covers(RcRegistry *, uint64_t image, const RcInterval *demands, uint32_t count,
+                                     RcRegistryPosition read);
++// Advisory discovery before native allocation. A prior tentative or confirmed projected span intersects
++// one of the captured backing ranges. Ordinary source/visibility checks still apply to every selected read.
++int rc_registry_native_image_has_prior_projection(RcRegistry *, const RcInterval *, uint32_t count,
++                                                   RcRegistryPosition read);
+ // Retire only the matching image hold set after a readback. Visible spans are sorted nonoverlapping guest byte
+ // ranges actually transferred to the captured destinations. Uncovered parts retain foreign authority.
+ RcRegistryResult rc_registry_image_hold_readback(RcRegistry *, uint64_t image, const RcRegistryImageWriteExtent *,

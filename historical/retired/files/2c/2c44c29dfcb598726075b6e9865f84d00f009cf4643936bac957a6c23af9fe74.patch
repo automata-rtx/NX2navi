@@ -1,0 +1,685 @@
+--- a/runtime/resource_command_effects.c
++++ b/runtime/resource_command_effects.c
+@@ -105,6 +105,7 @@
+     EffectActual *actual;
+     EffectActual inline_actual;
+     uint8_t inline_used, position_resolved;
++    uint64_t lineage_sequence;
+ } EffectClaim;
+ struct ResourceCommandEffects {
+     RcRegistryPosition position;
+@@ -112,8 +113,258 @@
+     RcRegistryWriteCompletion opaque;
+     RcSourceRange *opaque_ranges;
+     int emitted, opaque_resolved;
++    uint32_t lineage_opcode;
++    uint64_t lineage_program;
+ };
+ static _Thread_local ResourceCommandEffects *current;
++
++enum { IMAGE_LINEAGE_HISTORY = 32768, IMAGE_LINEAGE_ACTUALS = 4 };
++typedef struct {
++    RcInterval interval;
++    RcRegistryImageBinding binding;
++    uint8_t prepared, recorded, visible, owned;
++} ImageLineageActual;
++typedef struct {
++    RcRegistryPosition output;
++    RcRegistryWrite writer;
++    RcInterval effect, descriptor;
++    uint64_t program, pinned;
++    uint32_t opcode, result, actual_count, durable;
++    uint8_t known, implicit, deferred, fate;
++    ImageLineageActual actual[IMAGE_LINEAGE_ACTUALS];
++} ImageLineageEvent;
++typedef struct {
++    RcRegistryPosition output;
++    ResourceImageLineageTarget target;
++} ImageLineageTargetEvent;
++static ImageLineageEvent image_lineage_writes[IMAGE_LINEAGE_HISTORY];
++static ImageLineageTargetEvent image_lineage_targets[IMAGE_LINEAGE_HISTORY];
++static uint64_t image_lineage_write_next, image_lineage_target_next;
++static PlatMutex image_lineage_lock = PLAT_MUTEX_INIT;
++static PlatOnce image_lineage_once = PLAT_ONCE_INIT;
++static int image_lineage_enabled;
++static void image_lineage_init(void *unused) {
++    (void)unused;
++    image_lineage_enabled = rt_knob("IMAGE_PRODUCER_LINEAGE", "0");
++}
++static int image_lineage_active(void) {
++    plat_once(&image_lineage_once, image_lineage_init, NULL);
++    return image_lineage_enabled;
++}
++
++enum { IMAGE_TERM_EVENTS = 16384, IMAGE_TERM_SPANS = 262144, IMAGE_TERM_RESULTS = 48 };
++static ResourceImageTerminalEvent terminal_events[IMAGE_TERM_EVENTS];
++static ResourceImageTerminalSpan terminal_spans[IMAGE_TERM_SPANS];
++static uint64_t terminal_event_next, terminal_span_next;
++
++int resource_image_terminal_lineage_on(void) {
++    return image_lineage_active();
++}
++
++void resource_image_terminal_lineage_note(ResourceImageTerminalEvent event,
++    const ResourceImageTerminalSpan *spans, uint32_t count) {
++    if (!image_lineage_active()) return;
++    plat_mutex_lock(&image_lineage_lock);
++    event.span_count = count;
++    event.span_first = terminal_span_next;
++    if (count <= IMAGE_TERM_SPANS)
++        for (uint32_t i = 0; i < count; i++)
++            terminal_spans[terminal_span_next++ % IMAGE_TERM_SPANS] = spans[i];
++    terminal_events[terminal_event_next++ % IMAGE_TERM_EVENTS] = event;
++    plat_mutex_unlock(&image_lineage_lock);
++}
++
++void resource_image_terminal_lineage_sample(RcRegistryPosition read, uint32_t opcode, uint64_t program,
++    uint64_t registration, uint64_t image, uint64_t address, uint32_t logical, uint32_t width, uint32_t height,
++    uint32_t format) {
++    resource_image_terminal_lineage_note((ResourceImageTerminalEvent){.type = IMAGE_TERM_SAMPLE,
++        .position = read, .image = image, .image_range.address = address, .identity = registration,
++        .other = program, .opcode = opcode, .detail = logical, .width = width, .height = height, .format = format}, NULL, 0);
++}
++
++void resource_image_terminal_lineage_report(RcRegistryPosition read, RcRegistryWrite blocker,
++    RcRegistryPosition output, uint64_t registration, RcInterval demanded) {
++    if (!image_lineage_active()) return;
++    struct { ResourceImageTerminalEvent event; uint64_t intersects; int spans_available; } kept[IMAGE_TERM_RESULTS];
++    uint32_t used = 0, matched = 0, sample_count = 0;
++    plat_mutex_lock(&image_lineage_lock);
++    const uint64_t end = terminal_event_next, begin = end > IMAGE_TERM_EVENTS ? end - IMAGE_TERM_EVENTS : 0;
++    for (uint64_t i = end; i > begin;) {
++        const ResourceImageTerminalEvent event = terminal_events[--i % IMAGE_TERM_EVENTS];
++        if (event.type == IMAGE_TERM_SAMPLE) {
++            if (!rc_registry_position_valid(event.position) || event.position.scene > read.scene ||
++                read.scene - event.position.scene > 32 || sample_count >= 12) continue;
++            int seen = 0;
++            for (uint32_t j = 0; j < used; j++)
++                if (kept[j].event.type == IMAGE_TERM_SAMPLE && kept[j].event.other == event.other &&
++                    kept[j].event.identity == event.identity && kept[j].event.opcode == event.opcode) seen = 1;
++            if (seen) continue;
++            ++sample_count;
++        } else if (event.type == IMAGE_TERM_BASELINE) {
++            if (rc_registry_position_compare(event.position, read) ||
++                !rc_range_overlap(event.image_range.range, demanded.range)) continue;
++        } else {
++            const int same_blocker = event.writer.id == blocker.id && event.writer.index == blocker.index &&
++                blocker.id != 0;
++            const int same_output = rc_registry_position_valid(output) &&
++                !rc_registry_position_compare(event.position, output);
++            const int same_range = rc_range_overlap(event.image_range.range, demanded.range);
++            if (!same_blocker && !(same_output && same_range)) continue;
++        }
++        ++matched;
++        if (used == IMAGE_TERM_RESULTS) continue;
++        uint64_t intersects = 0;
++        const int spans_available = event.span_count <= IMAGE_TERM_SPANS &&
++            terminal_span_next - event.span_first <= IMAGE_TERM_SPANS;
++        if (spans_available) {
++            uint64_t demand_end = demanded.range.offset + demanded.range.size;
++            for (uint32_t j = 0; j < event.span_count; ++j) {
++                const ResourceImageTerminalSpan *span = &terminal_spans[(event.span_first + j) % IMAGE_TERM_SPANS];
++                uint64_t lo = span->begin > demanded.range.offset ? span->begin : demanded.range.offset;
++                uint64_t hi = span->end < demand_end ? span->end : demand_end;
++                if (event.image_range.range.backing == demanded.range.backing && lo < hi) intersects += hi - lo;
++            }
++        }
++        kept[used].event = event;
++        kept[used].intersects = intersects;
++        kept[used++].spans_available = spans_available;
++    }
++    plat_mutex_unlock(&image_lineage_lock);
++    rt_log("vk: image terminal lineage read %llu/%llu registration %llu blocker %llu/%u output %llu/%llu "
++           "demand %llu/%llu %#llx+%#llx matched %u shown %u history %llu",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)registration,
++        (unsigned long long)blocker.id, blocker.index, (unsigned long long)output.scene, (unsigned long long)output.ordinal,
++        (unsigned long long)demanded.mapping, (unsigned long long)demanded.range.backing,
++        (unsigned long long)demanded.range.offset, (unsigned long long)demanded.range.size, matched, used,
++        (unsigned long long)(end - begin));
++    for (uint32_t i = 0; i < used; ++i) {
++        const ResourceImageTerminalEvent *e = &kept[i].event;
++        rt_log("vk: image terminal event type %u label %s position %llu/%llu frontier %llu/%llu holds %llu/%u "
++               "image %#llx native-alloc %#llx id %llu other %llu opcode %u detail %u state %u flags %#x "
++               "size %ux%u format %u guest %#llx map %llu backing %llu %#llx+%#llx "
++               "native %#llx projection-spans %u current-span-data %u meaningful %#llx demanded %#llx",
++            e->type, e->label ? e->label : "-", (unsigned long long)e->position.scene, (unsigned long long)e->position.ordinal,
++            (unsigned long long)e->frontier.scene, (unsigned long long)e->frontier.ordinal,
++            (unsigned long long)e->writer.id, e->writer.index, (unsigned long long)e->image,
++            (unsigned long long)e->alloc, (unsigned long long)e->identity, (unsigned long long)e->other, e->opcode,
++            e->detail, e->state, e->flags, e->width, e->height, e->format, (unsigned long long)e->image_range.address,
++            (unsigned long long)e->image_range.mapping, (unsigned long long)e->image_range.range.backing,
++            (unsigned long long)e->image_range.range.offset, (unsigned long long)e->image_range.range.size,
++            (unsigned long long)e->native_offset, e->span_count, kept[i].spans_available,
++            (unsigned long long)e->meaningful, (unsigned long long)kept[i].intersects);
++    }
++}
++
++void resource_effects_lineage_origin(ResourceCommandEffects *e, uint32_t opcode, uint64_t program_serial) {
++    if (!e || !image_lineage_active()) return;
++    e->lineage_opcode = opcode;
++    e->lineage_program = program_serial;
++}
++
++void resource_effects_lineage_target(RcRegistryPosition output, const ResourceImageLineageTarget *target) {
++    if (!image_lineage_active() || !target || !target->image || !rc_registry_position_valid(output)) return;
++    plat_mutex_lock(&image_lineage_lock);
++    image_lineage_targets[image_lineage_target_next++ % IMAGE_LINEAGE_HISTORY] = (ImageLineageTargetEvent){output, *target};
++    plat_mutex_unlock(&image_lineage_lock);
++}
++
++static void image_lineage_emitted(const ResourceCommandEffects *e, EffectClaim *claim, RcRegistryWrite writer,
++                                  RcRegistryResult result, int known, int implicit) {
++    if (!image_lineage_active()) return;
++    ImageLineageEvent event = {.output = e->position, .writer = writer, .effect = claim->effect,
++        .descriptor = claim->descriptor, .program = e->lineage_program, .opcode = e->lineage_opcode,
++        .pinned = claim->pinned_image, .result = result, .known = known, .implicit = implicit};
++    for (const EffectActual *actual = claim->actual; actual; actual = actual->next) {
++        uint32_t at = event.actual_count++;
++        event.durable += actual->recorded && actual->owned;
++        if (at < IMAGE_LINEAGE_ACTUALS)
++            event.actual[at] = (ImageLineageActual){.interval = actual->interval, .binding = {actual->image, actual->hold},
++                .prepared = actual->prepared, .recorded = actual->recorded, .visible = actual->visible, .owned = actual->owned};
++    }
++    plat_mutex_lock(&image_lineage_lock);
++    claim->lineage_sequence = ++image_lineage_write_next;
++    image_lineage_writes[(claim->lineage_sequence - 1) % IMAGE_LINEAGE_HISTORY] = event;
++    plat_mutex_unlock(&image_lineage_lock);
++}
++
++static void image_lineage_fate(const ResourceCommandEffects *e, int queued, uint8_t fate) {
++    if (!image_lineage_active()) return;
++    for (const EffectClaim *claim = e->claims; claim; claim = claim->next) {
++        if (!claim->lineage_sequence) continue;
++        plat_mutex_lock(&image_lineage_lock);
++        if (image_lineage_write_next - claim->lineage_sequence < IMAGE_LINEAGE_HISTORY) {
++            ImageLineageEvent *event = &image_lineage_writes[(claim->lineage_sequence - 1) % IMAGE_LINEAGE_HISTORY];
++            event->deferred |= queued;
++            if (fate) event->fate = fate;
++        }
++        plat_mutex_unlock(&image_lineage_lock);
++    }
++}
++
++void resource_effects_lineage_report(RcRegistryWrite blocker, RcRegistryPosition output, RcInterval demand) {
++    if (!image_lineage_active() || !blocker.id || !rc_registry_position_valid(output)) return;
++    // The terminal's blocker is exact. Copy bounded records and log without holding the trace lock.
++    ImageLineageEvent events[8];
++    ImageLineageTargetEvent targets[16];
++    uint32_t event_count = 0, target_count = 0, total_events = 0, total_targets = 0;
++    plat_mutex_lock(&image_lineage_lock);
++    uint64_t end = image_lineage_write_next, begin = end > IMAGE_LINEAGE_HISTORY ? end - IMAGE_LINEAGE_HISTORY : 0;
++    while (end > begin) {
++        const ImageLineageEvent *event = &image_lineage_writes[--end % IMAGE_LINEAGE_HISTORY];
++        if (rc_registry_position_compare(event->output, output)) continue;
++        int same_hold = event->writer.id == blocker.id && event->writer.index == blocker.index;
++        for (uint32_t k = 0; !same_hold && k < event->actual_count && k < IMAGE_LINEAGE_ACTUALS; ++k)
++            same_hold = event->actual[k].binding.hold.id == blocker.id &&
++                        event->actual[k].binding.hold.index == blocker.index;
++        if (!same_hold && !rc_range_overlap(event->effect.range, demand.range) &&
++                          !rc_range_overlap(event->descriptor.range, demand.range)) continue;
++        if (event_count < sizeof events / sizeof events[0]) events[event_count++] = *event;
++        total_events++;
++    }
++    end = image_lineage_target_next;
++    begin = end > IMAGE_LINEAGE_HISTORY ? end - IMAGE_LINEAGE_HISTORY : 0;
++    while (end > begin) {
++        const ImageLineageTargetEvent *target = &image_lineage_targets[--end % IMAGE_LINEAGE_HISTORY];
++        if (rc_registry_position_compare(target->output, output)) continue;
++        if (target_count < sizeof targets / sizeof targets[0]) targets[target_count++] = *target;
++        total_targets++;
++    }
++    plat_mutex_unlock(&image_lineage_lock);
++    rt_log("vk: image producer lineage blocker %llu/%u output %llu/%llu events %u targets %u",
++        (unsigned long long)blocker.id, blocker.index, (unsigned long long)output.scene, (unsigned long long)output.ordinal,
++        total_events, total_targets);
++    for (uint32_t i = 0; i < event_count; ++i) {
++        const ImageLineageEvent *event = &events[i];
++        rt_log("vk: image producer lineage op %u program %llu result %u known %u implicit %u queued %u fate %u "
++               "pinned %llx actuals %u owned %u normalized address %llx map %llu backing %llu %llx+%llx "
++               "descriptor address %llx size %llx",
++            event->opcode, (unsigned long long)event->program, event->result, event->known, event->implicit,
++            event->deferred, event->fate, (unsigned long long)event->pinned, event->actual_count, event->durable,
++            (unsigned long long)event->effect.address, (unsigned long long)event->effect.mapping,
++            (unsigned long long)event->effect.range.backing, (unsigned long long)event->effect.range.offset,
++            (unsigned long long)event->effect.range.size, (unsigned long long)event->descriptor.address,
++            (unsigned long long)event->descriptor.range.size);
++        for (uint32_t j = 0; j < event->actual_count && j < IMAGE_LINEAGE_ACTUALS; ++j) {
++            const ImageLineageActual *a = &event->actual[j];
++            rt_log("vk: image producer actual %u image %llx hold %llu/%u prepared %u recorded %u visible %u owned %u "
++                "address %llx map %llu backing %llu %llx+%llx", j,
++                (unsigned long long)a->binding.image, (unsigned long long)a->binding.hold.id, a->binding.hold.index,
++                a->prepared, a->recorded, a->visible, a->owned, (unsigned long long)a->interval.address,
++                (unsigned long long)a->interval.mapping, (unsigned long long)a->interval.range.backing,
++                (unsigned long long)a->interval.range.offset, (unsigned long long)a->interval.range.size);
++        }
++    }
++    for (uint32_t i = 0; i < target_count; ++i) {
++        const ResourceImageLineageTarget *t = &targets[i].target;
++        rt_log("vk: image producer target slot %u image %llx view %llx descriptor %llu address %llx fmt %u/%u "
++            "size %ux%u aspect %x level %u layer %u/%u samples %u layout/load/store %u/%u/%u "
++            "rect %d,%d %ux%u pinned %u complete-load %u block %u", t->slot,
++            (unsigned long long)t->image, (unsigned long long)t->view, (unsigned long long)t->serial,
++            (unsigned long long)t->address, t->guest_format, t->native_format,t->width,t->height,
++            t->aspect,t->level,t->layer,t->layers,t->samples,t->layout,t->load,t->store,
++            t->x,t->y,t->rect_width,t->rect_height,t->pinned,t->complete_load,t->bc);
++    }
++}
+ static RcInterval guest_interval(RcSourceRange range) {
+     return (RcInterval){.address=range.offset,.range=range};
+ }
+@@ -620,7 +871,8 @@
+         }
+         // Actual command emission without a captured destination is not cancellation. Preserve the declared
+         // range through real completion; this can conservatively include an unused output of that command.
+-        if(!recorded && e->emitted) {
++        int implicit = !recorded && e->emitted;
++        if(implicit) {
+             uint32_t prepared=0;for(EffectActual *a=c->actual;a;a=a->next)prepared+=a->prepared!=0;
+             rc_registry_diagnose_missing_image(rc_registry_runtime(),image_writer,e->position,prepared);
+             EffectActual *a=actual(c,0,c->effect,0);
+@@ -628,8 +880,9 @@
+             recorded=1;known=0;
+         }
+         if(!recorded)continue;
+-        rc_registry_image_producer_resolve(rc_registry_runtime(),image_writer,e->position,known?&image:NULL,0);
++        RcRegistryResult resolved = rc_registry_image_producer_resolve(rc_registry_runtime(),image_writer,e->position,known?&image:NULL,0);
+         c->position_resolved=1;
++        image_lineage_emitted(e, c, image_writer, resolved, known, implicit);
+     }
+ }
+ static void settle_normalized(ResourceCommandEffects *e,int completed,int maybe) {
+@@ -693,6 +946,7 @@
+ }
+ static void dispose(ResourceCommandEffects *e,int completed,int may_have_executed) {
+     resource_effects_recorded(e,0);
++    image_lineage_fate(e, 0, completed ? 1 : may_have_executed ? 2 : 3);
+     settle_opaque(e,completed,may_have_executed);
+     settle_normalized(e,completed,may_have_executed);
+     EffectClaim *c=e->claims;
+@@ -785,6 +1039,7 @@
+             e->opaque.ticket=(RcRegistryWrite){0};
+         }
+         cancel_normalized_idle(e,idle);
++        image_lineage_fate(e, 1, 0);
+         vk_completion_add_owned(e->position.scene,completed,canceled,e);
+     }
+     else dispose(e,0,0);
+--- a/runtime/resource_command_effects.h
++++ b/runtime/resource_command_effects.h
+@@ -66,4 +66,33 @@
+ void resource_effects_recorded(ResourceCommandEffects *, int emitted);
+ void resource_effects_release(ResourceCommandEffects *);
+ 
++typedef struct {
++    uint64_t image, view, address, serial;
++    uint32_t slot, native_format, guest_format, aspect, level, layer, layers, samples, layout, load, store;
++    uint32_t width, height;
++    int32_t x, y;
++    uint32_t rect_width, rect_height;
++    uint8_t pinned, complete_load, bc;
++} ResourceImageLineageTarget;
++enum { IMAGE_TERM_SAMPLE = 1, IMAGE_TERM_OWNER_RELEASE, IMAGE_TERM_REGISTRY_FINISH, IMAGE_TERM_BASELINE };
++typedef struct { uint64_t begin, end; } ResourceImageTerminalSpan;
++typedef struct {
++    const char *label;
++    RcInterval image_range;
++    RcRegistryPosition position, frontier;
++    RcRegistryWrite writer;
++    uint64_t image, alloc, identity, other, meaningful, native_offset, span_first;
++    uint32_t type, opcode, detail, state, flags, width, height, format, span_count;
++} ResourceImageTerminalEvent;
++int resource_image_terminal_lineage_on(void);
++void resource_image_terminal_lineage_note(ResourceImageTerminalEvent, const ResourceImageTerminalSpan *, uint32_t count);
++void resource_image_terminal_lineage_sample(RcRegistryPosition, uint32_t opcode, uint64_t program,
++    uint64_t registration, uint64_t image, uint64_t address, uint32_t logical, uint32_t width, uint32_t height,
++    uint32_t format);
++void resource_image_terminal_lineage_report(RcRegistryPosition read, RcRegistryWrite blocker,
++    RcRegistryPosition output, uint64_t registration, RcInterval demanded);
++
++void resource_effects_lineage_origin(ResourceCommandEffects *, uint32_t opcode, uint64_t program_serial);
++void resource_effects_lineage_target(RcRegistryPosition output, const ResourceImageLineageTarget *);
++void resource_effects_lineage_report(RcRegistryWrite blocker, RcRegistryPosition output, RcInterval demand);
+ void resource_effects_report(uint64_t frame);
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -1,4 +1,5 @@
+ #include "resource_core_registry.h"
++#include "resource_command_effects.h"
+ #include <stdlib.h>
+ #include <string.h>
+ #include <limits.h>
+@@ -37,7 +38,7 @@
+     uint32_t refs, count;
+     ForeignSpan spans[];
+ } ForeignCoverage;
+-typedef struct { uint64_t begin, end; } NativeImageSpan;
++typedef ResourceImageTerminalSpan NativeImageSpan;
+ typedef struct NativeImageProjection {
+     struct NativeImageProjection *next;
+     RcRegistryPosition output;
+@@ -4211,9 +4212,36 @@
+     w->submission = last.scene;
+ }
+ 
++static void observe_image_registry_finish(const RcRegistry *r, const Writer *w, uint32_t index, int cpu_visible) {
++    if (w->kind != RC_REGISTRY_IMAGE || !resource_image_terminal_lineage_on()) return;
++    const ResourceImageTerminalEvent event = {
++        .type = IMAGE_TERM_REGISTRY_FINISH, .label = cpu_visible ? "cpu-visible" : "foreign-no-cpu",
++        .writer = {w->id, index}, .image = w->image, .image_range = {w->image_address, w->image_mapping, w->interval.range},
++        .position = rc_registry_position_valid(w->visibility_latest) ? w->visibility_latest : w->position,
++        .frontier = r->handed, .state = w->state, .detail = w->diagnostic_flags,
++        .flags = (w->native_projected ? 1 : 0) | (w->native_ordered_effect ? 2 : 0) |
++            (w->native_unordered ? 4 : 0) | (w->native_bound_whole ? 8 : 0) | (w->guard ? 16 : 0) |
++            (rc_registry_position_valid(w->native_unprojected) ? 32 : 0) | (w->image_forgotten ? 64 : 0),
++        .identity = w->submission, .other = (uint64_t)w->diagnostic_origin,
++    };
++    if (!w->native_projection)
++        resource_image_terminal_lineage_note(event, NULL, 0);
++    for (const NativeImageProjection *p = w->native_projection; p; p = p->next) {
++        ResourceImageTerminalEvent projection = event;
++        projection.position = p->output;
++        if (p->confirmed) projection.flags |= 128;
++        if (p->physically_bound) projection.flags |= 256;
++        for (uint32_t i = 0; i < p->count; ++i)
++            projection.meaningful += p->spans[i].end - p->spans[i].begin;
++        resource_image_terminal_lineage_note(projection, p->spans, p->count);
++    }
++}
++
++
+ static void finish_writer_locked(RcRegistry *r, uint32_t index, int cpu_visible, int notify) {
+     Writer *w = &r->writers[index];
+     if (!cpu_visible && (w->native_projection || w->native_ordered_effect)) native_projection_retirement_order(r, w);
++    observe_image_registry_finish(r, w, index, cpu_visible);
+     if (w->native_projection) native_projection_retire(r, w);
+     native_image_output_clear(r, w);
+     RcSourceRange range = w->interval.range;
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -69,6 +69,67 @@
+     probe_pass_context = context;
+     __atomic_store_n(&probe_pass_record, record, __ATOMIC_RELEASE);
+ }
++
++typedef struct {
++    const VkExec *exec;
++    uint64_t scene, serial;
++    VkRenderingAttachmentInfo attachment[9];
++    VkImage image[9];
++} TraceImagePass;
++
++static _Thread_local TraceImagePass trace_image_pass;
++
++static int trace_image_target_on(void) {
++    const char *enabled = cfg_get("NX2NAVI_IMAGE_PRODUCER_LINEAGE");
++    return enabled && *enabled && strcmp(enabled, "0");
++}
++
++static void trace_image_pass_begin(const VkExec *ex, const VkRenderingInfo *render) {
++    if (!trace_image_target_on()) return;
++    trace_image_pass = (TraceImagePass){.exec = ex, .scene = ex->fence, .serial = ex->pass_serial};
++    for (uint32_t slot = 0; slot < render->colorAttachmentCount && slot < 8; ++slot) {
++        trace_image_pass.attachment[slot] = render->pColorAttachments[slot];
++        trace_image_pass.image[slot] = ex->color[slot].image;
++    }
++    const VkRenderingAttachmentInfo *depth = render->pDepthAttachment;
++    if (!depth) depth = render->pStencilAttachment;
++    if (depth) {
++        trace_image_pass.attachment[8] = *depth;
++        trace_image_pass.image[8] = ex->depth.image;
++    }
++}
++
++static void trace_image_attachment(const VkExec *ex, unsigned slot, const VkExecTarget *target,
++                                  const VkRect2D *box, VkImageAspectFlags aspect, int pass,
++                                  int pinned, int complete_load) {
++    if (!trace_image_target_on() || !ex->resource_op || !target || !target->image) return;
++    ResourceImageLineageTarget observation = {
++        .image = (uint64_t)(uintptr_t)target->image, .address = target->img ? target->img->addr : 0,
++        .serial = target->tex ? target->tex->serial : 0,
++        .slot = slot, .native_format = target->format, .guest_format = (uint32_t)target->nvn_format,
++        .aspect = aspect ? aspect : target->aspect,
++        .level = target->level, .layer = target->base_layer, .layers = target->layers,
++        .samples = target->samples, .layout = pass ? UINT32_MAX : VK_IMAGE_LAYOUT_GENERAL,
++        .load = UINT32_MAX, .store = UINT32_MAX, .width = target->width, .height = target->height,
++        .pinned = pinned != 0, .complete_load = complete_load != 0,
++        .bc = target->blocks || target->bc_backing != VK_NULL_HANDLE,
++    };
++    if (pass && slot < 9 && trace_image_pass.exec == ex && trace_image_pass.scene == ex->fence &&
++        trace_image_pass.serial == ex->pass_serial && trace_image_pass.image[slot] == target->image) {
++        const VkRenderingAttachmentInfo *attachment = &trace_image_pass.attachment[slot];
++        observation.view = (uint64_t)(uintptr_t)attachment->imageView;
++        observation.layout = attachment->imageLayout;
++        observation.load = attachment->loadOp;
++        observation.store = attachment->storeOp;
++    }
++    VkRect2D active = box ? *box : pass ? vk_exec_scissor(ex) : (VkRect2D){{0, 0}, {target->width, target->height}};
++    observation.x = active.offset.x;
++    observation.y = active.offset.y;
++    observation.rect_width = active.extent.width;
++    observation.rect_height = active.extent.height;
++    resource_effects_lineage_target((RcRegistryPosition){ex->fence, ex->resource_op * 2 + 1}, &observation);
++}
++
+ 
+ static void resource_target_prepare(const VkExecTarget *t) {
+     if (t->image && t->img && t->tex)
+@@ -159,11 +220,13 @@
+     for (uint32_t bits = ex->target_binding_mask; bits; bits &= bits - 1) {
+         unsigned slot = (unsigned)__builtin_ctz(bits);
+         VkPinnedTextureWrite *capture = resource_target_pinned(ex, slot);
++        const VkExecTargetBinding *t = &ex->target_bindings[slot];
++        trace_image_attachment(ex, slot, slot == 8 ? &ex->depth : &ex->color[slot], NULL, 0,
++                               1, capture != NULL, t->complete_load);
+         if (capture) {
+             vk_texture_pinned_write_recorded(capture);
+             continue;
+         }
+-        const VkExecTargetBinding *t = &ex->target_bindings[slot];
+         if (vk_texture_alias_target_replacement(t->load_seed)) {
+             vk_texture_alias_target_record_replacement(t->load_seed);
+             continue;
+@@ -1824,6 +1887,7 @@
+         resource_target_pin(ex, 8, &ex->depth);
+     }
+     vkCmdBeginRendering(ex->cb, &ri);
++    trace_image_pass_begin(ex, &ri);
+     if (!admitted && !tonemap) {
+         for (uint32_t i = 0; i < ex->pass_ncolor; i++) {
+             const VkExecTarget *t = &ex->color[i];
+@@ -2010,6 +2074,8 @@
+     if (capture) vk_texture_pinned_write_prepare(capture);
+     else if (target) resource_target_prepare(target);
+     vkCmdClearAttachments(ex->cb, 1, a, 1, &cr);
++    trace_image_attachment(ex, slot, slot == 8 ? &ex->depth : &ex->color[slot], &cr.rect, a->aspectMask,
++                           1, capture != NULL, 0);
+     ex->bc_written_mask |= ex->bc_target_mask & bit;
+     if (capture) vk_texture_pinned_write_recorded(capture);
+     else if (target) resource_target_written(target);
+@@ -2099,6 +2165,7 @@
+         vk_gpu_gap_note(VK_GAP_CLEAR_TARGET, (uint64_t)t->width * t->height);
+         VkPinnedTextureWrite capture = clear_target_prepare(t);
+         vkCmdClearColorImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &r);
++        trace_image_attachment(ex, (unsigned)c->index, t, NULL, VK_IMAGE_ASPECT_COLOR_BIT, 0, capture.pin != NULL, 0);
+         ex->recorded++;
+         clear_target_written(t, &capture);
+         clear_image_fragment(t, (VkRect2D){{0, 0}, {t->width, t->height}}, t->layers, r.aspectMask);
+@@ -2135,6 +2202,7 @@
+         vk_gpu_gap_note(VK_GAP_CLEAR_TARGET, (uint64_t)t->width * t->height);
+         VkPinnedTextureWrite capture = clear_target_prepare(t);
+         vkCmdClearDepthStencilImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
++        trace_image_attachment(ex, 8, t, NULL, asp, 0, capture.pin != NULL, 0);
+         ex->recorded++;
+         clear_target_written(t, &capture);
+         clear_image_fragment(t, (VkRect2D){{0, 0}, {t->width, t->height}}, t->layers, r.aspectMask);
+@@ -4186,6 +4254,9 @@
+                     (unsigned long long)coverage->blocking_interval.range.backing,
+                     (unsigned long long)coverage->blocking_interval.range.offset,
+                     (unsigned long long)coverage->blocking_interval.range.size);
++                resource_effects_lineage_report(coverage->blocker, coverage->blocking_output, failure->range);
++                resource_image_terminal_lineage_report(vk_exec_resource_position(), coverage->blocker,
++                    coverage->blocking_output, failure->registration, failure->range);
+             }
+         }
+         vk_exec_required_graphics_unavailable(ex, op->op, reason);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -9814,7 +9814,10 @@
+     }
+ }
+ 
++static void trace_projected_samples_issued(const VkExec *ex);
++
+ static void storage_images_written(VkExec *ex) {
++    trace_projected_samples_issued(ex);
+     resource_effects_emitted();
+     selected_storage_writers_issued(ex, effect_current);
+     commit_recorded_writes(ex);
+@@ -11000,6 +11003,18 @@
+ }
+ 
+ static _Thread_local VkExecGraphicsDraw *graphics_current;
++
++static void trace_projected_samples_issued(const VkExec *ex) {
++    const VkExecGraphicsDraw *draw = graphics_current;
++    if (!draw || !draw->activated || draw->scene != ex->fence || !resource_image_terminal_lineage_on()) return;
++    for (uint32_t i = 0; i < draw->sample_count; ++i) {
++        const GraphicsSample *sample = &draw->samples[i];
++        if (!sample->sample.projected || !sample->hold || !sample->image.image) continue;
++        resource_image_terminal_lineage_sample(draw->read_position, draw->opcode, draw->program_serial,
++            sample->sample.registration, (uint64_t)(uintptr_t)sample->image.image,
++            sample->image.addr, NVN_HANDLE_TEX(sample->handle), sample->image.width, sample->image.height, sample->image.format);
++    }
++}
+ static _Thread_local VkExecPoolBindScope pool_binding;
+ 
+ typedef enum {
+@@ -21882,6 +21897,7 @@
+     if(d) {
+         RWT_CHAIN(work_effect,RWT_REGION_EFFECT_RECORDED);
+         storage_phase_cancel_unissued_effects(d->storage_phase, d->commands);
++        resource_effects_lineage_origin(d->commands, d->opcode, d->program_serial);
+         resource_effects_recorded(d->commands,emitted);
+     }
+ }
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -20,6 +20,7 @@
+ #include "nvn_pool_index.h"
+ #include "texture_source.h"
+ #include "resource_core_registry.h"
++#include "resource_command_effects.h"
+ #include "resource_core_vma.h"
+ #include "vk.h"
+ #include "replay_phase_trace.h"
+@@ -7581,6 +7582,30 @@
+         }
+     }
+     image_alias_baseline_trace(read, address, bytes, mapping, provider, &native, submitted, completed, used, result, reason);
++    if (resource_image_terminal_lineage_on()) {
++        ResourceImageTerminalEvent physical = {.type = IMAGE_TERM_BASELINE, .label = reason, .position = read,
++            .image_range = {address, 0, {0, 0, bytes}},
++            .image = (uint64_t)(uintptr_t)native.buffer, .alloc = (uint64_t)(uintptr_t)native.alloc,
++            .native_offset = native.offset, .identity = provider ? provider->publication : 0,
++            .other = provider ? provider->physical_origin_upload : 0, .frontier = {submitted, completed},
++            .meaningful = provider ? provider->physical_origin_bytes : 0, .detail = result, .state = used,
++            .flags = provider ? provider->physical_origin_poison_count | (provider->physical_origin_unknown ? 0x10000 : 0) : 0};
++        for (uint32_t i = 0; i < count; ++i) {
++            ResourceImageTerminalSpan selected[IMAGE_ALIAS_BASELINE_LIMIT];
++            uint32_t selected_count = 0;
++            physical.image_range = mapping[i];
++            physical.meaningful = 0;
++            for (uint32_t j = 0; j < used; ++j) {
++                const RcInterval *span = &spans[j].interval;
++                if (span->mapping != mapping[i].mapping || !rc_range_overlap(span->range,mapping[i].range)) continue;
++                uint64_t begin = span->range.offset;
++                uint64_t end = begin + span->range.size;
++                selected[selected_count++] = (ResourceImageTerminalSpan){begin,end};
++                physical.meaningful += span->range.size;
++            }
++            resource_image_terminal_lineage_note(physical, selected, selected_count);
++        }
++    }
+     if (result == RC_REGISTRY_OK && used) {
+         pool_native_acquire(window);
+         if (window != provider) pool_native_acquire(provider);
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -949,7 +949,29 @@
+     return mem_backing_intervals(e->image_host_backing, count);
+ }
+ 
++static void trace_texture_hold_release(const Tex *e, const char *origin, uint64_t other) {
++    if (!e->image_mapped_holds || !resource_image_terminal_lineage_on()) return;
++    uint32_t count;
++    const RcInterval *intervals = image_backing_intervals(e, &count);
++    for (uint32_t i = 0; i < e->image_mapped_hold_count; ++i) {
++        ResourceImageTerminalEvent event = {
++            .type = IMAGE_TERM_OWNER_RELEASE, .label = origin, .writer = e->image_mapped_holds[i],
++            .image = (uint64_t)(uintptr_t)e->pub.image, .alloc = (uint64_t)(uintptr_t)e->alloc,
++            .position = e->native_write, .frontier = vk_exec_resource_position(),
++            .image_range = i < count ? intervals[i] : (RcInterval){.address = e->pub.addr},
++            .identity = e->t.serial, .other = other, .width = e->pub.width, .height = e->pub.height, .format = e->pub.format,
++            .flags = (e->pub.bound ? 1 : 0) | (e->pub.gpu_owned ? 2 : 0) |
++                (e->alias_fragment_owner ? 4 : 0) | (e->released ? 8 : 0) | (e->overwritten ? 16 : 0) |
++                (e->pin_owned ? 32 : 0) | (e->pin_detached ? 64 : 0) | (e->retiring ? 128 : 0) |
++                (e->pub.preserve_pool_bytes ? 256 : 0),
++        };
++        resource_image_terminal_lineage_note(event, NULL, 0);
++    }
++}
++
++
+ static void image_holds_end(Tex *e) {
++    trace_texture_hold_release(e, "mapped-hold-release", 0);
+     if (!e->image_mapped_holds) return;
+     RcRegistry *registry = rc_registry_runtime();
+     // A layout-copy may omit padding/levels. This retirement proves that the old owner cannot authorize a
+@@ -966,6 +988,7 @@
+     // Range authority can outlive a particular allocation. Revoke its typed association before replacement,
+     // including a detach to NULL, so later Vulkan handle recycling cannot resurrect the old physical identity.
+     if (e->pub.image == next) return;
++    trace_texture_hold_release(e, "owner-replaced", (uint64_t)(uintptr_t)next);
+     e->native_write = (RcRegistryPosition){0};
+     if (e->image_authority.id) rc_registry_image_hold_forget(rc_registry_runtime(), e->image_authority);
+     image_holds_end(e);
+@@ -1837,6 +1860,7 @@
+ }
+ 
+ static void own_remove(Tex *e) {
++    trace_texture_hold_release(e, "own-remove", 0);
+     image_holds_end(e);
+     if (e->image_authority.id) {
+         rc_registry_hold_release(rc_registry_runtime(), e->image_authority, 0);
+@@ -2586,6 +2610,7 @@
+ static void retire_remove(Tex *e);
+ 
+ static void free_tex(Tex *e) {
++    trace_texture_hold_release(e, "free-texture", 0);
+     if (e->pin_detached) image_holds_end(e);
+     alias_fragment_forget(e);
+     mem_backing_release(&e->image_host_backing);
+@@ -2949,6 +2974,7 @@
+ static uint64_t n_drop_wb;   // entries written back before their drop since the last perf line
+ 
+ static void drop_tex(Tex *e, int why) {
++    trace_texture_hold_release(e, "texture-drop", (uint64_t)why);
+     e->reclaim = why == DROP_CAP || why == DROP_COMMIT || why == DROP_VRAM ||
+                  why == DROP_IDLE_COMMIT || why == DROP_IDLE_VRAM;
+     flight_ev(e, FLIGHT_TEX_DROP, (uint32_t)why, 0);
+@@ -7757,6 +7783,7 @@
+ }
+ 
+ static void explicit_written(Tex *e) {
++    trace_texture_hold_release(e, "explicit-write-check", 0);
+     if (!e->pin_detached && !mem_backing_current(e->image_host_backing)) destroy_tex(e);
+     if (e->pin_detached) {
+         if (!++e->content_revision) rt_fatal("vk: texture content revision exhausted");
+@@ -12515,6 +12542,7 @@
+ }
+ 
+ static void readback_image_holds(Tex *e, TextureCpuWrites *writes) {
++    trace_texture_hold_release(e, "cpu-readback-hold-check", 0);
+     uint32_t mapped = !e->image_device_count && e->image_host_backing ? e->image_mapped_hold_count : 0;
+     uint32_t total = mapped + !!e->image_authority.id;
+     RcRegistry *core = rc_registry_runtime();

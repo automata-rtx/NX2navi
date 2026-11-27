@@ -1,0 +1,419 @@
+--- a/runtime/vk_texture_uses.h
++++ b/runtime/vk_texture_uses.h
+@@ -142,6 +142,11 @@
+     texture_uses.batches++;
+     return batch;
+ }
++static void texture_use_scene_material_locked(TextureMaterialInstance *instance, const TextureMaterialUse *owner) {
++    TextureUseBatch *batch = texture_use_active(vk_exec_recording_fence(), 1);
++    if (batch) texture_use_insert(&batch->head, batch->buckets, instance, owner);
++}
++
+ static void texture_use_active_remove(TextureUseBatch *batch) {
+     TextureUseBatch **link = &texture_uses.active[texture_use_hash(batch->fence, TEXTURE_USE_BUCKETS - 1)];
+     while (*link && *link != batch) link = &(*link)->active_next;
+@@ -249,15 +254,21 @@
+     while (publication->entries[at].use && publication->entries[at].index != index) at = (at + 1) & mask;
+     return at;
+ }
+-// Query the selected native set's descriptor owner. The texture lock protects the borrowed instance.
+-static const TextureMaterialInstance *texture_publication_image_locked(const TextureImagePublication *set,
+-                                                                         uint32_t descriptor, VkImage expected) {
++// The texture lock protects the indexed owner until the caller forks its use.
++static const TextureUseNode *texture_publication_owner_locked(const TextureImagePublication *set,
++                                                               uint32_t descriptor, VkImage expected) {
+     if (!set || !expected || descriptor >= set->entry_limit || !set->entry_capacity) return NULL;
+     uint32_t slot = texture_publication_entry_at(set, descriptor);
+     const TextureUseNode *owner = set->entries[slot].use;
+     if (!owner || !owner->publication_refs || !owner->use.instance || owner->use.instance->value.image != expected)
+         return NULL;
+-    return owner->use.instance;
++    return owner;
++}
++
++static const TextureMaterialInstance *texture_publication_image_locked(const TextureImagePublication *set,
++                                                                         uint32_t descriptor, VkImage expected) {
++    const TextureUseNode *owner = texture_publication_owner_locked(set, descriptor, expected);
++    return owner ? owner->use.instance : NULL;
+ }
+ 
+ int vk_texture_publication_contains_native_locked(const TextureImagePublication *set, uint32_t descriptor,
+--- a/runtime/vk_texture_registrations.h
++++ b/runtime/vk_texture_registrations.h
+@@ -15,7 +15,7 @@
+     view_t view, exact_view, selected_view;
+     VkTexImage exact, selected;
+     TextureFlat3D *flat3d;
+-    uint64_t selected_instance;
++    uint64_t selected_instance, exact_instance;
+     int native_slot;
+     uint8_t has_view, has_exact_view, has_selected_view;
+ };
+@@ -211,22 +211,25 @@
+ }
+ 
+ static const VkTexImage *texture_registration_selected(const TexSlot *slot, int id, view_t *view,
+-                                                       uint8_t *has_view) {
++                                                       uint8_t *has_view, uint64_t *instance_id) {
+     const TextureRegistration *record = slot->registration;
+     if (record->selected_instance) {
+         const TextureMaterialInstance *instance = content_use_image_find(record->selected.image);
+         if (instance && instance->value.id == record->selected_instance) {
+             *view = record->selected_view;
+             *has_view = record->has_selected_view;
++            *instance_id = instance->value.id;
+             return &record->selected;
+         }
+     }
+     const Tex *entry = record->source;
+     if (!entry && slot->sample_owned && slot->cgen == agen[sinfo[id] & 0xffff]) entry = slot->ce;
+     if (entry) {
++        const TextureMaterialInstance *instance = content_use_image_find(entry->pub.image);
+         if (entry->t.serial == record->descriptor.serial && entry->material && entry->material_version.id &&
+             entry->uploaded && !entry->up_retry && entry->pub.image && !entry->pub.gpu_owned && !entry->pub.skip &&
+-            entry->pub.type == VK_IMAGE_TYPE_2D && content_use_image_find(entry->pub.image)) {
++            !entry->pub.gone && entry->pub.type == VK_IMAGE_TYPE_2D && instance &&
++            entry->material->resident.instance == instance) {
+             if (record->source) {
+                 int has_current_view;
+                 slot_result_view(slot, entry, view, &has_current_view);
+@@ -235,6 +238,7 @@
+                 *view = slot->cview;
+                 *has_view = slot->chas_view;
+             }
++            *instance_id = instance->value.id;
+             return &entry->pub;
+         }
+     }
+@@ -280,7 +284,8 @@
+         !rc_registry_registration_reachable(texture_registrations, record->handle)) return;
+     view_t view;
+     uint8_t has_view;
+-    const VkTexImage *image = texture_registration_selected(slot, id, &view, &has_view);
++    uint64_t instance;
++    const VkTexImage *image = texture_registration_selected(slot, id, &view, &has_view, &instance);
+     if (!image) return;
+     if (rc_registry_capture(texture_registrations, record->handle, &record->retained_record) != RC_REGISTRY_OK)
+         rt_fatal("vk: texture history lost a reachable registration");
+@@ -288,6 +293,7 @@
+         texture_registration_images = vk_texture_publication_create_indexed(TEXTURE_REGISTRATION_RECORDS + 1);
+     vk_texture_publication_update(texture_registration_images, record->handle.index, image->image);
+     record->exact = *image;
++    record->exact_instance = instance;
+     record->exact_view = view;
+     record->has_exact_view = has_view;
+     texture_registration_hold_flat3d(record);
+@@ -394,8 +400,10 @@
+         descriptor->d.target != NVN_TEXTURE_TARGET_BUFFER;
+ }
+ 
+-static int texture_registration_resolve(int logical, const TextureRegistration **record, int *native) {
++static int texture_registration_resolve_owner(int logical, const TextureRegistration **record, int *native,
++                                              const TextureUseNode **retained) {
+     *record = NULL;
++    if (retained) *retained = NULL;
+     VkTextureRegistrationScope *scope = vk_exec_texture_registration_scope();
+     if (!scope && !native) return 0;
+     uint64_t owner = vk_exec_texture_pool();
+@@ -411,8 +419,18 @@
+     if (current && tslots[id].registration == p && !resolved.finalized) return 0;
+     if (!p->descriptor.mem) return VK_TEXTURE_REGISTRATION_ABSENT;
+     *record = p;
+-    return texture_registration_ordinary(&p->descriptor) && p->exact.image ?
+-        VK_TEXTURE_REGISTRATION_EXACT : VK_TEXTURE_REGISTRATION_GONE;
++    if (!texture_registration_ordinary(&p->descriptor) || !p->exact_instance || p->exact.gone)
++        return VK_TEXTURE_REGISTRATION_GONE;
++    const TextureUseNode *material = texture_publication_owner_locked(texture_registration_images, p->handle.index,
++                                                                   p->exact.image);
++    if (!material || material->use.instance->value.id != p->exact_instance)
++        return VK_TEXTURE_REGISTRATION_GONE;
++    if (retained) *retained = material;
++    return VK_TEXTURE_REGISTRATION_EXACT;
++}
++
++static int texture_registration_resolve(int logical, const TextureRegistration **record, int *native) {
++    return texture_registration_resolve_owner(logical, record, native, NULL);
+ }
+ 
+ int vk_texture_registration_expected_locked(int id, VkImage *expected) {
+@@ -445,7 +463,7 @@
+ }
+ 
+ void vk_texture_registration_note_locked(int id, const VkTexImage *image, const view_t *view, int has_view) {
+-    if (!image || !image->image || image->gpu_owned || image->skip || image->type != VK_IMAGE_TYPE_2D) return;
++    if (!image || !image->image || image->gone || image->gpu_owned || image->skip || image->type != VK_IMAGE_TYPE_2D) return;
+     if (id < 0 || id >= ntslots || !tslots[id].registration) return;
+     TexSlot *slot = &tslots[id];
+     TextureRegistration *record = slot->registration;
+@@ -453,6 +471,7 @@
+     if (!entry && slot->cgen == agen[sinfo[id] & 0xffff]) entry = slot->ce;
+     const TextureMaterialInstance *instance = content_use_image_find(image->image);
+     if (!instance || !entry || &entry->pub != image || entry->t.serial != record->descriptor.serial ||
++        !entry->material || entry->material->resident.instance != instance ||
+         !entry->material_version.id || !entry->uploaded || entry->up_retry) return;
+     record->selected = *image;
+     record->selected_view = *view;
+@@ -463,9 +482,10 @@
+ static int texture_registration_image(int id, const VkTexImage **image, view_t *view, int *has_view,
+                                       uint64_t *source_size, int *native) {
+     const TextureRegistration *record;
+-    int status = texture_registration_resolve(id, &record, native);
++    const TextureUseNode *owner;
++    int status = texture_registration_resolve_owner(id, &record, native, &owner);
+     if (status <= 0) return status;
+-    vk_texture_use_images(&record->exact.image, 1);
++    texture_use_scene_material_locked(owner->use.instance, &owner->use);
+     *image = &record->exact;
+     if (view) *view = record->exact_view;
+     if (has_view) *has_view = record->has_exact_view;
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -2885,10 +2885,6 @@
+ 
+ static void flat3d_record(const VkTexImage *img, TextureFlat3D *copy, const VkImageCreateInfo *ci,
+                           uint32_t layer, VkCommandBuffer cb, RcRegistryPosition position) {
+-    if (copy->material) {
+-        const VkImage images[] = {img->image, copy->image.image};
+-        vk_texture_use_images(images, 2); // The actual GPU copy owns both physical instances.
+-    }
+     VkTexImage *f = &copy->image;
+     f->type = VK_IMAGE_TYPE_3D; f->view_type = VK_IMAGE_VIEW_TYPE_3D; f->depth = f->layers = 1;
+     f->usage = ci->usage; f->bound = f->block_views = f->fb_usage = f->fb_learned = f->gone = 0;
+@@ -2958,6 +2954,10 @@
+         free(copy);
+         if (required) tex_deferred = 1;
+         return NULL;
++    }
++    if (copy->material) {
++        const VkImage images[] = {img->image, copy->image.image};
++        vk_texture_use_images(images, 2); // The actual GPU copy owns both physical instances.
+     }
+     flat3d_record(img, copy, &ci, layer, ordered_cb, position);
+     copy->revision = e->content_revision; copy->upload = e->n_up;
+@@ -6777,6 +6777,40 @@
+     VkTextureAliasRead *seed;
+ };
+ 
++static int texture_history_sample_locked(int logical, VkTextureSample *out, int *native, int recording) {
++    const TextureRegistration *record;
++    const TextureUseNode *owner;
++    int status = texture_registration_resolve_owner(logical, &record, native, &owner);
++    if (status == VK_TEXTURE_REGISTRATION_EXACT) {
++        *out = (VkTextureSample){.image = &record->exact, .view = record->exact_view, .has_view = record->has_exact_view,
++            .native_slot = -1, .historical = status, .registration = record->handle.id};
++        if (recording) texture_use_scene_material_locked(owner->use.instance, &owner->use);
++    }
++    return status;
++}
++
++int vk_texture_history_sample_current_locked(int logical, uint64_t registration, VkImage image) {
++    const TextureRegistration *record;
++    return texture_registration_resolve(logical, &record, NULL) == VK_TEXTURE_REGISTRATION_EXACT &&
++        record->handle.id == registration && record->exact.image == image;
++}
++
++static VkTexturePresentSource *texture_history_sample_retain(const TextureUseNode *owner) {
++    VkTexturePresentSource *hold = calloc(1, sizeof *hold);
++    if (!hold) return NULL;
++    if (texture_use_retain_instance(&hold->material, owner->use.instance, &owner->use) == RC_LIFETIME_OK) return hold;
++    free(hold);
++    return NULL;
++}
++
++VkTexturePresentSource *vk_texture_history_sample_retain_locked(int logical, uint64_t registration, VkImage image) {
++    const TextureRegistration *record;
++    const TextureUseNode *owner;
++    if (texture_registration_resolve_owner(logical, &record, NULL, &owner) != VK_TEXTURE_REGISTRATION_EXACT ||
++        record->handle.id != registration || record->exact.image != image) return NULL;
++    return texture_history_sample_retain(owner);
++}
++
+ static int present_source_retain(VkTexturePresentSource *source, const VkTexImage *image, const Tex *entry) {
+     TextureMaterialInstance *instance = content_use_image_find(image->image);
+     if (instance) return texture_use_retain_instance(&source->material, instance, NULL) == RC_LIFETIME_OK;
+@@ -11167,9 +11201,9 @@
+ }
+ 
+ VkTextureSampleStatus vk_texture_select_sample_locked(int logical, unsigned flags, VkTextureSample *out) {
+-    const TextureRegistration *history;
+     int native;
+-    int historical = texture_registration_resolve(logical, &history, &native);
++    int historical = texture_history_sample_locked(logical, out, &native, 0);
++    if (historical == VK_TEXTURE_REGISTRATION_EXACT) return VK_TEXTURE_SAMPLE_READY;
+     VkTextureSampleStatus status = VK_TEXTURE_SAMPLE_FALLBACK;
+     *out = (VkTextureSample){.native_slot = native, .historical = historical};
+     if (historical == VK_TEXTURE_REGISTRATION_GONE) return VK_TEXTURE_SAMPLE_GONE;
+@@ -11457,7 +11491,8 @@
+                                                        VkTextureHistorical3D **plan) {
+     if (image) *image = NULL;
+     const TextureRegistration *record;
+-    int history = texture_registration_resolve(logical, &record, NULL);
++    const TextureUseNode *owner;
++    int history = texture_registration_resolve_owner(logical, &record, NULL, &owner);
+     if (history == VK_TEXTURE_REGISTRATION_CURRENT) return VK_TEXTURE_SAMPLE_FALLBACK;
+     if (history == VK_TEXTURE_REGISTRATION_ABSENT) return VK_TEXTURE_SAMPLE_ABSENT;
+     if (history != VK_TEXTURE_REGISTRATION_EXACT) return VK_TEXTURE_SAMPLE_GONE;
+@@ -11465,9 +11500,7 @@
+     VkImageCreateInfo recipe;
+     if (!(record->exact.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !flat3d_recipe(&record->exact, layer, &recipe))
+         return VK_TEXTURE_SAMPLE_GONE;
+-    TextureMaterialInstance *source = content_use_image_find(record->exact.image);
+-    if (!source || source != texture_publication_image_locked(texture_registration_images, record->handle.index,
+-                                                                record->exact.image)) return VK_TEXTURE_SAMPLE_GONE;
++    TextureMaterialInstance *source = owner->use.instance;
+     RcRegistryPosition read = vk_exec_resource_position();
+     if (flat3d_history_ready(record, source, read)) {
+         if (image) *image = &record->flat3d->image;
+@@ -11486,7 +11519,7 @@
+     input->recipe = recipe;
+     input->layer = layer;
+     input->logical = logical;
+-    if (texture_use_retain_instance(&input->source_use, source, NULL) != RC_LIFETIME_OK) {
++    if (texture_use_retain_instance(&input->source_use, source, &owner->use) != RC_LIFETIME_OK) {
+         vk_texture_history_flat3d_cancel(input);
+         return VK_TEXTURE_SAMPLE_GONE;
+     }
+@@ -11506,13 +11539,12 @@
+ 
+ static TextureRegistration *flat3d_history_record(const VkTextureHistorical3D *plan) {
+     const TextureRegistration *record;
++    const TextureUseNode *owner;
+     if (plan->scope != vk_exec_texture_registration_scope() ||
+         rc_registry_position_compare(plan->read, vk_exec_resource_position()) ||
+-        texture_registration_resolve(plan->logical, &record, NULL) != VK_TEXTURE_REGISTRATION_EXACT ||
++        texture_registration_resolve_owner(plan->logical, &record, NULL, &owner) != VK_TEXTURE_REGISTRATION_EXACT ||
+         record->handle.id != plan->registration.id || record->handle.index != plan->registration.index ||
+-        record->exact.image != plan->source.image ||
+-        texture_publication_image_locked(texture_registration_images, record->handle.index, plan->source.image) !=
+-            plan->source_use.use.instance) return NULL;
++        record->exact.image != plan->source.image || owner->use.instance != plan->source_use.use.instance) return NULL;
+     return (TextureRegistration *)record;
+ }
+ 
+@@ -11543,6 +11575,8 @@
+     if (flat3d_history_ready(record, source, plan->read)) return 1;
+     TextureFlat3D *copy = plan->output;
+     if (!copy || !copy->image.image || !flat3d_material_attach(source->value.id, copy, &plan->recipe)) return 0;
++    texture_use_scene_material_locked(source, &plan->source_use.use);
++    texture_use_scene_material_locked(copy->material->resident.instance, NULL);
+     flat3d_record(&plan->source, copy, &plan->recipe, plan->layer, cb, plan->read);
+     if (record->flat3d) flat3d_retire(record->flat3d);
+     record->flat3d = copy;
+@@ -11575,7 +11609,7 @@
+ VkTextureSampleStatus vk_texture_resolve_sample_locked(int logical, unsigned flags, VkTextureSample *out) {
+     *out = (VkTextureSample){.native_slot = -1};
+     int native;
+-    int historical = texture_registration_image(logical, &out->image, &out->view, &out->has_view, NULL, &native);
++    int historical = texture_history_sample_locked(logical, out, &native, 1);
+     if (historical) {
+         out->historical = historical;
+         if (historical == VK_TEXTURE_REGISTRATION_EXACT) return VK_TEXTURE_SAMPLE_READY;
+@@ -11791,16 +11825,21 @@
+                                     int *has_view, VkTextureWriteTarget **target, VkTexturePresentSource **hold) {
+     lock();
+     const TextureRegistration *history;
++    const TextureUseNode *owner;
+     int native;
+-    int status = texture_registration_resolve(logical, &history, &native);
++    int status = texture_registration_resolve_owner(logical, &history, &native, &owner);
+     const VkTexImage *image = NULL;
+     if (status == VK_TEXTURE_REGISTRATION_EXACT) {
+-        // The historical native image has its own immutable provider. A live writer at the same guest address does not
+-        // change this read into a view of that writer's private allocation.
+-        image = &history->exact;
+-        *view = history->exact_view;
+-        *has_view = history->has_exact_view;
+-    } else if (status == VK_TEXTURE_REGISTRATION_CURRENT && native >= 0) {
++        *hold = texture_history_sample_retain(owner);
++        if (*hold) {
++            *out = history->exact;
++            *view = history->exact_view;
++            *has_view = history->has_exact_view;
++        }
++        unlock();
++        return *hold != NULL;
++    }
++    if (status == VK_TEXTURE_REGISTRATION_CURRENT && native >= 0) {
+         const TextureRegistration *record = tslots[native].registration;
+         if (record) *target = write_plan_find(plan, record->descriptor.serial);
+         if (*target) {
+--- a/runtime/texture_resource.h
++++ b/runtime/texture_resource.h
+@@ -81,6 +81,10 @@
+     // Current independently placed GPU material with complete ordered native coverage.
+     int projected;
+ } VkTextureSample;
++
++// A historical READY sample carries its finalized registration and an immutable provider. No current native slot.
++int vk_texture_history_sample_current_locked(int logical, uint64_t registration, VkImage image);
++VkTexturePresentSource *vk_texture_history_sample_retain_locked(int logical, uint64_t registration, VkImage image);
+ 
+ // Attribute activity to the physical member already selected under the texture lock. No slot refill.
+ int vk_texture_pool_note_selected_locked(const VkTextureSample *, uint32_t *entry, VkTextureReadKey *key);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -12172,6 +12172,9 @@
+     if (sample->sample.historical == VK_TEXTURE_REGISTRATION_ABSENT)
+         return vk_texture_registration_expected_locked(NVN_HANDLE_TEX(sample->handle), NULL) ==
+             VK_TEXTURE_REGISTRATION_ABSENT;
++    if (sample->sample.historical == VK_TEXTURE_REGISTRATION_EXACT)
++        return vk_texture_history_sample_current_locked(NVN_HANDLE_TEX(sample->handle), sample->sample.registration,
++                                                         sample->image.image);
+     if (!sample->image.image && sample->sample.registration && !sample->alias)
+         return vk_texture_sample_unbacked_current_locked((VkTextureReadKey){.registration = sample->sample.registration,
+             .native_slot = sample->sample.native_slot, .unbacked = 1});
+@@ -12182,12 +12185,8 @@
+                                 .canonical = sample->sample.canonical, .projected = sample->sample.projected};
+         return vk_texture_resolved_receipt_locked(key, sample->image.image, NULL);
+     }
+-    if (!sample->sample.historical)
+-        return sample->token && token_of(sample->handle) == sample->token &&
+-            vk_texture_binding_receipt_locked(sample->sample.native_slot, sample->image.image, NULL);
+-    VkImage exact = VK_NULL_HANDLE;
+-    return vk_texture_registration_expected_locked(NVN_HANDLE_TEX(sample->handle), &exact) ==
+-        VK_TEXTURE_REGISTRATION_EXACT && exact == sample->image.image;
++    return !sample->sample.historical && sample->token && token_of(sample->handle) == sample->token &&
++        vk_texture_binding_receipt_locked(sample->sample.native_slot, sample->image.image, NULL);
+ }
+ 
+ static VkExecGraphicsResult graphics_sample_admit(const GraphicsSample *sample, int ordered) {
+@@ -12783,12 +12782,13 @@
+                     return graphics_sample_failure(draw, outcome, VK_EXEC_PREPARATION_MAPPING,
+                                                    RC_REGISTRY_STALE, nvn_stage, logical, (RcInterval){0});
+                 }
+-                selected.hold = sample.historical ? NULL :
+-                    vk_texture_present_retain_image(sample.image, sample.image->image);
+-                if (!selected.hold && !sample.historical) {
+-                    if (!shape && !sample.canonical && !sample.projected && !restoring) continue;
++                selected.hold = sample.historical == VK_TEXTURE_REGISTRATION_EXACT
++                    ? vk_texture_history_sample_retain_locked(logical, sample.registration, sample.image->image)
++                    : vk_texture_present_retain_image(sample.image, sample.image->image);
++                if (!selected.hold) {
++                    if (!shape && !sample.canonical && !sample.projected && !sample.historical && !restoring) continue;
+                     VkExecGraphicsResult refused = ordered
+-                        ? (sample.canonical || sample.projected || restoring ?
++                        ? (sample.canonical || sample.projected || sample.historical || restoring ?
+                             VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_COMPAT)
+                         : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+                     return graphics_sample_failure(draw, refused, VK_EXEC_PREPARATION_PLACEMENT,
+@@ -18690,13 +18690,13 @@
+                     result = VK_EXEC_GRAPHICS_INVALIDATED;
+                     break;
+                 }
+-                if (!picked.sample.historical) {
+-                    picked.hold = vk_texture_present_retain_image(image, image->image);
+-                    if (!picked.hold) {
+-                        if (!picked.sample.canonical && !picked.sample.projected) continue;
+-                        result = VK_EXEC_GRAPHICS_UNAVAILABLE;
+-                        break;
+-                    }
++                picked.hold = picked.sample.historical == VK_TEXTURE_REGISTRATION_EXACT
++                    ? vk_texture_history_sample_retain_locked(logical, picked.sample.registration, image->image)
++                    : vk_texture_present_retain_image(image, image->image);
++                if (!picked.hold) {
++                    if (!picked.sample.canonical && !picked.sample.projected && !picked.sample.historical) continue;
++                    result = VK_EXEC_GRAPHICS_UNAVAILABLE;
++                    break;
+                 }
+             }
+             picked.sample.image = NULL;

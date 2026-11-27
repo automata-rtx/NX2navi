@@ -1,0 +1,129 @@
+--- tests\flat3d_lifetime_check.py
++++ build\flat3d-resource-owner\tests\flat3d_lifetime_check.py
+@@ -54,10 +54,18 @@
+ #define VK_NULL_HANDLE 0
+ #define FLAT3D_MAX (1024u*1024u)
+ #define ALL_RW 8,16
++typedef struct {uint32_t format,type;} ImgKey;
++#include "vk_texture_material.h"
++static TextureMaterialLedger material_ledger;
+ /* Production owner declaration. */
+ typedef struct Tex {VkTexImage pub;struct {uint64_t addr;} key;uint64_t content_revision;
+- uint32_t n_up,material_writable;int storage;TextureFlat3D *flat3d;struct Tex *next_at;} Tex;
+-static int by_addr,tex_deferred,turn_due,fail_allocation,context;
++ uint32_t n_up,material_writable;int storage;TextureFlat3D *flat3d;TextureMaterial *material;struct Tex *next_at;} Tex;
++typedef struct {int native_slot;uint64_t registration;int canonical;} VkTextureReadKey;
++typedef struct {int dummy;} TexSlot;
++typedef struct {uint64_t size;} VmaAllocationInfo;
++static struct {int vma;} context;
++static TexSlot slot;
++static int by_addr,tex_deferred,turn_due,fail_allocation,no_legacy_lookup;
+ static Tex *owner;
+ static volatile int32_t n_flat3d;
+ static RcRegistryPosition position={1,2};
+@@ -66,13 +74,44 @@
+ static VkImage last_source,last_destination;
+ static uint32_t last_layer,last_mips;
+ static struct {TextureFlat3D *node;uint64_t scene;} retired[64];
+-static void *nvn_hm_get(const int *map,const uint64_t *address){assert(map==&by_addr);return owner&&owner->pub.addr==*address?owner:NULL;}
++static void *nvn_hm_get(const int *map,const uint64_t *address){
++ assert(map==&by_addr&&!no_legacy_lookup);return owner&&owner->pub.addr==*address?owner:NULL;
++}
++static const TexSlot *texture_read_key_slot(VkTextureReadKey key){
++ return key.registration==19&&key.native_slot==4 ? &slot:NULL;
++}
++static Tex *texture_read_key_source(const TexSlot *s,VkImage image){
++ return s==&slot&&owner->pub.image==image ? owner:NULL;
++}
++static RcRegistryPosition handed;
++RcRegistry *rc_registry_runtime(void){return NULL;}
++int rc_registry_position_handed(RcRegistry *registry,RcRegistryPosition p){
++ (void)registry;return p.scene<handed.scene||(p.scene==handed.scene&&p.ordinal<=handed.ordinal);
++}
++static void img_key_of(const VkImageCreateInfo *ci,ImgKey *key){*key=(ImgKey){ci->format,ci->imageType};}
++static void vmaGetAllocationInfo(int vma,VmaAllocation allocation,VmaAllocationInfo *out){
++ assert(vma==context.vma&&allocation);out->size=4096;
++}
++static void resource_core_vma_destroy_image(int vma,VkImage image,VmaAllocation allocation){
++ assert(vma==context.vma&&image==allocation);
++}
++static TextureMaterialInstance *mapped[256];
++static TextureMaterialUse copy_uses[2];
++static void content_use_image_add(TextureMaterialInstance *i){assert(!mapped[i->value.image]);mapped[i->value.image]=i;}
++void vk_texture_use_images(const VkImage *images,size_t count){
++ assert(count==2&&images[0]!=images[1]);
++ for(size_t i=0;i<count;i++){
++  assert(mapped[images[i]]);
++  assert(texture_material_use_begin(mapped[images[i]]->material,&copy_uses[i])==RC_LIFETIME_OK);
++ }
++}
++static uint64_t content_retire(TextureMaterial *m){return texture_material_retire(m).bytes;}
+ static int from_storage(const Tex *e){return e->storage;}
+ static int format_compressed(unsigned f){return f==99;}
+ static int rt_knob(const char*n,const char*d){(void)n;(void)d;return 1;}
+ static RcRegistryPosition vk_exec_resource_position(void){return position;}
+ static int vk_exec_turn_due(void){return turn_due;}
+-static void *vk_ctx(void){return &context;}
++static typeof(context) *vk_ctx(void){return &context;}
+ static void rt_fatal(const char*s){fputs(s,stderr);abort();}
+ static void log_limited(volatile int32_t*n,const char*s,...){(void)n;(void)s;}
+ static void tex_gen_bump(uint64_t address){assert(address==owner->pub.addr);generation++;}
+@@ -154,7 +193,47 @@
+  texels_write_version(&source,0,0);assert(source.content_revision==revision+2);
+  while(source.flat3d){TextureFlat3D*p=source.flat3d;source.flat3d=p->next;flat3d_retire(p);}
+  complete(scene);assert(destructions==retired_nodes&&retired_images==retired_nodes&&purges==retired_nodes);
+- puts("flat3d: exact owner, immutable versions/layers, scene recording, strict preflight, failed replacement and deferred lifetime passed");
++
++ TextureMaterial *parent=malloc(sizeof *parent);
++ assert(texture_material_init(parent,&material_ledger,source.pub.image,source.pub.image,&(ImgKey){1,2},4096,1));
++ parent->ready=1;content_use_image_add(parent->resident.instance);source.material=parent;
++ source.content_revision=source.material_writable=0;source.storage=1;tex_deferred=0;
++ no_legacy_lookup=1;scene=3;position=(RcRegistryPosition){3,4};captured=source.pub;
++ VkTextureReadKey exact={.native_slot=4,.registration=19,.canonical=1};
++ VkTextureReadKey wrong={.native_slot=4,.registration=20,.canonical=1};
++ assert(!vk_texture_flat3d_selected_locked(&captured,wrong,0,expected_cb,1)&&tex_deferred);
++ tex_deferred=0;
++ const VkTexImage *derived=vk_texture_flat3d_selected_locked(&captured,exact,1,expected_cb,1);
++ assert(derived&&last_layer==1&&copy_uses[0].instance==parent->resident.instance);
++ TextureMaterial *child=source.flat3d->material;
++ assert(child&&child->resident.image==derived->image&&!source.flat3d->allocation);
++ assert(child->lifetime.recovery==RC_LIFETIME_RECOVERY_NONE&&copy_uses[1].instance==child->resident.instance);
++ TextureMaterialUse sealed={0};
++ assert(texture_material_use_fork(&copy_uses[1],&sealed)==RC_LIFETIME_OK);
++ RcLifetimeCompletion done={0},early={0};
++ rc_lifetime_completion_add(&done,TEXTURE_MATERIAL_GRAPHICS_DOMAIN,3);
++ rc_lifetime_completion_add(&early,TEXTURE_MATERIAL_GRAPHICS_DOMAIN,2);
++ for(int i=0;i<2;i++)assert(texture_material_use_submit(&copy_uses[i],0,&done)==RC_LIFETIME_OK);
++ assert(texture_material_use_submit(&sealed,0,&done)==RC_LIFETIME_OK);
++ position=(RcRegistryPosition){4,2};
++ assert(!vk_texture_flat3d_selected_locked(&captured,exact,1,0,1)&&tex_deferred);
++ handed=(RcRegistryPosition){3,4};tex_deferred=0;
++ assert(vk_texture_flat3d_selected_locked(&captured,exact,1,0,1)==derived&&!tex_deferred);
++ ++source.n_up;
++ assert(!vk_texture_flat3d_selected_locked(&captured,exact,1,0,1)&&tex_deferred);
++ TextureMaterialInstance *old_parent=copy_uses[0].instance,*old_child=copy_uses[1].instance;
++ flat3d_retire(source.flat3d);source.flat3d=NULL;
++ assert(texture_material_release(parent,1));content_retire(parent);
++ source.material=NULL;source.pub.image++;
++ assert(!vk_texture_flat3d_selected_locked(&captured,exact,1,0,1));
++ assert(!texture_material_instance_defer_ready(old_parent)&&!texture_material_instance_defer_ready(old_child));
++ assert(texture_material_use_complete(&copy_uses[1],0,&early)==RC_LIFETIME_BUSY);
++ for(int i=0;i<2;i++)assert(texture_material_use_complete(&copy_uses[i],0,&done)==RC_LIFETIME_OK);
++ assert(texture_material_instance_defer_ready(old_parent)&&!texture_material_instance_defer_ready(old_child));
++ assert(texture_material_use_complete(&sealed,0,&done)==RC_LIFETIME_OK);
++ assert(texture_material_instance_defer_ready(old_child));
++ complete(scene);
++ puts("flat3d: ordinary exact parent and child survive address reuse and true completion; compatibility layer and ordered versions passed");
+ }
+ '''
+ 
+@@ -163,7 +242,8 @@
+     start = SOURCE.index("typedef struct TextureFlat3D {")
+     owner = SOURCE[start:SOURCE.index("} TextureFlat3D;", start) + len("} TextureFlat3D;")]
+     prefix = PREFIX.replace("/* Production owner declaration. */", owner)
+-    body = "\n".join(function(name) for name in ("flat3d_retire", "flat3d_current", "vk_texture_flat3d_locked"))
++    body = "\n".join(function(name) for name in ("flat3d_retire", "flat3d_current", "flat3d_material_attach",
++        "texture_flat3d_prepare", "vk_texture_flat3d_locked", "vk_texture_flat3d_selected_locked"))
+     # Every actual image writer must distinguish versions even when the scene fence is unchanged.
+     for name in ("gpu_written_prepared", "vk_texture_storage_bound_locked"):
+         assert "++e->content_revision" in function(name), name

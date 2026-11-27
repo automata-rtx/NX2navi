@@ -1,0 +1,12 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -8677,7 +8677,8 @@
+             result = graphics_pool_prepare(ex, draw, 1, 0, (RcRegistryPosition){0}, NULL);
+         if (result == VK_EXEC_GRAPHICS_READY) result = graphics_scratch_ready(ex, draw, 1);
+         if (result != VK_EXEC_GRAPHICS_READY) {
+-            if (result != VK_EXEC_GRAPHICS_STOPPED && result != VK_EXEC_GRAPHICS_NOOP && !vk_texture_deferred())
++            int ordered_gpa = result == VK_EXEC_GRAPHICS_NEEDS_ORDERED && vk_texture_deferred();
++            if (result != VK_EXEC_GRAPHICS_STOPPED && result != VK_EXEC_GRAPHICS_NOOP && !ordered_gpa)
+                 vk_exec_required_graphics_unavailable(ex, draw->opcode, "required graphics pipeline or bindings unavailable");
+             return 0;
+         }

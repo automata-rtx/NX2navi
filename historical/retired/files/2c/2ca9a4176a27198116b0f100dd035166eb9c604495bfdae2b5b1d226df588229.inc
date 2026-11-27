@@ -1,0 +1,450 @@
+// The smallest BC4 read can independently verify its single physical block within one ordered scope.
+enum { CPU_SAMPLE_BLOCK_BYTES = 8, CPU_SAMPLE_BLOCK_STORAGE = 4096 };
+typedef enum {
+    CPU_SAMPLE_RAW_IMPORT, CPU_SAMPLE_INELIGIBLE_REGISTRATION, CPU_SAMPLE_ADDRESS_ALIAS, CPU_SAMPLE_GUEST_REGION,
+    CPU_SAMPLE_REMAP, CPU_SAMPLE_PROTECTION, CPU_SAMPLE_POOL_MISSING, CPU_SAMPLE_SHADOW,
+    CPU_SAMPLE_POOL_NOT_RAW, CPU_SAMPLE_SAME_OPERATION_WRITER, CPU_SAMPLE_REGISTRY_LEASE,
+    CPU_SAMPLE_EARLIER_PRODUCER, CPU_SAMPLE_SOURCE_UNCERTAIN, CPU_SAMPLE_UNTRACKED, CPU_SAMPLE_CAPTURE_REFUSED,
+    CPU_SAMPLE_READ_STALE, CPU_SAMPLE_UNAVAILABLE, CPU_SAMPLE_REASON_COUNT
+} CpuSampleReason;
+
+static void cpu_sample_reason(const VkCpuSampleRead *read, CpuSampleReason reason, RcRegistryResult registry) {
+    static uint8_t counts[3][CPU_SAMPLE_REASON_COUNT]; // Texture lock held.
+    uint8_t *reports = counts[read->layers > 1 ? 2 : read->levels > 1];
+    static const char *const reasons[] = {
+        "raw-import", "registration", "address-alias", "guest-region", "remap", "protection", "pool-missing",
+        "shadow-import", "pool-not-raw", "same-operation-writer", "registry-lease", "earlier-producer",
+        "source-uncertain", "untracked", "capture-refused", "read-stale", "native-unavailable"
+    };
+    if (reports[reason] >= 4) return;
+    reports[reason]++;
+    rt_log("resource-core cpu-sample qualification frame=%llu scene=%llu ordinal=%llu slot=%d serial=%llu "
+           "address=%#llx storage=%llu mapping=%llu backing=%#llx coverage=%d result=%s nvn_format=%u mips=%u layers=%u",
+           (unsigned long long)frames_now(), (unsigned long long)read->position.scene,
+           (unsigned long long)read->position.ordinal, read->slot, (unsigned long long)read->serial,
+           (unsigned long long)read->address, (unsigned long long)read->size, (unsigned long long)read->mapping,
+           (unsigned long long)(uintptr_t)read->backing_buffer, (int)registry, reasons[reason], read->nvn_format,
+           read->levels, read->layers);
+}
+
+static int cpu_sample_shape(const tex_t *t, const view_t *view) {
+    const nvn_texdesc *d = &t->d;
+    uint64_t address = (uintptr_t)t->mem;
+    uint32_t levels = umax(d->levels, 1);
+    uint32_t layers = t->L.layers;
+    int array = d->target == NVN_TEXTURE_TARGET_2D_ARRAY;
+    if (!t->serial || !tex_mirrored(t) ||
+        !(t->pool_flags & (NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED)) ||
+        (t->pool_flags & (NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_VIRTUAL)) ||
+        (!array && d->target != NVN_TEXTURE_TARGET_2D) || !d->width || !d->height || d->samples > 1 ||
+        (array ? layers < 2 || d->depth != layers : layers != 1 || d->depth > 1) ||
+        !t->L.bpb || t->L.size < t->L.bpb || t->L.size > MATERIAL_SNAPSHOT_LIMIT ||
+        !t->L.layer_size || t->L.layer_size > t->L.size / layers || t->L.layer_size * layers != t->L.size ||
+        levels > MATERIAL_LEVELS || layers > TEXTURE_SOURCE_MAX_SPANS / levels ||
+        ((levels > 1 || layers > 1) && nvn_tex_is_linear(d)) ||
+        address >= RT_ADDRESS_LIMIT || t->L.size > RT_ADDRESS_LIMIT - address) return 0;
+    TexVkFormat native;
+    if ((d->format >= NVN_FORMAT_RGBA_ASTC_4x4 && d->format <= NVN_FORMAT_RGBA_ASTC_12x12_SRGB) ||
+        !tex_vk_format(d->format, &native) || native.vk != native.ideal ||
+        native.depth || native.stencil || native.expand_rgb || native.astc_bw) return 0;
+    return !view || ((!view->set_format || view->format == d->format) &&
+        (!view->set_target || view->target == d->target) &&
+        (!view->set_levels || view->base_level < levels) && (!view->set_layers || view->min_layer < layers));
+}
+
+static int cpu_sample_exact_block(const tex_t *t) {
+    return t->d.target == NVN_TEXTURE_TARGET_2D && t->L.layers == 1 && t->d.format == NVN_FORMAT_RGTC1_UNORM &&
+        t->d.width == 1 && t->d.height == 1 &&
+        t->d.levels <= 1 && t->L.bpb == CPU_SAMPLE_BLOCK_BYTES && t->L.size <= CPU_SAMPLE_BLOCK_STORAGE &&
+        (uintptr_t)t->mem % CPU_SAMPLE_BLOCK_BYTES == 0;
+}
+
+int vk_cpu_sample_candidate_locked(int id) {
+    if (id < 0 || id >= ntslots || !tslots[id].used) return 0;
+    const TexSlot *slot = &tslots[id];
+    if (!slot->finalized && slot->cpu_sample_mapping)
+        return 1;
+    if (slot->t.d.format == NVN_FORMAT_RGTC1_UNORM && slot->t.d.width == 1 && slot->t.d.height == 1) {
+        VkCpuSampleRead probe = {.position = vk_exec_resource_position(), .address = (uintptr_t)slot->t.mem,
+            .size = slot->t.L.size, .serial = slot->t.serial, .mapping = slot->cpu_sample_mapping, .slot = id};
+        cpu_sample_reason(&probe, CPU_SAMPLE_INELIGIBLE_REGISTRATION, RC_REGISTRY_INVALID);
+    }
+    return 0;
+}
+
+static int cpu_sample_attachment_disjoint(RcSourceRange source, VkImage sampled, const VkExecTarget *target) {
+    if (!target->image) return 1;
+    if (target->image == sampled || !target->tex || !target->img || target->img->gone) return 0;
+    RcSourceRange attachment = {1, (uintptr_t)target->tex->mem, target->tex->L.size};
+    // A target can name an alternate representation. When its original backing and represented address disagree,
+    // leave both its current feedback decision and any sampled aliases with the working path.
+    return attachment.offset == target->img->addr && rc_range_valid(attachment) && !rc_range_overlap(source, attachment);
+}
+
+int vk_cpu_sample_feedback_disjoint_locked(int id, uint16_t type, const VkExec *ex) {
+    if (!vk_cpu_sample_direct_type(type) || !vk_cpu_sample_candidate_locked(id)) return 0;
+    const TexSlot *slot = &tslots[id];
+    if ((slot->t.d.target == NVN_TEXTURE_TARGET_2D_ARRAY) != !!(type & 0x100)) return 0;
+    const uint64_t address = (uintptr_t)slot->t.mem;
+    RcSourceRange source = {1, address, slot->t.L.size};
+    if (!mem_mapping_range_unchanged(address, source.size, slot->cpu_sample_mapping)) return 0;
+    TexKey key;
+    make_key(&slot->t, &key);
+    const Tex *entry = nvn_hm_get(&by_key, &key);
+    const Tex *alias = nvn_hm_get(&by_addr, &address);
+    if ((alias && (alias != entry || alias->next_at)) || (entry &&
+        (entry->pub.gpu_owned || entry->material_writable || entry->superseded || entry->overwritten))) return 0;
+    // Even a still-valid cached resolution may be an alias. The direct class only owns its original entry.
+    if (slot->ce && slot->cgen == agen[sinfo[id] & 0xffff] && slot->ce != entry) return 0;
+    VkImage sampled = entry ? entry->pub.image : VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < ex->pass_ncolor; i++)
+        if (!cpu_sample_attachment_disjoint(source, sampled, &ex->color[i])) return 0;
+    return cpu_sample_attachment_disjoint(source, sampled, &ex->depth);
+}
+
+void vk_cpu_sample_note_converted_locked(int id, const VkTexImage *selected, VkImage image, VkImageView view) {
+    if (!selected || !image || selected->image != image || !view || id < 0 || id >= ntslots || !tslots[id].used) return;
+    const TexSlot *slot = &tslots[id];
+    int format = slot->t.d.format;
+    if (format < NVN_FORMAT_RGBA_ASTC_4x4 || format > NVN_FORMAT_RGBA_ASTC_12x12_SRGB) return;
+    const Tex *entry = (const Tex *)selected;
+    if (entry->t.serial != slot->t.serial || selected->addr != (uintptr_t)slot->t.mem ||
+        !entry->f.astc_bw || selected->format == entry->f.ideal || !entry->uploaded ||
+        selected->gpu_owned || entry->material_writable || selected->gone) return;
+    RcRegistryPosition position = vk_exec_resource_position();
+    if (!rc_registry_position_valid(position)) return;
+    const TextureMaterial *material = entry->material;
+    const MaterialSource *provider = material ? material->provider : NULL;
+    int retained = provider && material->ready && material->resident.image == image &&
+        rc_input_exact(&material->input) && provider->recipe.d.format == format;
+    // Startup and later route windows have separate bounded budgets.
+    uint64_t frame = frames_now();
+    static uint8_t reported[16][2]; // Metadata only, under the texture lock.
+    unsigned window = frame / 300 < 15 ? (unsigned)(frame / 300) : 15;
+    if (reported[window][retained] >= 4) return;
+    reported[window][retained]++;
+    rt_log("resource-core converted-sample selected frame=%llu scene=%llu ordinal=%llu slot=%d serial=%llu "
+           "registration=%llu nvn_format=%d format=%u image=%#llx view=%#llx width=%u height=%u mips=%u "
+           "layers=%u skip=%u immutable_provider=%d payload=%llu",
+        (unsigned long long)frames_now(), (unsigned long long)position.scene, (unsigned long long)position.ordinal,
+        id, (unsigned long long)slot->t.serial, (unsigned long long)(sinfo[id] >> 16), format, selected->format,
+        (unsigned long long)(uintptr_t)image, (unsigned long long)(uintptr_t)view, selected->width,
+        selected->height, selected->levels, selected->layers, selected->skip, retained,
+        (unsigned long long)(retained ? material->input.payload : 0));
+}
+
+static int cpu_sample_range_contains(RtRange region, uint64_t address, uint64_t size) {
+    return address >= region.base && address - region.base < region.size &&
+        size <= region.size - (address - region.base);
+}
+
+static CpuSampleReason cpu_sample_backing(const VkCpuSampleRead *read, VkMemSpan *span) {
+    const RtGuestLayout *layout = mem_layout();
+    // The original import must cover ordinary address-backed guest memory. A moved stack source is unreadable
+    // under mem_read_hold. Its destination, module storage and mapped NVN aliases lie outside this class.
+    if (!cpu_sample_range_contains(layout->heap, read->address, read->size) &&
+        !cpu_sample_range_contains(layout->alias, read->address, read->size)) return CPU_SAMPLE_GUEST_REGION;
+    if (!mem_mapping_range_unchanged(read->address, read->size, read->mapping)) return CPU_SAMPLE_REMAP;
+    if (!mem_protection_range_unchanged(read->address, read->size, read->protection)) return CPU_SAMPLE_PROTECTION;
+    if (!vk_mem_lookup(read->address, read->size, span)) return CPU_SAMPLE_POOL_MISSING;
+    if (vk_mem_cpu_visible_span(span, read->address, read->size)) return CPU_SAMPLE_RAW_IMPORT;
+    return span->pool && !span->alloc && vk_mem_shadow_storage() ? CPU_SAMPLE_SHADOW : CPU_SAMPLE_POOL_NOT_RAW;
+}
+
+static int cpu_sample_capture_bytes(const VkCpuSampleRead *read, uint64_t *block, uint8_t *full) {
+    if (!mem_read_hold(read->address, read->size)) return 0;
+    int current = mem_mapping_range_unchanged(read->address, read->size, read->mapping) &&
+        mem_protection_range_unchanged(read->address, read->size, read->protection);
+    if (current) {
+        // The first block is at byte zero in both pitched and block-linear level zero. Capture the bytes used by
+        // the sampler with one aligned load. A mapping hold permits CPU stores. Padding belongs to the saved
+        // upload recipe and cannot change the sampled texel.
+        if (block) *block = __atomic_load_n((const uint64_t *)(uintptr_t)read->address, __ATOMIC_RELAXED);
+        if (full) {
+            memcpy(full, (const void *)(uintptr_t)read->address, (size_t)read->size);
+            if (block) memcpy(full, block, sizeof *block);
+        }
+    }
+    mem_read_release();
+    return current;
+}
+
+static int cpu_sample_read_permitted(const VkCpuSampleRead *read, const RcRegistryReadObservation *original) {
+    RcRegistryReadObservation current;
+    return vk_exec_effects_read_allowed(read->address, read->size) &&
+        rc_registry_read_revalidate(rc_registry_runtime(), original, submit_epoch,
+            vk_exec_resource_position(), &current) == RC_REGISTRY_OK;
+}
+
+void vk_cpu_sample_release_locked(VkCpuSampleRead *read) {
+    if (read->source.id) rc_registry_source_release(rc_registry_runtime(), &read->source);
+    *read = (VkCpuSampleRead){0};
+}
+
+static int cpu_sample_replace_raw(Tex *entry) {
+    const ImgKey *key = &entry->ik;
+    VkImageCreateInfo create = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .flags = key->flags, .imageType = key->type, .format = key->format,
+        .extent = {key->w, key->h, key->d}, .mipLevels = key->levels, .arrayLayers = key->layers,
+        .samples = key->samples, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = key->usage,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    VmaAllocation allocation = NULL;
+    VkImage image = suballoc_image(vk_ctx(), &create, &allocation);
+    if (!image && vma_image(vk_ctx(), &create, key, &image, &allocation) != VK_SUCCESS) return 0;
+    VmaAllocationInfo properties;
+    vmaGetAllocationInfo(vk_ctx()->vma, allocation, &properties);
+    VkImage old_image = entry->pub.image;
+    VmaAllocation old_allocation = entry->alloc;
+    image_owner_replaced(entry, image);
+    entry->pub.image = image;
+    entry->alloc = allocation;
+    entry->bytes = properties.size;
+    entry->uploaded = 0;
+    entry->reused = entry->reusable = 0;
+    init_image(entry, vk_upload_begin());
+    vk_upload_end();
+    vk_exec_image_gone(old_image);
+    vk_defer_image(old_image, old_allocation);
+    tex_gen_bump(entry->key.addr);
+    return 1;
+}
+
+static int cpu_sample_commit_capture(VkCpuSampleRead *read, const TextureSourceAuthority *authority) {
+    if (source_capture_next == UINT64_MAX) rt_fatal("vk: source capture identity exhausted");
+    uint64_t id = ++source_capture_next;
+    RcPreparedInput input = {id, id, 1, id, RC_PROVIDER_CAPTURE};
+    return rc_registry_read_commit(rc_registry_runtime(), &authority->ordered, &input, &read->version) == RC_REGISTRY_OK;
+}
+
+static int cpu_sample_upload(Tex *entry, VkCpuSampleRead *read, const TextureSourceObservation *observation,
+                             const uint8_t *captured, const TextureSourceAuthority *authority) {
+    if (captured && !cpu_sample_commit_capture(read, authority)) return 0;
+    RcAdmissionVector cost = {{0}};
+    cost.amount[RC_BUDGET_RAM] = cost.amount[RC_BUDGET_COMMIT] = read->size;
+    RcBudgetTicket budget = {0};
+    if (resource_core_budget_reserve(RC_BUDGET_SNAPSHOT, 1, &cost, &budget) != RC_ADMISSION_OK &&
+        (!content_drop_providers(read->size) ||
+         resource_core_budget_reserve(RC_BUDGET_SNAPSHOT, 1, &cost, &budget) != RC_ADMISSION_OK)) return 0;
+    uint8_t *bytes = malloc((size_t)read->size);
+    if (!bytes) {
+        resource_core_budget_cancel(&budget);
+        return 0;
+    }
+    if (!rc_admission_accounted(resource_core_budget_materialize(&budget, &cost)))
+        rt_fatal("vk: CPU sample capture admission settlement failed");
+    if (captured) memcpy(bytes, captured, (size_t)read->size);
+    else if (!cpu_sample_capture_bytes(read, NULL, bytes) || !cpu_sample_read_permitted(read, &authority->ordered) ||
+             !cpu_sample_commit_capture(read, authority)) goto discard;
+    // A legacy raw image may still have readers. Install a different allocation before writing. Already-versioned
+    // images detach through upload's content_write_begin, which gives their old readers the same lifetime contract.
+    if (entry->uploaded && !entry->material && (!entry->alloc || !cpu_sample_replace_raw(entry))) goto discard;
+    entry->source_copy = bytes;
+    entry->source_copy_size = read->size;
+    entry->source_copy_stamp = observation->stamp;
+    entry->source_copy_authority = *authority;
+    entry->source_copy_version = read->version;
+    entry->source_budget = budget;
+    material_snapshot_bytes += read->size;
+    blake3_hasher hash;
+    blake3_hasher_init(&hash);
+    blake3_hasher_update(&hash, bytes, (size_t)read->size);
+    blake3_hasher_finalize(&hash, entry->source_digest, sizeof entry->source_digest);
+    entry->source_digest_valid = 1;
+    upload(entry, NULL, 0, observation);
+    return entry->uploaded && !entry->up_retry && entry->material && entry->material->ready &&
+        entry->material->provider && rc_input_equal(&entry->material->input, &read->version.input);
+
+discard:
+    free(bytes);
+    resource_core_budget_retire(&budget);
+    resource_core_budget_destroyed(&budget);
+    return 0;
+}
+
+static int cpu_sample_reuse_provider(const VkCpuSampleRead *read, const MaterialSource *provider, int source_state) {
+    if (!provider) return 0;
+    // This lone block is cheap enough to check even when the normal freshness scope retains the earlier stamp.
+    if (read->exact_block)
+        return mem_mapping_range_unchanged(read->address, read->size, provider->stamp.mapping) &&
+            !memcmp(provider->bytes, &read->block, sizeof read->block);
+    return source_state == TEX_SOURCE_CLEAN;
+}
+
+static const MaterialSource *cpu_sample_provider(const Tex *entry, const VkCpuSampleRead *read) {
+    const TextureMaterial *material = entry->material;
+    const MaterialSource *provider = material ? material->provider : NULL;
+    if (!provider || !material->ready || provider->size != read->size || !rc_input_exact(&material->input)) return NULL;
+    if (read->exact_block) return provider;
+    // Eviction clears the resident association's version. The provider still owns its original immutable input,
+    // but a different source at the same address cannot borrow that provider's prior registration proof.
+    if (!texture_source_stamp_valid(&entry->source_stamp)) return NULL;
+    const RcRegistryReadVersion *association = entry->material_version.id ? &entry->material_version :
+        material->resident.image ? NULL : &provider->version;
+    if (!association || !association->id || !rc_input_equal(&association->input, &material->input)) return NULL;
+    TextureSourceAuthority origin = {.ordered = association->origin};
+    if (!texture_authority_same(&origin, &entry->source_committed_authority)) return NULL;
+    return provider;
+}
+
+VkTextureSampleStatus vk_cpu_sample_prepare_locked(int id, VkTextureSample *sample, VkCpuSampleRead *read) {
+    *sample = (VkTextureSample){0};
+    *read = (VkCpuSampleRead){0};
+    RcRegistryPosition position = vk_exec_resource_position();
+    if (!vk_cpu_sample_candidate_locked(id) || !vk_exec_recording_fence() || !rc_registry_position_valid(position))
+        return VK_TEXTURE_SAMPLE_FALLBACK;
+    TexSlot *slot = &tslots[id];
+    read->slot = id;
+    read->position = position;
+    read->registration = sinfo[id] >> 16;
+    read->serial = slot->t.serial;
+    read->address = (uintptr_t)slot->t.mem;
+    read->size = slot->t.L.size;
+    read->mapping = slot->cpu_sample_mapping;
+    read->protection = mem_protection_serial();
+    read->nvn_format = slot->t.d.format;
+    read->width = slot->t.d.width;
+    read->height = slot->t.d.height;
+    read->levels = umax(slot->t.d.levels, 1);
+    read->layers = slot->t.L.layers;
+    read->exact_block = cpu_sample_exact_block(&slot->t);
+    CpuSampleReason reason;
+    RcRegistryResult registry_result = RC_REGISTRY_INVALID;
+    TexKey key;
+    make_key(&slot->t, &key);
+    Tex *entry = nvn_hm_get(&by_key, &key);
+    Tex *alias = nvn_hm_get(&by_addr, &key.addr);
+    if ((alias && (alias != entry || alias->next_at)) || (entry &&
+        (entry->pub.gpu_owned || entry->gpu_dirty || entry->material_writable || entry->superseded || entry->overwritten))) {
+        reason = CPU_SAMPLE_ADDRESS_ALIAS;
+        goto compatibility;
+    }
+    VkMemSpan span = {0};
+    reason = cpu_sample_backing(read, &span);
+    read->backing_buffer = span.buffer;
+    read->backing_offset = span.offset;
+    if (reason != CPU_SAMPLE_RAW_IMPORT) goto compatibility;
+    if (!vk_exec_effects_read_allowed(read->address, read->size)) {
+        reason = CPU_SAMPLE_SAME_OPERATION_WRITER;
+        goto compatibility;
+    }
+    RcRegistry *registry = rc_registry_runtime();
+    RcSourceRange range = {1, read->address, read->size};
+    registry_result = rc_registry_source_acquire(registry, read->serial, range, &read->source);
+    if (registry_result != RC_REGISTRY_OK) {
+        reason = CPU_SAMPLE_REGISTRY_LEASE;
+        goto compatibility;
+    }
+
+    if (!entry || entry->released || entry->retiring || entry->t.serial != read->serial) {
+        if (vk_exec_turn_due()) goto deferred;
+        cpu_sample_creating = 1;
+        entry = entry_of(&slot->t);
+        cpu_sample_creating = 0;
+    }
+    if (!entry) goto unavailable;
+    if (entry->pub.format != entry->f.ideal || entry->pub.levels != read->levels || entry->pub.width != read->width ||
+        entry->pub.height != read->height || entry->pub.layers != read->layers || entry->pub.samples != 1 || entry->pub.skip) {
+        reason = CPU_SAMPLE_SOURCE_UNCERTAIN;
+        goto compatibility;
+    }
+    read->format = entry->pub.format;
+    if (entry->source_registration.id && (entry->source_handle.id != read->source.handle.id ||
+        entry->source_handle.index != read->source.handle.index)) source_registration_release(entry);
+
+    TextureMaterial *material = entry->material;
+    const MaterialSource *provider = cpu_sample_provider(entry, read);
+    TextureSourceStamp prior = provider && !read->exact_block ? entry->source_stamp : (TextureSourceStamp){0};
+    TextureSourceObservation observation;
+    cpu_sample_source_result = RC_REGISTRY_INVALID;
+    cpu_sample_observing = 1;
+    int source_state = source_observe(entry, texture_source_stamp_valid(&prior) ? &prior : NULL, &observation);
+    cpu_sample_observing = 0;
+    registry_result = cpu_sample_source_result;
+    const TextureSourceAuthority authority = entry->source_authority;
+    uint8_t captured[CPU_SAMPLE_BLOCK_STORAGE];
+    if (entry->source_blocked || !content_image_eligible(entry)) {
+        reason = registry_result == RC_REGISTRY_BLOCKED ? CPU_SAMPLE_EARLIER_PRODUCER : CPU_SAMPLE_SOURCE_UNCERTAIN;
+        goto compatibility;
+    }
+    if (!texture_source_stamp_valid(&observation.stamp)) {
+        reason = CPU_SAMPLE_UNTRACKED;
+        goto compatibility;
+    }
+    read->observation = observation.stamp;
+    read->scope = authority.ordered.scope;
+    if (read->exact_block && !cpu_sample_capture_bytes(read, &read->block, captured)) {
+        reason = CPU_SAMPLE_CAPTURE_REFUSED;
+        goto compatibility;
+    }
+    if (!cpu_sample_read_permitted(read, &authority.ordered)) {
+        reason = CPU_SAMPLE_READ_STALE;
+        goto compatibility;
+    }
+
+    if (!cpu_sample_reuse_provider(read, provider, source_state)) {
+        if (vk_exec_turn_due()) goto deferred;
+        content_source_discard(entry);
+        if (!cpu_sample_upload(entry, read, &observation, read->exact_block ? captured : NULL, &authority)) goto unavailable;
+        material = entry->material;
+        read->material_path = 1;
+    } else {
+        registry_result = rc_registry_read_commit(registry, &authority.ordered, &material->input, &read->version);
+        if (registry_result != RC_REGISTRY_OK) {
+            reason = CPU_SAMPLE_READ_STALE;
+            goto compatibility;
+        }
+        if (!material->resident.image) {
+            if (vk_exec_turn_due()) goto deferred;
+            // Reconstruct the already acquired version from its owned upload recipe.
+            if (!content_restore(entry, material, read->exact_block ? NULL : &observation.stamp)) goto unavailable;
+            read->material_path = 2;
+        }
+    }
+    if (!entry->uploaded || entry->up_retry || !material->provider || !material->resident.instance ||
+        material->resident.image != entry->pub.image)
+        goto unavailable;
+    read->image = entry->pub.image;
+    read->instance = material->resident.instance->value.id;
+    read->upload = material->resident.instance->upload_sequence;
+    read->cutoff = ((const MaterialSource *)material->provider)->stamp;
+    if (!read->upload) goto unavailable;
+    // The descriptor will be recorded before the final read check. The same batch owner retains its image across
+    // replacement and rolls back on abandonment. Binding publication can reuse this exact recording ticket.
+    touch(entry);
+    slot->ce = entry;
+    slot->cgen = agen[sinfo[id] & 0xffff];
+    slot->cepoch = submit_epoch;
+    slot->sample_owned = 1;
+    slot->cheld = slot->cwant = 0;
+    int has_view;
+    slot_result_view(slot, entry, &slot->cview, &has_view);
+    slot->chas_view = (uint8_t)has_view;
+    sample_result(slot, sample);
+    cpu_sample_reason(read, CPU_SAMPLE_RAW_IMPORT, RC_REGISTRY_OK);
+    return VK_TEXTURE_SAMPLE_READY;
+
+deferred:
+    tex_deferred = 1;
+    vk_cpu_sample_release_locked(read);
+    return VK_TEXTURE_SAMPLE_DEFERRED;
+unavailable:
+    cpu_sample_reason(read, CPU_SAMPLE_UNAVAILABLE, registry_result);
+    vk_cpu_sample_release_locked(read);
+    return VK_TEXTURE_SAMPLE_UNAVAILABLE;
+compatibility:
+    cpu_sample_reason(read, reason, registry_result);
+    vk_cpu_sample_release_locked(read);
+    return VK_TEXTURE_SAMPLE_FALLBACK;
+}
+
+int vk_cpu_sample_recordable_locked(const VkCpuSampleRead *read) {
+    uint64_t fence = vk_exec_recording_fence();
+    if (!read->version.id || !read->view || read->position.scene != fence ||
+        rc_registry_position_compare(read->position, vk_exec_resource_position())) return 0;
+    TextureMaterialInstance *instance = content_use_image_find(read->image);
+    TextureUseBatch *batch = texture_use_active(fence, 0);
+    // The original source observation has already selected immutable bytes for this draw. The recording consumes
+    // that exact image even if the guest later writes the address, remaps it or replaces the descriptor slot.
+    return instance && instance->value.id == read->instance && instance->upload_sequence == read->upload &&
+        rc_input_equal(&instance->material->input, &read->version.input) && batch && texture_use_find(batch->buckets, instance);
+}

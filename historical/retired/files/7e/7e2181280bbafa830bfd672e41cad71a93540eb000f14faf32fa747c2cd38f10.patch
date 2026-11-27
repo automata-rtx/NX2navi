@@ -1,0 +1,30 @@
+--- a/tests/mapped_draw_scratch_check.py
++++ b/tests/mapped_draw_scratch_check.py
+@@ -381,6 +381,18 @@
+     **out=(RcInterval){address,83,{99,hold->span.offset,size}};return 1;
+ }
+ int vk_mem_span_input_cpu_visible(const VkMemSpanCapture *hold){assert(hold);return 1;}
++int vk_mem_span_buffer_location(const VkMemSpanCapture *hold,const VkMemSpan *span,RcRegistryBufferLocation *value){
++    assert(vk_mem_span_capture_current(hold,span)&&span->buffer==destination_buffer);
++    *value=(RcRegistryBufferLocation){17,3,span->offset};
++    return 1;
++}
++void resource_effects_buffer_prepare_native(const RcInterval *ranges,uint32_t count,uint64_t address,
++                                             RcRegistryBufferLocation value){
++    assert(count==1&&ranges[0].mapping==83&&ranges[0].address==address&&address==emitting->dst);
++    assert(value.allocation==17&&value.incarnation==3&&value.offset==DEST_OFFSET);
++    event('L');
++}
++
+ void vk_mem_input_provider_release(VkMemInputProvider provider){assert(!provider.pool);}
+ void vk_exec_record_native_input_provider(VkExec *ex,VkMemSpanCapture **hold){
+     assert(ex&&*hold);vk_mem_span_capture_release(hold);
+@@ -581,7 +593,7 @@
+     copy_source = VK_NULL_HANDLE;
+     int before = ex->recorded;
+     ex->resource_op = ++ex->resource_next;
+-    const char *expected=exact_destination ? "BDCMWSNU" : "BPDCMWSNU";
++    const char *expected=exact_destination ? "BDLCMWSNU" : "BPDCMWSNU";
+     if (exact_destination) assert(update_declare(ex,op,&effects)==RC_REGISTRY_OK&&grant->declared);
+     vk_exec_draw_update_commit(ex, op, grant);
+     assert(emitted_count == strlen(expected) && !memcmp(emitted, expected, emitted_count));

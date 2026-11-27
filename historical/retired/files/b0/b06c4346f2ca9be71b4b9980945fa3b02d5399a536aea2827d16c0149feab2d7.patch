@@ -1,0 +1,114 @@
+diff --git a/runtime/vk_memory.c b/runtime/vk_memory.c
+index 150963d..c246012 100644
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -4661,6 +4661,51 @@ static uint64_t merge_max(void) {
+     return m;
+ }
+ typedef struct { PoolRec *r; uint64_t off, size, soff; int chunk; } SnapRange;
++// A marked word is omitted from the ordinary tail and retains every original snapshot predicate.
++typedef struct { PoolRec *r; uint64_t off; } SnapWord;
++typedef struct { size_t word; SnapRange pre; } SnapWordPreimage;
++
++static int snapshot_partition(const SnapRange *ranges, size_t count, const SnapWord *words, size_t nwords,
++                              SnapRange *ordinary, size_t capacity, size_t *ordinary_count,
++                              SnapWordPreimage *preimages, size_t pre_capacity, size_t *preimage_count) {
++    *ordinary_count = *preimage_count = 0;
++    for (size_t i = 0; i < nwords; ++i) {
++        const SnapWord w = words[i];
++        if (!w.r || (w.off & 3) || w.off > UINT64_MAX - 4) return 0;
++        if (i && ((uintptr_t)w.r < (uintptr_t)words[i - 1].r ||
++            (w.r == words[i - 1].r && w.off <= words[i - 1].off))) return 0;
++    }
++    for (int emit = 0; emit < 2; ++emit) {
++        size_t np = 0, no = 0;
++        for (size_t i = 0; i < count; ++i) {
++            const SnapRange r = ranges[i];
++            if (!r.r || !r.size || ((r.off | r.size | r.soff) & 3) ||
++                r.size > UINT64_MAX - r.off || r.size > UINT64_MAX - r.soff || r.chunk < 0) return 0;
++            uint64_t start = r.off, end = r.off + r.size;
++            for (size_t j = 0; j < nwords; ++j) {
++                const SnapWord w = words[j];
++                if (w.r != r.r || w.off < r.off || w.off >= end) continue;
++                if (no == SIZE_MAX || np == SIZE_MAX) return 0;
++                if (start < w.off) {
++                    if (emit) ordinary[no] = (SnapRange){r.r, start, w.off - start, r.soff + (start - r.off), r.chunk};
++                    ++no;
++                }
++                if (emit) preimages[np] = (SnapWordPreimage){j, {r.r, w.off, 4, r.soff + (w.off - r.off), r.chunk}};
++                ++np;
++                start = w.off + 4;
++            }
++            if (start < end) {
++                if (no == SIZE_MAX) return 0;
++                if (emit) ordinary[no] = (SnapRange){r.r, start, end - start, r.soff + (start - r.off), r.chunk};
++                ++no;
++            }
++        }
++        if (no > capacity || np > pre_capacity || (no && !ordinary) || (np && !preimages)) return 0;
++        *ordinary_count = no;
++        *preimage_count = np;
++    }
++    return 1;
++}
+ typedef struct { VkBuffer buf; VmaAllocation alloc; uint64_t size, used; int host; } SnapChunk;
+ typedef struct { int n; SnapChunk c[]; } SnapFree;   // a submission's chunks and range lists, pooled at its fence
+ static SnapRange *snl;              // replay: this submission's merged ranges; [0, snl_copied) have their snapshot copy
+@@ -4935,23 +4980,23 @@ static void swb_job(uint64_t fence) {
+ // vk_mem_mirror_end: the merge dispatches of this submission's ranges. Returns the commands recorded; 0 with nsnl
+ // left as it was when the range list cannot be allocated (the caller copies them plainly). With shadow storage each
+ // dispatch also marks the pages it changed, for swb_job.
+-static int wb_merge_record(VkCommandBuffer cb) {
++static int wb_merge_record(VkCommandBuffer cb, const SnapRange *selected, int count) {
+     VkCtx *c = vk_ctx();
+     uint64_t align = c->props.limits.minStorageBufferOffsetAlignment;
+     if (align < 16) align = 16;
+-    SnapRange *s = malloc(sizeof *s * (size_t)nsnl);
+-    struct MGroup { int i, j; uint64_t base, end; uint32_t total; } *gr = malloc(sizeof *gr * (size_t)nsnl);
++    SnapRange *s = malloc(sizeof *s * (size_t)count);
++    struct MGroup { int i, j; uint64_t base, end; uint32_t total; } *gr = malloc(sizeof *gr * (size_t)count);
+     if (!s || !gr) rt_fatal("vk: out of memory");
+-    memcpy(s, snl, sizeof *s * (size_t)nsnl);
+-    qsort(s, (size_t)nsnl, sizeof *s, snap_cmp);
++    memcpy(s, selected, sizeof *s * (size_t)count);
++    qsort(s, (size_t)count, sizeof *s, snap_cmp);
+     // the dispatches: ranges of one pool and snapshot chunk, within MERGE_SPAN bytes and MERGE_WORDS words
+     int ng = 0;
+     uint64_t nmarks = 0;   // bytes of page marks, each dispatch's at an aligned offset
+-    for (int i = 0; i < nsnl;) {
++    for (int i = 0; i < count;) {
+         uint64_t base = s[i].off & ~(align - 1), end = s[i].off + s[i].size;
+         uint32_t total = 0;
+         int j = i;
+-        for (; j < nsnl && s[j].r == s[i].r && s[j].chunk == s[i].chunk; j++) {
++        for (; j < count && s[j].r == s[i].r && s[j].chunk == s[i].chunk; j++) {
+             uint64_t e = s[j].off + s[j].size > end ? s[j].off + s[j].size : end;
+             if (j > i && (e - base > MERGE_SPAN || total + s[j].size / 4 > MERGE_WORDS)) break;
+             end = e;
+@@ -4962,7 +5007,7 @@ static int wb_merge_record(VkCommandBuffer cb) {
+         i = j;
+     }
+     // the range lists: at most one 16-byte entry per range, each dispatch's list at an aligned offset
+-    int list = chunk_new((uint64_t)nsnl * 16 + (uint64_t)nsnl * align, CHUNK_LIST);
++    int list = chunk_new((uint64_t)count * 16 + (uint64_t)count * align, CHUNK_LIST);
+     if (list < 0) {
+         free(s), free(gr);
+         return 0;
+@@ -5011,7 +5056,7 @@ static int wb_merge_record(VkCommandBuffer cb) {
+         rec += 3;
+     }
+     vmaFlushAllocation(c->vma, chunks[list].alloc, 0, VK_WHOLE_SIZE);
+-    for (int i = 0; i < nsnl; i++) snl[i].r->wb_sub = msub;
++    for (int i = 0; i < count; i++) selected[i].r->wb_sub = msub;
+     free(s), free(gr);
+     return rec;
+ }
+@@ -5779,7 +5824,7 @@ int vk_mem_mirror_end(VkCommandBuffer cb, uint64_t fence) {
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+         uint64_t before = mrep.merge_bytes;
+         if (timing) vk_gpu_gap_boundary(cb);
+-        int m = wb_merge_record(cb);
++        int m = wb_merge_record(cb, snl, nsnl);
+         if (m)
+             for (int i = 0; i < nsnl; i++)
+                 cpu_visibility_add(&visibility, snl[i].r, snl[i].off, snl[i].size);

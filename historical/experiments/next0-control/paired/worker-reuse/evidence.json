@@ -1,0 +1,469 @@
+{
+  "paired": {
+    "trace": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\next0-control\\runs\\wip27\\kokiri\\paired-guest-01\\guest-trace.bin.gz",
+    "prefix_match": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\next0-control\\paired\\prefix-comparison.json",
+    "indexed_draws": 18527,
+    "same_parent_repeated_whole_binding_fingerprint": 0,
+    "cohort_scopes": {
+      "live/no recorded pool/named issue": {
+        "draws": 523,
+        "owner_resolver_ms": 3.8693,
+        "owner_pool_ms": 0.0,
+        "worker_vulkan_issue_ms": 0.0292
+      },
+      "live/no recorded pool/owner issue": {
+        "draws": 4694,
+        "owner_resolver_ms": 31.2292,
+        "owner_pool_ms": 0.0,
+        "worker_vulkan_issue_ms": 0.0
+      },
+      "live/pool/named issue": {
+        "draws": 236,
+        "owner_resolver_ms": 2.6525,
+        "owner_pool_ms": 2.4977,
+        "worker_vulkan_issue_ms": 0.0139
+      },
+      "live/pool/owner issue": {
+        "draws": 5602,
+        "owner_resolver_ms": 48.3576,
+        "owner_pool_ms": 21.8145,
+        "worker_vulkan_issue_ms": 0.0
+      },
+      "prepared/no recorded pool/named issue": {
+        "draws": 750,
+        "owner_resolver_ms": 1.1155,
+        "owner_pool_ms": 0.0,
+        "worker_vulkan_issue_ms": 0.0392
+      },
+      "prepared/no recorded pool/owner issue": {
+        "draws": 6722,
+        "owner_resolver_ms": 3.4819,
+        "owner_pool_ms": 0.0,
+        "worker_vulkan_issue_ms": 0.0
+      }
+    },
+    "parent_context": {
+      "parents": 17,
+      "replay_ms_median": {
+        "old": 13.4877,
+        "wip27": 79.6514
+      },
+      "first_host_submit_ms_median": {
+        "old": 2.3265,
+        "wip27": 4.2071
+      },
+      "limit": "These are whole parent submits including unmatched draws. Scoped work after a first native submit cannot advance that already-issued submit."
+    }
+  },
+  "scored_archive_selection_witnesses": {
+    "scored-wip27-7d0295a4a3-01/nx-field": {
+      "log": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\runs\\scored-wip27-7d0295a4a3-01\\nx-field\\game.log.gz",
+      "movement_present_bounds": [
+        2147,
+        3392
+      ],
+      "ubo_shadow_complete_windows": {
+        "checks": 91150,
+        "allowed": 91150,
+        "same_cut": 26044,
+        "stable_same_cut": 25930,
+        "forward": 52887,
+        "stable_authority": 0,
+        "stable_watermarks": 49417,
+        "stable_both": 0
+      },
+      "explicit_ubo_issue_rows": 88,
+      "explicit_same_ubo_across_distinct_cuts": 0,
+      "immutable_image_selections_same_slot_across_cuts": []
+    },
+    "scored-wip27-7d0295a4a3-01/nx-kokiri": {
+      "log": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\runs\\scored-wip27-7d0295a4a3-01\\nx-kokiri\\game.log.gz",
+      "movement_present_bounds": [
+        2204,
+        2435
+      ],
+      "ubo_shadow_complete_windows": {
+        "checks": 16076,
+        "allowed": 16076,
+        "same_cut": 5373,
+        "stable_same_cut": 5291,
+        "forward": 7728,
+        "stable_authority": 0,
+        "stable_watermarks": 7273,
+        "stable_both": 0
+      },
+      "explicit_ubo_issue_rows": 16,
+      "explicit_same_ubo_across_distinct_cuts": 0,
+      "immutable_image_selections_same_slot_across_cuts": [
+        {
+          "frame": "2401",
+          "scene": "16803",
+          "slot": "2107",
+          "serial": "6754",
+          "registration": "1837",
+          "view": "0x280f8bf9e50",
+          "image": "0x280f8c690d0",
+          "payload": "1656",
+          "reader_ordinals": [
+            37318,
+            37360
+          ]
+        }
+      ]
+    },
+    "scored-wip27-7d0295a4a3-02/nx-field": {
+      "log": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\runs\\scored-wip27-7d0295a4a3-02\\nx-field\\game.log.gz",
+      "movement_present_bounds": [
+        2110,
+        3333
+      ],
+      "ubo_shadow_complete_windows": {
+        "checks": 74563,
+        "allowed": 74563,
+        "same_cut": 21439,
+        "stable_same_cut": 21269,
+        "forward": 41593,
+        "stable_authority": 0,
+        "stable_watermarks": 38309,
+        "stable_both": 0
+      },
+      "explicit_ubo_issue_rows": 80,
+      "explicit_same_ubo_across_distinct_cuts": 0,
+      "immutable_image_selections_same_slot_across_cuts": []
+    },
+    "scored-wip27-7d0295a4a3-02/nx-kokiri": {
+      "log": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\runs\\scored-wip27-7d0295a4a3-02\\nx-kokiri\\game.log.gz",
+      "movement_present_bounds": [
+        2259,
+        2489
+      ],
+      "ubo_shadow_complete_windows": {
+        "checks": 19245,
+        "allowed": 19245,
+        "same_cut": 6535,
+        "stable_same_cut": 6401,
+        "forward": 9751,
+        "stable_authority": 0,
+        "stable_watermarks": 9374,
+        "stable_both": 0
+      },
+      "explicit_ubo_issue_rows": 16,
+      "explicit_same_ubo_across_distinct_cuts": 0,
+      "immutable_image_selections_same_slot_across_cuts": []
+    },
+    "scored-wip27-7d0295a4a3-03/nx-field": {
+      "log": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\runs\\scored-wip27-7d0295a4a3-03\\nx-field\\game.log.gz",
+      "movement_present_bounds": [
+        2122,
+        3369
+      ],
+      "ubo_shadow_complete_windows": {
+        "checks": 88908,
+        "allowed": 88908,
+        "same_cut": 28696,
+        "stable_same_cut": 28555,
+        "forward": 47976,
+        "stable_authority": 0,
+        "stable_watermarks": 44712,
+        "stable_both": 0
+      },
+      "explicit_ubo_issue_rows": 88,
+      "explicit_same_ubo_across_distinct_cuts": 0,
+      "immutable_image_selections_same_slot_across_cuts": [
+        {
+          "frame": "2401",
+          "scene": "16802",
+          "slot": "2938",
+          "serial": "9409",
+          "registration": "2670",
+          "view": "0x1dbfceb24d0",
+          "image": "0x1dbfced00d0",
+          "payload": "551",
+          "reader_ordinals": [
+            40004,
+            51866
+          ]
+        }
+      ]
+    },
+    "scored-wip27-7d0295a4a3-03/nx-kokiri": {
+      "log": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\runs\\scored-wip27-7d0295a4a3-03\\nx-kokiri\\game.log.gz",
+      "movement_present_bounds": [
+        2065,
+        2295
+      ],
+      "ubo_shadow_complete_windows": {
+        "checks": 24755,
+        "allowed": 24755,
+        "same_cut": 6922,
+        "stable_same_cut": 6786,
+        "forward": 14897,
+        "stable_authority": 0,
+        "stable_watermarks": 14439,
+        "stable_both": 0
+      },
+      "explicit_ubo_issue_rows": 16,
+      "explicit_same_ubo_across_distinct_cuts": 0,
+      "immutable_image_selections_same_slot_across_cuts": [
+        {
+          "frame": "2100",
+          "scene": "14694",
+          "slot": "3082",
+          "serial": "9393",
+          "registration": "2814",
+          "view": "0x22e7ff8fcd0",
+          "image": "0x22e80c984d0",
+          "payload": "2052",
+          "reader_ordinals": [
+            46184,
+            46198
+          ]
+        }
+      ]
+    }
+  },
+  "later_shadow_reference": {
+    "kokiri": {
+      "receipt": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\runs\\diagnostic-replay-prebuild-bind-shadow-6ac3fb78af-probe-01\\nx-kokiri\\binding-shadow-receipt.json",
+      "samples": {
+        "samples": 11525,
+        "issued": 11525
+      },
+      "equal_changed": {
+        "ubo": [
+          37029,
+          15927
+        ],
+        "ssbo": [
+          16759,
+          412
+        ],
+        "image": [
+          40124,
+          2732
+        ],
+        "texel": [
+          0,
+          0
+        ],
+        "support": [
+          16190,
+          94
+        ]
+      },
+      "already_proven_member": {
+        "ubo": [
+          4777
+        ],
+        "ssbo": [
+          270
+        ],
+        "image": [
+          0
+        ],
+        "texel": [
+          0
+        ],
+        "support": [
+          0
+        ]
+      },
+      "offset_same_changed_unknown_bytes": {
+        "ubo": [
+          15752,
+          257,
+          10951,
+          4544
+        ],
+        "ssbo": [
+          344,
+          0,
+          0,
+          344
+        ]
+      }
+    },
+    "field": {
+      "receipt": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\runs\\diagnostic-replay-prebuild-bind-shadow-6ac3fb78af-probe-01\\nx-field\\binding-shadow-receipt.json",
+      "samples": {
+        "samples": 68609,
+        "issued": 68609
+      },
+      "equal_changed": {
+        "ubo": [
+          192698,
+          78995
+        ],
+        "ssbo": [
+          92368,
+          2904
+        ],
+        "image": [
+          208026,
+          24506
+        ],
+        "texel": [
+          0,
+          0
+        ],
+        "support": [
+          88151,
+          1120
+        ]
+      },
+      "already_proven_member": {
+        "ubo": [
+          36288
+        ],
+        "ssbo": [
+          1346
+        ],
+        "image": [
+          0
+        ],
+        "texel": [
+          0
+        ],
+        "support": [
+          0
+        ]
+      },
+      "offset_same_changed_unknown_bytes": {
+        "ubo": [
+          78939,
+          3108,
+          39363,
+          36468
+        ],
+        "ssbo": [
+          2086,
+          0,
+          0,
+          2086
+        ]
+      }
+    }
+  },
+  "limits": [
+    "The resolver loop and later set-2 pool_sync_draw are separate call sites within original bind attempts; parent scopes are excluded.",
+    "No recorded pool is a timer classification. Different timers, process addresses and original operations cannot certify output equivalence.",
+    "Converted records are selected immutable providers at exact original cuts. They do not carry real issue lane or full worker lifetime proof.",
+    "The UBO forward witness binds the same owner, immutable capture/region and physical descriptor to different original cuts; current global authority still changes.",
+    "Existing named workers consume final Vulkan arguments after owner ordering and selection; later shadow worker is observational and owns copies only.",
+    "No route result or end-to-end recovery estimate follows from an inclusive scope or repeated selections."
+  ],
+  "named_pool_reuse": {
+    "historical_plans": [
+      {
+        "log": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\runs\\diagnostic-replay-prebuild-successor-fcb11ef81e-owner-01\\nx-field\\game.log.gz",
+        "report_frames": [
+          2160,
+          3180
+        ],
+        "sampled": {
+          "samples": 2747,
+          "rows": 43643,
+          "empty": 0,
+          "full": 0,
+          "retry": 0,
+          "indirect": 0,
+          "changed": 0,
+          "open_ns": 917500,
+          "watch_ns": 44229300,
+          "build_ns": 3632500,
+          "row_ns": 36036400,
+          "driver_ns": 0,
+          "finish_ns": 197700
+        },
+        "build_plus_finish_ms_per_app_frame_under_lcg_estimate": 0.4807
+      },
+      {
+        "log": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\runs\\diagnostic-replay-prebuild-successor-fcb11ef81e-owner-01\\nx-kokiri\\game.log.gz",
+        "report_frames": [
+          2280,
+          2460
+        ],
+        "sampled": {
+          "samples": 936,
+          "rows": 14317,
+          "empty": 0,
+          "full": 0,
+          "retry": 0,
+          "indirect": 0,
+          "changed": 0,
+          "open_ns": 675700,
+          "watch_ns": 12262900,
+          "build_ns": 1278600,
+          "row_ns": 6776200,
+          "driver_ns": 0,
+          "finish_ns": 62000
+        },
+        "build_plus_finish_ms_per_app_frame_under_lcg_estimate": 0.9533
+      },
+      {
+        "log": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\runs\\diagnostic-replay-prebuild-bind-shadow-6ac3fb78af-probe-01\\nx-field\\game.log.gz",
+        "report_frames": [
+          2160,
+          3240
+        ],
+        "sampled": {
+          "samples": 2803,
+          "rows": 64000,
+          "empty": 0,
+          "full": 0,
+          "retry": 0,
+          "indirect": 0,
+          "changed": 0,
+          "open_ns": 808600,
+          "watch_ns": 62140600,
+          "build_ns": 4569500,
+          "row_ns": 33861100,
+          "driver_ns": 0,
+          "finish_ns": 194500
+        },
+        "build_plus_finish_ms_per_app_frame_under_lcg_estimate": 0.5646
+      },
+      {
+        "log": "E:\\OOT Remake Recomp Project\\build\\triforce-match\\runs\\diagnostic-replay-prebuild-bind-shadow-6ac3fb78af-probe-01\\nx-kokiri\\game.log.gz",
+        "report_frames": [
+          2220,
+          2400
+        ],
+        "sampled": {
+          "samples": 1069,
+          "rows": 5527,
+          "empty": 0,
+          "full": 0,
+          "retry": 0,
+          "indirect": 0,
+          "changed": 0,
+          "open_ns": 412500,
+          "watch_ns": 4547200,
+          "build_ns": 646000,
+          "row_ns": 2309800,
+          "driver_ns": 0,
+          "finish_ns": 64200
+        },
+        "build_plus_finish_ms_per_app_frame_under_lcg_estimate": 0.505
+      }
+    ],
+    "headless_check": "check_pool_epoch.c compiled under UBSan against WIP27 registry and revised pool key",
+    "headless_outcomes": {
+      "state_only_full_key_retained": 1,
+      "disjoint_positions_invalidate_authority_only": 1001,
+      "overlapping_positions_append_exact_source_schedule": 1
+    },
+    "production_authority_chain": [
+      "vk_exec.c::resource_declare",
+      "vk_exec_draw.c::vk_exec_effects_declare",
+      "vk_exec_draw.c::declare_canonical_image_effects",
+      "resource_command_effects.c::shared_image_take_mapped",
+      "resource_core_registry.c::rc_registry_image_producer_add",
+      "resource_core_registry.c::invalidate_schedule"
+    ],
+    "limits": [
+      "The candidate had no archived hit on the strict original authority stamp; the direct forward UBO witness did not join to the pool cohort.",
+      "The revised path retains the source watch and excludes due budget retries and dirty rows. Older observations do not carry empty-plan phase timing or exact WIP27 hit rate."
+    ]
+  }
+}

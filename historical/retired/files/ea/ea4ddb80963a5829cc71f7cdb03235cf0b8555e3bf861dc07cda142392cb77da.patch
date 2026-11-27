@@ -1,0 +1,136 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2830,6 +2830,120 @@
+     return 0;
+ }
+ 
++static int test_current_image_ordered_prior_writer(const GfxBackend *b, uint8_t *guest) {
++    enum { W = 128, H = 64, OLD_W = 32, OLD_H = 16, X = 5, Y = 3, DW = 19, DH = 9, T = 17, S = 3 };
++    pool_t physical = {.magic = NVN_POOL_MAGIC, .flags = 0x189,
++        .mem = (uint8_t *)(uintptr_t)RT_GPU_VA_BASE, .size = 0x100000, .game_mem = guest + 0xa00000};
++    pool_t imported = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0x800000,
++        .size = 0x100000, .game_mem = guest + 0x800000};
++    CHECK(b->pool_init(&physical, &physical) && b->pool_init(&imported, &imported), "prior writer pools");
++    tex_t earlier, later, paint, output;
++    init_tex(&earlier, &physical, 0, NVN_FORMAT_R8);
++    init_tex(&later, &physical, 0, NVN_FORMAT_R8);
++    init_tex(&paint, &imported, 0x10000, NVN_FORMAT_R8);
++    init_tex(&output, &imported, 0x20000, NVN_FORMAT_RGBA8);
++    earlier.serial = nvn_new_serial(); later.serial = nvn_new_serial();
++    paint.serial = nvn_new_serial(); output.serial = nvn_new_serial();
++    earlier.d.width = OLD_W; earlier.d.height = OLD_H;
++    later.d.width = output.d.width = W; later.d.height = output.d.height = H;
++    paint.d.width = paint.d.height = 8;
++    nvn_tex_layout(&earlier.d, &earlier.L); nvn_tex_layout(&later.d, &later.L);
++    nvn_tex_layout(&paint.d, &paint.L); nvn_tex_layout(&output.d, &output.L);
++    CHECK(earlier.mem == later.mem && earlier.L.size < later.L.size, "different shapes intentionally overlap exact backing");
++    const VkTexImage *old = vk_texture_get_alias_transfer_write(&earlier);
++    CHECK(old && old->image && !old->bound, "earlier writable image is independently placed without an earlier producer");
++    VkImage original = old->image;
++
++    uint8_t source[64], guest_bytes[4096] = {0};
++    CHECK(paint.L.size <= sizeof guest_bytes, "paint plan fits");
++    memset(source, 51, sizeof source);
++    CHECK(!nvn_swizzle(&paint.d, 0, 0, source, 8, guest_bytes), "stage exact paint texture");
++    memcpy(paint.mem, guest_bytes, paint.L.size);
++    b->guest_written((uintptr_t)paint.mem, paint.L.size);
++    const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv, sizeof hdr_fullscreen_spv / sizeof *hdr_fullscreen_spv,
++        "{\"key\":\"ordered-prior-writer-vs\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
++    const GfxShader *fs = gfx_shader_own(sample_restore_probe_spv, sizeof sample_restore_probe_spv / sizeof *sample_restore_probe_spv,
++        "{\"key\":\"ordered-prior-writer-fs\",\"stage\":\"ps\",\"cbufs\":[],\"sbufs\":[],\"images\":[],"
++        "\"textures\":[{\"binding\":1,\"cbuf_slot\":2,\"handle\":8,\"type\":3}]}");
++    CHECK(vs && fs, "own actual prior-writer shaders");
++    ProbeSampleProgram pipeline = {0};
++    probe_sample_program(&pipeline, vs, fs);
++    const samp_par native_sampler = {.minf = NVN_MIN_FILTER_NEAREST, .magf = NVN_MAG_FILTER_NEAREST,
++        .ws = NVN_WRAP_MODE_CLAMP_TO_EDGE, .wt = NVN_WRAP_MODE_CLAMP_TO_EDGE,
++        .wr = NVN_WRAP_MODE_CLAMP_TO_EDGE, .lod_max = 1};
++    vk_sampler_register(S, &native_sampler);
++    const uint64_t handle = T | ((uint64_t)S << 20);
++    vk_texture_register(T, &paint, NULL);
++    uint64_t writers, composed, after_writers, after_composed;
++    vk_texture_alias_probe_counts(&writers, &composed);
++    // A full ClearColor first would make this a projected writer. Record only the real partial raster here.
++    _Alignas(8) uint8_t stream[4096];
++    uint8_t *tail = put(stream, OP_BEGIN,NULL,0);
++    const p_set_rt target = {.n=1,.color={&earlier}};
++    tail = put(tail,OP_SET_RT,&target,sizeof target);
++    p_viewports viewport = {.n=1};
++    viewport.v[0][2] = OLD_W;
++    viewport.v[0][3] = OLD_H;
++    viewport.v[0][5] = 1.0f;
++    tail = put(tail,OP_VIEWPORTS,&viewport,sizeof viewport);
++    const p_scissor raster = {X,Y,DW,DH};
++    tail = put(tail,OP_SCISSOR,&raster,sizeof raster);
++    const p_bind_program program = {&pipeline.program,3};
++    tail = put(tail,OP_BIND_PROGRAM,&program,sizeof program);
++    const p_bind_handles sample = {.stage=NVN_STAGE_FS,.n=1,.h={handle}};
++    tail = put(tail,OP_BIND_TEX,&sample,sizeof sample);
++    const p_draw draw = {NVN_DRAW_PRIMITIVE_TRIANGLES,0,3,0,0};
++    tail = put(tail,OP_DRAW,&draw,sizeof draw);
++    CHECK(xf_submit(b,stream,tail), "old independent partial native raster completed");
++    vk_texture_alias_probe_counts(&after_writers, &after_composed);
++    old = vk_texture_get(&earlier);
++    CHECK(old && old->image == original && !old->bound && old->gpu_owned,
++          "real earlier raster retains independently placed image (before %p after %p bound %d owned %d)",
++          (void *)original, (void *)(old ? old->image : VK_NULL_HANDLE), old ? old->bound : -1, old ? old->gpu_owned : -1);
++    CHECK(after_writers == writers && after_composed == composed,
++          "earlier image acquired no fragment proof (writers %llu->%llu images %llu->%llu)",
++          (unsigned long long)writers,(unsigned long long)after_writers,
++          (unsigned long long)composed,(unsigned long long)after_composed);
++    VkTexturePresentSource *retained = vk_texture_present_retain_image(old, original);
++    CHECK(retained, "older exact VkImage is retained while the later writer records");
++    const NVNcopyRegion small = {0,0,0,OLD_W,OLD_H,1}, whole = {0,0,0,W,H,1};
++    uint8_t earlier_pixels[OLD_W * OLD_H];
++    b->read_texels(&earlier,NULL,&small,earlier_pixels,OLD_W,sizeof earlier_pixels);
++    for (unsigned y=Y;y<Y+DH;y++) for (unsigned x=X;x<X+DW;x++)
++        CHECK(earlier_pixels[y*OLD_W+x] == 51, "actual earlier raster pixel (%u,%u) was %u",
++              x,y,earlier_pixels[y*OLD_W+x]);
++
++    const p_clear_tex clear = {.tex=&later,.r=whole,.mask=0xf,.c.f={83.0f/255.0f,0,0,1}};
++    tail = put(stream, OP_BEGIN,NULL,0);
++    tail = put(tail, OP_CLEAR_TEX,&clear,sizeof clear);
++    CHECK(xf_submit(b,stream,tail), "later fully initialized native writer completed");
++    const VkTexImage *selected = vk_texture_get(&later);
++    CHECK(selected && selected->image && selected->image != original && !selected->bound,
++          "the current registered input owns its different exact Vulkan image");
++    const view_t view = {.set_swizzle=1,.swz={NVN_TEXTURE_SWIZZLE_ZERO,NVN_TEXTURE_SWIZZLE_R,
++                                             NVN_TEXTURE_SWIZZLE_R,NVN_TEXTURE_SWIZZLE_ONE}};
++    vk_texture_register(T,&later,&view);
++    printf("probe-vkexec: mode 17 actual earlier unprojected %dx%d VkImage %p; later full %dx%d VkImage %p\n",
++           OLD_W,OLD_H,(void *)original,W,H,(void *)selected->image);
++    fflush(stdout);
++    CHECK(probe_sample_draw(b,&pipeline.program,&output,handle,0,NULL,NULL),
++          "qualified later exact fragment draw succeeds with earlier legacy native owner alive");
++    vk_texture_alias_probe_counts(&after_writers,&after_composed);
++    CHECK(after_writers == writers+1 && after_composed == composed,
++          "use current selected VkImage with one real typed writer and no reconstruction");
++    uint32_t pixels[W*H];
++    b->read_texels(&output,NULL,&whole,(uint8_t *)pixels,W*sizeof pixels[0],sizeof pixels);
++    for (unsigned i=0;i<W*H;i++)
++        CHECK(pixels[i] == UINT32_C(0xff535300), "exact later pixel %u was %08x", i,pixels[i]);
++    printf("probe-vkexec: mode 17 ordered retained earlier writes, %u prior and %u exact latest native pixels\n",
++           DW*DH,W*H);
++    vk_texture_present_release(retained);
++    b->texture_release(&earlier);b->texture_release(&later);
++    b->texture_release(&paint);b->texture_release(&output);
++    b->pool_fini(&physical);b->pool_fini(&imported);
++    return 0;
++}
++
+ int probe_vkexec(void) {
+     vk_hdr_off();   // the present checks read 8-bit swapchain pixels
+     layouts_equal = 0;
+@@ -2874,9 +2988,10 @@
+     const char *alias_setting = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS");
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+-    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 14);
++    const int current_alias_only = alias_end && !*alias_end && ((current_alias >= 1 && current_alias <= 14) || current_alias == 17);
+     if (current_alias_only) {
+-        bad = test_current_image_alias(b, guest, (int)current_alias);
++        bad = current_alias == 17 ? test_current_image_ordered_prior_writer(b, guest) :
++                                    test_current_image_alias(b, guest, (int)current_alias);
+     } else if (segmented_only) {
+         bad = test_segmented_buffer_transfer(b, guest);
+     } else if (fallback_only) {

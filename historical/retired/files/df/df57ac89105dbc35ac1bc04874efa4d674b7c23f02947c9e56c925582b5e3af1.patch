@@ -1,0 +1,649 @@
+diff --git a/runtime/vk_exec_draw.c b/runtime/vk_exec_draw.c
+index 259c3b1..0002620 100644
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -207,7 +207,7 @@ struct VkExecGraphicsScratch {
+     uint64_t ordinal, start, prior_used;
+     uint32_t opcode;
+     const p_draw_idx *widen_draw;
+-    VkDeviceSize widen_offset, widen_bytes;
++    VkDeviceSize widen_bytes;
+     uint8_t widen_restart, widen_consumed;
+     float support_input[3];
+     int fresh, exposed, support_ready, stage_override;
+@@ -10175,14 +10175,13 @@ struct VkExecGraphicsDraw {
+     const GfxShader *pool_index_shaders[3];
+     RcRegistryPosition pool_index_read;
+     VkGraphicsPipelineWait *wait;
+-    VkExecGraphicsScratch *scratch;
++    VkExecGraphicsScratch *scratch, *widened_index;
+     VkMemSpan index, indirect;
+     VkMemSpanCapture *index_hold, *indirect_hold;
+     GraphicsVertices vertices;
+     int exact_index, exact_indirect;
+     VkDeviceSize mesh_ring_offset;
+     int mesh, direct_mesh, prim, restart, feedback_selected, hud_incomplete, compatibility, activated;
+-    int byte_index_compat, byte_index_qualified;
+ };
+ 
+ void vk_exec_graphics_failure_set(VkExecGraphicsDraw *draw, const VkExecPreparationFailure *failure) {
+@@ -10833,6 +10832,7 @@ void vk_exec_graphics_draw_cancel(VkExecGraphicsDraw **out) {
+     if (!draw) return;
+     *out = NULL;
+     vk_exec_graphics_draw_release_gpa_inputs(draw);
++    vk_exec_draw_graphics_scratch_finish(&draw->widened_index);
+     free(draw);
+ }
+ 
+@@ -10914,7 +10914,6 @@ static int graphics_argument_use(VkExec *ex, uint32_t opcode, uint64_t address,
+ }
+ 
+ static VkExecGraphicsResult graphics_byte_index_select(VkExecGraphicsDraw *draw, const p_draw_idx *indices) {
+-    if (draw->byte_index_compat) return VK_EXEC_GRAPHICS_COMPAT;
+     if (draw->index_hold) {
+         if (!vk_mem_span_capture_current(draw->index_hold, &draw->index)) return VK_EXEC_GRAPHICS_INVALIDATED;
+     } else {
+@@ -10924,10 +10923,7 @@ static VkExecGraphicsResult graphics_byte_index_select(VkExecGraphicsDraw *draw,
+         if (result == RC_REGISTRY_STALE) return VK_EXEC_GRAPHICS_INVALIDATED;
+         if (result != RC_REGISTRY_OK && result != RC_REGISTRY_UNSUPPORTED) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+     }
+-    if (draw->index_hold && !draw->index.alloc) return VK_EXEC_GRAPHICS_READY;
+-    if (draw->byte_index_qualified) return VK_EXEC_GRAPHICS_INVALIDATED;
+-    draw->byte_index_compat = 1;
+-    return VK_EXEC_GRAPHICS_COMPAT;
++    return draw->index_hold ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_COMPAT;
+ }
+ 
+ static VkExecGraphicsResult graphics_arguments(VkExec *ex, VkExecGraphicsDraw *draw) {
+@@ -10943,10 +10939,7 @@ static VkExecGraphicsResult graphics_arguments(VkExec *ex, VkExecGraphicsDraw *d
+         if (d->count <= 0) return VK_EXEC_GRAPHICS_NOOP;
+         if ((unsigned)d->itype > NVN_INDEX_TYPE_UNSIGNED_INT) return VK_EXEC_GRAPHICS_COMPAT;
+         uint32_t size = 1u << d->itype;
+-        if (size == 1) {
+-            VkExecGraphicsResult result = graphics_byte_index_select(draw, d);
+-            if (result != VK_EXEC_GRAPHICS_READY) return result;
+-        } else {
++        if (size > 1) {
+             uint64_t bytes = (uint64_t)d->count * size;
+             if (!draw->index_hold) {
+                 RcRegistryResult selected = vk_mem_span_native_input(d->ibuf, bytes, 0, &draw->index, &draw->index_hold);
+@@ -11173,6 +11166,13 @@ static int graphics_inputs_match(const VkExec *ex, uint32_t opcode, const void *
+         draw->texture_pool == ex->tex_pool && draw->sampler_pool == ex->samp_pool;
+ }
+ 
++static int graphics_widen_current(const VkExec *ex, const p_draw_idx *draw, int restart,
++                                  const VkExecGraphicsScratch *grant) {
++    return grant && grant->owner->fence == ex->fence && grant->ordinal == ex->resource_op &&
++        grant->opcode == OP_DRAW_IDX && grant->widen_draw == draw && grant->widen_restart == restart &&
++        grant->widen_bytes == (uint64_t)draw->count * sizeof(uint16_t) && !grant->widen_consumed;
++}
++
+ static int graphics_ubo_merges_current(const VkExec *ex, const VkExecGraphicsScratch *grant) {
+     if (!grant) return 1;
+     for (uint32_t i = 0; i < grant->ubo_merge_count; ++i)
+@@ -11286,6 +11286,8 @@ int vk_exec_graphics_draw_current(const VkExec *ex, uint32_t opcode, const void
+         return 0;
+     }
+     if (draw->pool_index_inputs && draw->pool_index_inputs->finite && !vk_exec_pool_index_inputs_current(ex, draw)) return 0;
++    if (opcode == OP_DRAW_IDX && ((const p_draw_idx *)payload)->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE &&
++        !graphics_widen_current(ex, payload, draw->restart, draw->widened_index)) return 0;
+     if (!graphics_ubo_merges_current(ex, draw->scratch)) return 0;
+     if (graphics_device_inputs_pending(draw) || !device_shader_pointers_current(draw->pointer_sources, draw->pointer_count))
+         return 0;
+@@ -12313,20 +12315,7 @@ static VkExecGraphicsResult graphics_pool_prepare(VkExec *ex, VkExecGraphicsDraw
+     return graphics_pool_prepare_selected(ex, draw, shaders, kinds, ordered, allow_prefix, attempted, pending, finite_only);
+ }
+ 
+-static VkResult graphics_scratch_prepare_indexed(VkExec *, const VkPipeState *, const VkPipeInfo *, uint32_t,
+-                                                const void *, const VkMemSpan *, const VkMemSpanCapture *, int, int,
+-                                                VkExecGraphicsScratch **, uint64_t *, RcVmaDependency *,
+-                                                VkExecHostInputResult *);
+-
+-static VkExecGraphicsResult graphics_widen_route(VkExecHostInputResult source, int ordered) {
+-    switch (source) {
+-    case VK_EXEC_HOST_INPUT_READY: return VK_EXEC_GRAPHICS_READY;
+-    case VK_EXEC_HOST_INPUT_UNSUPPORTED: return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-    case VK_EXEC_HOST_INPUT_STALE: return VK_EXEC_GRAPHICS_INVALIDATED;
+-    case VK_EXEC_HOST_INPUT_STOPPED: return VK_EXEC_GRAPHICS_STOPPED;
+-    default: return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-    }
+-}
++static VkExecGraphicsResult graphics_widen_prepare(VkExec *, VkExecGraphicsDraw *, const p_draw_idx *, int ordered);
+ 
+ static VkExecGraphicsResult graphics_scratch_failure(VkExecGraphicsDraw *draw, VkExecPreparationReason reason,
+                                                        VkExecGraphicsResult result, int detail, uint32_t role) {
+@@ -12335,73 +12324,53 @@ static VkExecGraphicsResult graphics_scratch_failure(VkExecGraphicsDraw *draw, V
+     return result;
+ }
+ 
++static VkExecGraphicsResult graphics_scratch_wait(VkExecGraphicsDraw *draw, int ordered, VkDrawScratchWaitContext *wait,
++                                                  VkResult result, RcVmaDependency *dependency, uint64_t *observed_prior,
++                                                  int *tried_visible_spare, uint32_t role) {
++    if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
++    if (result != VK_NOT_READY)
++        return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_PLACEMENT, VK_EXEC_GRAPHICS_UNAVAILABLE, result, role);
++    if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++    if (!dependency->selected)
++        return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_PRESSURE, VK_EXEC_GRAPHICS_UNAVAILABLE, result, role);
++    RcBudgetReadiness now;
++    resource_core_budget_readiness(1, &now);
++    uint64_t older = vk_exec_draw_graphics_scratch_prior_useful(wait->ex, wait->bytes, dependency, &now);
++    VkSyncProgressResult progress;
++    if (older > *observed_prior && older < wait->ex->fence) {
++        *observed_prior = older;
++        progress = older <= vk_sync_fence_done() ? VK_SYNC_PROGRESS_COMPLETE : vk_sync_progress_wait_prior(older);
++    } else {
++        // A spare visible through an unsuccessful retry is no new evidence.
++        int (*spare_ready)(void *) = *tried_visible_spare ? NULL : vk_exec_draw_graphics_scratch_spare_ready;
++        progress = vk_sync_progress_wait_capacity(dependency, spare_ready, wait);
++        if (progress == VK_SYNC_PROGRESS_COMPLETE && spare_ready && spare_ready(wait)) *tried_visible_spare = 1;
++    }
++    if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
++        return VK_EXEC_GRAPHICS_STOPPED;
++    if (progress != VK_SYNC_PROGRESS_COMPLETE)
++        return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_PRESSURE, VK_EXEC_GRAPHICS_UNAVAILABLE, result, role);
++    return VK_EXEC_GRAPHICS_READY;
++}
++
+ static VkExecGraphicsResult graphics_scratch_ready(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
+     if (draw->scratch) {
+         if (graphics_ubo_merges_current(ex, draw->scratch)) return VK_EXEC_GRAPHICS_READY;
+         vk_exec_draw_graphics_scratch_finish(&draw->scratch);
+     }
+-    if (draw->opcode == OP_DRAW_IDX) {
+-        const p_draw_idx *indices = draw->payload;
+-        if (indices->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE) {
+-            VkExecGraphicsResult result = graphics_byte_index_select(draw, indices);
+-            if (result != VK_EXEC_GRAPHICS_READY) {
+-                if (result != VK_EXEC_GRAPHICS_COMPAT) return result;
+-                if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-                if (!draw->compatibility) return result;
+-            }
+-        }
+-    }
+     VkDrawScratchWaitContext wait = {.ex = ex};
+     uint64_t observed_prior = 0;
+     int tried_visible_spare = 0;
+     for (;;) {
+         RcVmaDependency dependency = {0};
+-        VkExecHostInputResult source;
+-        VkResult result = graphics_scratch_prepare_indexed(ex, &draw->state, draw->use.info, draw->opcode,
+-            draw->payload, &draw->index, draw->index_hold, ordered, draw->byte_index_compat,
+-            &draw->scratch, &wait.bytes, &dependency, &source);
++        VkResult result = vk_exec_draw_graphics_scratch_prepare(ex, &draw->state, draw->use.info, draw->opcode,
++            draw->payload, ordered, &draw->scratch, &wait.bytes, &dependency);
+         if (result == VK_ERROR_DEVICE_LOST) vk_device_lost_check(result, "preparing graphics binding scratch");
+-        if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_GRAPHICS_STOPPED;
+-        if (source != VK_EXEC_HOST_INPUT_READY) {
+-            VkExecGraphicsResult route = source == VK_EXEC_HOST_INPUT_UNSUPPORTED && draw->byte_index_qualified ?
+-                VK_EXEC_GRAPHICS_INVALIDATED : graphics_widen_route(source, ordered);
+-            if (route == VK_EXEC_GRAPHICS_INVALIDATED || route == VK_EXEC_GRAPHICS_UNAVAILABLE)
+-                return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_MAPPING, route, source, VK_MUSE_IB);
+-            if (route != VK_EXEC_GRAPHICS_COMPAT) return route;
+-            draw->byte_index_compat = 1;
+-            if (!draw->compatibility) return route;
+-            continue;
+-        }
+-        if (result == VK_SUCCESS) {
+-            if (draw->scratch && draw->scratch->widen_draw) draw->byte_index_qualified = 1;
+-            return VK_EXEC_GRAPHICS_READY;
+-        }
+-        if (result != VK_NOT_READY)
+-            return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_PLACEMENT,
+-                                            VK_EXEC_GRAPHICS_UNAVAILABLE, result, UINT32_MAX);
+-        if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-        if (!dependency.selected)
+-            return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_PRESSURE,
+-                                            VK_EXEC_GRAPHICS_UNAVAILABLE, result, UINT32_MAX);
+-        RcBudgetReadiness now;
+-        resource_core_budget_readiness(1, &now);
+-        uint64_t older = vk_exec_draw_graphics_scratch_prior_useful(ex, wait.bytes, &dependency, &now);
+-        VkSyncProgressResult progress;
+-        if (older > observed_prior && older < ex->fence) {
+-            observed_prior = older;
+-            progress = older <= vk_sync_fence_done() ? VK_SYNC_PROGRESS_COMPLETE : vk_sync_progress_wait_prior(older);
+-        } else {
+-            // A spare that remained visible through an unsuccessful retry is no new evidence. The shared waiter
+-            // can still observe a later exact allocator release or increase of this request's blocked allowances.
+-            int (*spare_ready)(void *) = tried_visible_spare ? NULL : vk_exec_draw_graphics_scratch_spare_ready;
+-            progress = vk_sync_progress_wait_capacity(&dependency, spare_ready, &wait);
+-            if (progress == VK_SYNC_PROGRESS_COMPLETE && spare_ready && spare_ready(&wait)) tried_visible_spare = 1;
+-        }
+-        if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
+-            return VK_EXEC_GRAPHICS_STOPPED;
+-        if (progress != VK_SYNC_PROGRESS_COMPLETE)
+-            return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_PRESSURE,
+-                                            VK_EXEC_GRAPHICS_UNAVAILABLE, result, UINT32_MAX);
++        if (result == VK_SUCCESS)
++            return vk_sync_stopping() || vk_device_is_lost() ? VK_EXEC_GRAPHICS_STOPPED : VK_EXEC_GRAPHICS_READY;
++        VkExecGraphicsResult ready = graphics_scratch_wait(draw, ordered, &wait, result, &dependency,
++                                                            &observed_prior, &tried_visible_spare, UINT32_MAX);
++        if (ready != VK_EXEC_GRAPHICS_READY) return ready;
+     }
+ }
+ 
+@@ -12606,6 +12575,13 @@ static VkExecGraphicsResult graphics_draw_select(VkExec *ex, VkExecGraphicsDraw
+     int backed_compat = native_indirect && result == VK_EXEC_GRAPHICS_COMPAT &&
+                         draw->indirect.buffer && draw->indirect.avail >= 12 && !(draw->indirect.offset % 4);
+     if (result != VK_EXEC_GRAPHICS_READY && !backed_compat) return result;
++    if (draw->opcode == OP_DRAW_IDX) {
++        const p_draw_idx *indices = draw->payload;
++        if (indices->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE) {
++            result = graphics_widen_prepare(ex, draw, indices, ordered);
++            if (result != VK_EXEC_GRAPHICS_READY) return result;
++        }
++    }
+     if (draw->mesh && vk_ctx()->mesh_fallback)
+         return mfb_draw_prepare(ex, draw, ordered, attempted, pending);
+     if (native_indirect) {
+@@ -12815,15 +12791,7 @@ VkExecGraphicsResult vk_exec_graphics_draw_prepare(VkExec *ex, uint32_t opcode,
+         if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+         for (unsigned i = 0; i < 8; ++i)
+             if (draw->attachment_seeds[i]) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-        VkMemSpanCapture *byte_input = NULL;
+-        if (draw->opcode == OP_DRAW_IDX && ((const p_draw_idx *)draw->payload)->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE &&
+-            !draw->index.alloc) {
+-            byte_input = draw->index_hold;
+-            draw->index_hold = NULL;
+-        }
+         vk_exec_graphics_draw_release_gpa_inputs(draw);
+-        // Native compatibility may choose a different pass or shader, but it still uses the original byte input.
+-        draw->index_hold = byte_input;
+         draw->compatibility = 1;
+         result = graphics_compat_pool_prepare(ex, draw, attempted, pending);
+     }
+@@ -15835,26 +15803,15 @@ static void op_draw_mesh_ind(VkExec *ex, const p_draw_mesh_ind *d) {
+     VK_MEM_BOUND(ip);
+ }
+ 
+-static void bind_index(VkExec *ex, const void *data, uint64_t bytes, VkIndexType type) {
+-    VkBuffer b;
+-    VkDeviceSize o;
+-    memcpy(scratch(ex, bytes, &b, &o), data, bytes);
+-    vkCmdBindIndexBuffer(ex->cb, b, o, type);
+-    ex->recorded++;
+-}
+-
+-
+ static int graphics_widen_bind(VkExec *ex, const p_draw_idx *draw, int restart) {
+-    VkExecGraphicsScratch *grant = graphics_current ? graphics_current->scratch : NULL;
+-    if (!grant || grant->owner->fence != ex->fence || grant->ordinal != ex->resource_op ||
+-        grant->opcode != OP_DRAW_IDX || grant->widen_draw != draw || grant->widen_restart != restart ||
+-        !grant->widen_bytes || grant->widen_consumed) {
++    VkExecGraphicsScratch *grant = graphics_current ? graphics_current->widened_index : NULL;
++    if (!graphics_widen_current(ex, draw, restart, grant)) {
+         vk_exec_required_graphics_unavailable(ex, OP_DRAW_IDX, "byte indices lack an owned widened span");
+         return 0;
+     }
+     grant->widen_consumed = 1;
+     grant->exposed = 1;
+-    vkCmdBindIndexBuffer(ex->cb, grant->slab->chunk.buf, grant->start + grant->widen_offset, VK_INDEX_TYPE_UINT16);
++    vkCmdBindIndexBuffer(ex->cb, grant->slab->chunk.buf, grant->start, VK_INDEX_TYPE_UINT16);
+     ex->recorded++;
+     vk_mem_count(VK_MCLS_SCRATCH, VK_MUSE_IB, grant->widen_bytes);
+     return 1;
+@@ -15915,68 +15872,6 @@ static int restart_for(const VkExec *ex, int prim, int itype) {
+ 
+ #include "vk_shield_motion.inc"
+ 
+-static void graphics_widen_bytes(uint16_t *out, const uint8_t *source, uint64_t count, int restart);
+-
+-static int graphics_legacy_index_current(const VkExecGraphicsDraw *draw, const VkMemSpan *legacy) {
+-    if (!draw || !draw->index_hold) return 1;
+-    // Native input selection can hold an installed mirror. The legacy host read uses its imported address.
+-    return draw->index.pool == legacy->pool && draw->index.offset == legacy->offset &&
+-        (legacy->pool || draw->index.buffer == legacy->buffer) &&
+-        vk_mem_span_capture_current(draw->index_hold, &draw->index);
+-}
+-
+-static int graphics_widen_legacy(VkExec *ex, const p_draw_idx *d, int restart) {
+-    // A mutable host input can be read in ordered compatibility while its exact import and GPU producer are held.
+-    VkMemSpan span;
+-    uint64_t count = (uint64_t)d->count;
+-    if (!vk_mem_lookup(d->ibuf, count, &span)) {
+-        warn_once(W_INDEX, "index buffer %#llx is not backed: draws with it are skipped", (unsigned long long)d->ibuf);
+-        return 0;
+-    }
+-    if (span.alloc) {
+-        warn_once(W_INDEX, "byte indices in device-local memory: draw skipped");
+-        return 0;
+-    }
+-    if (!graphics_legacy_index_current(graphics_current, &span) || !vk_mem_cpu_visible_span(&span, d->ibuf, count)) {
+-        vk_exec_required_graphics_unavailable(ex, OP_DRAW_IDX, "legacy byte index import is not current and CPU visible");
+-        return 0;
+-    }
+-
+-    const VkMemSpanCapture *hold = graphics_current ? graphics_current->index_hold : NULL;
+-    VkMemSpanCapture *import = NULL;
+-    // An installed mirror is a valid native receipt but cannot witness host bytes. Borrow its original direct import.
+-    if (!hold || graphics_current->index.buffer != span.buffer) {
+-        import = vk_mem_span_capture(d->ibuf, count, &span);
+-        if (!import) {
+-            vk_exec_required_graphics_unavailable(ex, OP_DRAW_IDX, "legacy byte index import could not be retained");
+-            return 0;
+-        }
+-        hold = import;
+-    }
+-
+-    uint16_t *indices = malloc(sizeof *indices * (size_t)count);
+-    if (!indices) rt_fatal("vk: out of memory");
+-    VkExecHostInputRead read = {0};
+-    VkExecHostInputResult result = vk_exec_host_input_begin(hold, &span, d->ibuf, count, vk_exec_resource_position(), &read);
+-    if (result == VK_EXEC_HOST_INPUT_READY) {
+-        if (!read.bytes) rt_fatal("vk: ordered byte index input has no retained bytes");
+-        graphics_widen_bytes(indices, read.bytes, count, restart);
+-        result = vk_exec_host_input_finish(&read);
+-    }
+-    vk_mem_span_capture_release(&import);
+-    if (result != VK_EXEC_HOST_INPUT_READY || !graphics_legacy_index_current(graphics_current, &span)) {
+-        free(indices);
+-        if (result != VK_EXEC_HOST_INPUT_STOPPED && !vk_sync_stopping() && !vk_device_is_lost())
+-            vk_exec_required_graphics_unavailable(ex, OP_DRAW_IDX, "ordered byte index host producer could not be proved");
+-        return 0;
+-    }
+-    vk_mem_count(span.cls, VK_MUSE_CPU_READ, count);
+-    vk_mem_count(VK_MCLS_SCRATCH, VK_MUSE_IB, sizeof *indices * count);
+-    bind_index(ex, indices, sizeof *indices * count, VK_INDEX_TYPE_UINT16);
+-    free(indices);
+-    return 1;
+-}
+-
+ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
+     ex->dc->c0_binst = (uint32_t)d->base_instance;
+     static const uint32_t isize[3] = {1, 2, 4};
+@@ -16000,8 +15895,7 @@ static void op_draw_idx(VkExec *ex, const p_draw_idx *d) {
+         }
+     }
+     if (d->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE) {
+-        int legacy = !graphics_current || (graphics_current->compatibility && graphics_current->byte_index_compat);
+-        if (!(legacy ? graphics_widen_legacy(ex, d, restart) : graphics_widen_bind(ex, d, restart))) return;
++        if (!graphics_widen_bind(ex, d, restart)) return;
+     } else if (sp.offset % isize[d->itype]) {
+         return warn_once(W_INDEX, "index buffer %#llx is not aligned to its index size: draw skipped", (unsigned long long)d->ibuf);
+     } else {
+@@ -18527,19 +18421,6 @@ static int graphics_payload_plan(VkExec *ex, const VkPipeState *state, const VkP
+     for (unsigned st = 0; st < GRAPHICS_PAYLOAD_SUPPORT; st++)
+         if ((plan.demand.slots & (1u << st)) && !plan.shader[st]) return 0;
+ 
+-    if (opcode == OP_DRAW_IDX) {
+-        const p_draw_idx *draw = payload;
+-        if (draw->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE && draw->count > 0) {
+-            VkDeviceSize widened = (uint64_t)draw->count * sizeof(uint16_t), padded;
+-            if (!graphics_payload_align(widened, plan.demand.alignment, &padded) ||
+-                padded > UINT64_MAX - plan.demand.bytes) return 0;
+-            plan.widen_draw = draw;
+-            plan.widen_restart = state->prim_restart != 0;
+-            plan.widen_offset = plan.demand.bytes;
+-            plan.widen_bytes = widened;
+-            plan.demand.bytes += padded;
+-        }
+-    }
+     if (allow_ubo_merge && !graphics_ubo_merge_plan(ex, info, &plan, dependency)) {
+         graphics_ubo_merges_release(&plan);
+         return 0;
+@@ -18550,8 +18431,11 @@ static int graphics_payload_plan(VkExec *ex, const VkPipeState *state, const VkP
+ }
+ 
+ static void graphics_widen_bytes(uint16_t *out, const uint8_t *source, uint64_t count, int restart) {
+-    for (uint64_t i = 0; i < count; ++i)
+-        out[i] = restart && source[i] == UINT8_MAX ? UINT16_MAX : source[i];
++    // Native readback can occupy the leading bytes of the destination.
++    for (uint64_t i = count; i > 0; --i) {
++        uint8_t value = source[i - 1];
++        out[i - 1] = restart && value == UINT8_MAX ? UINT16_MAX : value;
++    }
+ }
+ 
+ static VkExecHostInputResult graphics_widen_capture(VkExecGraphicsScratch *grant, const VkMemSpan *span,
+@@ -18563,7 +18447,7 @@ static VkExecHostInputResult graphics_widen_capture(VkExecGraphicsScratch *grant
+     if (!rc_registry_position_valid(read) || read.scene != grant->owner->fence || read.ordinal != grant->ordinal * 2)
+         return VK_EXEC_HOST_INPUT_STALE;
+ 
+-    uint16_t *out = (uint16_t *)(grant->slab->chunk.map + grant->start + grant->widen_offset);
++    uint16_t *out = (uint16_t *)(grant->slab->chunk.map + grant->start);
+     VkDescriptorBufferInfo descriptor;
+     VkUsnapLease lease;
+     const uint8_t *snapshot = vk_usnap_map();
+@@ -18607,19 +18491,130 @@ static VkExecHostInputResult graphics_widen_capture(VkExecGraphicsScratch *grant
+     return VK_EXEC_HOST_INPUT_READY;
+ }
+ 
+-static VkResult graphics_scratch_prepare_indexed(VkExec *ex, const VkPipeState *state, const VkPipeInfo *info,
+-                                                uint32_t opcode, const void *payload, const VkMemSpan *span,
+-                                                const VkMemSpanCapture *hold, int allow_growth, int legacy,
+-                                                VkExecGraphicsScratch **out, uint64_t *demand_bytes,
+-                                                RcVmaDependency *dependency, VkExecHostInputResult *source) {
+-    *source = VK_EXEC_HOST_INPUT_READY;
++static int graphics_widen_import_current(const VkExecGraphicsDraw *draw, const VkMemSpan *span) {
++    return !draw->index_hold || (draw->index.pool == span->pool && draw->index.offset == span->offset &&
++        (span->pool || draw->index.buffer == span->buffer) &&
++        vk_mem_span_capture_current(draw->index_hold, &draw->index));
++}
++
++static VkExecHostInputResult graphics_widen_import(VkExecGraphicsDraw *draw, const VkMemSpan *span,
++                                                  VkExecGraphicsScratch *grant) {
++    const p_draw_idx *indices = grant->widen_draw;
++    uint64_t count = (uint64_t)indices->count;
++    if (!graphics_widen_import_current(draw, span)) return VK_EXEC_HOST_INPUT_STALE;
++    if (!vk_mem_cpu_visible_span(span, indices->ibuf, count)) return VK_EXEC_HOST_INPUT_BLOCKED;
++
++    const VkMemSpanCapture *hold = draw->index_hold;
++    VkMemSpanCapture *import = NULL;
++    // A selected mirror retains the native provider. The host borrow needs its original direct import.
++    if (!hold || draw->index.buffer != span->buffer) {
++        import = vk_mem_span_capture(indices->ibuf, count, span);
++        if (!import) return VK_EXEC_HOST_INPUT_STALE;
++        hold = import;
++    }
++    VkExecHostInputRead read = {0};
++    VkExecHostInputResult result = vk_exec_host_input_begin(hold, span, indices->ibuf, count,
++                                                           draw->read_position, &read);
++    if (result == VK_EXEC_HOST_INPUT_READY) {
++        if (!read.bytes) rt_fatal("vk: ordered byte index input has no retained bytes");
++        uint16_t *out = (uint16_t *)(grant->slab->chunk.map + grant->start);
++        graphics_widen_bytes(out, read.bytes, count, grant->widen_restart);
++        result = vk_exec_host_input_finish(&read);
++    }
++    vk_mem_span_capture_release(&import);
++    if (result != VK_EXEC_HOST_INPUT_READY) return result;
++    if (!graphics_widen_import_current(draw, span)) return VK_EXEC_HOST_INPUT_STALE;
++    vk_mem_count(span->cls, VK_MUSE_CPU_READ, count);
++    return VK_EXEC_HOST_INPUT_READY;
++}
++
++static VkExecHostInputResult graphics_widen_native(VkExec *ex, VkExecGraphicsDraw *draw,
++                                                  VkExecGraphicsScratch *grant) {
++    const p_draw_idx *indices = grant->widen_draw;
++    uint64_t count = (uint64_t)indices->count;
++    RcInterval *ranges = NULL;
++    uint32_t n = vk_mem_span_input_intervals(draw->index_hold, indices->ibuf, count, &ranges);
++    int issued = 0;
++    VkSyncProgressResult progress = n ?
++        vk_exec_read_device_indices(ex, indices->ibuf, count, &draw->index, draw->index_hold,
++                                    ranges, n, draw->read_position, grant->slab->chunk.buf, grant->start, &issued) :
++        VK_SYNC_PROGRESS_UNAVAILABLE;
++    free(ranges);
++    if (progress != VK_SYNC_PROGRESS_COMPLETE) {
++        grant->exposed = issued;
++        if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
++            return VK_EXEC_HOST_INPUT_STOPPED;
++        return VK_EXEC_HOST_INPUT_BLOCKED;
++    }
++    // The admitted graphics scratch is coherent. The host barrier and completed prefix make the copy readable.
++    uint8_t *map = grant->slab->chunk.map + grant->start;
++    graphics_widen_bytes((uint16_t *)map, map, count, grant->widen_restart);
++    return VK_EXEC_HOST_INPUT_READY;
++}
++
++static VkExecGraphicsResult graphics_widen_prepare(VkExec *ex, VkExecGraphicsDraw *draw,
++                                                   const p_draw_idx *indices, int ordered) {
++    if (draw->widened_index)
++        return graphics_widen_current(ex, indices, draw->restart, draw->widened_index) ?
++            VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_INVALIDATED;
++    VkExecGraphicsResult selected = graphics_byte_index_select(draw, indices);
++    if (selected != VK_EXEC_GRAPHICS_READY && selected != VK_EXEC_GRAPHICS_COMPAT) return selected;
++    int native = draw->index_hold && draw->index.alloc;
++    if (!ordered && (native || selected == VK_EXEC_GRAPHICS_COMPAT)) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++    VkMemSpan import;
++    if (selected == VK_EXEC_GRAPHICS_COMPAT && !vk_mem_lookup(indices->ibuf, (uint64_t)indices->count, &import)) {
++        warn_once(W_INDEX, "index buffer %#llx is not backed: draws with it are skipped", (unsigned long long)indices->ibuf);
++        return VK_EXEC_GRAPHICS_NOOP;
++    }
++    uint64_t bytes = (uint64_t)indices->count * sizeof(uint16_t);
++    const VkExecGraphicsScratch plan = {.demand = {.bytes = bytes, .alignment = sizeof(uint16_t)},
++        .ordinal = ex->resource_op, .opcode = OP_DRAW_IDX, .widen_draw = indices, .widen_bytes = bytes,
++        .widen_restart = draw->restart};
++    VkExecGraphicsScratch *grant = NULL;
++    VkDrawScratchWaitContext wait = {.ex = ex, .bytes = bytes};
++    uint64_t observed_prior = 0;
++    int tried_visible_spare = 0;
++    for (;;) {
++        RcVmaDependency dependency = {0};
++        VkResult result = graphics_scratch_claim(ex, plan, 0, ordered, &grant, &dependency);
++        if (result == VK_SUCCESS) break;
++        if (result == VK_ERROR_DEVICE_LOST) vk_device_lost_check(result, "preparing widened index scratch");
++        VkExecGraphicsResult ready = graphics_scratch_wait(draw, ordered, &wait, result, &dependency,
++                                                            &observed_prior, &tried_visible_spare, VK_MUSE_IB);
++        if (ready != VK_EXEC_GRAPHICS_READY) return ready;
++    }
++
++    VkExecHostInputResult source = selected == VK_EXEC_GRAPHICS_COMPAT ? VK_EXEC_HOST_INPUT_UNSUPPORTED :
++        native ? graphics_widen_native(ex, draw, grant) : graphics_widen_capture(grant, &draw->index, draw->index_hold);
++    if (source == VK_EXEC_HOST_INPUT_UNSUPPORTED && ordered) {
++        if (selected == VK_EXEC_GRAPHICS_READY && !vk_mem_lookup(indices->ibuf, (uint64_t)indices->count, &import))
++            source = VK_EXEC_HOST_INPUT_STALE;
++        else source = graphics_widen_import(draw, &import, grant);
++    }
++    if (source == VK_EXEC_HOST_INPUT_READY) {
++        draw->widened_index = grant;
++        vk_mem_span_capture_release(&draw->index_hold);
++        return VK_EXEC_GRAPHICS_READY;
++    }
++    vk_exec_draw_graphics_scratch_finish(&grant);
++    if (source == VK_EXEC_HOST_INPUT_UNSUPPORTED && !ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++    if (source == VK_EXEC_HOST_INPUT_STOPPED || vk_sync_stopping() || vk_device_is_lost() ||
++        vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
++    return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_MAPPING,
++        source == VK_EXEC_HOST_INPUT_STALE ? VK_EXEC_GRAPHICS_INVALIDATED : VK_EXEC_GRAPHICS_UNAVAILABLE,
++        source, VK_MUSE_IB);
++}
++
++VkResult vk_exec_draw_graphics_scratch_prepare(VkExec *ex, const VkPipeState *state, const VkPipeInfo *info,
++                                              uint32_t opcode, const void *payload, int allow_growth,
++                                              VkExecGraphicsScratch **out, uint64_t *demand_bytes,
++                                              RcVmaDependency *dependency) {
+     *out = NULL;
+     *demand_bytes = 0;
+     *dependency = (RcVmaDependency){0};
+     if (vk_device_is_lost()) return VK_ERROR_DEVICE_LOST;
+     if (vk_sync_stopping() || vk_exec_recording_failed() || !state || !payload || !ex->fence ||
+         ex->resource_next >= (UINT64_MAX - 1) / 2) return VK_ERROR_INITIALIZATION_FAILED;
+-
+     VkExecGraphicsScratch plan;
+     uint32_t base_instance;
+     if (!graphics_payload_plan(ex, state, info, opcode, payload, 1, &plan, &base_instance, dependency)) {
+@@ -18629,33 +18624,9 @@ static VkResult graphics_scratch_prepare_indexed(VkExec *ex, const VkPipeState *
+         }
+         return VK_ERROR_INITIALIZATION_FAILED;
+     }
+-    if (legacy && plan.widen_draw) {
+-        plan.demand.bytes = plan.widen_offset;
+-        plan.widen_draw = NULL;
+-        plan.widen_bytes = 0;
+-    }
+     *demand_bytes = plan.demand.bytes;
+     if (!plan.demand.bytes) return VK_SUCCESS;
+-    VkResult result = graphics_scratch_claim(ex, plan, base_instance, allow_growth, out, dependency);
+-    if (result != VK_SUCCESS || !plan.widen_bytes) return result;
+-    *source = graphics_widen_capture(*out, span, hold);
+-    if (*source == VK_EXEC_HOST_INPUT_READY) return VK_SUCCESS;
+-    vk_exec_draw_graphics_scratch_finish(out);
+-    if (*source != VK_EXEC_HOST_INPUT_STOPPED && *source != VK_EXEC_HOST_INPUT_UNSUPPORTED)
+-        rt_log("vk: byte index input preparation refused (%d) at %llu/%llu",
+-               *source, (unsigned long long)ex->fence, (unsigned long long)vk_exec_resource_position().ordinal);
+-    if (*source == VK_EXEC_HOST_INPUT_CAPACITY) return VK_ERROR_TOO_MANY_OBJECTS;
+-    if (*source == VK_EXEC_HOST_INPUT_UNSUPPORTED) return VK_ERROR_FEATURE_NOT_PRESENT;
+-    return VK_ERROR_INITIALIZATION_FAILED;
+-}
+-
+-VkResult vk_exec_draw_graphics_scratch_prepare(VkExec *ex, const VkPipeState *state, const VkPipeInfo *info,
+-                                                uint32_t opcode, const void *payload, int allow_growth,
+-                                                VkExecGraphicsScratch **out, uint64_t *demand_bytes,
+-                                                RcVmaDependency *dependency) {
+-    VkExecHostInputResult source;
+-    return graphics_scratch_prepare_indexed(ex, state, info, opcode, payload, NULL, NULL, allow_growth, 1,
+-                                            out, demand_bytes, dependency, &source);
++    return graphics_scratch_claim(ex, plan, base_instance, allow_growth, out, dependency);
+ }
+ 
+ static int mfb_payload_phase(VkExec *ex, const MfbPhaseUse *phase, int stage, uint32_t opcode,
+diff --git a/runtime/vk_exec.c b/runtime/vk_exec.c
+index bdc4fde..1a08b88 100644
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -3853,6 +3853,51 @@ VkSyncProgressResult vk_exec_read_device_pointer(VkExec *ex, uint64_t address, c
+     return progress;
+ }
+ 
++// The caller owns the exact, coherent destination until this copy is completed or retired with the scene.
++VkSyncProgressResult vk_exec_read_device_indices(VkExec *ex, uint64_t address, uint64_t bytes,
++    const VkMemSpan *span, VkMemSpanCapture *capture, const RcInterval *ranges, uint32_t count,
++    RcRegistryPosition read, VkBuffer destination, VkDeviceSize offset, int *issued) {
++    *issued = 0;
++    if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
++    if (!ex || x_cur != ex || rw_chunk || !span || !capture || !span->alloc || !ranges || !count ||
++        !destination || destination == span->buffer || !bytes || bytes > span->avail ||
++        offset > UINT64_MAX - bytes || span->offset > UINT64_MAX - bytes ||
++        span->cls != VK_MCLS_DEVICE || !nvn_gpu_only(address) ||
++        !rc_registry_provisional_read_current(rc_registry_runtime(), read)) return VK_SYNC_PROGRESS_UNAVAILABLE;
++    group_drain(ex, PW_OP);
++    if (vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
++    if (!device_pointer_current(span, capture, ranges, count, read)) return VK_SYNC_PROGRESS_UNAVAILABLE;
++    vk_exec_pass_end(ex);
++    if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
++    if (!ex->cb || ex->in_pass || !device_pointer_current(span, capture, ranges, count, read) ||
++        !vk_mem_span_record_input(capture, span)) return VK_SYNC_PROGRESS_UNAVAILABLE;
++    VkMemSpanCapture *native = vk_mem_span_capture_retain(capture);
++    vk_exec_record_native_input_provider(ex, &native);
++    vk_exec_barrier(ex);
++    if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
++
++    VkBufferCopy copy = {span->offset, offset, bytes};
++    *issued = 1;
++    vkCmdCopyBuffer(ex->cb, span->buffer, destination, 1, &copy);
++    VkBufferMemoryBarrier2 host = {.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
++        .srcStageMask=VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT,
++        .dstStageMask=VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask=VK_ACCESS_2_HOST_READ_BIT,
++        .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
++        .buffer=destination, .offset=offset, .size=bytes};
++    VkDependencyInfo dependency = {.sType=VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++        .bufferMemoryBarrierCount=1, .pBufferMemoryBarriers=&host};
++    vkCmdPipelineBarrier2(ex->cb, &dependency);
++    ex->recorded++;
++
++    VkSyncProgressResult result = vk_exec_graphics_pool_progress(ex, 0);
++    if (result == VK_SYNC_PROGRESS_COMPLETE &&
++        !device_pointer_current(span, capture, ranges, count, read)) {
++        *issued = 0; // The copy is complete even when its source was invalidated while waiting.
++        return VK_SYNC_PROGRESS_UNAVAILABLE;
++    }
++    return result;
++}
++
+ VkSyncProgressResult vk_exec_copy_native_inputs(VkExec *ex, RcRegistryPosition read, const VkExecNativeInputCopy *copies,
+     uint32_t count, VkBuffer readback, VkExecNativeInputCopyRecord on_record, void *context) {
+     if (vk_sync_stopping() || vk_device_is_lost()) return VK_SYNC_PROGRESS_STOPPED;
+diff --git a/runtime/vk_exec.h b/runtime/vk_exec.h
+index 5a158cc..93f330a 100644
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -584,6 +584,9 @@ VkSyncProgressResult vk_exec_read_device_pointer(VkExec *, uint64_t address, con
+ typedef struct VkExecPointerReadback VkExecPointerReadback;
+ VkResult vk_exec_pointer_phase_prepare(VkExecPointerReadback **);
+ void vk_exec_pointer_phase_cancel(VkExecPointerReadback **);
++VkSyncProgressResult vk_exec_read_device_indices(VkExec *, uint64_t address, uint64_t bytes,
++    const VkMemSpan *, VkMemSpanCapture *, const RcInterval *, uint32_t count, RcRegistryPosition,
++    VkBuffer destination, VkDeviceSize offset, int *issued);
+ VkSyncProgressResult vk_exec_read_device_pointer_phase(VkExec *, VkExecPointerReadback **,
+     const VkMemSpan *, VkMemSpanCapture *, const RcInterval *, uint32_t,
+     const RcRegistryBufferPhaseExtent *, uint32_t, RcRegistryPosition, uint64_t *, VkExecGraphicsPass *);

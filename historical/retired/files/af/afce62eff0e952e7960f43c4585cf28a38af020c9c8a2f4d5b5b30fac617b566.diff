@@ -1,0 +1,19 @@
+--- a/runtime/texture_resource.h
+
++++ b/runtime/texture_resource.h
+
+@@ -84,6 +84,13 @@
+
+ // A current registered ordinary material can borrow the same exact staged reconstruction as texture-to-buffer.
+ // Capture and install hold the texture lock. The recorder waits outside it at the original input position.
+ VkTextureRestore *vk_texture_sample_restore_capture_locked(int logical);
++typedef struct {
++    VkTexImage image;
++    view_t view;
++    int has_view;
++} VkTextureRestoreShape;
++// Inspect an exact ordinary nonresident recipe and its view. A requested receipt retains this same proof.
++int vk_texture_sample_restore_plan_locked(int logical, VkTextureRestoreShape *, VkTextureRestore **);
+ int vk_texture_sample_restore_current(void *);
+ VkTextureSampleStatus vk_texture_sample_restore_install_locked(VkTextureRestore *, VkTextureSample *);
+ // Validate a retained descriptor at the current logical read position. This is a source/instance check, not a

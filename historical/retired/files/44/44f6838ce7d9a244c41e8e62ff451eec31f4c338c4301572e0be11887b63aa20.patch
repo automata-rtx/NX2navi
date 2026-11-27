@@ -1,0 +1,843 @@
+diff --git a/VERSION b/VERSION
+index f79d656..a3ce72d 100644
+--- a/VERSION
++++ b/VERSION
+@@ -1 +1 @@
+-NEXT - 5
++NEXT - 6
+diff --git a/runtime/host.h b/runtime/host.h
+index 0001d6f..544eed3 100644
+--- a/runtime/host.h
++++ b/runtime/host.h
+@@ -234,6 +234,10 @@ uint64_t mem_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64
+ uint64_t mem_written_peek(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max);
+                                                            // the same without the reset: the bits stay for the next
+                                                            // mem_written_pages (verify checks only)
++typedef struct { uint64_t before, after, mapping; } MemFreezeTransition;
++// A nonzero transition identifies only a newly completed freeze under unchanged backing. It does not certify
++// contents: the consumer must drain pending writes and verify these regional versions again before retaining proof.
++int mem_freeze_observed(uint64_t a, MemFreezeTransition *transition);
+ int mem_freeze(uint64_t a);                                // makes the 2 MiB region at a (2 MiB aligned, watched,
+                                                            // committed PAGE_READWRITE) read-only until a write or
+                                                            // mem_thaw thaws it; 1 frozen (or already), 0 refused
+diff --git a/runtime/memory.c b/runtime/memory.c
+index 7f7e7a4..d1be409 100644
+--- a/runtime/memory.c
++++ b/runtime/memory.c
+@@ -1021,7 +1021,8 @@ static int freeze_locked(uint64_t r) {
+     return n > 0;
+ }
+ 
+-int mem_freeze(uint64_t a) {
++int mem_freeze_observed(uint64_t a, MemFreezeTransition *transition) {
++    if (transition) *transition = (MemFreezeTransition){0};
+     if ((a & (FRZ_SIZE - 1)) || !watched(a, FRZ_SIZE)) return 0;
+     uint64_t r = a >> FRZ_SHIFT;
+     int ok = 0;
+@@ -1032,6 +1033,7 @@ int mem_freeze(uint64_t a) {
+     else if (thaw_ms[r] && (int32_t)(now - thaw_ms[r]) < (int32_t)FRZ_HOLD_MS) ok = 0;   // |1 may be ahead
+     else if (frz_hot_until[r] && (int32_t)(frz_hot_until[r] - now) > 0) ok = 0;         // hot: held thawed
+     else {
++        uint64_t before = mem_protection_region((uint32_t)r), mapping_before = mem_mapping_region((uint32_t)r);
+         protection_publish(r, 1);
+         if (freeze_locked(r)) {
+             frz_ms[r] = now | 1;
+@@ -1041,11 +1043,16 @@ int mem_freeze(uint64_t a) {
+             ok = 1;
+         }
+         protection_publish(r, 0);
++        uint64_t after = mem_protection_region((uint32_t)r), mapping_after = mem_mapping_region((uint32_t)r);
++        if (transition && ok && before && after > before && mapping_before && mapping_after == mapping_before)
++            *transition = (MemFreezeTransition){before, after, mapping_before};
+     }
+     plat_mutex_unlock(&frz_lock);
+     return ok;
+ }
+ 
++int mem_freeze(uint64_t a) { return mem_freeze_observed(a, NULL); }
++
+ int mem_frozen(uint64_t a) { return a < RT_ADDRESS_LIMIT && __atomic_load_n(&frz[a >> FRZ_SHIFT], __ATOMIC_ACQUIRE); }
+ 
+ // Probes the 2 MiB regions that lie wholly inside [a, a + n): makes them inaccessible until their first access.
+diff --git a/runtime/texture_source.h b/runtime/texture_source.h
+index c91028c..754162c 100644
+--- a/runtime/texture_source.h
++++ b/runtime/texture_source.h
+@@ -17,6 +17,16 @@ typedef struct {
+     uint64_t dirty[TEXTURE_SOURCE_MASK_WORDS];
+ } TextureSourceObservation;
+ 
++// A producer-identified freeze followed by a complete write drain. This bridges protection maintenance only;
++// mapping changes, subsequent thaws and generation discontinuities invalidate it without inspecting source bytes.
++typedef struct { uint64_t before, after, mapping, lineage; } TextureSourceFreezeBridge;
++
++static inline int texture_source_freeze_covers(const TextureSourceFreezeBridge *b, uint64_t observed,
++                                               uint64_t protection, uint64_t mapping, uint64_t lineage) {
++    return b->before && b->after > b->before && b->mapping && b->lineage && observed >= b->before &&
++           protection == b->after && mapping == b->mapping && lineage == b->lineage;
++}
++
+ static inline int texture_source_stamp_valid(const TextureSourceStamp *s) {
+     return s && s->mapping && s->protection && s->lineage && s->generation;
+ }
+diff --git a/runtime/vk_memory.c b/runtime/vk_memory.c
+index cd219b6..ffa513d 100644
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -1031,6 +1031,7 @@ static void texture_cost_observe(uint32_t region, int continuity, uint32_t share
+ static uint32_t snap_at[SNAP_REGIONS];      // epoch of the region's last snapshot; 0 never
+ static uint8_t snap_untracked[SNAP_REGIONS];
+ static uint64_t snap_protection[SNAP_REGIONS], snap_mapping[SNAP_REGIONS];
++static TextureSourceFreezeBridge source_freeze_bridge[SNAP_REGIONS]; // gen_lock: explicit, drained freeze transitions
+ static uint64_t n_snap_checks, n_snap_calls, n_snap_untracked;
+ static uint64_t freeze_snap_renewals;      // gen_lock: clean post-freeze observations made reusable
+ 
+@@ -1141,6 +1142,24 @@ static int snap_lease_valid(uint32_t region) {
+     return protection && protection <= snap_protection[region] && mapping && mapping <= snap_mapping[region];
+ }
+ 
++// Ordinary unchanged protection is the fast path. A changed region may cross only its recorded freeze: a later
++// thaw, lazy commit or mapping change cannot be inferred compatible from its final permissions or empty write bits.
++static int source_protection_compatible(uint64_t addr, uint64_t size, const TextureSourceStamp *prior) {
++    if (mem_protection_range_unchanged(addr, size, prior->protection)) return 1;
++    uint64_t serial = mem_protection_serial();
++    if (!serial || !prior->protection || prior->protection > serial) return 0;
++    uint64_t first = addr >> SNAP_SHIFT, last = (addr + size - 1) >> SNAP_SHIFT;
++    for (uint64_t r = first; r <= last; r++) {
++        uint64_t protection = mem_protection_region((uint32_t)r);
++        if (!protection) return 0;
++        if (protection <= prior->protection) continue;
++        if (!texture_source_freeze_covers(&source_freeze_bridge[r], prior->protection, protection,
++                                         mem_mapping_region((uint32_t)r), prior->lineage) ||
++            !mem_frozen_stable(r << SNAP_SHIFT)) return 0;
++    }
++    return mem_protection_serial() == serial;
++}
++
+ int vk_mem_dependency_sleep_locked(uint32_t region) {
+     return region < SNAP_REGIONS && snap_at[region] && !snap_untracked[region] &&
+            mem_frozen_stable((uint64_t)region << SNAP_SHIFT) && snap_lease_valid(region);
+@@ -1375,7 +1394,7 @@ int vk_mem_observe_subresources(uint64_t addr, uint64_t size, const TextureSourc
+     __atomic_add_fetch(&n_snap_checks, 1, __ATOMIC_RELAXED);
+     if (!texture_source_stamp_valid(prior) || prior->lineage != source_generation_lineage ||
+         prior->generation > gen_now || !mem_mapping_range_unchanged(addr, size, prior->mapping) ||
+-        !mem_protection_range_unchanged(addr, size, prior->protection)) {
++        !source_protection_compatible(addr, size, prior)) {
+         if (exclusive) plat_mutex_unlock(&gen_lock); else plat_mutex_unlock_shared(&gen_lock);
+         return TEX_SOURCE_UNKNOWN;
+     }
+@@ -1512,12 +1531,25 @@ static enum StampResult query_stamp(uint64_t lo, uint64_t hi, uint32_t g) {
+ // Collect writes pending when the region became read-only. A clean drain under the same mapping and
+ // protection renews an existing tracked snapshot. Leave its epoch alone so that a thaw before the next
+ // submission's first use still forces that submission to observe the newly writable pages.
+-static void observe_after_freeze(uint32_t region) {
++static void observe_after_freeze(uint32_t region, const MemFreezeTransition *transition) {
+     uint64_t addr = (uint64_t)region << REG_SHIFT;
+     uint64_t protection = mem_protection_region(region), mapping = mem_mapping_region(region);
+     int eligible = protection && mapping && mapping <= snap_mapping[region] &&
+                    snap_at[region] && !snap_untracked[region] && mem_frozen_stable(addr);
++    uint64_t lineage = source_generation_lineage;
++    int bridge = eligible && transition && transition->before && transition->after > transition->before &&
++                 transition->before <= snap_protection[region] && transition->after == protection &&
++                 transition->mapping == mapping && lineage;
+     enum StampResult result = query_stamp(addr, addr + (1ull << REG_SHIFT), generation_next());
++    int stable = mem_frozen_stable(addr) && mem_protection_region(region) == protection &&
++                 mem_mapping_region(region) == mapping;
++    if (result == STAMP_UNTRACKED || !stable || lineage != source_generation_lineage)
++        source_freeze_bridge[region] = (TextureSourceFreezeBridge){0};
++    // A dirty drain is still complete evidence: its writes were stamped above and remain dirty to old sources.
++    // A failed drain or concurrent transition provides no bridge. Repeated requests on already frozen memory
++    // produce no new transition and cannot extend a bridge across an intervening thaw.
++    if (bridge && result != STAMP_UNTRACKED && stable && lineage == source_generation_lineage)
++        source_freeze_bridge[region] = (TextureSourceFreezeBridge){transition->before, protection, mapping, lineage};
+     if (eligible && result == STAMP_CLEAN && mem_frozen_stable(addr) &&
+         mem_protection_region(region) == protection && mem_mapping_region(region) == mapping) {
+         snap_protection[region] = protection;
+@@ -3830,7 +3862,8 @@ static void freeze_pass(void) {
+         if (selected) clean_stats.attempts++;
+         done++;
+         uint64_t t0 = qpc();
+-        int ok = mem_freeze(a);
++        MemFreezeTransition transition;
++        int ok = mem_freeze_observed(a, &transition);
+         uint64_t t1 = qpc();
+         if (selected && ok) clean_stats.successes++;
+         if (!selected && candidate.idle < (uint32_t)freeze_idle) {
+@@ -3838,7 +3871,7 @@ static void freeze_pass(void) {
+             texture_protected += ok != 0;
+         }
+         slow_mem_call("freeze", a, 1ull << REG_SHIFT, 0, t1 - t0);
+-        if (ok) observe_after_freeze((uint32_t)j);
++        if (ok) observe_after_freeze((uint32_t)j, &transition);
+         else n_frz_refused++;
+         if (!selected && candidate.idle < (uint32_t)freeze_idle) {
+             if (candidate.idle == TEXTURE_MIN_IDLE) {
+diff --git a/runtime/vk_texture.c b/runtime/vk_texture.c
+index 959ee67..0ab9810 100644
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -711,7 +711,7 @@ static void content_source_discard(Tex *e);
+ static int source_spans_init(Tex *e);
+ static int source_observe(Tex *e, const TextureSourceStamp *prior, TextureSourceObservation *out);
+ static void source_commit(Tex *e, const TextureSourceStamp *stamp);
+-static uint64_t texture_owned_bytes(const Tex *e) { return e->material ? e->material->bytes : e->bytes; }
++static uint64_t texture_owned_bytes(const Tex *e) { return e->material ? e->material->resident.bytes : e->bytes; }
+ 
+ // Why an entry was destroyed (drop_tex), in the order of drop_names.
+ enum { DROP_NONE, DROP_MAX, DROP_CAP, DROP_COMMIT, DROP_VRAM, DROP_IDLE_VRAM, DROP_IDLE_COMMIT, DROP_DISUSE,
+diff --git a/runtime/vk_texture_content.h b/runtime/vk_texture_content.h
+index 05bb04f..ec560b8 100644
+--- a/runtime/vk_texture_content.h
++++ b/runtime/vk_texture_content.h
+@@ -68,12 +68,14 @@ static int content_image_eligible(const Tex *e) {
+     return !content_source_gpu_overlap(e);
+ }
+ static uint64_t content_retire(TextureMaterial *m) {
+-    uint64_t bytes = texture_material_retire(m);
+-    vk_exec_image_gone(m->image);
+-    vk_defer_image_reclaim(m->image, m->alloc, m->reclaim ? bytes : 0);
+-    material_stats.retired_bytes += bytes;
++    TextureMaterialResidency old = texture_material_retire(m);
++    if (old.image) {
++        vk_exec_image_gone(old.image);
++        vk_defer_image_reclaim(old.image, old.alloc, m->reclaim ? old.bytes : 0);
++    }
++    material_stats.retired_bytes += old.bytes;
+     free(m);
+-    return bytes;
++    return old.bytes;
+ }
+ static uint64_t content_unpin(unsigned at, int reclaim) {
+     MaterialSlot *s = &material_slots[at];
+@@ -116,7 +118,7 @@ static void content_shutdown(void) {
+ }
+ static int content_slot_matches(const MaterialSlot *s, const Tex *e, const uint8_t digest[32]) {
+     TexKey key = content_image_key(e);
+-    return s->material && s->material->ready && !s->material->retired && s->source_bytes == e->t.L.size &&
++    return s->material && s->material->ready && s->material->resident.image && !s->material->retired && s->source_bytes == e->t.L.size &&
+         !memcmp(&s->source, &key, sizeof key) && !memcmp(&s->intent, &e->material_intent, sizeof s->intent) &&
+         (!digest || !memcmp(s->digest, digest, 32));
+ }
+@@ -129,7 +131,9 @@ static void content_certificate(Tex *e, unsigned slot) {
+ static void content_adopt(Tex *e, unsigned at, const TextureSourceStamp *stamp) {
+     const MaterialSlot *s = &material_slots[at];
+     TextureMaterial *m = s->material;
+-    if (e->material == m && e->pub.image == m->image && e->uploaded && !e->up_retry) {
++    TextureMaterialResidency resident = texture_material_capture(m);
++    assert(resident.image);
++    if (e->material == m && e->pub.image == resident.image && e->uploaded && !e->up_retry) {
+         // A newer source proof for identical contents does not replace the image or change any binding. Preserve
+         // descriptor and derived-view generations; only the evidence about the guest source advances.
+         source_commit(e, stamp);
+@@ -151,6 +155,7 @@ static void content_adopt(Tex *e, unsigned at, const TextureSourceStamp *stamp)
+     }
+     uint8_t learned = e->pub.fb_learned;
+     e->pub = s->representation;
++    e->pub.image = resident.image;
+     e->pub.addr = e->key.addr;
+     e->pub.fb_learned = learned;
+     e->pub.gone = e->pub.gpu_owned = e->pub.bound = 0;
+@@ -258,6 +263,7 @@ static void content_image_publish(Tex *e, const uint8_t digest[32], uint64_t byt
+     MaterialSlot *s = &material_slots[at];
+     *s = (MaterialSlot){.material = m, .source = content_image_key(e), .intent = e->material_intent,
+         .representation = e->pub, .format = e->f, .source_bytes = bytes};
++    s->representation.image = VK_NULL_HANDLE; // Representation metadata does not own a resident instance.
+     memcpy(s->digest, digest, 32);
+     m->ready = 1;
+     m->index_slot = at + 1;
+@@ -281,7 +287,7 @@ static void content_write_begin(Tex *e, int preserve) {
+     VmaAllocation alloc = NULL;
+     VkImage image = suballoc_image(c, &ci, &alloc);
+     if (!image && vma_image(c, &ci, k, &image, &alloc) != VK_SUCCESS) {
+-        content_reclaim(old->bytes);
++        content_reclaim(old->resident.bytes);
+         if (vma_image(c, &ci, k, &image, &alloc) != VK_SUCCESS)
+             rt_fatal("vk: cannot allocate private texture contents for a required write (%ux%u)", k->w, k->h);
+     }
+@@ -304,9 +310,9 @@ static void content_write_begin(Tex *e, int preserve) {
+                 .extent = {mip(k->w, lv), mip(k->h, lv), mip(k->d, lv)}};
+         }
+         barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+-        vkCmdCopyImage(cb, old->image, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, k->levels, copies);
++        vkCmdCopyImage(cb, old->resident.image, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, k->levels, copies);
+         barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
+-        material_stats.cow_bytes += old->bytes;
++        material_stats.cow_bytes += old->resident.bytes;
+     }
+     vk_upload_end();
+     texture_material_note_use(old, vk_exec_recording_fence(), submit_epoch);
+diff --git a/runtime/vk_texture_material.h b/runtime/vk_texture_material.h
+index 0a9d968..4e5386f 100644
+--- a/runtime/vk_texture_material.h
++++ b/runtime/vk_texture_material.h
+@@ -1,6 +1,6 @@
+-// Physical image ownership for ordinary CPU-backed textures. The texture lock serializes every operation.
+-// ImgKey, VkImage and VmaAllocation are declared by the including translation unit. Logical texture records keep
+-// their own address, freshness and view interpretation; this owner holds one allocation independently of them.
++// Prepared representations and physical residency for ordinary CPU-backed textures. The texture lock serializes
++// every operation. Logical references and prepared identity can survive eviction of the current physical image.
++// ImgKey, VkImage and VmaAllocation are declared by the including translation unit.
+ #pragma once
+ #include <assert.h>
+ #include <stdint.h>
+@@ -9,27 +9,34 @@
+ struct TextureMaterial;
+ typedef struct {
+     uint64_t resident_bytes, live_bytes, retained_bytes;
+-    uint64_t owners, next_id, retained_owners;
++    uint64_t owners, next_id, next_residency_id, retained_owners;
+     struct TextureMaterial *retained_head, *retained_scan_next;
+ } TextureMaterialLedger;
+ 
+-typedef struct TextureMaterial {
++// Capture this value, not a pointer into a material's current slot. Removing or replacing residency cannot mutate
++// an already captured image/instance identity. The caller preserves its allocation through GPU completion.
++typedef struct {
+     VkImage image;
+     VmaAllocation alloc;
+-    ImgKey key;
+     uint64_t bytes, id;
+     uint64_t last_use_fence;
+     uint32_t last_use_epoch;
++} TextureMaterialResidency;
++
++typedef struct TextureMaterial {
++    TextureMaterialResidency resident;
++    ImgKey key;
++    uint64_t id;
+     uint32_t refs, live_refs; // Logical associations; a cache pin is separate from these counts.
+     uint32_t index_slot;
+-    uint8_t cached, ready, reclaim, retired, retained_queued;
++    uint8_t cached, ready, reclaim, retired, retained_queued; // ready identifies prepared contents, not residency.
+     TextureMaterialLedger *ledger;
+     struct TextureMaterial *prev, *next;
+ } TextureMaterial;
+ 
+ static inline void texture_material_retained_insert(TextureMaterial *m) {
+     TextureMaterialLedger *ledger = m->ledger;
+-    assert(!m->retained_queued && !m->live_refs && !m->retired && m->image);
++    assert(!m->retained_queued && !m->live_refs && !m->retired && m->resident.image);
+     m->next = ledger->retained_head;
+     m->prev = NULL;
+     if (m->next) m->next->prev = m;
+@@ -53,42 +60,78 @@ static inline void texture_material_retained_remove(TextureMaterial *m) {
+ 
+ static inline void texture_material_reclassify(TextureMaterial *m, int was_live) {
+     int live = m->live_refs != 0;
+-    if (live == was_live) return;
++    if (live == was_live || !m->resident.image) return;
+     if (live) {
+-        assert(m->ledger->retained_bytes >= m->bytes);
+-        m->ledger->retained_bytes -= m->bytes;
+-        m->ledger->live_bytes += m->bytes;
++        assert(m->ledger->retained_bytes >= m->resident.bytes);
++        m->ledger->retained_bytes -= m->resident.bytes;
++        m->ledger->live_bytes += m->resident.bytes;
+         texture_material_retained_remove(m);
+     } else {
+-        assert(m->ledger->live_bytes >= m->bytes);
+-        m->ledger->live_bytes -= m->bytes;
+-        m->ledger->retained_bytes += m->bytes;
++        assert(m->ledger->live_bytes >= m->resident.bytes);
++        m->ledger->live_bytes -= m->resident.bytes;
++        m->ledger->retained_bytes += m->resident.bytes;
+         texture_material_retained_insert(m);
+     }
+ }
+ 
++// Install a physical instance of this same prepared representation. Changed contents require another representation;
++// the including code establishes that identity before calling. An absent image has no byte charge or victim entry.
++static inline TextureMaterialResidency texture_material_install_residency(TextureMaterial *m, VkImage image,
++                                                                          VmaAllocation alloc, uint64_t bytes) {
++    assert(m && !m->retired && m->ledger && image && alloc && !m->resident.image && !m->retained_queued);
++    TextureMaterialLedger *ledger = m->ledger;
++    if (!++ledger->next_residency_id) ++ledger->next_residency_id;
++    m->resident = (TextureMaterialResidency){.image = image, .alloc = alloc, .bytes = bytes,
++                                           .id = ledger->next_residency_id};
++    ledger->resident_bytes += bytes;
++    if (m->live_refs) ledger->live_bytes += bytes;
++    else {
++        ledger->retained_bytes += bytes;
++        texture_material_retained_insert(m);
++    }
++    return m->resident;
++}
++
++static inline TextureMaterialResidency texture_material_capture(const TextureMaterial *m) {
++    assert(m && !m->retired);
++    return m->resident;
++}
++
++// Transfer physical ownership exactly once to the caller's deferred-destruction path. The prepared identity, source
++// associations and cache pin survive. Accounting ends at scheduling; allocator pending-free accounting remains separate.
++static inline TextureMaterialResidency texture_material_take_residency(TextureMaterial *m) {
++    assert(m && !m->retired);
++    TextureMaterialResidency old = m->resident;
++    if (!old.image) return old;
++    TextureMaterialLedger *ledger = m->ledger;
++    assert(ledger->resident_bytes >= old.bytes);
++    if (m->live_refs) {
++        assert(!m->retained_queued && ledger->live_bytes >= old.bytes);
++        ledger->live_bytes -= old.bytes;
++    } else {
++        assert(ledger->retained_bytes >= old.bytes);
++        ledger->retained_bytes -= old.bytes;
++        texture_material_retained_remove(m);
++    }
++    ledger->resident_bytes -= old.bytes;
++    memset(&m->resident, 0, sizeof m->resident);
++    return old;
++}
++
+ // Adopt one newly allocated image and its first logical association. Residency is charged once, irrespective of
+ // later association count. It ends when retirement is queued; the allocator separately accounts pending frees.
+ static inline void texture_material_init(TextureMaterial *m, TextureMaterialLedger *ledger, VkImage image,
+                                          VmaAllocation alloc, const ImgKey *key, uint64_t bytes, int live) {
+     assert(m && ledger && image && alloc && key);
+     memset(m, 0, sizeof *m);
+-    m->image = image;
+-    m->alloc = alloc;
+     m->key = *key;
+-    m->bytes = bytes;
+     m->ledger = ledger;
+     if (!++ledger->next_id) ++ledger->next_id;
+     m->id = ledger->next_id;
+     m->refs = 1;
+     m->live_refs = live != 0;
+     ledger->owners++;
+-    ledger->resident_bytes += bytes;
+-    if (live) ledger->live_bytes += bytes;
+-    else {
+-        ledger->retained_bytes += bytes;
+-        texture_material_retained_insert(m);
+-    }
++    texture_material_install_residency(m, image, alloc, bytes);
+ }
+ 
+ static inline void texture_material_acquire(TextureMaterial *m, int live) {
+@@ -99,8 +142,8 @@ static inline void texture_material_acquire(TextureMaterial *m, int live) {
+     texture_material_reclassify(m, was_live);
+ }
+ 
+-// Called exactly once when a logical association changes between live and released. Released associations still
+-// own a reference; their image cannot disappear until they detach, even if the content index evicts its cache pin.
++// Called exactly once when a logical association changes between live and released. This tracks current demand;
++// references preserve representation metadata even when its resident image has been evicted independently.
+ static inline void texture_material_set_live(TextureMaterial *m, int live) {
+     assert(m && !m->retired && m->refs);
+     int was_live = m->live_refs != 0;
+@@ -118,8 +161,8 @@ static inline int texture_material_unreferenced(const TextureMaterial *m) {
+     return !m->refs && !m->cached;
+ }
+ 
+-// A true result permits final retirement. It is not memory reclaimed: only texture_material_retire transfers the
+-// unique allocation out of resident accounting, and the existing upload/timeline deferral releases it later.
++// A true result permits final metadata retirement. It is not physical memory reclaimed: residency removal returns
++// the unique allocation for the existing upload/timeline deferral to release later.
+ static inline int texture_material_release(TextureMaterial *m, int live) {
+     assert(m && !m->retired && m->refs && m->live_refs <= m->refs);
+     int was_live = m->live_refs != 0;
+@@ -134,8 +177,8 @@ static inline int texture_material_release(TextureMaterial *m, int live) {
+     return texture_material_unreferenced(m);
+ }
+ 
+-// One bounded content-index entry may pin a ready image after its last logical association disappears. The pin
+-// owns no second allocation and must be removable by the same pressure policy that owns retained texture bytes.
++// One bounded content-index entry may retain prepared identity after its last logical association disappears.
++// The pin does not imply residency and owns no second physical allocation.
+ static inline int texture_material_cache(TextureMaterial *m, int keep) {
+     assert(m && !m->retired && (!keep || m->ready));
+     m->cached = keep != 0;
+@@ -147,9 +190,9 @@ static inline int texture_material_exclusive(const TextureMaterial *m) {
+ }
+ 
+ static inline void texture_material_note_use(TextureMaterial *m, uint64_t fence, uint32_t epoch) {
+-    assert(m && !m->retired);
+-    if (fence > m->last_use_fence) m->last_use_fence = fence;
+-    m->last_use_epoch = epoch;
++    assert(m && !m->retired && m->resident.image);
++    if (fence > m->resident.last_use_fence) m->resident.last_use_fence = fence;
++    m->resident.last_use_epoch = epoch;
+ }
+ 
+ // Each step visits one retained physical owner, without inspecting active owners or individual associations.
+@@ -163,15 +206,13 @@ static inline TextureMaterial *texture_material_scan_next(TextureMaterialLedger
+ 
+ // The caller purges cached views and defers the image exactly once after this succeeds, preserving both upload
+ // completion and recording/submission lifetime. Never purge global image views when merely detaching one Tex.
+-static inline uint64_t texture_material_retire(TextureMaterial *m) {
++static inline TextureMaterialResidency texture_material_retire(TextureMaterial *m) {
+     assert(m && !m->retired && texture_material_unreferenced(m) && !m->live_refs);
+     TextureMaterialLedger *ledger = m->ledger;
+-    assert(ledger->owners && ledger->resident_bytes >= m->bytes && ledger->retained_bytes >= m->bytes);
+-    texture_material_retained_remove(m);
++    assert(ledger->owners);
++    TextureMaterialResidency old = texture_material_take_residency(m);
+     ledger->owners--;
+-    ledger->resident_bytes -= m->bytes;
+-    ledger->retained_bytes -= m->bytes;
+     m->retired = 1;
+     m->ready = 0;
+-    return m->bytes;
++    return old;
+ }
+diff --git a/tests/texture_material_integration_check.py b/tests/texture_material_integration_check.py
+index e120ad5..bb37648 100644
+--- a/tests/texture_material_integration_check.py
++++ b/tests/texture_material_integration_check.py
+@@ -33,9 +33,9 @@ static void assert_retained_queue(const TextureMaterialLedger *ledger) {
+     int cursor_found=ledger->retained_scan_next==NULL;
+     for(const TextureMaterial *m=ledger->retained_head;m;m=m->next) {
+         assert(++count<=ledger->owners); // Also detects a linked-list cycle.
+-        assert(m->ledger==ledger && !m->retired && !m->live_refs && m->retained_queued && m->image);
++        assert(m->ledger==ledger && !m->retired && !m->live_refs && m->retained_queued && m->resident.image);
+         assert(m->prev==previous);
+-        bytes+=m->bytes;
++        bytes+=m->resident.bytes;
+         cursor_found|=m==ledger->retained_scan_next;
+         previous=m;
+     }
+@@ -59,7 +59,7 @@ static void retained_queue_transitions(void) {
+     assert(texture_material_scan_next(&ledger)==&c && ledger.retained_scan_next==&a);
+     // Retiring exactly the next victim repairs the cursor before its address can be freed or reused.
+     assert(texture_material_release(&a,0));
+-    assert(texture_material_retire(&a)==1024 && !ledger.retained_scan_next);
++    assert(texture_material_retire(&a).bytes==1024 && !ledger.retained_scan_next);
+     assert(texture_material_scan_next(&ledger)==&c);
+     assert_retained_queue(&ledger);
+     texture_material_acquire(&c,0);
+@@ -102,7 +102,7 @@ static void basic_ownership(void) {
+     assert(!texture_material_release(&m,0));
+     assert(!texture_material_release(&m,0));
+     assert(!m.refs && m.cached && !texture_material_unreferenced(&m));
+-    assert(m.image==101 && m.alloc==(void *)(uintptr_t)201 && m.ready);
++    assert(m.resident.image==101 && m.resident.alloc==(void *)(uintptr_t)201 && m.ready);
+     assert(ledger.owners==1 && ledger.resident_bytes==4096 && ledger.retained_bytes==4096);
+     // A different logical source can reacquire the retained owner without another physical allocation.
+     texture_material_acquire(&m,1);
+@@ -110,11 +110,11 @@ static void basic_ownership(void) {
+     assert(!texture_material_cache(&m,0) && texture_material_exclusive(&m));
+     texture_material_note_use(&m,19,8);
+     texture_material_note_use(&m,7,9);
+-    assert(m.last_use_fence==19 && m.last_use_epoch==9);
++    assert(m.resident.last_use_fence==19 && m.resident.last_use_epoch==9);
+     assert(texture_material_release(&m,1));
+     // Releasing logical references does not claim physical reclamation.
+     assert(ledger.resident_bytes==4096 && ledger.retained_bytes==4096 && !m.retired);
+-    assert(texture_material_retire(&m)==4096);
++    assert(texture_material_retire(&m).bytes==4096);
+     assert(m.retired && !m.ready && !ledger.owners && !ledger.resident_bytes && !ledger.retained_bytes);
+ }
+ 
+@@ -130,15 +130,65 @@ static void separate_versions(void) {
+     assert(changed.id!=old.id && ledger.resident_bytes==2048);
+     assert(!texture_material_release(&old,1));
+     // The other source and previously recorded reads still name the original immutable representation.
+-    assert(old.image==1 && old.refs==1 && old.live_refs==1 && old.last_use_fence==70 && old.ready);
+-    assert(changed.image==2 && texture_material_exclusive(&changed));
++    assert(old.resident.image==1 && old.refs==1 && old.live_refs==1 && old.resident.last_use_fence==70 && old.ready);
++    assert(changed.resident.image==2 && texture_material_exclusive(&changed));
+     assert(!texture_material_release(&old,1));
+     assert(ledger.live_bytes==1024 && ledger.retained_bytes==1024);
+     assert(texture_material_cache(&old,0));
+-    assert(texture_material_retire(&old)==1024);
+-    assert(ledger.owners==1 && ledger.resident_bytes==1024 && changed.image==2);
++    assert(texture_material_retire(&old).bytes==1024);
++    assert(ledger.owners==1 && ledger.resident_bytes==1024 && changed.resident.image==2);
+     assert(texture_material_release(&changed,1));
+-    assert(texture_material_retire(&changed)==1024 && !ledger.resident_bytes);
++    assert(texture_material_retire(&changed).bytes==1024 && !ledger.resident_bytes);
++}
++
++static void independent_residency(void) {
++    TextureMaterialLedger ledger={0};
++    TextureMaterial m;
++    texture_material_init(&m,&ledger,101,(void *)(uintptr_t)201,&image_key,4096,1);
++    m.ready=1;
++    texture_material_cache(&m,1);
++    texture_material_acquire(&m,0);
++    texture_material_note_use(&m,71,30);
++    uint64_t representation_id=m.id;
++    TextureMaterialResidency captured=texture_material_capture(&m);
++    TextureMaterialResidency deferred_old=texture_material_take_residency(&m);
++    assert(deferred_old.image==captured.image && deferred_old.alloc==captured.alloc && deferred_old.id==captured.id);
++    assert(deferred_old.last_use_fence==71 && deferred_old.last_use_epoch==30);
++    assert(!m.resident.image && !m.resident.id && !m.resident.bytes && !m.retained_queued);
++    assert(m.id==representation_id && m.ready && m.cached && m.refs==2 && m.live_refs==1);
++    assert(!memcmp(&m.key,&image_key,sizeof image_key));
++    assert(ledger.owners==1 && !ledger.resident_bytes && !ledger.live_bytes && !ledger.retained_bytes);
++    // A second physical take yields no ownership transfer and therefore no second deferred destruction.
++    TextureMaterialResidency empty=texture_material_take_residency(&m);
++    assert(!empty.image && !empty.alloc && !empty.id && !empty.bytes);
++    assert(!texture_material_capture(&m).image);
++    assert(!texture_material_release(&m,1));
++    texture_material_acquire(&m,1);
++    texture_material_set_live(&m,0);
++    assert(!texture_material_cache(&m,0));
++    assert(!texture_material_cache(&m,1));
++    assert(!texture_material_release(&m,0));
++    assert(!texture_material_release(&m,0));
++    assert(!m.refs && !m.live_refs && m.cached && m.ready && !ledger.retained_owners);
++    assert_retained_queue(&ledger);
++    // Metadata survives without logical users or VRAM. Reinstall the same representation under a new instance ID.
++    TextureMaterialResidency installed=texture_material_install_residency(&m,102,(void *)(uintptr_t)202,8192);
++    assert(installed.id && installed.id!=captured.id && installed.image==102 && installed.bytes==8192);
++    assert(m.id==representation_id && m.ready && m.cached && ledger.owners==1);
++    assert(ledger.resident_bytes==8192 && ledger.retained_bytes==8192 && !ledger.live_bytes && m.retained_queued);
++    texture_material_note_use(&m,99,44);
++    assert(captured.image==101 && captured.alloc==(void *)(uintptr_t)201 && captured.bytes==4096);
++    assert(captured.id==deferred_old.id && captured.last_use_fence==71 && captured.last_use_epoch==30);
++    assert(installed.last_use_fence==0 && installed.last_use_epoch==0);
++    assert_retained_queue(&ledger);
++    TextureMaterialResidency deferred_new=texture_material_take_residency(&m);
++    assert(deferred_new.image==102 && deferred_new.id==installed.id && deferred_new.last_use_fence==99);
++    assert(!ledger.resident_bytes && !ledger.retained_bytes && !ledger.retained_owners);
++    assert(texture_material_cache(&m,0));
++    TextureMaterialResidency retired=texture_material_retire(&m);
++    assert(!retired.image && !retired.id && !retired.bytes); // Both allocations were already transferred once.
++    assert(m.retired && !m.ready && !ledger.owners);
++    assert_retained_queue(&ledger);
+ }
+ 
+ static uint32_t rng=0x38a74de1u;
+@@ -168,6 +218,10 @@ static void churn(void) {
+         // Cache eviction and physical retirement are independent of association release.
+         unsigned k=next_random()%N;
+         if(m[k].ledger && !m[k].retired && !(next_random()%8))texture_material_cache(&m[k],0);
++        if(m[k].ledger && !m[k].retired && !(next_random()%8)) {
++            if(m[k].resident.image) texture_material_take_residency(&m[k]);
++            else texture_material_install_residency(&m[k],step+1,(void *)(uintptr_t)(step+100),(k+1)*4096);
++        }
+         for(unsigned i=0;i<N;i++)if(m[i].ledger && !m[i].retired && texture_material_unreferenced(&m[i]))texture_material_retire(&m[i]);
+         uint64_t bytes=0,active=0,retained=0,owners=0;
+         for(unsigned i=0;i<N;i++) {
+@@ -175,9 +229,9 @@ static void churn(void) {
+             for(unsigned j=0;j<ASSOCIATIONS;j++)if(owner[j]==(int)i){refs++;live_refs+=(unsigned)live[j];}
+             if(!m[i].ledger || m[i].retired){assert(!refs);continue;}
+             assert(m[i].refs==refs && m[i].live_refs==live_refs);
+-            assert(m[i].retained_queued==!live_refs);
+-            bytes+=m[i].bytes;owners++;
+-            if(live_refs)active+=m[i].bytes;else retained+=m[i].bytes;
++            assert(m[i].retained_queued==(!live_refs && m[i].resident.image!=0));
++            bytes+=m[i].resident.bytes;owners++;
++            if(live_refs)active+=m[i].resident.bytes;else retained+=m[i].resident.bytes;
+         }
+         assert(ledger.owners==owners && ledger.resident_bytes==bytes && ledger.live_bytes==active && ledger.retained_bytes==retained);
+         assert_retained_queue(&ledger);
+@@ -193,7 +247,7 @@ static void churn(void) {
+ }
+ 
+ int main(void) {
+-    basic_ownership();separate_versions();retained_queue_transitions();churn();
++    basic_ownership();separate_versions();retained_queue_transitions();independent_residency();churn();
+     puts("texture material ownership: retained identity, separate versions and unique budget accounting passed");
+     return 0;
+ }
+diff --git a/tests/texture_source_check.py b/tests/texture_source_check.py
+index d74d2e4..9d42f86 100644
+--- a/tests/texture_source_check.py
++++ b/tests/texture_source_check.py
+@@ -16,16 +16,16 @@ from check_content import GENERATED_MARKER
+ SOURCE = (ROOT / 'runtime/vk_memory.c').read_text()
+ 
+ 
+-def function(name):
+-    match = re.search(r'^(?:static )?[^\n]*\b' + name + r'\([^;]*?\)\s*\{', SOURCE, re.M)
++def function(name, source=SOURCE):
++    match = re.search(r'^(?:static )?[^\n]*\b' + name + r'\([^;]*?\)\s*\{', source, re.M)
+     if not match:
+         raise RuntimeError('Missing production function ' + name)
+-    start = SOURCE.index('{', match.start())
++    start = source.index('{', match.start())
+     depth, end = 1, start + 1
+     while depth:
+-        depth += (SOURCE[end] == '{') - (SOURCE[end] == '}')
++        depth += (source[end] == '{') - (source[end] == '}')
+         end += 1
+-    return SOURCE[match.start():end] + '\n'
++    return source[match.start():end] + '\n'
+ 
+ 
+ PREFIX = r'''
+@@ -42,6 +42,15 @@ PREFIX = r'''
+ static uint32_t gen_now;
+ static uint64_t source_generation_lineage = 1;
+ static int gen_lock, locked;
++static TextureSourceFreezeBridge source_freeze_bridge[SNAP_REGIONS];
++typedef struct { uint64_t before, after, mapping; } MemFreezeTransition;
++static uint8_t frz[SNAP_REGIONS];
++static int frz_lock, frz_locked, freeze_fails, freeze_remaps, receiving;
++static uint32_t thaw_ms[SNAP_REGIONS], frz_hot_until[SNAP_REGIONS], frz_ms[SNAP_REGIONS], nfrz;
++static uint64_t frz_count[4], freeze_snap_renewals;
++#define FRZ_SHIFT SNAP_SHIFT
++#define FRZ_SIZE (1ull << FRZ_SHIFT)
++#define FRZ_HOLD_MS 5000
+ static uint32_t reg_max[SNAP_REGIONS], snap_at[SNAP_REGIONS];
+ static uint8_t snap_untracked[SNAP_REGIONS];
+ static uint64_t snap_protection[SNAP_REGIONS], snap_mapping[SNAP_REGIONS];
+@@ -49,15 +58,26 @@ static uint64_t map_region[SNAP_REGIONS], protect_region[SNAP_REGIONS];
+ static uint32_t pages[RT_ADDRESS_LIMIT >> GEN_PAGE_SHIFT];
+ static uint64_t map_serial, protect_serial, n_snap_calls, n_snap_checks, n_snap_untracked;
+ static uint64_t page_reads, os_queries;
++static uint64_t gen_pages[16], pending_page;
++static int pending_dirty, drain_mutation, drain_partial_fail;
++static int protect_check_count, mutate_at_protect_check;
+ static int query_untracked, map_check_count, mutate_at_map_check;
+-static void plat_mutex_lock(int *p) { (void)p; assert(!locked); locked = 1; }
+-static void plat_mutex_unlock(int *p) { (void)p; assert(locked==1); locked = 0; }
++static void plat_mutex_lock(int *p) { if(p==&frz_lock) {assert(!frz_locked);frz_locked=1;return;} assert(!locked); locked = 1; }
++static void plat_mutex_unlock(int *p) { if(p==&frz_lock) {assert(frz_locked);frz_locked=0;return;} assert(locked==1); locked = 0; }
+ static void plat_mutex_lock_shared(int *p) { (void)p; assert(!locked); locked = 2; }
+ static void plat_mutex_unlock_shared(int *p) { (void)p; assert(locked==2); locked = 0; }
+ static uint64_t mem_mapping_serial(void) { return map_serial; }
+ static uint64_t mem_protection_serial(void) { return protect_serial; }
+ static uint64_t mem_mapping_region(uint32_t r) { return map_region[r]; }
+ static uint64_t mem_protection_region(uint32_t r) { return protect_region[r]; }
++static int mem_frozen_stable(uint64_t a) { return frz[a>>REG_SHIFT]==1 && protect_region[a>>REG_SHIFT]!=0; }
++static int watched(uint64_t a,uint64_t n) {return a<RT_ADDRESS_LIMIT && n<=RT_ADDRESS_LIMIT-a;}
++static uint64_t plat_now_ms(void) {return 10000;}
++static int region_receiving_file_data(uint32_t r) {(void)r;return receiving;}
++static void protection_publish(uint64_t r,int busy) {assert(frz_locked);protect_serial+=2;protect_region[r]=busy?0:protect_serial;}
++static int freeze_locked(uint64_t r) {assert(frz_locked);if(freeze_remaps)map_region[r]=++map_serial;return !freeze_fails;}
++static void plat_inc32(uint32_t *p) {++*p;}
++static void plat_inc64(uint64_t *p) {++*p;}
+ static int unchanged(uint64_t addr, uint64_t size, uint64_t observed, uint64_t serial, uint64_t *regions) {
+     if (!observed || !serial || observed > serial || !size || addr >= RT_ADDRESS_LIMIT || size > RT_ADDRESS_LIMIT-addr) return 0;
+     for (uint64_t r=addr>>REG_SHIFT;r<=(addr+size-1)>>REG_SHIFT;r++) if (!regions[r] || regions[r]>observed) return 0;
+@@ -68,6 +88,7 @@ static int mem_mapping_range_unchanged(uint64_t addr, uint64_t size, uint64_t ob
+     return unchanged(addr,size,observed,map_serial,map_region);
+ }
+ static int mem_protection_range_unchanged(uint64_t addr, uint64_t size, uint64_t observed) {
++    if(++protect_check_count==mutate_at_protect_check) protect_region[addr>>REG_SHIFT]=protect_serial+=4;
+     return unchanged(addr,size,observed,protect_serial,protect_region);
+ }
+ static uint32_t *gen_slot(uint64_t addr, int create) {
+@@ -94,6 +115,12 @@ static void reset(void) {
+     gen_now=0;source_generation_lineage=1;map_serial=protect_serial=2;locked=0;
+     n_snap_calls=n_snap_checks=n_snap_untracked=page_reads=os_queries=0;
+     query_untracked=map_check_count=mutate_at_map_check=0;
++    memset(source_freeze_bridge,0,sizeof source_freeze_bridge);memset(frz,0,sizeof frz);
++    memset(thaw_ms,0,sizeof thaw_ms);memset(frz_hot_until,0,sizeof frz_hot_until);memset(frz_ms,0,sizeof frz_ms);
++    memset(frz_count,0,sizeof frz_count);freeze_snap_renewals=nfrz=0;
++    frz_locked=freeze_fails=freeze_remaps=receiving=0;
++    pending_dirty=drain_mutation=drain_partial_fail=0;pending_page=0;
++    protect_check_count=mutate_at_protect_check=0;
+     for(unsigned r=0;r<SNAP_REGIONS;r++) map_region[r]=protect_region[r]=2;
+ }
+ static void write_page(uint64_t addr) {
+@@ -105,8 +132,100 @@ static void assert_all(const TextureSourceObservation *o, unsigned count) {
+ }
+ '''
+ 
++DRAIN = r'''
++enum StampResult { STAMP_UNTRACKED, STAMP_DIRTY, STAMP_CLEAN };
++static uint64_t ww_query(uint64_t addr,uint64_t size) {
++    (void)size;assert(locked==1);os_queries++;
++    if(drain_mutation==1) protect_region[addr>>REG_SHIFT]=++protect_serial;
++    if(drain_mutation==2) map_region[addr>>REG_SHIFT]=++map_serial;
++    drain_mutation=0;
++    if(drain_partial_fail==2)return UINT64_MAX;
++    if(drain_partial_fail==1) {
++        for(unsigned i=0;i<16;i++)gen_pages[i]=addr+4096*i;
++        drain_partial_fail=2;return 16;
++    }
++    if(query_untracked)return UINT64_MAX;
++    if(pending_dirty){pending_dirty=0;gen_pages[0]=pending_page;return 1;}
++    return 0;
++}
++static void stamp_page(uint64_t addr,uint32_t g) {
++    assert(locked==1);pages[addr>>GEN_PAGE_SHIFT]=g;reg_max[addr>>REG_SHIFT]=g;
++}
++'''
++
++FREEZE_TESTS = r'''
++static MemFreezeTransition freeze_observe(unsigned region) {
++    MemFreezeTransition t;
++    plat_mutex_lock(&gen_lock);
++    if(mem_freeze_observed((uint64_t)region<<REG_SHIFT,&t))observe_after_freeze(region,&t);
++    plat_mutex_unlock(&gen_lock);
++    return t;
++}
++static void freeze_tests(void) {
++    const uint64_t a=4ull<<20, n=4ull<<20;
++    TextureSourceSpan spans[2]={{0,2ull<<20},{2ull<<20,2ull<<20}};
++    TextureSourceObservation o;MemFreezeTransition t;
++    reset();
++    assert(vk_mem_observe_subresources(a,n,NULL,1,spans,2,&o)==TEX_SOURCE_UNKNOWN);
++    TextureSourceStamp old=o.stamp;
++    t=freeze_observe(2);assert(t.before==2&&t.after>t.before&&t.mapping==2);
++    assert(source_freeze_bridge[2].after==t.after&&freeze_snap_renewals==1);
++    assert(vk_mem_observe_subresources(a,n,&old,1,spans,2,&o)==TEX_SOURCE_CLEAN);
++    uint64_t bridge_after=source_freeze_bridge[2].after;
++    t=freeze_observe(2);assert(!t.before&&!t.after&&!t.mapping);
++    assert(source_freeze_bridge[2].after==bridge_after);
++    assert(vk_mem_observe_subresources(a,n,&old,1,spans,2,&o)==TEX_SOURCE_CLEAN);
++    freeze_observe(3);
++    assert(vk_mem_observe_subresources(a,n,&old,1,spans,2,&o)==TEX_SOURCE_CLEAN);
++    // A thaw is not maintenance continuity. Refreezing cannot bridge the old token over that transition.
++    frz[2]=0;protect_region[2]=protect_serial+=4;
++    assert(vk_mem_observe_subresources(a,n,&old,1,spans,2,&o)==TEX_SOURCE_UNKNOWN);
++    TextureSourceStamp after_thaw=o.stamp;
++    freeze_observe(2);
++    assert(vk_mem_observe_subresources(a,n,&old,1,spans,2,&o)==TEX_SOURCE_UNKNOWN);
++    assert(vk_mem_observe_subresources(a,n,&after_thaw,1,spans,2,&o)==TEX_SOURCE_CLEAN);
++    // Pending writes are drained and stamped; a successful bridge does not turn a dirty layer clean.
++    reset();vk_mem_observe_subresources(a,n,NULL,1,spans,2,&o);old=o.stamp;
++    pending_page=a+4096;pending_dirty=1;freeze_observe(2);
++    assert(vk_mem_observe_subresources(a,n,&old,1,spans,2,&o)==TEX_SOURCE_DIRTY);
++    assert(o.dirty[0]==1);
++    // Failed drains and mutations during a drain never leave usable compatibility evidence.
++    for(int fault=0;fault<3;fault++) {
++        reset();vk_mem_observe_subresources(a,n,NULL,1,spans,2,&o);old=o.stamp;
++        query_untracked=fault==0;drain_mutation=fault;freeze_observe(2);
++        assert(!source_freeze_bridge[2].after);query_untracked=0;
++        assert(vk_mem_observe_subresources(a,n,&old,1,spans,2,&o)==TEX_SOURCE_UNKNOWN);
++    }
++    reset();vk_mem_observe_subresources(a,n,NULL,1,spans,2,&o);old=o.stamp;
++    drain_partial_fail=1;freeze_observe(2);
++    assert(!source_freeze_bridge[2].after && reg_max[2]>old.generation);drain_partial_fail=0;
++    assert(vk_mem_observe_subresources(a,n,&old,1,spans,2,&o)==TEX_SOURCE_UNKNOWN);
++    // A thaw racing the final observation check revokes a previously valid bridge and the new output stamp.
++    reset();vk_mem_observe_subresources(a,n,NULL,1,spans,2,&o);old=o.stamp;freeze_observe(2);
++    protect_check_count=0;mutate_at_protect_check=3;
++    assert(vk_mem_observe_subresources(a,n,&old,1,spans,2,&o)==TEX_SOURCE_UNKNOWN);
++    assert(!texture_source_stamp_valid(&o.stamp));mutate_at_protect_check=0;
++    reset();vk_mem_observe_subresources(a,n,NULL,1,spans,2,&o);old=o.stamp;
++    gen_now=UINT32_MAX;freeze_observe(2);assert(source_generation_lineage==2&&!source_freeze_bridge[2].after);
++    assert(vk_mem_observe_subresources(a,n,&old,1,spans,2,&o)==TEX_SOURCE_UNKNOWN);
++    // Producer refusal, failed/partially rolled-back protection, mapping races and already-frozen calls
++    // retain the original API result but never manufacture a new transition.
++    reset();t=(MemFreezeTransition){9,9,9};assert(!mem_freeze_observed(a+1,&t)&&!t.before);
++    receiving=1;assert(!mem_freeze_observed(a,&t)&&!t.before);receiving=0;
++    freeze_fails=1;assert(!mem_freeze_observed(a,&t)&&!t.before);freeze_fails=0;
++    freeze_remaps=1;assert(mem_freeze_observed(a,&t)&&!t.before);freeze_remaps=0;
++    assert(mem_freeze(a));assert(mem_freeze_observed(a,&t)&&!t.before);
++    // A lazy commit uses the protection domain without a freeze token; even a clean subsequent scan is unknown.
++    reset();vk_mem_observe_subresources(a,n,NULL,1,spans,2,&o);old=o.stamp;
++    freeze_observe(2);assert(source_freeze_bridge[2].after);
++    protect_region[3]=protect_serial+=4;
++    assert(vk_mem_observe_subresources(a,n,&old,1,spans,2,&o)==TEX_SOURCE_UNKNOWN);
++}
++'''
++
+ TESTS = r'''
+ int main(void) {
++    freeze_tests();
+     const uint64_t addr=4ull<<20, span=2ull<<20, size=8*span;
+     TextureSourceSpan spans[8];for(unsigned i=0;i<8;i++)spans[i]=(TextureSourceSpan){i*span,span};
+     TextureSourceObservation o;
+@@ -176,8 +295,12 @@ int main(void) {
+ if __name__ == '__main__':
+     OUT.mkdir(parents=True, exist_ok=True)
+     marker = GENERATED_MARKER.decode() if isinstance(GENERATED_MARKER, bytes) else GENERATED_MARKER
+-    fixture = PREFIX + function('generation_next') + function('snap_lease_valid') + function('snap_current') + SNAP
+-    fixture += function('vk_mem_observe_subresources') + TESTS
++    fixture = PREFIX + function('generation_next') + function('snap_lease_valid')
++    fixture += function('source_protection_compatible') + function('snap_current') + SNAP + DRAIN
++    fixture += function('query_stamp') + function('observe_after_freeze')
++    memory = (ROOT / 'runtime/memory.c').read_text()
++    fixture += function('mem_freeze_observed', memory) + function('mem_freeze', memory)
++    fixture += function('vk_mem_observe_subresources') + FREEZE_TESTS + TESTS
+     source = OUT / 'source.c'
+     source.write_text('// ' + marker + '\n' + fixture)
+     exe = OUT / 'source.exe'

@@ -1,0 +1,208 @@
+--- a/runtime/resource_core_budget.c
++++ b/runtime/resource_core_budget.c
+@@ -61,6 +61,13 @@
+     if (B.event != UINT64_MAX) B.event++;
+     plat_cond_broadcast(&B.changed);
+ }
++static uint64_t probe_scratch_heap_caps[RC_BUDGET_GPU_HEAPS];
++void resource_core_probe_scratch_heap_cap(uint32_t heap, uint64_t bytes) {
++    if (heap >= RC_BUDGET_GPU_HEAPS) return;
++    __atomic_store_n(&probe_scratch_heap_caps[heap], bytes, __ATOMIC_RELEASE);
++    resource_core_budget_refresh();
++}
++
+ static uint64_t from_mb(double mb) {
+     if (!(mb > 0)) return 0;
+     return mb >= (double)UINT64_MAX / MIB ? UINT64_MAX : (uint64_t)(mb * MIB);
+@@ -103,6 +110,15 @@
+             out->total.amount[d] = budgets.heapBudget[h];
+             out->free.amount[d] = budgets.heapUsage[h] < budgets.heapBudget[h]
+                 ? budgets.heapBudget[h] - budgets.heapUsage[h] : 0;
++            uint64_t cap = __atomic_load_n(&probe_scratch_heap_caps[h], __ATOMIC_ACQUIRE);
++            if (cap && cap < out->total.amount[d]) {
++                VmaBudget live[VK_MAX_MEMORY_HEAPS];
++                vmaGetHeapBudgets(c->vma, live);
++                uint64_t used = live[h].statistics.blockBytes;
++                uint64_t free = used < cap ? cap - used : 0;
++                out->total.amount[d] = cap;
++                if (free < out->free.amount[d]) out->free.amount[d] = free;
++            }
+         }
+     }
+     // No VK_EXT_memory_budget is an unknown GPU allowance, not the installed heap size treated as free VRAM.
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -1344,6 +1344,25 @@
+     if (use != SCRATCH_OPTIONAL && !vk_sync_stopping() && !vk_device_is_lost())
+         vk_exec_required_graphics_unavailable(ex, 0, "compatibility buffer binding scratch is unavailable");
+     return NULL;
++}
++
++// Private native fixture for the production compatibility allocator, called at a normal replay fence.
++uint8_t *vk_exec_draw_probe_compat_scratch(VkExec *ex, uint64_t bytes, VkBuffer *buffer, VkDeviceSize *offset,
++                                          VmaAllocation *owner, uint32_t *heap) {
++    uint8_t *mapped = scratch(ex, bytes, buffer, offset, SCRATCH_REQUIRED_PRIOR);
++    CbRes *r = update_current(ex);
++    if (!mapped || !r || !r->graphics_slabs) return NULL;
++    const Chunk *chunk = &r->graphics_slabs->chunk;
++    if (*buffer != chunk->buf || !chunk->alloc) return NULL;
++    VmaAllocationInfo placement;
++    RcAdmissionVector cost;
++    if (resource_core_vma_allocation_cost(chunk->alloc, &cost) != RC_ADMISSION_OK) return NULL;
++    const VkCtx *c = vk_ctx();
++    vmaGetAllocationInfo(c->vma, chunk->alloc, &placement);
++    *heap = c->mem_props.memoryTypes[placement.memoryType].heapIndex;
++    if (*heap >= RC_BUDGET_GPU_HEAPS || !cost.amount[RC_BUDGET_GPU_FIRST + *heap]) return NULL;
++    *owner = chunk->alloc;
++    return mapped;
+ }
+ 
+ static void buffer_preserve_release(void *opaque) {
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -18,6 +18,7 @@
+ #include "tex.h"
+ #include "vk.h"
+ #include "vk_exec.h"
++#include "resource_core_vma.h"
+ #include "platform/platform.h"
+ #include "hdr_fullscreen_spv.h"
+ #include "sample_restore_probe_spv.h"
+@@ -3150,6 +3151,112 @@
+ }
+ 
+ 
++enum { PROBE_SCRATCH_BYTES = 4u << 20, PROBE_OUTPUT_BYTES = 192, PROBE_TRANSFER_BYTES = 64 };
++void resource_core_probe_scratch_heap_cap(uint32_t heap, uint64_t bytes);
++uint8_t *vk_exec_draw_probe_compat_scratch(VkExec *, uint64_t, VkBuffer *, VkDeviceSize *, VmaAllocation *, uint32_t *);
++
++typedef struct {
++    VkBuffer output, scratch;
++    VmaAllocation owner;
++    VkDeviceSize offset;
++    uint32_t phase, heap;
++    uint64_t before_admissions, after_admissions;
++    int issued;
++} ProbeCompatScratch;
++
++static uint8_t probe_compat_pattern(uint32_t phase, uint32_t byte) {
++    return (uint8_t)((0x23u + phase * 0x58u) ^ byte);
++}
++
++static void probe_compat_scratch_record(VkExec *ex, void *context) {
++    ProbeCompatScratch *test = context;
++    RcBudgetSnapshot budget;
++    resource_core_budget_snapshot(&budget);
++    test->before_admissions = budget.producer[RC_BUDGET_BUFFER].admitted;
++    const uint32_t demand = test->phase ? PROBE_TRANSFER_BYTES : PROBE_SCRATCH_BYTES;
++    uint8_t *mapped = vk_exec_draw_probe_compat_scratch(ex, demand, &test->scratch, &test->offset, &test->owner, &test->heap);
++    resource_core_budget_snapshot(&budget);
++    test->after_admissions = budget.producer[RC_BUDGET_BUFFER].admitted;
++    if (!mapped) return;
++    for (uint32_t i = 0; i < PROBE_TRANSFER_BYTES; i++) mapped[i] = probe_compat_pattern(test->phase, i);
++    VkMemoryBarrier to_copy = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
++    vkCmdPipelineBarrier(ex->cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++        0, 1, &to_copy, 0, NULL, 0, NULL);
++    VkBufferCopy copy = {test->offset, 16u + 96u * test->phase, PROBE_TRANSFER_BYTES};
++    vkCmdCopyBuffer(ex->cb, test->scratch, test->output, 1, &copy);
++    VkMemoryBarrier to_host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
++    vkCmdPipelineBarrier(ex->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++        0, 1, &to_host, 0, NULL, 0, NULL);
++    ex->recorded += 3;
++    test->issued = 1;
++}
++
++static int test_compat_scratch_pressure(const GfxBackend *b, uint8_t *guest) {
++    pool_t pool = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0xC00000, .size = 0x100000,
++                   .game_mem = guest + 0xC00000};
++    CHECK(b->pool_init(&pool, &pool), "start native backend through the normal resource pool");
++    VkCtx *ctx = vk_ctx();
++    CHECK(ctx && ctx->vma, "native device and VMA after pool bootstrap");
++    VkBuffer output = VK_NULL_HANDLE;
++    VmaAllocation output_owner = NULL;
++    VmaAllocationInfo mapped;
++    const VkBufferCreateInfo buffer = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = PROBE_OUTPUT_BYTES,
++        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
++    const VmaAllocationCreateInfo memory = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
++        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
++        .requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT};
++    const RcVmaRequest allocation = {.producer = RC_BUDGET_BUFFER, .required = 1};
++    CHECK(resource_core_vma_create_buffer(&allocation, ctx->vma, &buffer, &memory,
++        &output, &output_owner, &mapped, NULL) == VK_SUCCESS && mapped.pMappedData, "map native scratch probe readback");
++    uint8_t *readback = mapped.pMappedData;
++    memset(readback, 0xa5, PROBE_OUTPUT_BYTES);
++    ProbeCompatScratch plan[2] = {{.output = output}, {.output = output, .phase = 1}};
++    uint64_t fences[2];
++    RcBudgetSnapshot limited;
++    uint64_t limit = 0, allowance = UINT64_MAX;
++    for (unsigned phase = 0; phase < 2; phase++) {
++        if (phase) {
++            VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
++            vmaGetHeapBudgets(ctx->vma, budgets);
++            const uint32_t heap = plan[0].heap;
++            limit = budgets[heap].statistics.blockBytes;
++            CHECK(limit && limit < budgets[heap].budget, "qualify measured heap and injected cap for real compatibility Chunk");
++            resource_core_probe_scratch_heap_cap(heap, limit);
++            resource_core_budget_snapshot(&limited);
++            allowance = limited.sample.free.amount[RC_BUDGET_GPU_FIRST + heap];
++            if (allowance) resource_core_probe_scratch_heap_cap(heap, 0);
++            CHECK(!allowance, "native memory-budget sample observes zero fresh heap headroom");
++        }
++        _Alignas(8) uint8_t stream[64];
++        put(put(stream, OP_BEGIN, NULL, 0), OP_END, NULL, 0);
++        vk_exec_probe_pass_arm(probe_compat_scratch_record, &plan[phase]);
++        uint64_t handle = (uint64_t)(uintptr_t)stream;
++        fences[phase] = b->submit(&handle, 1);
++        const int completed = fences[phase] && b->fence_wait(fences[phase], UINT64_C(5000000000));
++        if (phase) resource_core_probe_scratch_heap_cap(plan[0].heap, 0);
++        CHECK(completed && plan[phase].issued && !plan[phase].offset, "actual compatibility Chunk copy reached its fence");
++        const uint32_t start = 16u + 96u * phase;
++        for (uint32_t i = 0; i < PROBE_TRANSFER_BYTES; i++)
++            CHECK(readback[start + i] == probe_compat_pattern(phase, i), "native scratch copy %u/%u", phase, i);
++    }
++    CHECK(fences[1] > fences[0] && plan[0].scratch == plan[1].scratch && plan[0].owner == plan[1].owner &&
++          plan[1].before_admissions == plan[1].after_admissions, "earlier completed native Chunk reused without another admission");
++    for (uint32_t i = 0; i < PROBE_OUTPUT_BYTES; i++) {
++        const uint8_t expected = i >= 16 && i < 80 ? probe_compat_pattern(0, i - 16) :
++            i >= 112 && i < 176 ? probe_compat_pattern(1, i - 112) : 0xa5;
++        CHECK(readback[i] == expected, "ordered old and new bytes and native guards %u", i);
++    }
++    resource_core_vma_destroy_buffer(ctx->vma, output, output_owner);
++    b->pool_fini(&pool);
++    printf("probe-vkexec: scoped native pressure passed: compatibility Chunk %p heap%u cap%llu fresh bytes%llu "
++           "fences%llu/%llu, same VMA owner, no new admission, 128 native bytes and 64 guards\n", (void *)plan[0].scratch,
++           plan[0].heap, (unsigned long long)limit, (unsigned long long)allowance,
++           (unsigned long long)fences[0], (unsigned long long)fences[1]);
++    return 0;
++}
++
+ #include "vk_exec_sparse_buffer_probe.inc"
+ 
+ int probe_vkexec(void) {
+@@ -3160,6 +3267,7 @@
+     uint64_t heap = 0;
+     CHECK(mem_set_heap_size(16ull << 20, &heap) == 0 && heap, "SetHeapSize 16 MiB");
+     uint8_t *guest = (uint8_t *)(uintptr_t)heap;
++    const int scratch_only = rt_knob("PROBE_RESOURCE_PRESSURE", "0") == 1;
+     const char *fallback_probe = cfg_get("NX2NAVI_PROBE_REQUIRED_FALLBACKS");
+     int fallback_only = fallback_probe && !strcmp(fallback_probe, "1");
+     const char *sparse_buffer_probe = cfg_get("NX2NAVI_PROBE_SPARSE_BUFFER");
+@@ -3208,6 +3316,8 @@
+         bad = test_sparse_buffer_producer(b, guest);
+     } else if (segmented_only) {
+         bad = test_segmented_buffer_transfer(b, guest);
++    } else if (scratch_only) {
++        bad = test_compat_scratch_pressure(b, guest);
+     } else if (fallback_only) {
+         bad = test_required_fallbacks(b, guest);
+     } else if (storage_write_only || storage_plan_only || storage_dirty_only) {
+@@ -3260,6 +3370,7 @@
+         printf("probe-vkexec: ordered segmented buffer transfer %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
+     }
++    if (scratch_only) return bad || errors;
+     if (fallback_only) {
+         printf("probe-vkexec: required typed fallbacks %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;

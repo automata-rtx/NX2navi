@@ -1,0 +1,310 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -21,6 +21,7 @@
+ #include "platform/platform.h"
+ #include "hdr_fullscreen_spv.h"
+ #include "sample_restore_probe_spv.h"
++#include "d32_fragment_probe_spv.h"
+ #include "fallback_probe_spv.h"
+ #include "storage_first_write_probe_spv.h"
+ #include "pool_restore_probe_spv.h"
+@@ -2482,6 +2483,158 @@
+ uint64_t vk_texture_alias_probe_load_cancels(void);
+ uint64_t vk_texture_alias_probe_dormant_loads(void);
+ 
++// Mode 30's exact whole/partial depth LOAD producer, followed by a fragment consumer
++// before any depth readback. Its color attachment keeps a separate LOAD seed.
++static int test_d32_fragment_sample(const GfxBackend *b, uint8_t *guest) {
++    enum { PAGE = 0x10000, SIDE = 128, COUNT = SIDE * SIDE, OUTPUT_BYTES = COUNT * 4 * sizeof(float),
++           TEXTURE = 17, SAMPLER = 3 };
++    const p_scissor whole = {0, 0, SIDE, SIDE}, changed = {23, 31, 67, 53}, drawn = {5, 7, 114, 112};
++    const NVNcopyRegion full = {0, 0, 0, SIDE, SIDE, 1};
++    const float background = 0.375f, patch = 0.875f;
++    const float seed[4] = {0.125f, 0.25f, 0.5f, 0.75f};
++    pool_t physical = {.magic = NVN_POOL_MAGIC, .flags = 0x18c, .size = 5 * PAGE,
++        .mem = (uint8_t *)(uintptr_t)RT_GPU_VA_BASE, .game_mem = guest + 0xa00000};
++    pool_t mapped = {.magic = NVN_POOL_MAGIC, .flags = 0x2a1, .size = 5 * PAGE, .span = 5 * PAGE,
++        .mem = (uint8_t *)(uintptr_t)(RT_GPU_VA_BASE + 5 * PAGE)};
++    pool_t imported = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .size = 0x100000,
++        .mem = guest + 0xc00000, .game_mem = guest + 0xc00000};
++    CHECK(b->pool_init(&physical, &physical) && b->pool_init(&mapped, &mapped) && b->pool_init(&imported, &imported),
++          "native D32 and separate imported color pools");
++    const VkCtx *context = vk_ctx();
++    CHECK(context, "Vulkan context initialized by the witness pool bootstrap");
++    VkFormatProperties depth_format, color_format;
++    vkGetPhysicalDeviceFormatProperties(context->phys, VK_FORMAT_D32_SFLOAT, &depth_format);
++    vkGetPhysicalDeviceFormatProperties(context->phys, VK_FORMAT_R32G32B32A32_SFLOAT, &color_format);
++    const VkFormatFeatureFlags depth_usage = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
++                                            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
++    CHECK((depth_format.optimalTilingFeatures & depth_usage) == depth_usage &&
++          (color_format.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT),
++          "native D32 attachment/sample and RGBA32F color formats are supported");
++
++    const nvn_mapping_t map = {(const NVNmemoryPool *)(const void *)&physical, 0, 0, 5 * PAGE};
++    CHECK(b->pool_map_virtual(&mapped, 1, &map) && (!vk_mirror_on || vk_mem_mirror_probe((uintptr_t)imported.mem)),
++          "ordered depth backing and imported readback mapping");
++
++    tex_t depth, color;
++    init_tex(&depth, &mapped, 3 * PAGE, NVN_FORMAT_DEPTH32F);
++    init_tex(&color, &imported, PAGE, NVN_FORMAT_RGBA32F);
++    depth.serial = nvn_new_serial();
++    color.serial = nvn_new_serial();
++    depth.d.width = depth.d.height = color.d.width = color.d.height = SIDE;
++    depth.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
++    nvn_tex_layout(&depth.d, &depth.L);
++    nvn_tex_layout(&color.d, &color.L);
++    CHECK(depth.L.size == PAGE && color.L.size == OUTPUT_BYTES, "exact test image layouts");
++
++    const view_t view = {.set_format = 1, .format = NVN_FORMAT_DEPTH32F, .set_levels = 1, .nlevels = 1,
++                         .set_layers = 1, .nlayers = 1};
++    const p_set_rt depth_only = {.depth = &depth, .has_dview = 1, .dview = view};
++    const p_set_rt color_only = {.n = 1, .color = {&color}};
++    const p_set_rt none = {0};
++    const p_clear_ds clear_all = {.depth = background, .depth_mask = 1};
++    const p_clear_ds clear_patch = {.depth = patch, .depth_mask = 1};
++    uint64_t before, cleared, patched, composed;
++    vk_texture_alias_probe_counts(&before, &composed);
++    _Alignas(8) uint8_t stream[4096];
++    uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_SCISSOR, &whole, sizeof whole);
++    next = put(next, OP_SET_RT, &depth_only, sizeof depth_only);
++    next = put(next, OP_CLEAR_DS, &clear_all, sizeof clear_all);
++    next = put(next, OP_SET_RT, &none, sizeof none);
++    CHECK(xf_submit(b, stream, next), "whole native D32 clear submitted");
++    const VkImage original = vk_texture_alias_probe_receiver_image(&depth);
++    vk_texture_alias_probe_counts(&cleared, &composed);
++    CHECK(original && cleared > before, "whole clear published an actual native D32 image");
++
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_SET_RT, &depth_only, sizeof depth_only);
++    next = put(next, OP_SCISSOR, &changed, sizeof changed);
++    next = put(next, OP_CLEAR_DS, &clear_patch, sizeof clear_patch);
++    next = put(next, OP_SET_RT, &none, sizeof none);
++    CHECK(xf_submit(b, stream, next), "partial D32 attachment LOAD submitted");
++    vk_texture_alias_probe_counts(&patched, &composed);
++    CHECK(patched > cleared && vk_texture_alias_probe_receiver_image(&depth) == original,
++          "partial clear added an exact projection to the original D32 image");
++
++    p_clear_tex seed_color = {.tex = &color, .r = full, .mask = 0xf};
++    memcpy(seed_color.c.f, seed, sizeof seed);
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_CLEAR_TEX, &seed_color, sizeof seed_color);
++    CHECK(xf_submit(b, stream, next), "independent color LOAD seed submitted");
++
++    vk_texture_register(TEXTURE, &depth, &view);
++    const samp_par sampler = {.minf = NVN_MIN_FILTER_NEAREST, .magf = NVN_MAG_FILTER_NEAREST,
++        .ws = NVN_WRAP_MODE_CLAMP_TO_EDGE, .wt = NVN_WRAP_MODE_CLAMP_TO_EDGE, .wr = NVN_WRAP_MODE_CLAMP_TO_EDGE,
++        .lod_max = 0};
++    vk_sampler_register(SAMPLER, &sampler);
++    const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv, sizeof hdr_fullscreen_spv / sizeof *hdr_fullscreen_spv,
++        "{\"key\":\"d32-fragment-vs\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
++    const GfxShader *fs = gfx_shader_own(d32_fragment_probe_spv,
++        sizeof d32_fragment_probe_spv / sizeof *d32_fragment_probe_spv,
++        "{\"key\":\"d32-fragment-fs\",\"stage\":\"ps\",\"cbufs\":[],\"sbufs\":[],\"images\":[],"
++        "\"textures\":[{\"binding\":1,\"cbuf_slot\":2,\"handle\":8,\"type\":3}]}");
++    CHECK(vs && fs, "native fullscreen vertex and D32 sampling/gather fragment shaders");
++    ProbeSampleProgram program = {0};
++    probe_sample_program(&program, vs, fs);
++    p_viewports viewport = {.n = 1};
++    viewport.v[0][2] = viewport.v[0][3] = SIDE;
++    viewport.v[0][5] = 1.0f;
++    const p_bind_program bind = {&program.program, 3};
++    const p_bind_handles sample = {.stage = NVN_STAGE_FS, .n = 1, .h = {TEXTURE | ((uint64_t)SAMPLER << 20)}};
++    const p_draw triangle = {NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 0, 0};
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_SET_RT, &color_only, sizeof color_only);
++    next = put(next, OP_VIEWPORTS, &viewport, sizeof viewport);
++    next = put(next, OP_SCISSOR, &drawn, sizeof drawn);
++    next = put(next, OP_BIND_PROGRAM, &bind, sizeof bind);
++    next = put(next, OP_BIND_TEX, &sample, sizeof sample);
++    next = put(next, OP_DRAW, &triangle, sizeof triangle);
++    next = put(next, OP_SET_RT, &none, sizeof none);
++    CHECK(xf_submit(b, stream, next), "ordinary fragment D32 sample/gather with seeded color LOAD submitted");
++    CHECK(vk_texture_alias_probe_receiver_image(&depth) == original, "original produced D32 association survived draw");
++
++    float (*pixels)[4] = (void *)(imported.mem + 8 * PAGE);
++    memset(pixels, 0xa5, OUTPUT_BYTES);
++    b->guest_written((uintptr_t)pixels, OUTPUT_BYTES);
++    const p_copy_b2t read_color = {.src = (uintptr_t)pixels, .tex = &color, .r = full};
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_COPY_T2B, &read_color, sizeof read_color);
++    CHECK(xf_submit(b, stream, next), "native fragment color readback completed");
++    b->guest_read((uintptr_t)pixels, OUTPUT_BYTES);
++
++    unsigned inside = 0, outside = 0, mixed = 0;
++    for (int y = 0; y < SIDE; ++y) for (int x = 0; x < SIDE; ++x) {
++        const float *pixel = pixels[y * SIDE + x];
++        if (x < drawn.x || x >= drawn.x + drawn.w || y < drawn.y || y >= drawn.y + drawn.h) {
++            CHECK(!memcmp(pixel, seed, sizeof seed), "seeded color LOAD changed outside scissor at %d,%d", x, y);
++            outside++;
++            continue;
++        }
++        const int x0 = x >= changed.x && x < changed.x + changed.w;
++        const int y0 = y >= changed.y && y < changed.y + changed.h;
++        const int x1 = x + 1 >= changed.x && x + 1 < changed.x + changed.w;
++        const int y1 = y + 1 >= changed.y && y + 1 < changed.y + changed.h;
++        const int high = (x0 + x1) * (y0 + y1);
++        const float expected_sample = x0 && y0 ? patch : background;
++        const float expected_gather = background + (patch - background) * (0.25f * (float)high);
++        CHECK(pixel[0] == expected_sample && pixel[1] == expected_gather && pixel[2] == 0 && pixel[3] == 1,
++              "D32 fragment at %d,%d got %.6f/%.6f/%.6f/%.6f, expected sample %.6f and gather %.6f",
++              x, y, pixel[0], pixel[1], pixel[2], pixel[3], expected_sample, expected_gather);
++        inside++;
++        mixed += high > 0 && high < 4;
++    }
++    CHECK(inside == (unsigned)(drawn.w * drawn.h) && inside + outside == COUNT && mixed,
++          "fragment pixels include mixed gather footprints and preserved color LOAD pixels");
++    printf("probe-vkexec: native D32 %p fragment sample/gather verified %u color pixels, "
++           "%u mixed gathers and %u preserved seeded color pixels\n", (void *)original, inside, mixed, outside);
++    b->texture_release(&color);
++    b->texture_release(&depth);
++    b->pool_fini(&imported);
++    b->pool_fini(&mapped);
++    b->pool_fini(&physical);
++    return 0;
++}
++
+ static int test_current_alias_sample(const GfxBackend *b, pool_t *output_pool, tex_t *source,
+                                      const uint8_t *expected, int mode, VkImage predecessor) {
+     enum { LEFT = 17, RIGHT = 18, SAMPLER = 3, KIND = 2 };
+@@ -3168,6 +3321,8 @@
+     int present_only = present_probe && !strcmp(present_probe, "1");
+     const char *bc_probe = cfg_get("NX2NAVI_PROBE_BC_PASS");
+     int bc_only = bc_probe && !strcmp(bc_probe, "1");
++    const char *d32_fragment_probe = cfg_get("NX2NAVI_PROBE_D32_FRAGMENT");
++    const int d32_fragment_only = d32_fragment_probe && !strcmp(d32_fragment_probe, "1");
+     const char *sample_probe = cfg_get("NX2NAVI_PROBE_SAMPLE_RESTORE");
+     int sample_only = sample_probe && !strcmp(sample_probe, "1");
+     const char *pool_probe = cfg_get("NX2NAVI_PROBE_POOL_RESTORE");
+@@ -3199,7 +3354,9 @@
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+     const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 22);
+-    if (current_alias_only && current_alias == 20) {
++    if (d32_fragment_only) {
++        bad = test_d32_fragment_sample(b, guest);
++    } else if (current_alias_only && current_alias == 20) {
+         bad = test_current_bound_d32_alias(b, guest);
+     } else if (current_alias_only) {
+         bad = current_alias == 17 ? test_current_image_ordered_prior_writer(b, guest) :
+@@ -3285,6 +3442,11 @@
+         printf("probe-vkexec: ordered %s %s (%ld validation errors)\n",
+                pointer_only ? "device pointer table" : "pooled compute", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
++    }
++    if (d32_fragment_only) {
++        printf("probe-vkexec: D32 fragment sample/gather %s (%ld validation errors)\n",
++               bad || errors ? "FAILED" : "passed", errors);
++        return !!(bad || errors);
+     }
+     if (current_alias_only) {
+         printf("probe-vkexec: current image alias %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+--- a/runtime/d32_fragment_probe_spv.h
++++ b/runtime/d32_fragment_probe_spv.h
+@@ -0,0 +1,29 @@
++// Generated by tools/make_d32_fragment_probe.py.
++#pragma once
++#include <stdint.h>
++static const uint32_t d32_fragment_probe_spv[] = {
++    0x07230203, 0x00010000, 0x00000000, 0x00000022, 0x00000000, 0x00020011, 0x00000001, 0x0003000e,
++    0x00000000, 0x00000001, 0x0007000f, 0x00000004, 0x00000001, 0x6e69616d, 0x00000000, 0x0000000d,
++    0x0000000e, 0x00030010, 0x00000001, 0x00000007, 0x00040047, 0x0000000d, 0x0000000b, 0x0000000f,
++    0x00040047, 0x0000000e, 0x0000001e, 0x00000000, 0x00040047, 0x0000000f, 0x00000022, 0x00000000,
++    0x00040047, 0x0000000f, 0x00000021, 0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
++    0x00000002, 0x00030016, 0x00000004, 0x00000020, 0x00040015, 0x00000005, 0x00000020, 0x00000000,
++    0x00040017, 0x00000006, 0x00000004, 0x00000002, 0x00040017, 0x00000007, 0x00000004, 0x00000004,
++    0x00090019, 0x00000008, 0x00000004, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001,
++    0x00000000, 0x0003001b, 0x00000009, 0x00000008, 0x00040020, 0x0000000a, 0x00000001, 0x00000007,
++    0x00040020, 0x0000000b, 0x00000003, 0x00000007, 0x00040020, 0x0000000c, 0x00000000, 0x00000009,
++    0x0004002b, 0x00000004, 0x00000016, 0x00000000, 0x0004002b, 0x00000004, 0x00000017, 0x3f800000,
++    0x0004002b, 0x00000004, 0x00000018, 0x3e800000, 0x0004002b, 0x00000004, 0x00000019, 0x3c000000,
++    0x0004002b, 0x00000005, 0x0000001a, 0x00000000, 0x0005002c, 0x00000006, 0x0000001b, 0x00000018,
++    0x00000018, 0x0007002c, 0x00000007, 0x0000001c, 0x00000018, 0x00000018, 0x00000018, 0x00000018,
++    0x0004003b, 0x0000000a, 0x0000000d, 0x00000001, 0x0004003b, 0x0000000b, 0x0000000e, 0x00000003,
++    0x0004003b, 0x0000000c, 0x0000000f, 0x00000000, 0x00050036, 0x00000002, 0x00000001, 0x00000000,
++    0x00000003, 0x000200f8, 0x00000010, 0x0004003d, 0x00000007, 0x00000011, 0x0000000d, 0x0007004f,
++    0x00000006, 0x00000012, 0x00000011, 0x00000011, 0x00000000, 0x00000001, 0x00050081, 0x00000006,
++    0x00000013, 0x00000012, 0x0000001b, 0x0005008e, 0x00000006, 0x00000014, 0x00000013, 0x00000019,
++    0x0004003d, 0x00000009, 0x00000015, 0x0000000f, 0x00070058, 0x00000007, 0x0000001d, 0x00000015,
++    0x00000014, 0x00000002, 0x00000016, 0x00050051, 0x00000004, 0x0000001e, 0x0000001d, 0x00000000,
++    0x00060060, 0x00000007, 0x0000001f, 0x00000015, 0x00000014, 0x0000001a, 0x00050094, 0x00000004,
++    0x00000020, 0x0000001f, 0x0000001c, 0x00070050, 0x00000007, 0x00000021, 0x0000001e, 0x00000020,
++    0x00000016, 0x00000017, 0x0003003e, 0x0000000e, 0x00000021, 0x000100fd, 0x00010038,
++};
+--- a/tools/make_d32_fragment_probe.py
++++ b/tools/make_d32_fragment_probe.py
+@@ -0,0 +1,74 @@
++"""Generate the private D32 fragment sample and gather witness.
++
++Equivalent fragment code, with a 128 x 128 depth source:
++
++    vec2 uv = (gl_FragCoord.xy + vec2(0.25)) / 128.0;
++    float depth = textureLod(source, uv, 0.0).r;
++    vec4 neighbors = textureGather(source, uv, 0);
++    color = vec4(depth, dot(neighbors, vec4(0.25)), 0.0, 1.0);
++"""
++from pathlib import Path
++from struct import pack, unpack
++
++from make_dlaa_mask import Asm, string
++
++a = Asm()
++main, void, fn, f32, u32, vec2, vec4 = (a.id() for _ in range(7))
++image, sampled, input_position, output_color, uniform_sampler = (a.id() for _ in range(5))
++position, color, source, start, fragment, xy, center, uv, sampler = (a.id() for _ in range(9))
++zero, one, quarter, inv_size, component_zero, shift, weights = (a.id() for _ in range(7))
++sampled_depth, depth, gathered, mean, result = (a.id() for _ in range(5))
++
++a.op("cap", 17, 1)  # Shader
++a.op("mem", 14, 0, 1)  # Logical GLSL450
++a.op("entry", 15, 4, main, *string("main"), position, color)
++a.op("exec", 16, main, 7)  # OriginUpperLeft
++a.op("dec", 71, position, 11, 15)  # BuiltIn FragCoord
++a.op("dec", 71, color, 30, 0)  # Location 0
++a.op("dec", 71, source, 34, 0)  # DescriptorSet 0
++a.op("dec", 71, source, 33, 1)  # Binding 1
++a.op("types", 19, void)
++a.op("types", 33, fn, void)
++a.op("types", 22, f32, 32)
++a.op("types", 21, u32, 32, 0)
++a.op("types", 23, vec2, f32, 2)
++a.op("types", 23, vec4, f32, 4)
++a.op("types", 25, image, f32, 1, 0, 0, 0, 1, 0)  # Float 2D sampled image
++a.op("types", 27, sampled, image)
++a.op("types", 32, input_position, 1, vec4)
++a.op("types", 32, output_color, 3, vec4)
++a.op("types", 32, uniform_sampler, 0, sampled)
++for identifier, value in [(zero, 0.0), (one, 1.0), (quarter, 0.25), (inv_size, 1.0 / 128.0)]:
++    a.op("types", 43, f32, identifier, unpack("<I", pack("<f", value))[0])
++a.op("types", 43, u32, component_zero, 0)
++a.op("types", 44, vec2, shift, quarter, quarter)
++a.op("types", 44, vec4, weights, quarter, quarter, quarter, quarter)
++a.op("types", 59, input_position, position, 1)
++a.op("types", 59, output_color, color, 3)
++a.op("types", 59, uniform_sampler, source, 0)
++a.op("func", 54, void, main, 0, fn)
++a.op("func", 248, start)
++a.op("func", 61, vec4, fragment, position)
++a.op("func", 79, vec2, xy, fragment, fragment, 0, 1)  # VectorShuffle
++a.op("func", 129, vec2, center, xy, shift)  # FAdd
++a.op("func", 142, vec2, uv, center, inv_size)  # VectorTimesScalar
++a.op("func", 61, sampled, sampler, source)
++a.op("func", 88, vec4, sampled_depth, sampler, uv, 2, zero)  # ImageSampleExplicitLod
++a.op("func", 81, f32, depth, sampled_depth, 0)  # CompositeExtract
++a.op("func", 96, vec4, gathered, sampler, uv, component_zero)  # ImageGather
++a.op("func", 148, f32, mean, gathered, weights)  # Dot
++a.op("func", 80, vec4, result, depth, mean, zero, one)  # CompositeConstruct
++a.op("func", 62, color, result)
++a.op("func", 253)
++a.op("func", 56)
++
++words = a.words()
++header = ["// Generated by tools/make_d32_fragment_probe.py.", "#pragma once", "#include <stdint.h>",
++          "static const uint32_t d32_fragment_probe_spv[] = {"]
++for offset in range(0, len(words), 8):
++    header.append("    " + ", ".join(f"0x{word:08x}" for word in words[offset:offset + 8]) + ",")
++header.extend(["};", ""])
++
++if __name__ == "__main__":
++    root = Path(__file__).resolve().parents[1]
++    (root / "runtime/d32_fragment_probe_spv.h").write_bytes("\n".join(header).encode("utf-8"))

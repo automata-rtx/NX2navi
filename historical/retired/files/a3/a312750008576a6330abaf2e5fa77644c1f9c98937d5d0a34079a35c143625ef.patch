@@ -1,0 +1,195 @@
+--- a/runtime/mesh_fb_probe.c
++++ b/runtime/mesh_fb_probe.c
+@@ -276,7 +276,8 @@
+ // Uniform data in the pool, 0x1000 apart per draw: the mesh stage's block at 0x90000, the task stage's at 0x98000; the
+ // indirect records at 0xa0000.
+ static int draw_picture(const GfxBackend *b, pool_t *pool, tex_t *color, const MeshDraw *d, int n, uint32_t *px,
+-                        int probe_partial, const MeshStorageProbe *storage) {
++                        int probe_partial, const MeshStorageProbe *storage, uint64_t indirect_address) {
++    CHECK(!indirect_address || (n == 1 && d[0].indirect), "the count witness must be one indirect draw");
+     CHECK(!probe_partial || (n == 1 && d[0].indirect), "the overflow diagnostic must be one indirect draw");
+     CHECK(!storage || (n == 1 && !probe_partial), "the phase diagnostic must be one draw");
+     const void *partial_payload = NULL, *storage_payload = NULL;
+@@ -330,7 +331,7 @@
+             if (storage->skip_final) storage_payload = nvn_op_payload((const op_hdr *)q);
+         }
+         if (d[i].indirect) {
+-            const p_draw_mesh_ind di = {(uint64_t)(uintptr_t)rec, 0, 0, 0, 0};
++            const p_draw_mesh_ind di = {indirect_address ? indirect_address : (uintptr_t)rec, 0, 0, 0, 0};
+             if (probe_partial) partial_payload = nvn_op_payload((const op_hdr *)q);
+             q = put(q, OP_DRAW_MESH_IND, &di, sizeof di);
+         } else {
+@@ -456,7 +457,7 @@
+         tex_t *storage = fixtures[cancel];
+         for (unsigned t = 0; t < TARGETS; ++t) vk_texture_register(30 + t, &storage[t], NULL);
+         const MeshStorageProbe inputs = {.task = 30, .mesh = 31, .final = 32, .skip_final = cancel != 0};
+-        if (draw_picture(b, pool, color, &draw, 1, picture, 0, &inputs)) return 1;
++        if (draw_picture(b, pool, color, &draw, 1, picture, 0, &inputs, 0)) return 1;
+         const uint32_t canceled_now = vk_exec_probe_mfb_storage_canceled();
+         CHECK(canceled_now == canceled + cancel, "round %u exact unissued final cancellation witness", cancel);
+         printf("probe-meshfb: round %u finished native commands, independently canceled %u final phase\n",
+@@ -519,7 +520,7 @@
+         const MeshPointerProbe pointer={.table=table,.selected=target[i],.verify=address+0x40,
+             .seed={{address,table,sizeof seed},{address+0x10,target[0],16},{address+0x20,target[1],16}}};
+         const MeshStorageProbe inputs={.pointer=&pointer};
+-        if (draw_picture(b,pool,color,&draw,1,picture,0,&inputs)) return 1;
++        if (draw_picture(b,pool,color,&draw,1,picture,0,&inputs, 0)) return 1;
+         uint64_t actual;
+         memcpy(&actual,stage+0x40,sizeof actual);
+         CHECK(actual==target[i],"round %u transformed task wrote device table %#llx expected %#llx",i,
+@@ -538,6 +539,107 @@
+     return 0;
+ }
+ 
++
++void vk_texture_alias_probe_counts(uint64_t *, uint64_t *);
++int vk_texture_alias_probe_detach(const tex_t *, VkImage);
++int vk_texture_alias_probe_retained(VkImage);
++
++static int mesh_count_submit(const GfxBackend *b, uint32_t opcode, const void *payload, uint32_t bytes) {
++    _Alignas(8) uint8_t stream[256];
++    uint8_t *p = put(stream, OP_BEGIN, NULL, 0);
++    p = put(p, opcode, payload, bytes);
++    put(p, OP_END, NULL, 0);
++    const uint64_t handle = (uintptr_t)stream;
++    return b->fence_wait(b->submit(&handle, 1), 60000000000ull);
++}
++
++static int mesh_count_source_part(const GfxBackend *b, uint8_t *guest, pool_t *host, tex_t *color,
++                                  prog_t *plain, VkCtx *ctx) {
++    enum { WIDTH = 16, HEIGHT = 8, GUARD = 16, RAW_X = 2, IMAGE_X = 17 };
++    CHECK(ctx->has_mesh_shader, "detached mesh count verification needs both MeshEXT and transformed output");
++    pool_t physical = {.magic=NVN_POOL_MAGIC,.flags=0x189,.size=0x100000,
++        .mem=(uint8_t *)(uintptr_t)RT_GPU_VA_BASE,.game_mem=guest+0xa00000};
++    CHECK(b->pool_init(&physical, &physical), "mesh count device-only pool");
++    tex_t donor = {.magic=NVN_TEX_MAGIC,.pool=&physical,.pool_flags=(uint16_t)physical.flags,
++        .off=0x10000,.mem=physical.mem+0x10000,.serial=nvn_new_serial()};
++    donor.d.target=NVN_TEXTURE_TARGET_2D;
++    donor.d.format=NVN_FORMAT_R32UI;
++    donor.d.width=WIDTH;
++    donor.d.height=HEIGHT;
++    donor.d.depth=1;
++    donor.d.levels=1;
++    nvn_tex_layout(&donor.d, &donor.L);
++    CHECK(donor.L.size < 0x1000-2*GUARD, "mesh count texture fits its guarded GPU-only range");
++    uint8_t *raw = host->mem+0xb0000, *authored = raw+0x1000;
++    uint32_t *linear = (uint32_t *)(raw+0x2000);
++    uint8_t *roundtrip = raw+0x3000;
++    const uint64_t address = (uintptr_t)donor.mem;
++    const uint32_t initial[3] = {RAW_X,0,0}, replaced[3] = {IMAGE_X,0,0};
++    memset(raw, 0x97, donor.L.size+2*GUARD);
++    memcpy(raw+GUARD, initial, sizeof initial);
++    b->guest_written((uintptr_t)raw, donor.L.size+2*GUARD);
++    const p_copy_b2b seed = {(uintptr_t)raw,address-GUARD,donor.L.size+2*GUARD};
++    CHECK(mesh_count_submit(b, OP_COPY_B2B, &seed, sizeof seed), "original raw mesh argument and guards completed");
++
++    static uint32_t reference[2][2][TEX_W*TEX_H], actual[TEX_W*TEX_H];
++    unsigned submitted = 0, lit[2] = {0};
++    const int initial_route = ctx->mesh_fallback;
++    for (int route = 0; route < 2; route++) {
++        ctx->mesh_fallback = route;
++        MeshDraw draw = {plain,RAW_X,0,{6,4},{1,1,1,1}};
++        if (draw_picture(b,host,color,&draw,1,reference[route][0],0,NULL,0)) return 1;
++        draw.count = IMAGE_X;
++        if (draw_picture(b,host,color,&draw,1,reference[route][1],0,NULL,0)) return 1;
++        CHECK(drawn_texels(reference[route][0]) > 0 &&
++              drawn_texels(reference[route][1]) > drawn_texels(reference[route][0]),
++              "route %d distinguishes direct %d- and %d-group pictures", route, RAW_X, IMAGE_X);
++        draw.indirect = 1;
++        // Deliberately disagree with the guest argument to catch substitution of the fixture's nominal count.
++        draw.count = 24;
++        if (draw_picture(b,host,color,&draw,1,actual,0,NULL,address)) return 1;
++        CHECK(!memcmp(reference[route][0],actual,sizeof actual), "route %d did not use original raw X=2", route);
++        submitted++;
++    }
++
++    memset(authored,0x76,donor.L.size);
++    memcpy(authored,replaced,sizeof replaced);
++    memset(roundtrip,0,donor.L.size);
++    CHECK(!nvn_deswizzle(&donor.d,0,0,authored,linear,WIDTH*4) &&
++          !nvn_swizzle(&donor.d,0,0,linear,WIDTH*4,roundtrip) &&
++          !memcmp(roundtrip,replaced,sizeof replaced), "count and zero Y/Z occupy meaningful native R32UI texels");
++    b->guest_written((uintptr_t)linear,WIDTH*HEIGHT*4);
++    const p_copy_b2t publish = {.src=(uintptr_t)linear,.tex=&donor,.r={0,0,0,WIDTH,HEIGHT,1}};
++    uint64_t before, after, assembly;
++    vk_texture_alias_probe_counts(&before,&assembly);
++    CHECK(mesh_count_submit(b, OP_COPY_B2T, &publish, sizeof publish), "actual mesh argument image producer completed");
++    vk_texture_alias_probe_counts(&after,&assembly);
++    const VkImage image = vk_texture_alias_probe_receiver_image(&donor);
++    CHECK(after > before && image, "the GPU-only count has an exact projected native image");
++    b->texture_release(&donor);
++    CHECK(vk_texture_alias_probe_detach(&donor,image) && vk_texture_alias_probe_retained(image),
++          "the exact producer remains held after it leaves the texture cache");
++
++    for (int route = 0; route < 2; route++) {
++        ctx->mesh_fallback = route;
++        const MeshDraw draw = {plain,24,1,{6,4},{1,1,1,1}};
++        if (draw_picture(b,host,color,&draw,1,actual,0,NULL,address)) return 1;
++        CHECK(!memcmp(reference[route][1],actual,sizeof actual), "route %d did not use detached image X=17", route);
++        CHECK(vk_texture_alias_probe_retained(image), "route %d lost the retained producer", route);
++        lit[route] = drawn_texels(actual);
++        submitted++;
++    }
++    ctx->mesh_fallback = initial_route;
++    const p_copy_b2b first = {address-GUARD,(uintptr_t)roundtrip,GUARD};
++    const p_copy_b2b last = {address+donor.L.size,(uintptr_t)roundtrip+GUARD,GUARD};
++    CHECK(mesh_count_submit(b, OP_COPY_B2B, &first, sizeof first) &&
++          mesh_count_submit(b, OP_COPY_B2B, &last, sizeof last), "mesh count external guards completed");
++    b->guest_read((uintptr_t)roundtrip,2*GUARD);
++    for (unsigned i = 0; i < 2*GUARD; i++) CHECK(roundtrip[i] == 0x97, "mesh count input guard %u changed", i);
++    b->pool_fini(&physical);
++    printf("probe-meshfb: mesh count original-source %u indirect draws, raw 2 to detached 17, "
++           "%u MeshEXT and %u transformed exact reference pixels, 32 guards\n", submitted, lit[0], lit[1]);
++    return 0;
++}
+ 
+ static int draw_part(const GfxBackend *b, uint8_t *guest) {
+     const int storage_only = rt_knob("PROBE_MFB_STORAGE_PHASES", "0") == 1;
+@@ -570,6 +672,13 @@
+     const GfxShader *tm = gfx_shader_own(meshfb_probe_tm_spv, sizeof meshfb_probe_tm_spv / 4, RES_MS);
+     CHECK(fs && ms && ts && tm, "a probe shader is malformed");
+     prog_t *plain = make_prog(ms, NULL, fs), *tasked = make_prog(tm, ts, fs);
++    if (rt_knob("PROBE_MESH_COUNT_SOURCE", "0") == 1) {
++        int result = mesh_count_source_part(b, guest, &pool, &color, plain, c);
++        b->texture_release(&color);
++        b->pool_fini(&pool);
++        return result;
++    }
++
+ 
+     // 24 cells of a 6 x 4 grid by 24 mesh workgroups; 40 cells of an 8 x 5 grid by 10 task workgroups that start 0 to
+     // 4 mesh workgroups each
+@@ -590,13 +699,13 @@
+     static uint32_t cold_px[TEX_W * TEX_H];
+     vk_pipeline_async_enable();
+     c->mesh_fallback = 1;
+-    int cold_failed = draw_picture(b, &pool, &color, cases[5], 2, cold_px, 0, NULL);
++    int cold_failed = draw_picture(b, &pool, &color, cases[5], 2, cold_px, 0, NULL, 0);
+     c->mesh_fallback = was;
+     if (cold_failed) return 1;
+     for (int way = native ? 0 : 1; way < 2; way++) {
+         c->mesh_fallback = way;
+         for (int k = 0; k < CASES; k++)
+-            if (draw_picture(b, &pool, &color, cases[k], cases[k][1].prog ? 2 : 1, px[way][k], 0, NULL)) return 1;
++            if (draw_picture(b, &pool, &color, cases[k], cases[k][1].prog ? 2 : 1, px[way][k], 0, NULL, 0)) return 1;
+     }
+     c->mesh_fallback = was;
+     for (int k = 0; k < CASES; k++) {
+@@ -628,7 +737,7 @@
+     const MeshDraw big = {plain, over, 1, {6, 4}, {1, 1, 1, 1}};
+     static uint32_t bpx[TEX_W * TEX_H];
+     c->mesh_fallback = 1;
+-    int bad = draw_picture(b, &pool, &color, &big, 1, bpx, 1, NULL);
++    int bad = draw_picture(b, &pool, &color, &big, 1, bpx, 1, NULL, 0);
+     c->mesh_fallback = was;
+     if (bad) return 1;
+     b->finish();
+@@ -640,7 +749,7 @@
+     printf("probe-meshfb: a draw of %u workgroups with room for %u: the picture of the first 24 is whole, the draw was counted\n",
+            over, slots);
+     c->mesh_fallback = 1;
+-    bad = draw_picture(b, &pool, &color, &big, 1, NULL, 1, NULL);
++    bad = draw_picture(b, &pool, &color, &big, 1, NULL, 1, NULL, 0);
+     c->mesh_fallback = was;
+     b->texture_release(&color);
+     b->pool_fini(&pool);

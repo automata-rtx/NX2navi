@@ -1,0 +1,227 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -68,6 +68,51 @@
+     __atomic_store_n(&probe_ordered_point, point, __ATOMIC_RELEASE);
+ }
+ 
++
++/* Private observed command provenance, indexed by the actual original position. */
++typedef struct {
++    RcRegistryPosition write;
++    uint64_t program;
++    uint32_t opcode, in_pass, recorded;
++} ImageProducerOp;
++enum { IMAGE_PRODUCER_OP_LIMIT = 65536 };
++static ImageProducerOp image_producer_ops[IMAGE_PRODUCER_OP_LIMIT];
++static unsigned image_producer_ops_next;
++static PlatMutex image_producer_ops_lock = PLAT_MUTEX_INIT;
++
++void vk_texture_probe_direct_receiver_report(RcRegistryPosition);
++void rc_registry_probe_direct_source_report(RcRegistryPosition);
++
++static void image_producer_record(const VkExec *ex, const op_hdr *op) {
++    static _Thread_local int enabled = -1;
++    if (enabled < 0) enabled = cfg_bool("NX2NAVI_GRAPHICS_PREP_TRACE");
++    if (!enabled || !ex->resource_op || !op) return;
++    ImageProducerOp event = {{ex->fence, ex->resource_op * 2 + 1}, ex->prog ? ex->prog->serial : 0,
++                             op->op, ex->in_pass, ex->recorded};
++    plat_mutex_lock(&image_producer_ops_lock);
++    image_producer_ops[image_producer_ops_next++ % IMAGE_PRODUCER_OP_LIMIT] = event;
++    plat_mutex_unlock(&image_producer_ops_lock);
++}
++
++static void image_producer_report(RcRegistryPosition producer) {
++    if (!rc_registry_position_valid(producer)) return;
++    ImageProducerOp picked[5] = {0};
++    plat_mutex_lock(&image_producer_ops_lock);
++    unsigned end = image_producer_ops_next, count = end < IMAGE_PRODUCER_OP_LIMIT ? end : IMAGE_PRODUCER_OP_LIMIT;
++    while (count--) {
++        const ImageProducerOp *p = &image_producer_ops[--end % IMAGE_PRODUCER_OP_LIMIT];
++        if (p->write.scene != producer.scene) continue;
++        for (unsigned i = 0; i < 5; ++i)
++            if (!picked[i].write.scene && p->write.ordinal + 4 == producer.ordinal + 2 * i)
++                picked[i] = *p;
++    }
++    plat_mutex_unlock(&image_producer_ops_lock);
++    for (unsigned i = 0; i < 5; ++i) if (picked[i].write.scene)
++        rt_log("vk: image producer command output %llu/%llu original %llu opcode %u program %llu in-pass %u recorded %u",
++            (unsigned long long)picked[i].write.scene, (unsigned long long)picked[i].write.ordinal,
++            (unsigned long long)(picked[i].write.ordinal / 2), picked[i].opcode,
++            (unsigned long long)picked[i].program, picked[i].in_pass, picked[i].recorded);
++}
+ 
+ static void (*probe_pass_record)(VkExec *, void *);
+ static void *probe_pass_context;
+@@ -3762,6 +3807,7 @@
+             else op_one(ex, o);
+             if (c->plan.nexec) exec_stats_step(&stats, step);
+         }
++        image_producer_record(ex, o);
+         vk_exec_effects_recorded(receipt->effect,0);
+         vk_exec_effects_leave(previous_effect);
+         vk_exec_graphics_draw_enter(prior_graphics);
+@@ -4172,6 +4218,13 @@
+             reason = details;
+             if (failure->registration || failure->coverage.gate) {
+                 const RcRegistryNativeImageFailure *coverage = &failure->coverage;
++                if (coverage->gate && cfg_bool("NX2NAVI_GRAPHICS_PREP_TRACE")) {
++                    RcRegistryPosition read = {ex->fence, (ex->resource_next + 1) * 2};
++                    vk_texture_probe_direct_receiver_report(read);
++                    rc_registry_probe_direct_source_report(read);
++                    image_producer_report(coverage->blocking_output);
++                    resource_effects_lineage_report(coverage->blocker, coverage->blocking_output);
++                }
+                 rt_log("vk: required graphics image selection stage=%s registration=%llu material=%llu image=%p "
+                     "coverage gate=%u cause=%u demand=%u winner=%llx hold=%llu/%u output=%llu/%llu "
+                     "blocker=%llu/%u writer=%u/%u guard=%u output=%llu/%llu "
+@@ -5740,6 +5793,7 @@
+             }
+             if (h->op == OP_DRAW && scratch_grant) vk_exec_draw_index_finish(ex, scratch_grant);
+             if (plan.nexec) exec_stats_step(&stats, step);
++            image_producer_record(ex, h);
+             vk_exec_effects_recorded(effect,0);
+             vk_exec_effects_leave(previous_effect);
+             vk_exec_effects_release(effect);
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8147,6 +8147,33 @@
+     const view_t *view;
+ } ImageAliasReceiver;
+ 
++static _Thread_local struct {
++    RcRegistryPosition read;
++    uint64_t registration, serial, bytes;
++    VkTexImage image;
++    view_t view;
++    uint32_t guest_format, target, has_view, prospective, mapping_count, demand_count;
++} image_receiver_probe;
++
++void rc_registry_probe_direct_source_arm(int armed);
++void vk_texture_probe_direct_receiver_report(RcRegistryPosition read) {
++    if (rc_registry_position_compare(read, image_receiver_probe.read)) return;
++    const VkTexImage *image = &image_receiver_probe.image;
++    const view_t *view = &image_receiver_probe.view;
++    rt_log("vk: image producer receiver read %llu/%llu registration %llu serial %llu prospective %u source-image %p "
++        "address %#llx bytes %#llx guest-format %u native-format %u target %u extent %ux%ux%u "
++        "mip-count %u layer-count %u aspect %#x bound %u owned %u view %u base-level %u levels %u base-layer %u layers %u view-format %u "
++        "mapped %u demands %u",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++        (unsigned long long)image_receiver_probe.registration, (unsigned long long)image_receiver_probe.serial,
++        image_receiver_probe.prospective, (void *)image->image, (unsigned long long)image->addr,
++        (unsigned long long)image_receiver_probe.bytes, image_receiver_probe.guest_format, image->format,
++        image_receiver_probe.target, image->width, image->height, image->depth, image->levels, image->layers,
++        image->aspect, image->bound, image->gpu_owned, image_receiver_probe.has_view,
++        view->base_level, view->nlevels, view->min_layer, view->nlayers, view->format,
++        image_receiver_probe.mapping_count, image_receiver_probe.demand_count);
++}
++
+ static int image_alias_read_prepare_locked(const ImageAliasReceiver *receiver, const Tex *target_entry,
+     VkTextureAliasRead **out, VkTexImage *shape, int force, int target, VkTextureAliasFailure *failure) {
+     const tex_t *t = receiver->texture;
+@@ -8204,8 +8231,25 @@
+         return 0;
+     }
+     RcRegistryNativeImageFailure *detail = failure ? &failure->coverage : NULL;
++    const int observe = !target && out && failure && cfg_bool("NX2NAVI_GRAPHICS_PREP_TRACE");
++    if (observe) {
++        image_receiver_probe.read = read;
++        image_receiver_probe.registration = failure->registration;
++        image_receiver_probe.serial = t->serial;
++        image_receiver_probe.bytes = alias->guest_bytes;
++        image_receiver_probe.image = receiver->image;
++        image_receiver_probe.view = receiver->view ? *receiver->view : (view_t){0};
++        image_receiver_probe.guest_format = t->d.format;
++        image_receiver_probe.target = t->d.target;
++        image_receiver_probe.has_view = !!receiver->view;
++        image_receiver_probe.prospective = prospective;
++        image_receiver_probe.mapping_count = alias->mapping_count;
++        image_receiver_probe.demand_count = alias->demand_count;
++        rc_registry_probe_direct_source_arm(1);
++    }
+     RcRegistryResult coverage = rc_registry_native_image_snapshot_fragments(rc_registry_runtime(), alias->demands,
+         alias->demand_count, read, alias->fragments, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->fragment_count, detail);
++    if (observe) rc_registry_probe_direct_source_arm(0);
+     if (coverage != RC_REGISTRY_OK) {
+         image_alias_release(alias);
+         return image_alias_refuse(failure, VK_TEXTURE_ALIAS_COVERAGE, coverage,
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -3729,6 +3729,41 @@
+     if (slice->winner) failure->selected_output = slice->winner->output;
+ }
+ 
++enum { DIRECT_PROBE_FRAGMENTS = 8 };
++static _Thread_local struct {
++    RcRegistryPosition read;
++    uint64_t image, native_base, writer_output, unprojected, visibility;
++    unsigned armed, count, bound, projected, conflict, confirmed, ordered_effect;
++    RcRegistryNativeImageFragment completed[DIRECT_PROBE_FRAGMENTS];
++} direct_source_probe;
++
++extern void rt_log(const char *, ...);
++
++void rc_registry_probe_direct_source_arm(int armed) {
++    direct_source_probe.armed = armed;
++    if (armed) direct_source_probe.read = (RcRegistryPosition){0};
++}
++
++void rc_registry_probe_direct_source_report(RcRegistryPosition read) {
++    if (rc_registry_position_compare(read, direct_source_probe.read)) return;
++    rt_log("vk: image producer blocker-native read %llu/%llu image %#llx base %#llx bound %u projected %u conflict %u "
++          "confirmed %u ordered-effect %u output-ordinal %llu unprojected-ordinal %llu visibility-ordinal %llu earlier accepted %u",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)direct_source_probe.image,
++        (unsigned long long)direct_source_probe.native_base, direct_source_probe.bound, direct_source_probe.projected,
++        direct_source_probe.conflict, direct_source_probe.confirmed, direct_source_probe.ordered_effect,
++        (unsigned long long)direct_source_probe.writer_output, (unsigned long long)direct_source_probe.unprojected,
++        (unsigned long long)direct_source_probe.visibility, direct_source_probe.count);
++    for (unsigned i = 0; i < direct_source_probe.count && i < DIRECT_PROBE_FRAGMENTS; ++i) {
++        const RcRegistryNativeImageFragment *f = &direct_source_probe.completed[i];
++        rt_log("vk: image producer accepted slice %u demand %u image %#llx writer %llu/%u output %llu/%llu "
++              "mapping %llu backing %llu offset %#llx length %#llx", i, f->demand,
++            (unsigned long long)f->binding.image, (unsigned long long)f->binding.hold.id, f->binding.hold.index,
++            (unsigned long long)f->output.scene, (unsigned long long)f->output.ordinal,
++            (unsigned long long)f->interval.mapping, (unsigned long long)f->interval.range.backing,
++            (unsigned long long)f->interval.range.offset, (unsigned long long)f->interval.range.size);
++    }
++}
++
+ static int native_fragment_adjacent(const RcRegistryNativeImageFragment *before,
+                                     const RcRegistryNativeImageFragment *after) {
+     return before->demand == after->demand && image_binding_equal(before->binding, after->binding) &&
+@@ -3769,6 +3804,23 @@
+             RcRegistryNativeImageGate gate = native_projection_read_gate(r, &slice, image, held);
+             if (gate != RC_NATIVE_IMAGE_READ_OK) {
+                 native_fragment_failure(failure, gate, demands[i], i, &slice);
++                if (direct_source_probe.armed && failure) {
++                    const Writer *first = writer_of(r, failure->blocker);
++                    direct_source_probe.read = read;
++                    direct_source_probe.image = first ? first->image : 0;
++                    direct_source_probe.native_base = first ? first->image_address : 0;
++                    direct_source_probe.bound = first ? first->native_bound_whole : 0;
++                    direct_source_probe.projected = first ? first->native_projected : 0;
++                    direct_source_probe.conflict = first ? first->native_conflict : 0;
++                    direct_source_probe.confirmed = slice.winner ? slice.winner->confirmed : 0;
++                    direct_source_probe.ordered_effect = first ? first->native_ordered_effect : 0;
++                    direct_source_probe.writer_output = first ? first->native_output.ordinal : 0;
++                    direct_source_probe.unprojected = first ? first->native_unprojected_latest.ordinal : 0;
++                    direct_source_probe.visibility = first ? first->visibility_latest.ordinal : 0;
++                    direct_source_probe.count = used;
++                    if (out && used) memcpy(direct_source_probe.completed, out,
++                        (used < DIRECT_PROBE_FRAGMENTS ? used : DIRECT_PROBE_FRAGMENTS) * sizeof *out);
++                }
+                 result = RC_REGISTRY_BLOCKED;
+                 break;
+             }
+--- a/runtime/resource_command_effects.c
++++ b/runtime/resource_command_effects.c
+@@ -208,8 +208,8 @@
+     uint64_t end = image_lineage_write_next, begin = end > IMAGE_LINEAGE_HISTORY ? end - IMAGE_LINEAGE_HISTORY : 0;
+     while (end > begin) {
+         const ImageLineageEvent *event = &image_lineage_writes[--end % IMAGE_LINEAGE_HISTORY];
+-        if (event->writer.id != blocker.id || event->writer.index != blocker.index ||
+-            rc_registry_position_compare(event->output, output)) continue;
++        if (rc_registry_position_compare(event->output, output)) continue;
++        // A retained registry hold can be distinct from the command's normalized writer ticket.
+         if (event_count < sizeof events / sizeof events[0]) events[event_count++] = *event;
+         total_events++;
+     }

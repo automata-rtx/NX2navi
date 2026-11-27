@@ -1,0 +1,1525 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -2682,6 +2682,9 @@
+ // vertex stage's slots 18-20 (last frame's camera, bones and place) and the fragment stage's slot 3 (its parameters)
+ // (DrawCtx.mo_ovr).
+ 
++static int pool_index_bind_active(const VkExec *);
++static int pool_index_bind_layout(VkExec *, const VkPipeInfo *);
++static int pool_index_bind_input(VkExec *, int stage, int slot, const GfxShaderRes *, VkDescriptorBufferInfo *);
+ static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
+     DrawCtx *const cx = ex->dc;
+     if (cx->mo_ovr_on && (st == NVN_STAGE_VS || st == NVN_STAGE_FS) && slot >= 0 && slot < 32 &&
+@@ -2695,6 +2698,7 @@
+         effect_uniform_record(ex, st, 0, captured, bytes);
+         return captured;
+     }
++    if (pool_index_bind_input(ex, st, slot, NULL, &captured)) return captured;
+     if (effect_uniform_descriptor(ex,st,slot,&captured)) return captured;
+     if (!__atomic_load_n(&LIM.ubo_max, __ATOMIC_ACQUIRE)) limits_init();
+     uint64_t max = LIM.ubo_max, align = LIM.ubo_align;
+@@ -3330,6 +3334,7 @@
+ 
+ static VkDescriptorBufferInfo ssbo_info(VkExec *ex, int st, const GfxShaderRes *r, int written) {
+     VkDescriptorBufferInfo captured;
++    if (!written && pool_index_bind_input(ex, st, -1, r, &captured)) return captured;
+     if (effect_storage_descriptor(ex,st,r,written,&captured)) return captured;
+     // The device address table (vk_gpa.c, translator patch 0030). Mirrored pools are not synced for its readers: a sync
+     // of every mirror at a table reader's draw copied stale guest bytes over what the GPU had written into the mirrors
+@@ -3873,11 +3878,20 @@
+ } PoolSlot;
+ enum { POOL_MISSING_HISTORY = 1, POOL_SOURCE_REFUSED, POOL_SOURCE_RESTORE };
+ 
++enum { VK_EXEC_POOL_MEMBER_LIMIT = GFX_SHADER_POOL_INDEX_LIMIT * 3 };
++typedef struct {
++    struct { uint32_t slot, kinds; } entries[VK_EXEC_POOL_MEMBER_LIMIT];
++    uint32_t count;
++} VkExecPoolIndices;
++
+ struct VkExecPoolGrant {
+     VkDescriptorSet set;
++    VkTextureRegistrationScope *scope_lease;
+     uint64_t scene, generation, pool, scope, publication;
+     uint32_t index, kinds;
+-    int held;
++    int held, finite;
++    RcRegistryPosition read;
++    VkExecPoolIndices indices;
+ };
+ 
+ typedef struct {
+@@ -3886,11 +3900,19 @@
+     RcRegistryPosition read;
+     VkExecPoolGrant base;
+     uint32_t logical, kinds, restored_kinds;
++    const VkExecPoolIndices *indices;
+     int target_set;
+ } GraphicsPoolRestore;
+ 
+ // Only the ordered graphics preflight opts into required restoration while walking changed slots.
+ static GraphicsPoolRestore *graphics_pool_restore;
++
++static uint32_t pool_request_kinds(const GraphicsPoolRestore *request, uint32_t slot) {
++    if (!request->indices) return request->kinds;
++    for (uint32_t i=0;i<request->indices->count;++i)
++        if (request->indices->entries[i].slot==slot) return request->indices->entries[i].kinds;
++    return 0;
++}
+ #define POOL_SETS VK_POOL_SETS
+ #define POOL_LOG (1u << 20)   // entries of the change log: binding * VK_POOL_TEX + id, one per write
+ static struct {
+@@ -3946,7 +3968,7 @@
+     int *unres, nunres, cunres;        // those slots (some may have left: unres_on clear, dropped by the next walk)
+     uint32_t *ent;                     // [id]: the entry its last fill resolved to, held there (pool_hold); 0: none
+     uint64_t dirty_pos;                // vk_texture_dirty_slots_locked position (0: the next sync walks every slot)
+-    int ready, uab, sealed;            // sealed: a part of the current submission already reads sets[cur]
++    int ready, uab, sealed, partially_bound;            // sealed: a part of the current submission already reads sets[cur]
+     uint32_t kinds, gen, epoch, sgen;
+     int retry;                         // the last sync left slots to the creation budget
+     uint64_t frame, frame_ns;          // the frame of the last sync, and the sync time spent in it (pool_create_ns)
+@@ -3993,6 +4015,7 @@
+     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+     VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12};
+     vkGetPhysicalDeviceFeatures2(c->phys, &f2);   // create_device enables every supported feature
++    PL.partially_bound=f12.descriptorBindingPartiallyBound;
+     PL.uab = f12.descriptorBindingSampledImageUpdateAfterBind && f12.descriptorBindingPartiallyBound &&
+              f12.descriptorBindingUpdateUnusedWhilePending;
+     int marks = vk_pool_marks_enabled();
+@@ -4482,7 +4505,7 @@
+ // A live GPU producer can have no immutable CPU material. Claim this as a distinct native provider only
+ // for the synchronized descriptor and receiver view; the ordinary scope and source proofs still run.
+ static int pool_gpu_binding(uint32_t id, uint32_t kind, VkImage expected, RcRegistryPosition *until) {
+-    if (!graphics_pool_restore) return 0;
++    if (!graphics_pool_restore || !(pool_request_kinds(graphics_pool_restore,id) >> kind & 1)) return 0;
+     TextureImagePublication *images = pool_member_installed_images();
+     if (!images || !view_of.klen) return 0;
+     VkTextureSample sample;
+@@ -4862,7 +4885,7 @@
+         valid=pool_frontier_prepare(PL.kinds,count);
+         if (diag && !valid) diag->publish |= 2;
+     }
+-    if (valid && graphics_pool_restore) pool_order_renew_installed(position);
++    if (valid && graphics_pool_restore && !graphics_pool_restore->indices) pool_order_renew_installed(position);
+     if (diag) {
+         diag->due = pool_frontier.count;
+         diag->groups = pool_association_frontier.count;
+@@ -5288,7 +5311,7 @@
+ 
+ static int pool_need_restore(uint32_t id, uint32_t mask) {
+     GraphicsPoolRestore *request = graphics_pool_restore;
+-    uint32_t kinds = request ? request->kinds & mask : 0;
++    uint32_t kinds = request ? pool_request_kinds(request,id) & mask : 0;
+     if (!kinds) return 0;
+     VkTextureRestoreShape shape;
+     if (!vk_texture_sample_restore_plan_locked((int)id, &shape, NULL)) return 0;
+@@ -5324,7 +5347,7 @@
+     // installed ordinary kinds are known members even if their finite source proof now needs renewal.
+     const TextureImagePublication *issued = pool_transfer_images ? pool_transfer_images : pool_member_installed_images();
+     if (!issued) return 0;
+-    uint32_t kinds = request->kinds & offered & slot->selected_kinds;
++    uint32_t kinds = pool_request_kinds(request,id) & offered & slot->selected_kinds;
+     uint32_t known = 0;
+     for (uint32_t k = 0; k < VK_POOL_KINDS; k++) if (kinds >> k & 1) {
+         uint32_t descriptor = k * VK_POOL_TEX + id;
+@@ -7349,7 +7372,15 @@
+     bind_stats(info);
+     // This fullscreen draw binds the reconstructed scene view chosen during replay.
+     // Resolve its descriptors here even if a packet was prepared against the guest view.
+-    int exact_inputs=compare || graphics_samples_active() || vk_texture_registration_scope_token()!=0 ||
++    int pool_inputs = pool_index_bind_active(ex);
++    if (pool_inputs && !pool_index_bind_layout(ex, info)) {
++        binding_manifest_cancel(ex);
++        cx->B.res_valid = 0;
++        vk_exec_required_graphics_unavailable(ex, 0, "finite pool index inputs no longer match the bound draw");
++        PC_END(cx, prep_bind_start);
++        return;
++    }
++    int exact_inputs=pool_inputs || compare || graphics_samples_active() || vk_texture_registration_scope_token()!=0 ||
+         (effect_current && (effect_current->image_count || (effect_capture_enabled() && effect_current->gpa)));
+     for (int st = 0; st < 8; st++) {
+         const EffectInputCapture *capture = effect_scope_capture(ex, st);
+@@ -8301,7 +8332,42 @@
+ static VkExecGraphicsResult mfb_scratch_cohort_ready(VkExec *, VkExecGraphicsDraw *);
+ static VkExecGraphicsResult mfb_late_scratch_ready(VkExec *, VkExecGraphicsDraw *);
+ 
++typedef enum { POOL_INDEX_C0, POOL_INDEX_UNIFORM, POOL_INDEX_INLINE, POOL_INDEX_STORAGE } PoolIndexInputKind;
++
++typedef struct {
++    uint32_t refs;
++    VkPreparedStaging readback;
++    VkBuffer buffer;
++    VmaAllocation allocation;
++} PoolIndexSnapshot;
++
++typedef struct {
++    const GfxShaderRes *resource;
++    p_bind_buf bound;
++    VkDescriptorBufferInfo descriptor;
++    VkUsnapLease lease;
++    VkMemSpan span;
++    VkMemSpanCapture *native;
++    RcInterval *ranges;
++    uint32_t range_count;
++    PoolIndexSnapshot *snapshot;
++    const uint8_t *bytes;
++    uint32_t byte_offset, word;
++    uint32_t offsets[16], words[16], word_count;
++    int gpu_words_ready, recorded_copy;
++    int stage, slot, recorded;
++    PoolIndexInputKind kind;
++} PoolIndexInput;
++
++struct PoolIndexInputs {
++    PoolIndexInput values[16];
++    uint32_t count;
++    int finite;
++};
++typedef struct PoolIndexInputs PoolIndexInputs;
++
+ struct VkExecGraphicsDraw {
++    PoolIndexInputs *pool_index_inputs;
+     const prog_t *program;
+     uint64_t program_serial, registration, scene;
+     RcRegistryPosition read_position;
+@@ -8322,6 +8388,9 @@
+     int restore_stage, restore_member;
+     VkGraphicsPipelineUse use;
+     VkExecPoolGrant *pool_grant;
++    VkExecPoolIndices pool_indices;
++    const GfxShader *pool_index_shaders[3];
++    RcRegistryPosition pool_index_read;
+     VkGraphicsPipelineWait *wait;
+     VkExecGraphicsScratch *scratch;
+     VkMemSpan index, indirect;
+@@ -8336,9 +8405,310 @@
+ static _Thread_local VkExecGraphicsDraw *graphics_current;
+ static _Thread_local VkExecPoolBindScope pool_binding;
+ 
++static void pool_index_snapshot_release(void *arg) {
++    PoolIndexSnapshot *snapshot = arg;
++    if (!snapshot || __atomic_sub_fetch(&snapshot->refs, 1, __ATOMIC_ACQ_REL)) return;
++    vk_staging_prepare_cancel(&snapshot->readback);
++    resource_core_vma_destroy_buffer(vk_ctx()->vma, snapshot->buffer, snapshot->allocation);
++    free(snapshot);
++}
++
++static void pool_index_snapshot_cancel(void *arg, int may_have_executed) {
++    (void)may_have_executed;
++    pool_index_snapshot_release(arg);
++}
++
++void vk_exec_pool_index_inputs_commit(VkExecGraphicsDraw *draw, int finite) {
++    PoolIndexInputs *inputs = draw->pool_index_inputs;
++    if (!inputs) return;
++    if (finite) {
++        inputs->finite = 1;
++        return;
++    }
++    for (uint32_t i = 0; i < inputs->count; i++) {
++        PoolIndexInput *input = &inputs->values[i];
++        pool_index_snapshot_release(input->snapshot);
++        vk_mem_span_capture_release(&input->native);
++        free(input->ranges);
++    }
++    free(inputs);
++    draw->pool_index_inputs = NULL;
++}
++
++static int pool_index_c0_word(const VkExec *ex, int stage, uint32_t offset, uint32_t *out) {
++    int base = c0_ssbo_base(stage);
++    // Restrict this evaluation to authored direct storage rows in the ordinary graphics bank.
++    if (!c0_on() || (stage != NVN_STAGE_FS && stage != NVN_STAGE_VS) ||
++        offset < (uint32_t)base || offset > (uint32_t)base + 16 * 16 - sizeof *out) return 0;
++    uint8_t bank[VK_C0_BYTES];
++    const uint32_t groups[3] = {0};
++    c0_capture_bytes(bank, ex, stage, groups, 0, 0, NULL);
++    memcpy(out, bank + offset, sizeof *out);
++    return 1;
++}
++
++static int pool_index_input_current(const VkExec *ex, RcRegistryPosition read, const PoolIndexInput *input) {
++    if (input->kind == POOL_INDEX_C0) {
++        uint32_t word;
++        return pool_index_c0_word(ex, input->stage, input->byte_offset, &word) && word == input->word;
++    }
++    const p_bind_buf *bound = input->kind == POOL_INDEX_STORAGE ? &ex->ssbo[input->stage][input->slot] :
++                                                                &ex->ubo[input->stage][input->slot - 3];
++    if (bound->addr != input->bound.addr || bound->size != input->bound.size) return 0;
++    if (input->kind == POOL_INDEX_UNIFORM) return vk_usnap_lease_valid_at(&input->lease, read);
++    if (!input->native || !vk_mem_span_capture_current(input->native, &input->span)) return 0;
++    return 1;
++}
++
++static int pool_index_inputs_current(const VkExec *ex, const VkExecGraphicsDraw *draw) {
++    const PoolIndexInputs *inputs = draw->pool_index_inputs;
++    if (!inputs || !inputs->finite) return 1;
++    if (rc_registry_position_compare(draw->read_position, vk_exec_resource_position())) return 0;
++    for (uint32_t i = 0; i < inputs->count; i++)
++        if (!pool_index_input_current(ex, draw->read_position, &inputs->values[i])) return 0;
++    return 1;
++}
++
++static int pool_index_uniform_capture(VkExec *ex, RcRegistryPosition read, PoolIndexInput *input) {
++    if (input->slot < 3 || input->slot - 3 >= 18) return 0;
++    input->bound = ex->ubo[input->stage][input->slot - 3];
++    uint64_t size = input->bound.size < LIM.ubo_max ? input->bound.size : LIM.ubo_max;
++    if (!input->bound.addr || !size) return 0;
++    if (!vk_usnap_find_lease_at(input->bound.addr, size, LIM.ubo_align, read, &input->descriptor, &input->lease)) return 0;
++    const uint8_t *map = vk_usnap_map();
++    if (!map) return 0;
++    input->kind = POOL_INDEX_UNIFORM;
++    input->bytes = map + input->descriptor.offset;
++    return 1;
++}
++
++static PoolIndexSnapshot *pool_index_snapshot_create(uint64_t bytes, int host, VmaAllocationInfo *mapped) {
++    PoolIndexSnapshot *snapshot = calloc(1, sizeof *snapshot);
++    if (!snapshot) return NULL;
++    snapshot->refs = 1;
++    VkBufferCreateInfo info;
++    VmaAllocationCreateInfo placement;
++    scratch_chunk_specs(bytes, &info, &placement);
++    if (!host) placement = (VmaAllocationCreateInfo){.usage=VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
++    RcVmaRequest request = {.producer = RC_BUDGET_BUFFER};
++    VkResult result = resource_core_vma_create_buffer(&request, vk_ctx()->vma, &info, &placement,
++                                                      &snapshot->buffer, &snapshot->allocation, mapped, NULL);
++    if (result == VK_SUCCESS) return snapshot;
++    if (result == VK_ERROR_DEVICE_LOST) vk_device_lost_check(result, "allocating a finite bindless storage input");
++    free(snapshot);
++    return NULL;
++}
++
++static int pool_index_storage_capture(VkExec *ex, RcRegistryPosition read, PoolIndexInput *input) {
++    const GfxShaderRes *res = input->resource;
++    const p_bind_buf *bound = effect_storage_fixed(ex, input->stage, res);
++    if (!bound || (res->flags & 1) || !rc_registry_provisional_read_current(rc_registry_runtime(), read)) return 0;
++    int uniform;
++    input->slot = ssbo_slot(res, input->stage, &uniform);
++    input->bound = *bound;
++    input->kind = POOL_INDEX_STORAGE;
++    uint64_t lead = vk_caps.sbuf_align ? bound->addr & (vk_caps.sbuf_align - 1) : 0;
++    uint64_t address = bound->addr - lead;
++    if (!address || bound->size > UINT64_MAX - lead) return 0;
++    uint64_t size = bound->size + lead;
++    if (size > LIM.sbo_max) size = LIM.sbo_max;
++    if (vk_mem_span_prepare_native_input(address, size, 1, vk_exec_mirror_input_policy(ex, 1),
++                                        &input->span, &input->native) != RC_REGISTRY_OK ||
++        input->span.offset % LIM.sbo_align) return 0;
++    if (size > input->span.avail) size = input->span.avail;
++    input->range_count = vk_mem_span_input_intervals(input->native, address, size, &input->ranges);
++    if (!input->range_count) return 0;
++    input->descriptor.range = size;
++    if (!vk_mem_span_input_cpu_visible(input->native)) return 1;
++
++    VmaAllocationInfo mapped;
++    PoolIndexSnapshot *snapshot = pool_index_snapshot_create(size, 1, &mapped);
++    if (!snapshot) return 0;
++    VkExecHostInputRead hold = {0};
++    if (mapped.pMappedData &&
++        vk_exec_host_input_begin(input->native, &input->span, address, size, read, &hold) ==
++            VK_EXEC_HOST_INPUT_READY) {
++        memcpy(mapped.pMappedData, hold.bytes, size);
++        if (vk_exec_host_input_finish(&hold) == VK_EXEC_HOST_INPUT_READY) {
++            input->snapshot = snapshot;
++            input->descriptor.buffer = snapshot->buffer;
++            input->bytes = mapped.pMappedData;
++            return 1;
++        }
++    }
++    pool_index_snapshot_release(snapshot);
++    // If CPU bytes are not visible, the retained native binding can still supply an ordered GPU snapshot.
++    return 1;
++}
++
++static void pool_index_snapshot_record(uint64_t fence, void *context) {
++    PoolIndexSnapshot *snapshot = context;
++    __atomic_add_fetch(&snapshot->refs, 1, __ATOMIC_RELAXED);
++    vk_completion_add_owned(fence, pool_index_snapshot_release, pool_index_snapshot_cancel, snapshot);
++}
++
++int vk_exec_pool_index_inputs_resolve(VkExec *ex, VkExecGraphicsDraw *draw) {
++    PoolIndexInputs *inputs = draw->pool_index_inputs;
++    PoolIndexInput *input = NULL;
++    if (!inputs) return 0;
++    for (uint32_t i = 0; i < inputs->count; i++) {
++        PoolIndexInput *entry = &inputs->values[i];
++        if (!entry->word_count || entry->gpu_words_ready) continue;
++        if (input) return 0; // One actual ordered copy covers all words from the selected table.
++        input = entry;
++    }
++    if (!input || !pool_index_input_current(ex, draw->read_position, input)) return 0;
++    VkBufferCopy words[16];
++    for (uint32_t i = 0; i < input->word_count; i++)
++        words[i] = (VkBufferCopy){input->offsets[i], (VkDeviceSize)i * 4, 4};
++    VmaAllocationInfo unused;
++    PoolIndexSnapshot *snapshot = pool_index_snapshot_create(input->descriptor.range, 0, &unused);
++    if (!snapshot) return 0;
++    RcAdmissionVector peak;
++    VkDeviceSize bytes = (VkDeviceSize)input->word_count * 4;
++    VkResult result = vk_staging_prepare_plan(bytes, &snapshot->readback, &peak);
++    if (result == VK_SUCCESS) result = vk_staging_prepare_allocate(&snapshot->readback, NULL, 0);
++    if (result != VK_SUCCESS) {
++        if (result == VK_ERROR_DEVICE_LOST) vk_device_lost_check(result, "allocating finite bindless readback");
++        pool_index_snapshot_release(snapshot);
++        return 0;
++    }
++    VkExecNativeInputCopy copy = {snapshot->buffer, snapshot->readback.buffer, input->descriptor.range,
++                                 words, input->word_count, pool_index_snapshot_record, snapshot};
++    VkSyncProgressResult progress = vk_exec_copy_native_input(ex, &input->span, input->native, input->ranges,
++                                                               input->range_count, draw->read_position, &copy);
++    if (progress == VK_SYNC_PROGRESS_COMPLETE) {
++        result = vmaInvalidateAllocation(vk_ctx()->vma, snapshot->readback.allocation, 0, bytes);
++        if (result == VK_SUCCESS) memcpy(input->words, snapshot->readback.map, (size_t)bytes);
++        else vk_device_lost_check(result, "reading finite bindless indices");
++        vk_staging_prepare_cancel(&snapshot->readback);
++    }
++    if (progress != VK_SYNC_PROGRESS_COMPLETE || result != VK_SUCCESS) {
++        pool_index_snapshot_release(snapshot);
++        return 0;
++    }
++    input->snapshot = snapshot;
++    input->descriptor.buffer = snapshot->buffer;
++    input->recorded_copy = input->gpu_words_ready = 1;
++    return 1;
++}
++
++int vk_exec_pool_index_read_word(VkExec *ex, VkExecGraphicsDraw *draw, int stage, int resource_kind,
++                                 const GfxShaderRes *resource, uint32_t byte_offset, uint32_t *out) {
++    if (!draw || !resource || !out || stage < 0 || stage >= 8 || draw->fallback ||
++        ex->dc->mo_ovr_on || ex->dc->sf_mvprev || (byte_offset & 3) ||
++        rc_registry_position_compare(draw->read_position, vk_exec_resource_position())) return 0;
++    if (!__atomic_load_n(&LIM.ubo_max, __ATOMIC_ACQUIRE)) limits_init();
++    PoolIndexInputs *inputs = draw->pool_index_inputs;
++    if (!inputs && !(draw->pool_index_inputs = inputs = calloc(1, sizeof *inputs))) return 0;
++    PoolIndexInput *input = NULL;
++    for (uint32_t i = 0; i < inputs->count; i++) {
++        PoolIndexInput *entry = &inputs->values[i];
++        if (entry->resource == resource && entry->stage == stage &&
++            (entry->kind != POOL_INDEX_C0 || entry->byte_offset == byte_offset)) {
++            input = entry;
++            break;
++        }
++    }
++    if (!input) {
++        if (inputs->count == sizeof inputs->values / sizeof inputs->values[0]) return 0;
++        input = &inputs->values[inputs->count];
++        *input = (PoolIndexInput){.resource=resource,.stage=stage,.slot=resource->slot,.byte_offset=byte_offset};
++        int valid = 0;
++        if (resource_kind == GFX_RES_UBO && input->slot == 0) {
++            valid = pool_index_c0_word(ex, stage, byte_offset, &input->word);
++        } else if (resource_kind == GFX_RES_UBO) {
++            valid = pool_index_uniform_capture(ex, draw->read_position, input);
++        } else if (resource_kind == GFX_RES_SSBO) {
++            valid = pool_index_storage_capture(ex, draw->read_position, input);
++        }
++        if (!valid) {
++            pool_index_snapshot_release(input->snapshot);
++            vk_mem_span_capture_release(&input->native);
++            free(input->ranges);
++            return 0;
++        }
++        inputs->count++;
++    }
++    if (!pool_index_input_current(ex, draw->read_position, input)) return 0;
++    if (input->kind == POOL_INDEX_C0) {
++        *out = input->word;
++        return 1;
++    }
++    uint64_t range = input->descriptor.range;
++    if (byte_offset > range || sizeof *out > range - byte_offset) return 0;
++    if (input->bytes) {
++        memcpy(out, input->bytes + byte_offset, sizeof *out);
++        return 1;
++    }
++    for (uint32_t i = 0; i < input->word_count; i++) if (input->offsets[i] == byte_offset) {
++        if (!input->gpu_words_ready) return 2;
++        *out = input->words[i];
++        return 1;
++    }
++    if (input->gpu_words_ready || input->word_count == sizeof input->offsets / sizeof input->offsets[0]) return 0;
++    input->offsets[input->word_count++] = byte_offset;
++    return 2;
++}
++
++static int pool_index_bind_active(const VkExec *ex) {
++    const VkExecGraphicsDraw *draw = graphics_current;
++    return draw && draw->pool_index_inputs && draw->pool_index_inputs->finite &&
++        !ex->dc->mo_ovr_on && !ex->dc->sf_mvprev;
++}
++
++static int pool_index_bind_layout(VkExec *ex, const VkPipeInfo *info) {
++    VkExecGraphicsDraw *draw = graphics_current;
++    if (!pool_index_inputs_current(ex, draw) || info->bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS) return 0;
++    const PoolIndexInputs *inputs = draw->pool_index_inputs;
++    for (uint32_t i = 0; i < inputs->count; i++) {
++        const PoolIndexInput *input = &inputs->values[i];
++        int found = 0;
++        for (uint32_t j = 0; j < info->n_bindings; j++) {
++            const VkPipeBinding *b = &info->bindings[j];
++            if (b->res == input->resource && nvn_stage_of(b->stage) == input->stage) {
++                found = 1;
++                break;
++            }
++        }
++        if (!found) return 0;
++        for (uint32_t j = 0; j < input->range_count; j++)
++            if (!vk_exec_effects_read_allowed_range(input->ranges[j].range, 0)) return 0;
++    }
++    return 1;
++}
++
++static int pool_index_bind_input(VkExec *ex, int stage, int slot, const GfxShaderRes *resource,
++                                  VkDescriptorBufferInfo *out) {
++    if (!pool_index_bind_active(ex)) return 0;
++    VkExecGraphicsDraw *draw = graphics_current;
++    PoolIndexInputs *inputs = draw->pool_index_inputs;
++    for (uint32_t i = 0; i < inputs->count; i++) {
++        PoolIndexInput *input = &inputs->values[i];
++        if (input->stage != stage || input->kind == POOL_INDEX_C0 ||
++            (resource ? (input->kind != POOL_INDEX_STORAGE || input->resource != resource) :
++                        (input->kind == POOL_INDEX_STORAGE || input->slot != slot))) continue;
++        int valid = pool_index_input_current(ex, draw->read_position, input);
++        if (!valid) {
++            vk_exec_required_graphics_unavailable(ex, draw->opcode, "finite pool input descriptor changed");
++            *out = (VkDescriptorBufferInfo){0};
++            return 1;
++        }
++        if (input->snapshot && !input->recorded_copy) {
++            pool_index_snapshot_record(ex->fence, input->snapshot);
++            input->recorded_copy = 1;
++        }
++        input->recorded = 1;
++        *out = input->descriptor;
++        ex->dc->pb_spoiled = 1;
++        return 1;
++    }
++    return 0;
++}
++
+ static int graphics_pool_identity_locked(const VkExec *ex, const VkExecPoolGrant *grant) {
+     if (!grant->generation || grant->index >= (uint32_t)PL.nsets || grant->scene != ex->fence ||
+-        grant->pool != ex->tex_pool || grant->scope != vk_texture_registration_scope_token() ||
++        grant->pool != ex->tex_pool || grant->scope_lease != vk_exec_texture_registration_scope() ||
+         grant->publication != vk_texture_registration_publication()) return 0;
+     uint32_t i = grant->index;
+     return PL.cur == (int)i && PL.sets[i] == grant->set && PL.cur_fence == grant->scene &&
+@@ -8349,10 +8719,17 @@
+         (PL.kinds & grant->kinds) == grant->kinds;
+ }
+ 
++static int graphics_pool_grant_read_current(const VkExecPoolGrant *grant) {
++    if (!grant->finite) return pool_order_current();
++    RcRegistryPosition read=vk_exec_resource_position();
++    return !rc_registry_position_compare(read,grant->read) &&
++        rc_registry_position_open(rc_registry_runtime(),read);
++}
++
+ int vk_exec_pool_grant_current(const VkExec *ex, const VkExecPoolGrant *grant) {
+     if (!grant || !grant->held) return 0;
+     plat_mutex_lock(&pool_mt);
+-    int current = graphics_pool_identity_locked(ex, grant) && pool_order_current();
++    int current = graphics_pool_identity_locked(ex, grant) && graphics_pool_grant_read_current(grant);
+     plat_mutex_unlock(&pool_mt);
+     return current;
+ }
+@@ -8373,6 +8750,7 @@
+         plat_mutex_lock(&pool_mt);
+         graphics_pool_release_locked(grant);
+         plat_mutex_unlock(&pool_mt);
++        vk_texture_registration_scope_end(grant->scope_lease);
+     }
+     free(grant);
+ }
+@@ -8381,6 +8759,17 @@
+     VkExecPoolBindScope old = pool_binding;
+     pool_binding = scope;
+     return old;
++}
++
++static int graphics_pool_layout_matches(const VkExec *ex,const VkExecPoolGrant *grant) {
++    if (!grant->finite)
++        return vk_texture_pool_gpu_layout_current(PL.publication[grant->index],ex->fbl_img,(uint32_t)ex->nfbl);
++    for (uint32_t i=0;i<grant->indices.count;++i) {
++        uint32_t id=grant->indices.entries[i].slot, kinds=grant->indices.entries[i].kinds;
++        for (uint32_t k=0;k<VK_POOL_KINDS;++k)
++            if ((kinds>>k&1) && in_fbl(ex,PL.image[k*VK_POOL_TEX+id])) return 0;
++    }
++    return 1;
+ }
+ 
+ static int graphics_pool_bind(VkExec *ex, const VkPipeInfo *info, VkDescriptorSet *out) {
+@@ -8391,9 +8780,9 @@
+     int same_info = pool_binding.info == info;
+     int held = grant && grant->held;
+     int identity = same_info && held && graphics_pool_identity_locked(ex, grant);
+-    unsigned missing = identity ? PL.set_registration_gone[grant->index] : 0;
+-    int layout = identity && !missing &&
+-        vk_texture_pool_gpu_layout_current(PL.publication[grant->index], ex->fbl_img, (uint32_t)ex->nfbl);
++    unsigned missing = identity && !grant->finite ? PL.set_registration_gone[grant->index] : 0;
++    int layout = identity && !missing && (!grant->finite || graphics_pool_grant_read_current(grant)) &&
++        graphics_pool_layout_matches(ex,grant);
+     if (layout) {
+         vk_texture_publication_use(PL.publication[grant->index]);
+         PL.sealed = PL.registration_bound = 1;
+@@ -8861,6 +9250,7 @@
+         graphics_log_identity(ex, opcode, payload, draw);
+         return 0;
+     }
++    if (!pool_index_inputs_current(ex, draw)) return 0;
+     if (draw->fallback) return mfb_draw_current(ex, draw, 1);
+     if (draw->compatibility)
+         return !draw->index_hold || vk_mem_span_capture_current(draw->index_hold, &draw->index);
+@@ -8886,6 +9276,7 @@
+ 
+ void vk_exec_graphics_draw_release_gpa_inputs(VkExecGraphicsDraw *draw) {
+     if (!draw) return;
++    vk_exec_pool_index_inputs_commit(draw, 0);
+     vk_exec_pool_grant_release(&draw->pool_grant);
+     vk_exec_draw_graphics_scratch_finish(&draw->scratch);
+     if (draw->fallback) {
+@@ -9226,7 +9617,10 @@
+ }
+ 
+ static VkExecPoolGrant graphics_pool_snapshot(VkExec *ex, uint32_t kinds) {
+-    return (VkExecPoolGrant){.set = PL.set, .scene = ex->fence, .generation = PL.set_generation[PL.cur],
++    // The selector's relative scope token can change when a later registration publishes. A prepared
++    // read keeps the same retained command-visible horizon and physical set in either selector mode.
++    return (VkExecPoolGrant){.set = PL.set, .scope_lease = vk_exec_texture_registration_scope(),
++        .scene = ex->fence, .generation = PL.set_generation[PL.cur],
+         .pool = ex->tex_pool, .scope = PL.registration_scope, .publication = PL.registration_publication,
+         .index = (uint32_t)PL.cur, .kinds = kinds};
+ }
+@@ -9312,10 +9706,69 @@
+     return VK_EXEC_GRAPHICS_UNAVAILABLE;
+ }
+ 
+-VkExecGraphicsResult vk_exec_pool_prepare_info(VkExec *ex, uint32_t kinds, VkExecPoolGrant **out,
++static int pool_selected_member_current(uint32_t id,uint32_t kinds) {
++    const TextureImagePublication *images=pool_member_installed_images();
++    if (!images || pool_slot_token(id)!=PL.tok[id] || PL.registration_gone[id]) return 0;
++    VkImage historical_image;
++    int history=vk_texture_registration_expected_locked((int)id,&historical_image);
++    const PoolSlot *slot=&PL.ps[id];
++    for (uint32_t k=0;k<VK_POOL_KINDS;++k) if (kinds>>k&1) {
++        uint32_t at=k*VK_POOL_TEX+id;
++        VkImage image=PL.image[at];
++        if (!PL.view[at]) return 0;
++        if (history==VK_TEXTURE_REGISTRATION_ABSENT) {
++            if (image) return 0;
++            continue;
++        }
++        if (!image || history==VK_TEXTURE_REGISTRATION_GONE) return 0;
++        if (history==VK_TEXTURE_REGISTRATION_EXACT) {
++            // Retained exact flat-3D copies still use their existing ordered compatibility selector.
++            if (image!=historical_image ||
++                !vk_texture_publication_contains_image_locked(images,at,image)) return 0;
++            continue;
++        }
++        RcRegistryPosition edge={0};
++        int native=pool_gpu_binding(id,k,image,&edge);
++        if (native<0) return 0;
++        if (!native) {
++            int proof=slot->selected.registration && (slot->selected_kinds>>k&1) ?
++                pool_selected_schedule(slot,at,&edge) :
++                vk_texture_binding_schedule_locked(pool_native_slot((int)id),image,&edge);
++            if (!proof) return 0;
++        }
++        if (!vk_texture_publication_contains_image_locked(images,at,image) ||
++            (edge.scene && rc_registry_position_compare(vk_exec_resource_position(),edge)>=0)) return 0;
++    }
++    return 1;
++}
++
++static int pool_selected_members_current(const VkExecPoolIndices *indices,RcRegistryPosition read) {
++    int current=rc_registry_position_open(rc_registry_runtime(),read);
++    vk_texture_lock();
++    for (uint32_t i=0;current && i<indices->count;++i) {
++        uint32_t slot=indices->entries[i].slot, kinds=indices->entries[i].kinds;
++        current=pool_selected_member_current(slot,kinds);
++        if (read.ordinal==1376 || read.ordinal==2082)
++            for (uint32_t k=0;k<VK_POOL_KINDS;++k) if (kinds>>k&1) {
++                uint32_t at=k*VK_POOL_TEX+slot;
++                rt_log("vk: exact pool proof read %llu/%llu slot %u kind %u status %d missing %u token %llu "
++                       "selected registration %llu image %p view %p",
++                       (unsigned long long)read.scene,(unsigned long long)read.ordinal,slot,k,current,
++                       PL.registration_gone[slot],(unsigned long long)PL.tok[slot],
++                       (unsigned long long)PL.ps[slot].selected.registration,
++                       (void *)PL.image[at],(void *)PL.view[at]);
++            }
++    }
++    vk_texture_unlock();
++    return current && rc_registry_position_open(rc_registry_runtime(),read);
++}
++
++static VkExecGraphicsResult pool_prepare_indices(VkExec *ex, uint32_t kinds, VkExecPoolGrant **out,
+     int ordered, int allow_prefix, RcRegistryPosition attempted, VkExecGpaSampleScope **pending,
+-    VkExecGraphicsPass *pass) {
+-    if (*out && ((*out)->kinds & kinds) == kinds && vk_exec_pool_grant_current(ex, *out)) return VK_EXEC_GRAPHICS_READY;
++    VkExecGraphicsPass *pass, const VkExecPoolIndices *indices) {
++    if (*out && ((*out)->kinds & kinds)==kinds &&
++        (!(*out)->finite || (indices && !memcmp(&(*out)->indices,indices,sizeof *indices))) &&
++        vk_exec_pool_grant_current(ex,*out)) return VK_EXEC_GRAPHICS_READY;
+     if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+     vk_exec_pool_grant_release(out);
+     fixed_require();
+@@ -9364,14 +9817,13 @@
+             continue;
+         }
+ 
+-        GraphicsPoolRestore request = {.ex = ex, .kinds = kinds, .read = read, .target_set = next};
++        GraphicsPoolRestore request = {.ex = ex, .kinds = kinds, .read = read, .target_set = next, .indices=indices};
+         PoolDecisionTrace census = {.requested = kinds};
++        graphics_pool_restore = &request;
+         if (!current) {
+             PoolDecisionTrace *previous_census = pool_decision_trace;
+             pool_decision_trace = &census;
+-            graphics_pool_restore = &request;
+             pool_sync(ex);
+-            graphics_pool_restore = NULL;
+             pool_decision_trace = previous_census;
+             census.prepared = 1;
+         }
+@@ -9387,12 +9839,33 @@
+                 break;
+             }
+         }
+-        if (!request.restore && !missing && eligible && !vk_texture_deferred() && pool_order_current()) {
++        if (indices) {
++            missing=0;
++            reason=0;
++            for (uint32_t i=0;i<indices->count;++i) {
++                uint32_t slot=indices->entries[i].slot;
++                if (PL.registration_gone[slot]) {
++                    missing=slot+1;
++                    reason=PL.registration_gone[slot];
++                    if (reason!=POOL_SOURCE_RESTORE) break;
++                }
++            }
++        }
++        int ready=!request.restore && !missing && eligible && !vk_texture_deferred() &&
++            (indices ? pool_selected_members_current(indices,read) : pool_order_current());
++        graphics_pool_restore = NULL;
++        if (ready) {
+             if (PL.set_prepare_refs[PL.cur] == UINT32_MAX) rt_fatal("vk: prepared bindless set reference overflow");
+             VkExecPoolGrant *grant = malloc(sizeof *grant);
+             if (!grant) rt_fatal("vk: allocating bindless preparation receipt");
+             *grant = request.base;
++            vk_texture_registration_scope_retain(grant->scope_lease);
+             grant->held = 1;
++            if (indices) {
++                grant->finite=1;
++                grant->read=read;
++                grant->indices=*indices;
++            }
+             PL.set_prepare_refs[PL.cur]++;
+             *out = grant;
+         }
+@@ -9491,16 +9964,126 @@
+     }
+ }
+ 
++VkExecGraphicsResult vk_exec_pool_prepare_info(VkExec *ex, uint32_t kinds, VkExecPoolGrant **out,
++    int ordered, int allow_prefix, RcRegistryPosition attempted, VkExecGpaSampleScope **pending,
++    VkExecGraphicsPass *pass) {
++    return pool_prepare_indices(ex,kinds,out,ordered,allow_prefix,attempted,pending,pass,NULL);
++}
++
++int vk_exec_pool_index_read_word(VkExec *ex,VkExecGraphicsDraw *draw,int stage,int kind,const GfxShaderRes *resource,
++                                 uint32_t offset,uint32_t *out);
++int vk_exec_pool_index_inputs_resolve(VkExec *ex,VkExecGraphicsDraw *draw);
++void vk_exec_pool_index_inputs_commit(VkExecGraphicsDraw *draw,int finite);
++
++typedef struct { VkExec *ex; VkExecGraphicsDraw *draw; int stage; } PoolIndexRead;
++
++static int pool_draw_index_word(void *context,int kind,const GfxShaderRes *resource,uint32_t offset,uint32_t *out) {
++    const PoolIndexRead *read=context;
++    return vk_exec_pool_index_read_word(read->ex,read->draw,read->stage,kind,resource,offset,out);
++}
++
++static int graphics_pool_indices(VkExec *ex,VkExecGraphicsDraw *draw,const GfxShader *const shaders[3],
++                                 VkExecPoolIndices *indices) {
++    const int stages[]={draw->mesh?NVN_STAGE_MESH:NVN_STAGE_VS,NVN_STAGE_FS,NVN_STAGE_TASK};
++    int deferred=0;
++    for (uint32_t stage=0;stage<3;++stage) {
++        if (shaders[stage] && gfx_shader_guest_writes(shaders[stage])) return 0;
++        uint32_t needed=vk_exec_pool_shader_kinds(shaders[stage]);
++        if (!needed) continue;
++        GfxShaderPoolIndex selected[GFX_SHADER_POOL_INDEX_LIMIT];
++        uint32_t n=0,covered=0;
++        PoolIndexRead read={ex,draw,stages[stage]};
++        int selected_state=gfx_shader_pool_indices(shaders[stage],pool_draw_index_word,&read,selected,
++                                                   GFX_SHADER_POOL_INDEX_LIMIT,&n);
++        if (!selected_state) return 0;
++        if (selected_state==2) {
++            deferred=1;
++            continue;
++        }
++        for (uint32_t i=0;i<n;++i) {
++            uint32_t id=selected[i].index, kinds=0, pos=0;
++            if (id>=VK_POOL_TEX) return 0;
++            for (uint32_t k=0;k<VK_POOL_KINDS;++k)
++                if (selected[i].type==pool_kind_type(k)) kinds|=1u<<k;
++            if (!kinds || (kinds&needed)!=kinds) return 0;
++            covered|=kinds;
++            while (pos<indices->count && indices->entries[pos].slot!=id) ++pos;
++            if (pos==indices->count) {
++                if (indices->count==VK_EXEC_POOL_MEMBER_LIMIT) return 0;
++                indices->entries[pos].slot=id;
++                indices->count++;
++            }
++            indices->entries[pos].kinds|=kinds;
++        }
++        if (covered!=needed) return 0;
++    }
++    return deferred ? 2 : indices->count!=0;
++}
++
++static int graphics_pool_capture_indices(VkExec *ex,VkExecGraphicsDraw *draw,const GfxShader *const shaders[3]) {
++    if (!PL.partially_bound) return 0;
++    RcRegistryPosition read=vk_exec_resource_position();
++    if (draw->pool_indices.count && !rc_registry_position_compare(draw->pool_index_read,read) &&
++        !memcmp(draw->pool_index_shaders,shaders,sizeof draw->pool_index_shaders)) return 1;
++    vk_exec_pool_index_inputs_commit(draw,0);
++    draw->pool_indices=(VkExecPoolIndices){0};
++    int available=graphics_pool_indices(ex,draw,shaders,&draw->pool_indices);
++    if (available==2) {
++        draw->pool_indices=(VkExecPoolIndices){0};
++        // The word owner records one ordered snapshot for all independent offsets. A new dependent
++        // wave falls back to full-kind coverage rather than cutting the scene a second time.
++        if (vk_exec_pool_index_inputs_resolve(ex,draw) &&
++            !rc_registry_position_compare(read,vk_exec_resource_position()) &&
++            graphics_inputs_match(ex,draw->opcode,draw->payload,draw) &&
++            (!draw->pass || vk_exec_graphics_pass_current(ex,draw->pass)))
++            available=graphics_pool_indices(ex,draw,shaders,&draw->pool_indices);
++    }
++    if ((read.ordinal==1376 || read.ordinal==2082) && vk_exec_pool_shader_kinds(shaders[1]))
++        rt_log("vk: final index slice %llu/%llu program %llu state %d members %u",
++               (unsigned long long)read.scene,(unsigned long long)read.ordinal,
++               (unsigned long long)draw->program_serial,available,draw->pool_indices.count);
++    if (available!=1) {
++        draw->pool_indices.count=0;
++        vk_exec_pool_index_inputs_commit(draw,0);
++        return 0;
++    }
++    draw->pool_index_read=read;
++    memcpy(draw->pool_index_shaders,shaders,sizeof draw->pool_index_shaders);
++    return 1;
++}
++
+ static VkExecGraphicsResult graphics_pool_prepare(VkExec *ex, VkExecGraphicsDraw *draw, int ordered,
+                                                  int allow_prefix, RcRegistryPosition attempted,
+-                                                 VkExecGpaSampleScope **pending) {
++                                                 VkExecGpaSampleScope **pending,int finite_only) {
+     if (!draw->use.info->pool) return VK_EXEC_GRAPHICS_READY;
++    if (draw->pool_grant && draw->pool_grant->finite && vk_exec_pool_grant_current(ex,draw->pool_grant))
++        return VK_EXEC_GRAPHICS_READY;
+     uint32_t kinds = vk_exec_pool_shader_kinds(draw->state.vs) | vk_exec_pool_shader_kinds(draw->state.fs) |
+                      vk_exec_pool_shader_kinds(draw->state.ts);
+     // A late 3D view can depend on the compatibility path's actual flat-to-3D copy.
+     if (!allow_prefix) for (uint32_t k = 0; k < VK_POOL_KINDS; k++)
+         if ((kinds >> k & 1) && (pool_kind_type(k) & 0xff) == 4) return VK_EXEC_GRAPHICS_READY;
+-    return vk_exec_pool_prepare_info(ex, kinds, &draw->pool_grant, ordered, allow_prefix, attempted, pending, draw->pass);
++    const GfxShader *shaders[]={draw->state.vs,draw->state.fs,draw->state.ts};
++    int finite=ordered && graphics_pool_capture_indices(ex,draw,shaders);
++    const VkExecPoolIndices *indices=&draw->pool_indices;
++    if (finite_only && !finite) {
++        vk_exec_pool_index_inputs_commit(draw,0);
++        return VK_EXEC_GRAPHICS_COMPAT;
++    }
++    if (finite) {
++        RcRegistryPosition read=vk_exec_resource_position();
++        if (read.ordinal==1376 || read.ordinal==2082)
++            for (uint32_t i=0;i<indices->count;++i)
++                rt_log("vk: selected bindless member %llu/%llu program %llu slot %u kinds %#x",
++                       (unsigned long long)read.scene,(unsigned long long)read.ordinal,
++                       (unsigned long long)draw->program_serial,indices->entries[i].slot,indices->entries[i].kinds);
++    }
++    VkExecGraphicsResult ready=pool_prepare_indices(ex,kinds,&draw->pool_grant,ordered,allow_prefix,attempted,pending,
++                                                   draw->pass,finite ? indices : NULL);
++    int consumed=finite && ready==VK_EXEC_GRAPHICS_READY && draw->pool_grant->finite;
++    vk_exec_pool_index_inputs_commit(draw,consumed);
++    if (!consumed) draw->pool_indices.count=0;
++    return ready;
+ }
+ 
+ static VkResult graphics_scratch_prepare_indexed(VkExec *, const VkPipeState *, const VkPipeInfo *, uint32_t,
+@@ -9685,7 +10268,7 @@
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+     result = graphics_standins_ready(ex, draw->use.info, ordered);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+-    result = graphics_pool_prepare(ex, draw, ordered, 1, attempted, pending);
++    result = graphics_pool_prepare(ex, draw, ordered, 1, attempted, pending,0);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+     result = graphics_scratch_ready(ex, draw, ordered);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+@@ -9701,6 +10284,7 @@
+     RcRegistryPosition attempted;
+     VkExecGpaSampleScope **pending;
+     VkExecGraphicsResult result;
++    int saturated;
+ } GraphicsCompatibilityPool;
+ 
+ static int prepare_draw_phase(VkExec *, int, int32_t, int, int, int, GraphicsCompatibilityPool *);
+@@ -9715,7 +10299,9 @@
+ 
+ static VkExecGraphicsResult graphics_compat_pool_prepare(VkExec *ex, VkExecGraphicsDraw *draw,
+     RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+-    if (!graphics_compat_pool_saturated(ex)) return VK_EXEC_GRAPHICS_COMPAT;
++    int saturated=graphics_compat_pool_saturated(ex);
++    // A non-saturated compatibility draw may still prove exact descriptor indices through the same
++    // real shader selector. A closed pass can capture inputs without opening native rendering.
+     int prim = draw->prim, restart = 0;
+     int32_t count = INT32_MAX;
+     switch (draw->opcode) {
+@@ -9762,7 +10348,7 @@
+     }
+     // The same native shader/pipeline selector drives the entered draw. Only this original input phase
+     // may give up the preceding native prefix to free a covered publication.
+-    GraphicsCompatibilityPool prepare = {attempted, pending, VK_EXEC_GRAPHICS_COMPAT};
++    GraphicsCompatibilityPool prepare = {attempted,pending,VK_EXEC_GRAPHICS_COMPAT,saturated};
+     VkExecGraphicsDraw *previous = vk_exec_graphics_draw_enter(draw);
+     prepare_draw_phase(ex, prim, count, restart, draw->mesh, draw->direct_mesh, &prepare);
+     vk_exec_graphics_draw_enter(previous);
+@@ -10023,6 +10609,17 @@
+     }
+     if (shader_skipped(vs) || shader_skipped(fs)) return prepare ? 0 : draw_skipped(ex, mesh, SK_POOL_OFF);
+     if (vk_dlaa_skip_draw(ex, fs)) return prepare ? 0 : draw_skipped(ex, mesh, SK_DLAA);
++    if (prepare && !prepare->saturated) {
++        const GfxShader *selected[]={vs,fs,ts};
++        int finite_possible=0;
++        for (unsigned stage=0;stage<sizeof selected/sizeof *selected;++stage) {
++            if (!vk_exec_pool_shader_kinds(selected[stage])) continue;
++            if (!gfx_shader_has_pool_index_plan(selected[stage])) return 0;
++            finite_possible=1;
++        }
++        if (!finite_possible || !graphics_pool_capture_indices(ex,draw,selected)) return 0;
++        if (!ex->in_pass) return 0;
++    }
+     const GfxShader *flat_shaders[] = {vs, fs, ts};
+     const int flat_stages[] = {vst, NVN_STAGE_FS, NVN_STAGE_TASK};
+     int flat_needed = 0;
+@@ -10080,7 +10677,7 @@
+         if (result == VK_EXEC_GRAPHICS_READY && !flat_needed)
+             result = graphics_pool_prepare(ex, draw, 1, prepare != NULL,
+                                            prepare ? prepare->attempted : (RcRegistryPosition){0},
+-                                           prepare ? prepare->pending : NULL);
++                                           prepare ? prepare->pending : NULL,prepare && !prepare->saturated);
+         if (prepare) {
+             if (result != VK_EXEC_GRAPHICS_READY) prepare->result = result;
+             return 0;
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -3468,6 +3468,60 @@
+     VkCommandBuffer tail = VK_NULL_HANDLE;
+     VkSyncProgressResult result = vk_sync_progress_split(ex, &tail, empty_tail);
+     if (tail) progress_adopt_tail(ex, tail);
++    return result;
++}
++
++static int pool_native_read_current(const VkMemSpan *span, const VkMemSpanCapture *capture,
++    const RcInterval *ranges, uint32_t count, RcRegistryPosition read) {
++    return !rc_registry_position_compare(read, vk_exec_resource_position()) &&
++        vk_mem_span_capture_current(capture, span) &&
++        rc_registry_read_device_buffer_at(rc_registry_runtime(), ranges, count, read) == RC_REGISTRY_OK;
++}
++
++VkSyncProgressResult vk_exec_copy_native_input(VkExec *ex, const VkMemSpan *span, VkMemSpanCapture *capture,
++    const RcInterval *ranges, uint32_t count, RcRegistryPosition read, const VkExecNativeInputCopy *output) {
++    if (vk_sync_stopping() || vk_device_is_lost()) return VK_SYNC_PROGRESS_STOPPED;
++    if (!ex || x_cur != ex || rw_chunk || !span || !capture || !ranges || !count || !output ||
++        !output->snapshot || !output->readback || !output->bytes || output->bytes > span->avail ||
++        ((span->offset | output->bytes) & 3) || !output->words || !output->word_count || !output->record ||
++        !rc_registry_provisional_read_current(rc_registry_runtime(), read)) return VK_SYNC_PROGRESS_UNAVAILABLE;
++    for (uint32_t i = 0; i < output->word_count; i++) {
++        const VkBufferCopy *word = &output->words[i];
++        if ((word->srcOffset & 3) || word->size != 4 || word->dstOffset != (VkDeviceSize)i * 4 ||
++            word->srcOffset > output->bytes - 4) return VK_SYNC_PROGRESS_UNAVAILABLE;
++    }
++    group_drain(ex, PW_OP);
++    if (vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
++    if (!pool_native_read_current(span, capture, ranges, count, read)) return VK_SYNC_PROGRESS_UNAVAILABLE;
++    vk_exec_pass_end(ex);
++    if (vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
++    if (!pool_native_read_current(span, capture, ranges, count, read) || !vk_mem_span_record_input(capture, span))
++        return VK_SYNC_PROGRESS_UNAVAILABLE;
++    VkMemSpanCapture *native = vk_mem_span_capture_retain(capture);
++    vk_exec_record_native_input_provider(ex, &native);
++    output->record(ex->fence, output->context);
++    vk_exec_barrier(ex);
++    VkBufferCopy copy = {span->offset, 0, output->bytes};
++    vkCmdCopyBuffer(ex->cb, span->buffer, output->snapshot, 1, &copy);
++    VkBufferMemoryBarrier2 barrier = {.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
++        .srcStageMask=VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT,
++        .dstStageMask=VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
++        .dstAccessMask=VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
++        .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
++        .buffer=output->snapshot, .size=output->bytes};
++    VkDependencyInfo dependency = {.sType=VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++        .bufferMemoryBarrierCount=1, .pBufferMemoryBarriers=&barrier};
++    vkCmdPipelineBarrier2(ex->cb, &dependency);
++    vkCmdCopyBuffer(ex->cb, output->snapshot, output->readback, output->word_count, output->words);
++    barrier.dstStageMask=VK_PIPELINE_STAGE_2_HOST_BIT;
++    barrier.dstAccessMask=VK_ACCESS_2_HOST_READ_BIT;
++    barrier.buffer=output->readback;
++    barrier.size=(VkDeviceSize)output->word_count * 4;
++    vkCmdPipelineBarrier2(ex->cb, &dependency);
++    ex->recorded++;
++    VkSyncProgressResult result = vk_exec_graphics_pool_progress(ex, 0);
++    if (result == VK_SYNC_PROGRESS_COMPLETE && !pool_native_read_current(span, capture, ranges, count, read))
++        return VK_SYNC_PROGRESS_UNAVAILABLE;
+     return result;
+ }
+ 
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -455,6 +455,17 @@
+ // The actual command batch owns its allocation until completion or confirmed cancellation.
+ void vk_exec_record_native_input_provider(VkExec *, VkMemSpanCapture **);
+ VkMemMirrorInputPolicy vk_exec_mirror_input_policy(const VkExec *, int ordered);
++typedef void (*VkExecNativeInputCopyRecord)(uint64_t fence, void *context);
++typedef struct {
++    VkBuffer snapshot, readback;
++    VkDeviceSize bytes;
++    const VkBufferCopy *words;
++    uint32_t word_count;
++    VkExecNativeInputCopyRecord record;
++    void *context;
++} VkExecNativeInputCopy;
++VkSyncProgressResult vk_exec_copy_native_input(VkExec *, const VkMemSpan *, VkMemSpanCapture *,
++    const RcInterval *, uint32_t count, RcRegistryPosition read, const VkExecNativeInputCopy *);
+ // A copied queue/chunk state becomes the inputs of a recording context. Invalidate its input certificates without
+ // discarding immutable recipes or extending the lifetime of submission-owned descriptors.
+ void vk_exec_draw_state_adopted(VkExec *ex);
+--- a/runtime/gfx.h
++++ b/runtime/gfx.h
+@@ -141,6 +141,13 @@
+ } GfxShaderRes;
+ typedef struct { uint8_t type, comps, packed; } GfxShaderIo;   // GFX_TYPE_*, components, 1 with a Component decoration
+ int gfx_shader_stage(const GfxShader *s);                   // GFX_STAGE_VS, GFX_STAGE_FS or GFX_STAGE_CS
++enum { GFX_SHADER_POOL_INDEX_LIMIT = 48 };
++// The read callback and evaluation return 0 for refusal, 1 for current values, and 2 for a known deferred read.
++typedef struct { uint16_t type; uint32_t index; } GfxShaderPoolIndex;
++typedef int (*GfxShaderPoolReadWord)(void *, int kind, const GfxShaderRes *, uint32_t byte_offset, uint32_t *);
++int gfx_shader_has_pool_index_plan(const GfxShader *);
++int gfx_shader_pool_indices(const GfxShader *, GfxShaderPoolReadWord, void *,
++                            GfxShaderPoolIndex *, uint32_t capacity, uint32_t *count);
+ int gfx_shader_resources(const GfxShader *s, int kind, const GfxShaderRes **res);   // count of GFX_RES_* kind; array in *res
+ const RcEffectProgram *gfx_shader_effects(const GfxShader *s); // borrowed immutable write-effect program, NULL means unproved
+ uint32_t gfx_shader_guest_writes(const GfxShader *s); // cached RC_EFFECT_WRITES_*; NULL is UNKNOWN, zero proves readonly
+--- a/runtime/gfx_shader.c
++++ b/runtime/gfx_shader.c
+@@ -113,7 +113,10 @@
+     UseMask m;
+ } UseEnt;
+ 
++#include "shader_pool_indices.h"
++
+ struct GfxShader {
++    ShaderPoolIndices *pool_indices;
+     struct GfxShader *next;
+     uint8_t key[32];
+     uint8_t iid[32];                                       // input id (see the keys at the top)
+@@ -697,6 +700,7 @@
+ static void shader_free(GfxShader *s) {
+     for (int k = 0; k < GFX_RES_KINDS; k++) free(s->res[k]);
+     rc_effect_free(s->effects);
++    free(s->pool_indices);
+     free(s->spirv), free(s->reflection), free(s);
+ }
+ 
+@@ -1286,6 +1290,9 @@
+     }
+     reflect_exact(s);
+     if (patch_txd) patch_txd_transpose(s);
++    const GfxShaderRes *resources[GFX_RES_KINDS];
++    for (int i=0;i<GFX_RES_KINDS;++i) resources[i]=s->res[i];
++    s->pool_indices=shader_pool_indices_build(s->spirv,s->words,resources,s->nres);
+ }
+ 
+ // ---- use masks (see the cache key at the top)
+@@ -2556,6 +2563,13 @@
+ }
+ int gfx_shader_write_inventory_complete(const GfxShader *s) { return s && s->write_inventory_complete; }
+ 
++int gfx_shader_has_pool_index_plan(const GfxShader *s) { return s && s->pool_indices; }
++
++int gfx_shader_pool_indices(const GfxShader *s, GfxShaderPoolReadWord read, void *context,
++                            GfxShaderPoolIndex *out, uint32_t capacity, uint32_t *count) {
++    return shader_pool_indices_eval(s ? s->pool_indices : NULL,read,context,out,capacity,count);
++}
++
+ int gfx_shader_resources(const GfxShader *s, int kind, const GfxShaderRes **res) {
+     if (kind < 0 || kind >= GFX_RES_KINDS) return 0;
+     if (res) *res = s->res[kind];
+--- /dev/null
++++ b/runtime/shader_pool_indices.h
+@@ -0,0 +1,421 @@
++// Internal to gfx_shader.c. Build the scalar index slice once from the selected translated module.
++// Unsupported control flow or an escaped descriptor pointer leaves the full-table proof in effect.
++#pragma once
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum {
++    PX_ENTRY=15, PX_TYPE_BOOL=20, PX_TYPE_INT=21, PX_TYPE_FLOAT=22, PX_TYPE_VECTOR=23,
++    PX_TYPE_ARRAY=28, PX_TYPE_RUNTIME_ARRAY=29, PX_TYPE_STRUCT=30, PX_TYPE_POINTER=32,
++    PX_TRUE=41, PX_FALSE=42, PX_CONST=43, PX_CONST_NULL=46, PX_FN=54, PX_PARAM=55,
++    PX_END=56, PX_VAR=59, PX_LOAD=61, PX_STORE=62, PX_CHAIN=65, PX_IN_CHAIN=66,
++    PX_DECORATE=71, PX_MEMBER_DECORATE=72, PX_COMPOSITE_EXTRACT=81, PX_COPY=83,
++    PX_BITCAST=124, PX_ADD=128, PX_SUB=130, PX_MUL=132, PX_NOT=168, PX_SELECT=169,
++    PX_EQ=170, PX_NE=171, PX_RSHIFT=194, PX_LSHIFT=196, PX_OR=197, PX_XOR=198,
++    PX_AND=199, PX_LABEL=248, PX_EXT=12, PX_EXT_IMPORT=11
++};
++enum {
++    PI_VALUE=1, PI_U32, PI_UMIN,
++    PI_NODE_LIMIT=384, PI_RESULT_LIMIT=48, PI_CHAIN_LIMIT=10, PI_RECURSION_LIMIT=96,
++    PI_DESCRIPTOR_BINDING=33, PI_DESCRIPTOR_SET=34, PI_ARRAY_STRIDE=6, PI_MEMBER_OFFSET=35,
++    PI_STORAGE_UNIFORM_CONSTANT=0, PI_STORAGE_UNIFORM=2, PI_STORAGE_FUNCTION=7, PI_STORAGE_STORAGE_BUFFER=12
++};
++typedef struct {
++    uint32_t constant;
++    uint16_t op, a, b, c;
++    const GfxShaderRes *resource;
++    uint8_t resource_kind;
++} PoolIndexNode;
++typedef struct { uint16_t node, type; } PoolIndexResult;
++typedef struct {
++    uint16_t node_count, result_count;
++    PoolIndexResult results[PI_RESULT_LIMIT];
++    PoolIndexNode nodes[];
++} ShaderPoolIndices;
++
++typedef struct {
++    const uint32_t *insn, *store;
++    uint32_t type, function, block, binding, set, stride;
++    uint16_t stores, node;
++    uint8_t pool, visiting, escaped;
++} PoolSpvId;
++typedef struct {
++    const uint32_t *words;
++    uint64_t word_count;
++    uint32_t bound, entry, first;
++    PoolSpvId *ids;
++    PoolIndexNode nodes[PI_NODE_LIMIT];
++    PoolIndexResult results[PI_RESULT_LIMIT];
++    uint16_t node_count, result_count;
++    const GfxShaderRes *resources[GFX_RES_KINDS];
++    int counts[GFX_RES_KINDS];
++} PoolIndexBuilder;
++static uint32_t pi_op(const uint32_t *inst) { return inst[0] & 0xffffu; }
++static uint32_t pi_len(const uint32_t *inst) { return inst[0] >> 16; }
++static PoolSpvId *pi_id(PoolIndexBuilder *p,uint32_t id) { return id && id<p->bound ? &p->ids[id] : NULL; }
++static const uint32_t *pi_insn(PoolIndexBuilder *p,uint32_t id) {
++    PoolSpvId *d=pi_id(p,id);
++    return d ? d->insn : NULL;
++}
++
++static uint32_t pi_result_operand(uint32_t op) {
++    switch (op) {
++    case PX_TYPE_BOOL: case PX_TYPE_INT: case PX_TYPE_FLOAT: case PX_TYPE_VECTOR: case PX_TYPE_ARRAY:
++    case PX_TYPE_RUNTIME_ARRAY: case PX_TYPE_STRUCT: case PX_TYPE_POINTER: case PX_LABEL: case PX_EXT_IMPORT:
++        return 1;
++    case PX_TRUE: case PX_FALSE: case PX_CONST: case PX_CONST_NULL: case PX_FN: case PX_PARAM: case PX_VAR:
++    case PX_LOAD: case PX_CHAIN: case PX_IN_CHAIN: case PX_COPY: case PX_BITCAST: case PX_ADD: case PX_SUB: case PX_MUL:
++    case PX_NOT: case PX_SELECT: case PX_EQ: case PX_NE: case PX_RSHIFT: case PX_LSHIFT: case PX_OR: case PX_XOR:
++    case PX_AND: case PX_EXT: case PX_COMPOSITE_EXTRACT:
++        return 2;
++    default: return 0;
++    }
++}
++
++static int pi_scalar(PoolIndexBuilder *p,uint32_t type) {
++    const uint32_t *t=pi_insn(p,type);
++    if (!t) return 0;
++    if (pi_op(t)==PX_TYPE_BOOL) return 1;
++    if ((pi_op(t)==PX_TYPE_INT || pi_op(t)==PX_TYPE_FLOAT) && pi_len(t)>2 && t[2]==32) return 32;
++    return 0;
++}
++
++static uint16_t pi_node(PoolIndexBuilder *p,PoolIndexNode n) {
++    for (uint16_t i=1;i<p->node_count;++i) {
++        const PoolIndexNode *t=&p->nodes[i];
++        if (t->op==n.op && t->a==n.a && t->b==n.b && t->c==n.c && t->constant==n.constant &&
++            t->resource==n.resource && t->resource_kind==n.resource_kind) return i;
++    }
++    if (p->node_count>=PI_NODE_LIMIT) return 0;
++    p->nodes[p->node_count]=n;
++    return p->node_count++;
++}
++static uint16_t pi_literal(PoolIndexBuilder *p,uint32_t value) {
++    return pi_node(p,(PoolIndexNode){.op=PI_VALUE,.constant=value});
++}
++
++static int pi_struct_offset(PoolIndexBuilder *p,uint32_t type,uint32_t member,uint32_t *offset) {
++    // SPIR-V decorations precede definitions. Resolve only the literal Offset on a known struct member.
++    for (uint64_t k=5;k<p->word_count;) {
++        const uint32_t *i=p->words+k;
++        if (pi_op(i)==PX_MEMBER_DECORATE && pi_len(i)==5 && i[1]==type && i[2]==member && i[3]==PI_MEMBER_OFFSET) {
++            *offset=i[4];
++            return 1;
++        }
++        k+=pi_len(i);
++    }
++    return 0;
++}
++
++static uint16_t pi_expression(PoolIndexBuilder *,uint32_t id,uint32_t depth);
++
++// Uniform and StorageBuffer access chains share SPIR-V's explicit layouts. Only exact scalar 32-bit loads
++// from reflected read-only buffers qualify; array/vector strides are on their real decorated type.
++static uint16_t pi_buffer_load(PoolIndexBuilder *p,const uint32_t *chain,uint32_t depth) {
++    uint32_t length=pi_len(chain);
++    if (length<5 || length>4+PI_CHAIN_LIMIT) return 0;
++    PoolSpvId *base=pi_id(p,chain[3]);
++    if (!base || !base->insn || pi_op(base->insn)!=PX_VAR || pi_len(base->insn)<4 || base->set ||
++        !base->binding || (base->insn[3]!=PI_STORAGE_UNIFORM && base->insn[3]!=PI_STORAGE_STORAGE_BUFFER)) return 0;
++    int kind=-1;
++    const GfxShaderRes *resource=NULL;
++    for (int k=GFX_RES_UBO;k<=GFX_RES_SSBO;++k)
++        for (int i=0;i<p->counts[k];++i) if ((uint32_t)p->resources[k][i].binding+1==base->binding) {
++            if (resource) return 0;
++            kind=k;
++            resource=&p->resources[k][i];
++        }
++    if (!resource || (kind==GFX_RES_SSBO && ((resource->flags&1) || resource->cbuf_slot==0x40))) return 0;
++    const uint32_t *pointer=pi_insn(p,base->type);
++    if (!pointer || pi_op(pointer)!=PX_TYPE_POINTER || pi_len(pointer)!=4) return 0;
++    uint32_t type=pointer[3];
++    uint16_t offset=pi_literal(p,0);
++    for (uint32_t x=4;offset && x<length;++x) {
++        const uint32_t *t=pi_insn(p,type);
++        if (!t) return 0;
++        uint16_t add=0;
++        if (pi_op(t)==PX_TYPE_STRUCT) {
++            const uint32_t *member=pi_insn(p,chain[x]);
++            uint32_t at,off;
++            if (!member || pi_op(member)!=PX_CONST || pi_len(member)!=4) return 0;
++            at=member[3];
++            if (at>=pi_len(t)-2 || !pi_struct_offset(p,type,at,&off)) return 0;
++            type=t[2+at];
++            add=pi_literal(p,off);
++        } else {
++            uint32_t step=pi_id(p,type)->stride, count=0;
++            if (pi_op(t)==PX_TYPE_VECTOR && pi_len(t)==4 && pi_scalar(p,t[2])==32) {
++                step=4;
++                count=t[3];
++            } else if (pi_op(t)==PX_TYPE_ARRAY && pi_len(t)==4) {
++                const uint32_t *n=pi_insn(p,t[3]);
++                if (!n || pi_op(n)!=PX_CONST || pi_len(n)!=4 || !n[3]) return 0;
++                count=n[3];
++            } else if (pi_op(t)!=PX_TYPE_RUNTIME_ARRAY) return 0;
++            if (!step) return 0;
++            type=t[2];
++            uint16_t index=pi_expression(p,chain[x],depth+1);
++            if (!index) return 0;
++            // Checked address arithmetic is separate from modulo arithmetic in the shader value slice.
++            add=pi_node(p,(PoolIndexNode){.op=PX_IN_CHAIN,.a=index,.constant=step,.b=0});
++            if (add && count)
++                add=pi_node(p,(PoolIndexNode){.op=PX_COMPOSITE_EXTRACT,.a=add,.constant=count,.b=index});
++        }
++        if (!add) return 0;
++        offset=pi_node(p,(PoolIndexNode){.op=PX_CHAIN,.a=offset,.b=add});
++    }
++    if (!offset || pi_scalar(p,type)!=32) return 0;
++    return pi_node(p,(PoolIndexNode){.op=PI_U32,.a=offset,.resource=resource,.resource_kind=(uint8_t)kind});
++}
++
++static uint16_t pi_expression(PoolIndexBuilder *p,uint32_t id,uint32_t depth) {
++    PoolSpvId *d=pi_id(p,id);
++    if (!d || !d->insn || !pi_scalar(p,d->type) || depth>=PI_RECURSION_LIMIT || d->visiting) return 0;
++    if (d->node) return d->node;
++    d->visiting=1;
++    const uint32_t *i=d->insn;
++    uint32_t op=pi_op(i), length=pi_len(i);
++    uint16_t out=0,a,b,c;
++    switch (op) {
++    case PX_TRUE: case PX_FALSE: case PX_CONST_NULL:
++        out=pi_literal(p,op==PX_TRUE);
++        break;
++    case PX_CONST:
++        if (length==4) out=pi_literal(p,i[3]);
++        break;
++    case PX_LOAD: {
++        if (length!=4) break;
++        PoolSpvId *ptr=pi_id(p,i[3]);
++        if (!ptr || !ptr->insn) break;
++        uint32_t storage=pi_op(ptr->insn);
++        if (storage==PX_VAR && pi_len(ptr->insn)>=4 && ptr->insn[3]==PI_STORAGE_FUNCTION) {
++            if (ptr->stores==1 && !ptr->escaped && ptr->function==p->entry && ptr->block==p->first &&
++                d->function==p->entry && ptr->store<i)
++                out=pi_expression(p,ptr->store[2],depth+1);
++        } else if (storage==PX_CHAIN || storage==PX_IN_CHAIN) {
++            out=pi_buffer_load(p,ptr->insn,depth+1);
++        }
++        break;
++    }
++    case PX_COPY: case PX_BITCAST:
++        if (length==4 && pi_id(p,i[3]) && pi_scalar(p,pi_id(p,i[3])->type)==pi_scalar(p,d->type))
++            out=pi_expression(p,i[3],depth+1);
++        break;
++    case PX_NOT:
++        if (length==4 && (a=pi_expression(p,i[3],depth+1)))
++            out=pi_node(p,(PoolIndexNode){.op=PX_NOT,.a=a});
++        break;
++    case PX_SELECT:
++        if (length==6 && (a=pi_expression(p,i[3],depth+1)) && (b=pi_expression(p,i[4],depth+1)) &&
++            (c=pi_expression(p,i[5],depth+1))) out=pi_node(p,(PoolIndexNode){.op=PX_SELECT,.a=a,.b=b,.c=c});
++        break;
++    case PX_EXT: {
++        if (length!=7 || i[4]!=38) break;   // GLSL.std.450 UMin
++        const uint32_t *ext=pi_insn(p,i[3]);
++        static const char name[]="GLSL.std.450";
++        if (ext && pi_op(ext)==PX_EXT_IMPORT && (pi_len(ext)-2)*4>=sizeof name && !memcmp(ext+2,name,sizeof name) &&
++            (a=pi_expression(p,i[5],depth+1)) && (b=pi_expression(p,i[6],depth+1)))
++            out=pi_node(p,(PoolIndexNode){.op=PI_UMIN,.a=a,.b=b});
++        break;
++    }
++    case PX_ADD: case PX_SUB: case PX_MUL: case PX_EQ: case PX_NE: case PX_RSHIFT: case PX_LSHIFT:
++    case PX_OR: case PX_XOR: case PX_AND:
++        if (length==5 && (a=pi_expression(p,i[3],depth+1)) && (b=pi_expression(p,i[4],depth+1)))
++            out=pi_node(p,(PoolIndexNode){.op=(uint16_t)op,.a=a,.b=b});
++        break;
++    default: break;
++    }
++    d->visiting=0;
++    d->node=out;
++    return out;
++}
++
++static int pi_local_reference(uint32_t op,uint32_t operand,uint32_t length) {
++    // These are literals, annotations or declaration result IDs, not uses of a descriptor or local pointer.
++    if (operand==pi_result_operand(op)) return 0;
++    switch (op) {
++    case PX_ENTRY: case PX_DECORATE: case PX_MEMBER_DECORATE:
++    case 5: case 6: case 7: case 8: case 10: case 16: case 17:
++    case 3: case 4: case 14:       // handled before the scan
++        return 0;
++    case PX_EXT_IMPORT: case PX_CONST: case PX_CONST_NULL: return 0;
++    case PX_VAR: return operand>=4;
++    case PX_LOAD: return operand==3;
++    case PX_STORE: return operand<=2;
++    case PX_EXT: return operand>=5;
++    case PX_COMPOSITE_EXTRACT: return operand==3;
++    case 79: return operand==3 || operand==4;     // OpVectorShuffle
++    case 80: return operand>=3;                   // OpCompositeConstruct
++    case 82: return operand==3 || operand==4;      // OpCompositeInsert
++    case 87: case 88: case 89: case 90: case 91: case 92: case 93: case 94: case 95: case 96: case 97:
++        return operand!=((op==89 || op==90 || op==93 || op==94 || op==97)?6u:5u);
++    case 246: return operand<3;                    // OpLoopMerge
++    case 247: return operand==1;                   // OpSelectionMerge
++    case 250: return operand<=3;                   // OpBranchConditional
++    case 251: return operand<3 || (operand&1)==0;   // OpSwitch 32-bit generated labels. Split-wide falls back.
++    default: return operand<length;
++    }
++}
++
++static ShaderPoolIndices *shader_pool_indices_build(const uint32_t *words,uint64_t count,
++    const GfxShaderRes *const resources[GFX_RES_KINDS],const int counts[GFX_RES_KINDS]) {
++    if (!words || count<5 || words[0]!=0x07230203 || words[3]>262144u) return NULL;
++    int pooled=0;
++    for (int i=0;i<counts[GFX_RES_TEX];++i) pooled+=resources[GFX_RES_TEX][i].pool==1;
++    if (!pooled) return NULL;
++    PoolIndexBuilder p={.words=words,.word_count=count,.bound=words[3],.node_count=1};
++    memcpy(p.resources,resources,sizeof p.resources);
++    memcpy(p.counts,counts,sizeof p.counts);
++    p.ids=calloc(p.bound,sizeof *p.ids);
++    if (!p.ids) return NULL;
++    ShaderPoolIndices *plan=NULL;
++    uint32_t function=0,block=0;
++    for (uint64_t k=5;k<count;) {
++        const uint32_t *i=words+k;
++        uint32_t op=pi_op(i),len=pi_len(i),rd=pi_result_operand(op);
++        if (!len || k+len>count || (rd && rd>=len)) goto done;
++        if (op==PX_ENTRY) {
++            if (p.entry || len<4) goto done;
++            p.entry=i[2];
++        }
++        if (op==PX_FN) function=i[2],block=0;
++        if (op==PX_LABEL) {
++            block=i[1];
++            if (function==p.entry && !p.first) p.first=block;
++        }
++        if (op==PX_END) function=block=0;
++        if (rd) {
++            PoolSpvId *id=pi_id(&p,i[rd]);
++            if (!id || id->insn) goto done;
++            id->insn=i;
++            id->function=function;
++            id->block=block;
++            id->type=rd==2?i[1]:0;
++        }
++        if (op==PX_DECORATE && len==4) {
++            PoolSpvId *id=pi_id(&p,i[1]);
++            if (!id) goto done;
++            if (i[2]==PI_DESCRIPTOR_BINDING && i[3]<UINT16_MAX) id->binding=i[3]+1;
++            if (i[2]==PI_DESCRIPTOR_SET) id->set=i[3];
++            if (i[2]==PI_ARRAY_STRIDE) id->stride=i[3];
++        }
++        if (op==PX_STORE && len>=3) {
++            PoolSpvId *ptr=pi_id(&p,i[1]);
++            if (!ptr) goto done;
++            if (ptr->stores<UINT16_MAX) ++ptr->stores;
++            ptr->store=i;
++            if (function!=p.entry || block!=p.first || len!=3) ptr->escaped=1;
++        }
++        k+=len;
++    }
++    if (!p.entry || !p.first) goto done;
++    for (uint32_t id=1;id<p.bound;++id) {
++        PoolSpvId *v=&p.ids[id];
++        if (!v->insn || !v->binding || v->set || pi_op(v->insn)!=PX_VAR || pi_len(v->insn)<4) continue;
++        for (int j=0;j<counts[GFX_RES_TEX];++j) if (resources[GFX_RES_TEX][j].pool==1 &&
++            (uint32_t)resources[GFX_RES_TEX][j].binding+1==v->binding) {
++            if (v->insn[3]!=PI_STORAGE_UNIFORM_CONSTANT) goto done;
++            v->pool=1;
++            --pooled;
++        }
++    }
++    if (pooled) goto done;
++    for (uint64_t k=5;k<count;) {
++        const uint32_t *i=words+k;
++        uint32_t op=pi_op(i),len=pi_len(i);
++        for (uint32_t x=1;x<len;++x) {
++            PoolSpvId *id=pi_id(&p,i[x]);
++            if (!id || !id->insn || pi_op(id->insn)!=PX_VAR || !pi_local_reference(op,x,len)) continue;
++            if (id->pool) {
++                if ((op!=PX_CHAIN && op!=PX_IN_CHAIN) || x!=3 || len!=5) goto done;
++            } else if (pi_len(id->insn)>=4 && id->insn[3]==PI_STORAGE_FUNCTION &&
++                !((op==PX_LOAD && x==3) || (op==PX_STORE && x==1))) id->escaped=1;
++        }
++        k+=len;
++    }
++    for (uint64_t k=5;k<count;) {
++        const uint32_t *i=words+k;
++        uint32_t op=pi_op(i),len=pi_len(i);
++        PoolSpvId *base=(op==PX_CHAIN||op==PX_IN_CHAIN)&&len==5?pi_id(&p,i[3]):NULL;
++        if (base && base->pool) {
++            uint16_t index=pi_expression(&p,i[4],0);
++            if (!index) goto done;
++            const GfxShaderRes *resources=p.resources[GFX_RES_TEX];
++            uint16_t type=UINT16_MAX;
++            for (int j=0;j<p.counts[GFX_RES_TEX];++j)
++                if (resources[j].pool==1 && (uint32_t)resources[j].binding+1==base->binding) type=resources[j].type;
++            if (type==UINT16_MAX) goto done;
++            uint16_t found=0;
++            while (found<p.result_count && (p.results[found].node!=index || p.results[found].type!=type)) ++found;
++            if (found==p.result_count) {
++                if (p.result_count==PI_RESULT_LIMIT) goto done;
++                p.results[p.result_count++]=(PoolIndexResult){index,type};
++            }
++        }
++        k+=len;
++    }
++    if (!p.result_count) goto done;
++    plan=malloc(sizeof *plan+(size_t)p.node_count*sizeof *plan->nodes);
++    if (plan) {
++        plan->node_count=p.node_count;
++        plan->result_count=p.result_count;
++        memcpy(plan->results,p.results,p.result_count*sizeof *p.results);
++        memcpy(plan->nodes,p.nodes,p.node_count*sizeof *p.nodes);
++    }
++done:
++    free(p.ids);
++    return plan;
++}
++
++static int shader_pool_indices_eval(const ShaderPoolIndices *plan,GfxShaderPoolReadWord read,void *context,
++                                    GfxShaderPoolIndex *out,uint32_t capacity,uint32_t *count) {
++    if (count) *count=0;
++    if (!plan || !read || !out || !count || capacity<plan->result_count) return 0;
++    uint32_t values[PI_NODE_LIMIT]={0};
++    uint8_t ready[PI_NODE_LIMIT]={0};
++    ready[0]=1;  // Unused operands do not stand for a read.
++    for (uint16_t i=1;i<plan->node_count;++i) {
++        const PoolIndexNode *n=&plan->nodes[i];
++        if (!ready[n->a]) continue;
++        uint32_t a=values[n->a],v=0;
++        uint16_t second=n->op==PX_SELECT && !a ? n->c : n->b;
++        if (!ready[second]) continue;
++        uint32_t b=values[second];
++        switch (n->op) {
++        case PI_VALUE: v=n->constant; break;
++        case PI_U32: {
++            int captured=read(context,n->resource_kind,n->resource,a,&v);
++            if (captured==2) continue;
++            if (captured!=1) return 0;
++            break;
++        }
++        case PI_UMIN: v=a<b?a:b; break;
++        case PX_CHAIN: if (b>UINT32_MAX-a) return 0; v=a+b; break;
++        case PX_IN_CHAIN: if (a>UINT32_MAX/n->constant) return 0; v=a*n->constant; break;
++        case PX_COMPOSITE_EXTRACT: if (b>=n->constant) return 0; v=a; break;
++        case PX_ADD: v=a+b; break;
++        case PX_SUB: v=a-b; break;
++        case PX_MUL: v=a*b; break;
++        case PX_LSHIFT: if (b>=32) return 0; v=a<<b; break;
++        case PX_RSHIFT: if (b>=32) return 0; v=a>>b; break;
++        case PX_NOT: v=!a; break;
++        case PX_EQ: v=a==b; break;
++        case PX_NE: v=a!=b; break;
++        case PX_OR: v=a|b; break;
++        case PX_XOR: v=a^b; break;
++        case PX_AND: v=a&b; break;
++        case PX_SELECT: v=b; break;
++        default: return 0;
++        }
++        values[i]=v;
++        ready[i]=1;
++    }
++    for (uint16_t i=0;i<plan->result_count;++i)
++        if (!ready[plan->results[i].node]) return 2;
++    for (uint16_t i=0;i<plan->result_count;++i)
++        out[i]=(GfxShaderPoolIndex){.type=plan->results[i].type,.index=values[plan->results[i].node]};
++    *count=plan->result_count;
++    return 1;
++}
++
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -1379,6 +1379,34 @@
+     unlock_registry(r); return blocked ? RC_REGISTRY_BLOCKED : RC_REGISTRY_OK;
+ }
+ 
++static int device_buffer_read_blocker(RcRegistry *r, uint32_t index, void *data) {
++    const Writer *writer = &r->writers[index];
++    const RcRegistryPosition *read = data;
++    if (writer->state == WRITE_PENDING && rc_registry_position_valid(writer->position) &&
++        rc_registry_position_compare(writer->position, *read) > 0) return 0;
++    // A native copy sees ordered writes to this very allocation, including completed device-only writes.
++    // Unknown ranges, image ownership and unpositioned/mixed effects do not identify that provider.
++    return (writer->state == WRITE_FOREIGN && writer->submission >= read->scene) || writer->guard || writer->unordered || writer->state == WRITE_HOLD ||
++        writer->kinds != (1u << RC_REGISTRY_BUFFER) ||
++        !rc_registry_position_valid(writer->position) ||
++        rc_registry_position_compare(writer->position, *read) >= 0;
++}
++
++RcRegistryResult rc_registry_read_device_buffer_at(RcRegistry *r, const RcInterval *ranges, uint32_t count,
++                                                   RcRegistryPosition read) {
++    if (!r || !ranges || !count || !rc_registry_position_valid(read)) return RC_REGISTRY_INVALID;
++    for (uint32_t i = 0; i < count; i++)
++        if (!rc_range_valid(ranges[i].range) || !ranges[i].mapping || ranges[i].range.backing == RC_GUEST_COMPATIBILITY_BACKING)
++            return RC_REGISTRY_INVALID;
++    lock_registry(r);
++    RcRegistryResult result = RC_REGISTRY_OK;
++    if (r->stats.fail_closed || !read_position_open(r, read)) result = RC_REGISTRY_BLOCKED;
++    for (uint32_t i = 0; i < count && result == RC_REGISTRY_OK; i++)
++        if (authority_overlaps(r, ranges[i].range, device_buffer_read_blocker, &read)) result = RC_REGISTRY_BLOCKED;
++    unlock_registry(r);
++    return result;
++}
++
+ static uint32_t gpu_capture_range(const GpuCapture *capture, RcSourceRange range) {
+     uint32_t lo = 0, hi = capture->count;
+     while (lo < hi) {
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -322,6 +322,8 @@
+ // Structural dependency check for an already immutable input capture, with no source record allocation. Seal the
+ // current input phase first; its output phase can be declared afterward. This does not certify snapshot freshness
+ // or pin bytes: the adapter must supply these same captured bytes to the real worker descriptor.
++RcRegistryResult rc_registry_read_device_buffer_at(RcRegistry *, const RcInterval *, uint32_t count,
++                                                   RcRegistryPosition);
+ RcRegistryResult rc_registry_read_range_at(RcRegistry *, RcSourceRange, RcRegistryPosition);
+ // Begin immediately before copying host bytes. The caller keeps the sorted, merged canonical coverage
+ // immutable and owns its original mapping until end. This does not synchronize concurrent CPU stores.

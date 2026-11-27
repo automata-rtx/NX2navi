@@ -1,0 +1,276 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -1317,19 +1317,6 @@
+     vkCmdPipelineBarrier2(cb, &di);
+ }
+ 
+-// The lazy storage-format owner still queues its own clear ahead of the first command that can bind it.
+-static void make_dummy(int i, VkFormat fmt, const VkClearColorValue *clear, VkImage *image, VmaAllocation *alloc,
+-                       VkImageView *view, VkImageView *sview) {
+-    VkCtx *c = vk_ctx();
+-    VkImageCreateInfo ii = dummy_image_info(i, fmt);
+-    VmaAllocationCreateInfo ia = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+-    if (vmaCreateImage(c->vma, &ii, &ia, image, alloc, NULL) != VK_SUCCESS) rt_fatal("vk: stand-in image %d failed", i);
+-    if (dummy_image_views(c, i, fmt, *image, view, sview) != VK_SUCCESS) rt_fatal("vk: stand-in view failed");
+-    VkCommandBuffer cb = vk_upload_begin();
+-    dummy_image_clear(cb, i, *image, clear);
+-    vk_upload_end();
+-}
+-
+ // Sampled stand-ins read as mid grey, opaque: a missing roughness or metalness map gives a middling value, a missing
+ // two-channel normal map a flat normal, a missing colour map grey. Storage stand-ins (any format, written by shaders that
+ // have no image) start at zero.
+@@ -1348,28 +1335,223 @@
+     VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16B16A16_UINT,
+     VK_FORMAT_R16G16B16A16_SINT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT,
+     VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32, VK_FORMAT_B10G11R11_UFLOAT_PACK32};
+-static struct { int used, di; VkFormat fmt; VkImage image; VmaAllocation alloc; VkImageView view, sview; } SD[48];
+-
+-static VkImageView storage_dummy(int di, int code) {
+-    VkFormat fmt = code > 0 && code < 40 ? tex_format[code] : VK_FORMAT_R8G8B8A8_UNORM;
+-    if (fmt == VK_FORMAT_R8G8B8A8_UNORM || dinfo[di].s != VK_SAMPLE_COUNT_1_BIT) return Z.img[di].sview;
+-    for (int i = 0; i < 48; i++) {
+-        if (!SD[i].used) {
+-            SD[i].used = 1, SD[i].di = di, SD[i].fmt = fmt;
+-            make_dummy(di, fmt, &DUMMY_STORAGE, &SD[i].image, &SD[i].alloc, &SD[i].view, &SD[i].sview);
+-            return SD[i].sview;
+-        }
+-        if (SD[i].di == di && SD[i].fmt == fmt) return SD[i].sview;
+-    }
+-    return Z.img[di].sview;
+-}
+-
+ static int fixed_peak_add(RcAdmissionVector *total, const RcAdmissionVector *part) {
+     for (unsigned d = 0; d < RC_ADMISSION_MAX_DOMAINS; d++) {
+         if (part->amount[d] > UINT64_MAX - total->amount[d]) return 0;
+         total->amount[d] += part->amount[d];
+     }
+     return 1;
++}
++
++static VkImageViewType res_view_type(uint16_t type);
++static int dummy_index(VkImageViewType type, int ms);
++
++#define SD_FORMATS (sizeof tex_format / sizeof *tex_format)
++typedef struct {
++    uint8_t shape, format;
++} StorageStandinKey;
++typedef struct {
++    StorageStandinKey key;
++    DrawDummyImage native;
++} StorageStandinItem;
++typedef struct {
++    StorageStandinItem items[DV_COUNT * SD_FORMATS];
++    unsigned count;
++    VkResult result;
++    RcVmaDependency dependency;
++} StorageStandinPlan;
++
++// These are device-lifetime descriptors. No image is replaced while a native set can still contain its view.
++// Inspect/publish under the texture lock. Planning and native materialization use the exclusive parked recorder.
++static DrawDummyImage SD[DV_COUNT][SD_FORMATS];
++static StorageStandinItem storage_unproven[DV_COUNT * SD_FORMATS];
++static unsigned storage_unproven_count;
++static uint64_t storage_unproven_sequence;
++
++static int storage_standin_key(int shape, int code, StorageStandinKey *key) {
++    if (shape < 0 || shape >= DV_COUNT || code < 0 || (unsigned)code >= SD_FORMATS) return 0;
++    // Fixed single-sample RGBA views have storage usage. The sampled-MS fixed image does not.
++    if (tex_format[code] == VK_FORMAT_R8G8B8A8_UNORM)
++        code = dinfo[shape].s == VK_SAMPLE_COUNT_1_BIT ? 0 : 25;
++    *key = (StorageStandinKey){(uint8_t)shape, (uint8_t)code};
++    return 1;
++}
++
++static VkImageView storage_dummy(int shape, int code) {
++    StorageStandinKey key;
++    if (!storage_standin_key(shape, code, &key)) return VK_NULL_HANDLE;
++    return key.format ? SD[key.shape][key.format].sview : Z.img[key.shape].sview;
++}
++
++static void storage_standin_destroy(VkCtx *c, DrawDummyImage *image) {
++    if (image->sview && image->sview != image->view) vkDestroyImageView(c->device, image->sview, NULL);
++    if (image->view) vkDestroyImageView(c->device, image->view, NULL);
++    if (image->image || image->alloc) resource_core_vma_destroy_image(c->vma, image->image, image->alloc);
++    *image = (DrawDummyImage){0};
++}
++
++static VkResult storage_standins_materialize(VkCtx *c, StorageStandinPlan *plan) {
++    const VmaAllocationCreateInfo device = {
++        .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
++        .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
++    };
++    RcVmaRequest request = {.producer = RC_BUDGET_TEXTURE, .required = 1};
++    VkImageCreateInfo images[DV_COUNT * SD_FORMATS];
++    VmaAllocationCreateInfo placement[DV_COUNT * SD_FORMATS];
++    RcAdmissionVector total = {{0}};
++    plan->dependency = (RcVmaDependency){0};
++    for (unsigned i = 0; i < plan->count; i++) {
++        StorageStandinKey key = plan->items[i].key;
++        VkImageCreateInfo image = dummy_image_info(key.shape, tex_format[key.format]);
++        image.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++        VkImageFormatProperties support;
++        VkResult result = vkGetPhysicalDeviceImageFormatProperties(c->phys, image.format, image.imageType,
++            image.tiling, image.usage, image.flags, &support);
++        if (result != VK_SUCCESS) return result;
++        if (!(support.sampleCounts & image.samples) || support.maxArrayLayers < image.arrayLayers)
++            return VK_ERROR_FORMAT_NOT_SUPPORTED;
++        images[i] = image;
++        RcAdmissionVector peak;
++        result = resource_core_vma_image_peak(&request, &images[i], &device, &placement[i], &peak);
++        if (result != VK_SUCCESS) return result;
++        if (!fixed_peak_add(&total, &peak)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++    }
++    RcBudgetTicket reservation = {0};
++    resource_core_budget_readiness(1, &plan->dependency.before);
++    plan->dependency.selected = 1;
++    plan->dependency.peak = total;
++    RcAdmissionStatus admitted = resource_core_budget_reserve(request.producer, 1, &total, &reservation);
++    if (admitted == RC_ADMISSION_REFUSED || admitted == RC_ADMISSION_NO_RECORDS) return VK_NOT_READY;
++    if (admitted != RC_ADMISSION_OK) return VK_ERROR_FEATURE_NOT_PRESENT;
++    request.peak_ticket = &reservation;
++    RcVmaDependency failed_placement = {0};
++    request.dependency = &failed_placement;
++    VkResult result = VK_SUCCESS;
++    for (unsigned i = 0; i < plan->count && result == VK_SUCCESS; i++) {
++        StorageStandinItem *item = &plan->items[i];
++        DrawDummyImage *image = &item->native;
++        result = resource_core_vma_create_image(&request, c->vma, &images[i], &placement[i],
++                                                &image->image, &image->alloc, NULL, NULL);
++        if (result == VK_SUCCESS && (!image->image || !image->alloc)) result = VK_ERROR_INITIALIZATION_FAILED;
++        if (result == VK_SUCCESS) {
++            unsigned shape = item->key.shape;
++            VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++                .image = image->image, .format = images[i].format,
++                .viewType = dinfo[shape].f ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : dinfo[shape].vt,
++                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, dinfo[shape].layers}};
++            result = vkCreateImageView(c->device, &view, NULL, &image->view);
++            if (result == VK_SUCCESS && !image->view) result = VK_ERROR_INITIALIZATION_FAILED;
++            if (result == VK_SUCCESS) image->sview = image->view;
++        }
++    }
++    plan->dependency.owner_full = failed_placement.owner_full;
++    if (resource_core_budget_cancel(&reservation) != RC_ADMISSION_OK)
++        rt_fatal("vk: typed storage stand-ins lost their allocation reservation");
++    return result;
++}
++
++static int storage_standins_parked(void *opaque) {
++    StorageStandinPlan *plan = opaque;
++    VkCtx *c = vk_ctx();
++    if (storage_unproven_count || !c) {
++        plan->result = VK_ERROR_INITIALIZATION_FAILED;
++        return 1;
++    }
++    plan->result = storage_standins_materialize(c, plan);
++    uint64_t sequence = 0, completed = 0;
++    if (plan->result == VK_SUCCESS && !vk_sync_stopping() && !vk_device_is_lost()) {
++        VkCommandBuffer cb = vk_upload_begin();
++        if (cb) sequence = vk_upload_recording_sequence(cb);
++        if (sequence)
++            for (unsigned i = 0; i < plan->count; i++)
++                dummy_image_clear(cb, plan->items[i].key.shape, plan->items[i].native.image, &DUMMY_STORAGE);
++        vk_upload_end();
++        if (sequence && vk_upload_flush(1) >= sequence) vk_upload_progress(NULL, &completed);
++        if (!sequence || completed < sequence) plan->result = VK_ERROR_INITIALIZATION_FAILED;
++    }
++    if (vk_device_is_lost() || vk_sync_stopping()) plan->result = VK_ERROR_DEVICE_LOST;
++    if (plan->result != VK_SUCCESS) {
++        if (sequence && completed < sequence) {
++            memcpy(storage_unproven, plan->items, plan->count * sizeof *plan->items);
++            storage_unproven_count = plan->count;
++            storage_unproven_sequence = sequence;
++        } else for (unsigned i = 0; i < plan->count; i++)
++            storage_standin_destroy(c, &plan->items[i].native);
++    }
++    return 1;
++}
++
++VkResult vk_exec_draw_storage_standins_prepare(VkExec *ex, const VkPipeInfo *selected, int allow_ordered) {
++    // Existing fully selected recipes are lookup-only. A required cold set has one transaction for every missing key.
++    uint8_t needed[DV_COUNT][SD_FORMATS] = {{0}};
++    unsigned count = 0;
++    int locked = 0;
++    for (uint32_t i = 0; i < selected->n_bindings; i++) {
++        const VkPipeBinding *binding = &selected->bindings[i];
++        if (binding->kind != GFX_RES_IMG || binding->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) continue;
++        if (!locked) {
++            vk_texture_lock();
++            locked = 1;
++        }
++        const GfxShaderRes *r = binding->res;
++        StorageStandinKey key;
++        if (!storage_standin_key(dummy_index(res_view_type(r->type), (r->type & 0x200) != 0), r->format, &key)) {
++            vk_texture_unlock();
++            return VK_ERROR_FORMAT_NOT_SUPPORTED;
++        }
++        if (key.format && !SD[key.shape][key.format].sview && !needed[key.shape][key.format]) {
++            needed[key.shape][key.format] = 1;
++            count++;
++        }
++    }
++    if (locked) vk_texture_unlock();
++    if (!count) return VK_SUCCESS;
++    if (!allow_ordered) return VK_NOT_READY;
++
++    StorageStandinPlan plan = {0};
++    for (int shape = 0; shape < DV_COUNT; shape++)
++        for (unsigned format = 1; format < SD_FORMATS; format++)
++            if (needed[shape][format])
++                plan.items[plan.count++].key = (StorageStandinKey){(uint8_t)shape, (uint8_t)format};
++    uint64_t observed_prior = 0;
++    for (;;) {
++        VkSyncProgressResult progress = vk_exec_graphics_progress_prepare(ex, storage_standins_parked, &plan);
++        if (progress == VK_SYNC_PROGRESS_UNAVAILABLE) return VK_NOT_READY;
++        if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT) {
++            // A cleared but unpublished set can be destroyed once its upload is known complete.
++            if (plan.result == VK_SUCCESS)
++                for (unsigned i = 0; i < plan.count; i++) storage_standin_destroy(vk_ctx(), &plan.items[i].native);
++            return VK_ERROR_DEVICE_LOST;
++        }
++        if (plan.result == VK_SUCCESS) {
++            vk_texture_lock();
++            for (unsigned i = 0; i < plan.count; i++) {
++                StorageStandinItem *item = &plan.items[i];
++                DrawDummyImage *entry = &SD[item->key.shape][item->key.format];
++                if (entry->image || !item->native.sview) rt_fatal("vk: typed storage stand-in publication changed during prepare");
++                *entry = item->native;
++            }
++            vk_texture_unlock();
++            return VK_SUCCESS;
++        }
++        progress = vk_exec_texture_capacity(ex, &plan.dependency, plan.result, NULL, NULL, &observed_prior);
++        if (progress != VK_SYNC_PROGRESS_COMPLETE)
++            return progress == VK_SYNC_PROGRESS_STOPPED ? VK_ERROR_DEVICE_LOST : plan.result;
++    }
++}
++
++static void storage_standins_shutdown(VkCtx *c) {
++    uint64_t completed = 0;
++    if (storage_unproven_count) vk_upload_progress(NULL, &completed);
++    if (storage_unproven_count && completed < storage_unproven_sequence)
++        rt_fatal("vk: cannot retire typed storage stand-ins without actual upload completion");
++    for (unsigned i = 0; i < storage_unproven_count; i++)
++        storage_standin_destroy(c, &storage_unproven[i].native);
++    storage_unproven_count = 0;
++    storage_unproven_sequence = 0;
++    for (int shape = 0; shape < DV_COUNT; shape++)
++        for (unsigned format = 1; format < SD_FORMATS; format++)
++            storage_standin_destroy(c, &SD[shape][format]);
+ }
+ 
+ static void fixed_draw_destroy(VkCtx *c, const FixedDrawResources *resources) {
+@@ -1585,12 +1767,7 @@
+     VkCtx *c = vk_ctx();
+     if (!c) return;
+     twins_release(c);
+-    for (int i = 0; i < 48 && SD[i].used; i++) {
+-        if (SD[i].sview != SD[i].view) vkDestroyImageView(c->device, SD[i].sview, NULL);
+-        vkDestroyImageView(c->device, SD[i].view, NULL);
+-        vmaDestroyImage(c->vma, SD[i].image, SD[i].alloc);
+-    }
+-    memset(SD, 0, sizeof SD);
++    storage_standins_shutdown(c);
+     nvn_hm_clear(&binding_recipes, NULL);
+     for (size_t i = 0; i < BIND_FAMILY_BUCKETS; i++) {
+         BindingFamily *f = binding_families[i];

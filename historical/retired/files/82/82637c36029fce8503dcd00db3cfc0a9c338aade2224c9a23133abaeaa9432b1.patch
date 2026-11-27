@@ -1,0 +1,669 @@
+*** Begin Patch
+*** Update File: E:/OOT Remake Recomp Project/.worktrees/resource-path/runtime/vk_texture.c
+@@
+ };
+ 
++typedef struct TextureRegistration TextureRegistration;
+ typedef struct Tex {
+     VkTexImage pub;               // first: vk_texture_get hands out &pub
+@@
+     RcRegistrySourceAccess source_access;
+     TextureSourceMapping *source_mapping;
++    TextureRegistration *source_registrations;
+     RcRegistryReadObservation source_vector_read;
+     uint8_t source_canonical, source_mapping_pins;
+@@
+     uint64_t source_dirty_visit; // deduplicates one bounded source-notification drain across aliases
+     uint64_t schedule_dirty_visit;
++    uint64_t source_registration_visit, schedule_registration_visit;
+     TextureBindingProof binding_proof;
+     TextureBindingProof pool_binding_proof;
+@@
+     TextureFlat3D *flat3d;        // at most one current immutable derived instance per requested source layer
+ } Tex;
+-
+-typedef struct TextureRegistration TextureRegistration;
+ 
+ // A slot keeps what vk_texture_by_id resolved for it, so a draw binding skips the key lookup and the address chain: the
+@@
+ static int source_spans_init(Tex *e);
+ static void source_registration_release(Tex *e);
++static void texture_registration_source_clear(Tex *e);
++static Tex *texture_registration_source(const TexSlot *s);
++static void texture_registration_source_dirty(Tex *e, void (*visit)(int, void *), void *arg);
++static void slot_result_view(const TexSlot *s, const Tex *e, view_t *view, int *has_view);
++static int source_access_matches(const Tex *e,RcRegistryHandle handle);
+ static int source_observe(Tex *e, const TextureSourceStamp *prior, TextureSourceObservation *out);
+ static void source_commit(Tex *e, const TextureSourceStamp *stamp, int same_contents);
+@@
+                         d->format, w, h, depth, d->target, levels, layers);
+             content_source_discard(e);
++            source_registration_release(e);
+             free(e->source_spans);
+             mem_backing_release(&e->image_host_backing);
+@@
+     const TexSlot *s = &tslots[id];
+     // A stale association is covered by the descriptor-token history, not by dereferencing its retired Tex.
+-    if (s->used && s->cgen == agen[sinfo[id] & 0xffff] && s->ce == e) visit(id, arg);
++    if (s->used && !texture_registration_source(s) && s->cgen == agen[sinfo[id] & 0xffff] && s->ce == e) visit(id, arg);
+ }
+ 
+@@
+             if (!address) continue;
+             for (Tex *e = nvn_hm_get(&by_addr, &address); e; e = e->next_at) {
+-                if (e->source_dirty_visit == round || e->pub.addr != address) continue;
++                if (e->pub.addr != address) continue;
++                if (e->source_registrations && e->source_registration_visit != round &&
++                    change->object_serial == e->t.serial && source_access_matches(e, change->handle)) {
++                    e->source_registration_visit = round;
++                    texture_registration_source_dirty(e, visit, arg);
++                }
++                if (e->source_dirty_visit == round) continue;
+                 // entry_of can replace the source serial, size or lease before this drain while a pool
+                 // member still carries the earlier receipt. Invalidate resolved associations at that start
+@@
+             if (!address) continue;
+             for (Tex *e = nvn_hm_get(&by_addr, &address); e; e = e->next_at) {
+-                if (e->schedule_dirty_visit == round || e->pub.addr != address) continue;
++                if (e->pub.addr != address) continue;
++                if (e->source_registrations && e->schedule_registration_visit != round &&
++                    change->object_serial == e->t.serial && source_access_matches(e, change->handle)) {
++                    e->schedule_registration_visit = round;
++                    texture_registration_source_dirty(e, visit, arg);
++                }
++                if (e->schedule_dirty_visit == round) continue;
+                 e->schedule_dirty_visit = round;
+                 if (!slot_next || !sinfo) continue;
+@@
+ 
+ static void destroy_tex(Tex *e) {
++    texture_registration_source_clear(e);
+     if (e->retiring) retire_remove(e);
+     pool_unlist(e);
+@@
+ 
+ static void source_registration_release(Tex *e) {
++    texture_registration_source_clear(e);
+     source_mapping_free(e->source_mapping);
+     e->source_mapping=NULL;
+@@
+ 
+ static const Tex *texture_source_entry_locked(int id) {
+-    if (id < 0) return NULL;
++    if (id < 0 || id >= ntslots || !tslots[id].used) return NULL;
+     const TexSlot *slot = &tslots[id];
++    const Tex *current = texture_registration_source(slot);
++    if (current) return current;
+     const Tex *e = slot->cgen == agen[sinfo[id] & 0xffff] ? slot->ce : NULL;
+     if (!e || e->t.serial != slot->t.serial) {
+@@
+ // cannot clobber src's bytes before they are read. 0 when no replay is recording (e is then not initialised yet).
+ static int alias_copy(Tex *e, const Tex *src) {
++    texture_registration_source_clear(e);
+     e->material_writable = 1;
+     if (!content_write_begin(e, 0)) return 0;
+@@
+     Tex *e = (Tex *)img;
+     if (e->material && vk_exec_turn_due()) { tex_deferred = 1; return NULL; }
++    texture_registration_source_clear(e);
+     e->material_writable = 1;
+     if (!content_write_begin(e, 1)) return NULL;
+@@
+ 
+ static void mark_released(Tex *e) {   // tex_lock held; e is not released
++    texture_registration_source_clear(e);
+     compatibility_invalidate(e);
+     e->upload_mapping = 0;
+@@
+ // could replace the destination or upload old CPU bytes over the GPU result that the command will produce.
+ static void gpu_written_prepared(Tex *e) {
++    texture_registration_source_clear(e);
+     if (!++e->content_revision) rt_fatal("vk: texture content revision exhausted");
+     resource_image_written((uint64_t)(uintptr_t)e->pub.image, e->pub.addr);
+@@
+     const TexSlot *s = &tslots[id];
+     *view = s->v; *has_view = s->has_view;
++    const Tex *source = texture_registration_source(s);
++    if (source) {
++        *out = shader_metadata_of(&source->pub);
++        slot_result_view(s, source, view, has_view);
++        return 1;
++    }
+     if (s->ce && s->cgen == agen[sinfo[id] & 0xffff] && !s->ce->pub.gone) {
+         *out = shader_metadata_of(&s->ce->pub);
+@@
+ }
+ 
++static int source_binding_receipt(Tex *e, RcRegistryPosition *next_write) {
++    if (!source_binding_current(e)) { binding_path.ordinary_refused++; return 0; }
++    RcRegistryPosition edge = source_latest_read(e).next_write;
++    // An aggregate ends before the next producer's read phase, where writable view checks run.
++    if (rc_registry_position_valid(edge)) {
++        if (edge.ordinal <= 1) { binding_path.ordinary_refused++; return 0; }
++        edge.ordinal--;
++    }
++    RcRegistryPosition sealed = rc_registry_sealed_deadline(source_latest_read(e).sealed_through);
++    if (!rc_registry_position_valid(sealed)) { binding_path.ordinary_refused++; return 0; }
++    if (!rc_registry_position_valid(edge) || rc_registry_position_compare(sealed, edge) < 0) edge = sealed;
++    if (next_write) *next_write = edge;
++    binding_path.ordinary++;
++    return VK_TEXTURE_BINDING_SOURCE;
++}
++
+ int vk_texture_binding_receipt_locked(int id, VkImage expected, RcRegistryPosition *next_write) {
+     binding_path.calls++;
+@@
+     if (direct) { binding_path.direct_gpu++; return 1; }
+     if (!e->uploaded) { binding_path.not_ready++; return 0; }
+-    if (source_binding_ordered(e)) {
+-        if (!source_binding_current(e)) { binding_path.ordinary_refused++; return 0; }
+-        RcRegistryPosition edge = source_latest_read(e).next_write;
+-        // Ordinary sampled inputs exclude their command's writable aliases. Stop an aggregate at the producer's
+-        // read phase, before its write phase; otherwise reuse would skip source_binding_current's alias guard.
+-        if (rc_registry_position_valid(edge)) {
+-            if (edge.ordinal <= 1) { binding_path.ordinary_refused++; return 0; }
+-            edge.ordinal--;
+-        }
+-        RcRegistryPosition sealed = rc_registry_sealed_deadline(source_latest_read(e).sealed_through);
+-        if (!rc_registry_position_valid(sealed)) { binding_path.ordinary_refused++; return 0; }
+-        if (!rc_registry_position_valid(edge) || rc_registry_position_compare(sealed, edge) < 0) edge = sealed;
+-        if (next_write) *next_write = edge;
+-        binding_path.ordinary++;
+-        return VK_TEXTURE_BINDING_SOURCE;
+-    }
++    if (source_binding_ordered(e)) return source_binding_receipt(e, next_write);
+     if (e->source_canonical) return 0;
+     if (source_binding_compat_receipt(e, next_write)) { binding_path.compatibility++; return VK_TEXTURE_BINDING_SOURCE; }
+@@
+ }
+ 
+-static int texture_read_key_current(VkTextureReadKey key, VkImage expected) {
+-    if (!key.registration || key.native_slot < 0 || key.native_slot >= ntslots) return 0;
++static const TexSlot *texture_read_key_slot(VkTextureReadKey key) {
++    if (!key.registration || key.native_slot < 0 || key.native_slot >= ntslots) return NULL;
+     const TexSlot *slot = &tslots[key.native_slot];
+     return slot->used && slot->pool_owner == vk_exec_texture_pool() && slot->registration &&
+         slot->registration->handle.id == key.registration &&
+-        slot->registration->publication <= vk_texture_registration_publication() && slot->ce &&
+-        slot->cgen == agen[sinfo[key.native_slot] & 0xffff] && slot->ce->t.serial == slot->registration->descriptor.serial &&
+-        (!key.canonical || (slot->ce->source_canonical && !slot->ce->material_writable &&
+-          !slot->ce->pub.gpu_owned && slot->ce->pub.image == expected));
++        slot->registration->publication <= vk_texture_registration_publication() ? slot : NULL;
++}
++
++static Tex *texture_read_key_source(const TexSlot *slot, VkImage expected) {
++    Tex *e = texture_registration_source(slot);
++    if (!e || !expected || e->pub.image != expected || !source_private_sample(e) || !e->source_canonical ||
++        e->t.serial != slot->registration->descriptor.serial || e->released || e->retiring ||
++        e->up_retry || !e->uploaded) return NULL;
++    return e;
++}
++
++static int texture_read_key_compatibility(const TexSlot *slot, int native_slot) {
++    return slot->ce && slot->cgen == agen[sinfo[native_slot] & 0xffff] &&
++        slot->ce->t.serial == slot->registration->descriptor.serial;
+ }
+ 
+ int vk_texture_resolved_receipt_locked(VkTextureReadKey key, VkImage expected, RcRegistryPosition *next_write) {
+-    if (!texture_read_key_current(key, expected)) return 0;
+-    int proof = vk_texture_binding_receipt_locked(key.native_slot, expected, next_write);
+-    return !key.canonical || proof == VK_TEXTURE_BINDING_SOURCE ? proof : 0;
++    const TexSlot *slot = texture_read_key_slot(key);
++    if (!slot) return 0;
++    if (!key.canonical)
++        return texture_read_key_compatibility(slot, key.native_slot) ?
++            vk_texture_binding_receipt_locked(key.native_slot, expected, next_write) : 0;
++    Tex *e = texture_read_key_source(slot, expected);
++    if (!e) return 0;
++    binding_path.calls++;
++    if (next_write) *next_write = (RcRegistryPosition){0};
++    return source_binding_receipt(e, next_write);
+ }
+ 
+@@
+ // prefix. The inner source proof stays finite; other consumers must not use this certificate without that
+ // subscription, the aggregate open-position gate, and independent native descriptor lifetime ownership.
+-int vk_texture_binding_schedule_locked(int id, VkImage expected, RcRegistryPosition *next_read) {
+-    int proof = vk_texture_binding_receipt_locked(id, expected, next_read);
+-    if (!proof || !(proof & VK_TEXTURE_BINDING_SOURCE) || (proof & VK_TEXTURE_BINDING_LEGACY)) return proof;
+-    Tex *e = tslots[id].ce; // The finite receipt validated this current association under the texture lock.
++static int texture_binding_schedule(Tex *e, VkImage expected, RcRegistryPosition *next_read, int proof) {
+     if (!from_storage(e) || e->pub.gpu_owned) return proof; // A flat-3D physical copy keeps its operation boundary.
+     RcRegistryPosition position = vk_exec_resource_position();
+@@
+ }
+ 
++int vk_texture_binding_schedule_locked(int id, VkImage expected, RcRegistryPosition *next_read) {
++    int proof = vk_texture_binding_receipt_locked(id, expected, next_read);
++    if (proof != VK_TEXTURE_BINDING_SOURCE) return proof;
++    return texture_binding_schedule(tslots[id].ce, expected, next_read, proof);
++}
++
+ int vk_texture_resolved_schedule_locked(VkTextureReadKey key, VkImage expected, RcRegistryPosition *next_read) {
+-    if (!texture_read_key_current(key, expected)) return 0;
+-    int proof = vk_texture_binding_schedule_locked(key.native_slot, expected, next_read);
+-    return !key.canonical || proof == VK_TEXTURE_BINDING_SOURCE ? proof : 0;
++    const TexSlot *slot = texture_read_key_slot(key);
++    if (!slot) return 0;
++    if (!key.canonical)
++        return texture_read_key_compatibility(slot, key.native_slot) ?
++            vk_texture_binding_schedule_locked(key.native_slot, expected, next_read) : 0;
++    Tex *e = texture_read_key_source(slot, expected);
++    if (!e) return 0;
++    binding_path.calls++;
++    if (!source_binding_receipt(e, next_read)) return 0;
++    return texture_binding_schedule(e, expected, next_read, VK_TEXTURE_BINDING_SOURCE);
+ }
+ 
+@@
+ }
+ 
+-static void sample_result(const TexSlot *s, VkTextureSample *out) {
+-    out->image = &s->ce->pub;
+-    out->view = s->cview;
+-    out->has_view = s->chas_view;
+-    out->canonical = s->ce->source_canonical;
+-    resource_bridge.canonical_ready += s->ce->source_canonical;
++static void sample_result(const TexSlot *s, const Tex *e, VkTextureSample *out) {
++    out->image = &e->pub;
++    out->canonical = texture_registration_source(s) == e;
++    if (out->canonical) {
++        slot_result_view(s, e, &out->view, &out->has_view);
++        resource_bridge.canonical_ready++;
++    } else {
++        out->view = s->cview;
++        out->has_view = s->chas_view;
++    }
+ }
+ 
+@@
+     }
+     const TexSlot *s = &tslots[id];
+-    // A stale cached pointer must not be dereferenced: another entry in its address bucket may have been freed.
+-    if (!s->ce || s->cgen != agen[sinfo[id] & 0xffff]) return VK_TEXTURE_SAMPLE_PREPARE;
+-    if (!s->sample_owned) return VK_TEXTURE_SAMPLE_PREPARE;
+-    Tex *e = s->ce;
++    Tex *owned = texture_registration_source(s);
++    // Legacy pointers are valid only while their address generation still agrees.
++    if (!owned && (!s->sample_owned || !s->ce || s->cgen != agen[sinfo[id] & 0xffff]))
++        return VK_TEXTURE_SAMPLE_PREPARE;
++    Tex *e = owned ? owned : s->ce;
+     if (e->t.serial != s->t.serial) return VK_TEXTURE_SAMPLE_PREPARE;
++    if (!owned && e->source_canonical && source_private_sample(e)) return VK_TEXTURE_SAMPLE_PREPARE;
+     if (!sample_entry_eligible(e)) {
+         resource_path.fallback++;
+@@
+     }
+     if (e->released || e->retiring || !e->uploaded || !e->pub.image || e->up_retry ||
+-        e->checked != submit_epoch || s->cepoch != submit_epoch || source_mapping_due(e)) return VK_TEXTURE_SAMPLE_PREPARE;
++        e->checked != submit_epoch || (!owned && s->cepoch != submit_epoch) || source_mapping_due(e))
++        return VK_TEXTURE_SAMPLE_PREPARE;
+     if (source_binding_ordered(e)) {
+         if (!source_binding_current(e)) return VK_TEXTURE_SAMPLE_PREPARE;
+     } else if (!source_binding_compat_current(e))
+         return VK_TEXTURE_SAMPLE_PREPARE;
+-    sample_result(s, out);
++    sample_result(s, e, out);
+     resource_path.ready++;
+     return VK_TEXTURE_SAMPLE_READY;
+@@
+     }
+     TexSlot *s = &tslots[id];
+-    uint32_t gen = agen[sinfo[id] & 0xffff];
+-    Tex *e = s->ce && s->cgen == gen ? s->ce : NULL;
+-    int own_identity = e && s->sample_owned;
++    Tex *e = texture_registration_source(s);
++    int own_identity = e != NULL;
++    if (!e && s->ce && s->cgen == agen[sinfo[id] & 0xffff]) {
++        e = s->ce;
++        own_identity = s->sample_owned;
++    }
+     if (!e) {
+         TexKey key;
+@@
+     // the address generation after preparation, never the value observed before allocation/conversion.
+     if (s->cepoch != submit_epoch) round_checks++;
+-    s->ce = e;
+-    s->sample_owned = 1;
+-    s->cgen = agen[sinfo[id] & 0xffff];
++    if (texture_registration_source_attach(s, e)) {
++        s->ce = NULL;
++        s->sample_owned = 0;
++    } else {
++        s->ce = e;
++        s->sample_owned = 1;
++        s->cgen = agen[sinfo[id] & 0xffff];
++        int has_view;
++        slot_result_view(s, e, &s->cview, &has_view);
++        s->chas_view = (uint8_t)has_view;
++    }
+     s->cepoch = submit_epoch;
+-    int has_view;
+-    slot_result_view(s, e, &s->cview, &has_view);
+-    s->chas_view = (uint8_t)has_view;
+     s->cheld = 0;
+     s->cwant = 0;
+     s->absent_mapping = s->absent_protection = 0;
+-    sample_result(s, out);
++    sample_result(s, e, out);
+     return VK_TEXTURE_SAMPLE_READY;
+ }
+@@
+         out->image = texture_by_slot_locked(native, &out->view, &out->has_view, &result);
+         out->canonical = result == VK_TEXTURE_SAMPLE_READY && out->image && out->image->image &&
+-                         !(flags & VK_TEXTURE_READ_FORCE_COMPAT);
++                         !(flags & VK_TEXTURE_READ_FORCE_COMPAT) &&
++                         texture_registration_source_attach(&tslots[native], (Tex *)out->image);
+     }
+     if (result == VK_TEXTURE_SAMPLE_READY) out->registration = texture_slot_registration(native);
+@@
+ static int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t *mem, int write) {
+     if (write) {
++        texture_registration_source_clear(e);
+         e->material_writable = 1;
+         if (!content_write_begin(e, 1)) {
+@@
+     vk_dlaa_hud_write(img->image);
+     Tex *e = (Tex *)img;   // pub is the first member
++    texture_registration_source_clear(e);
+     if (!++e->content_revision) rt_fatal("vk: texture content revision exhausted");
+     e->material_writable = 1;
+*** Update File: E:/OOT Remake Recomp Project/.worktrees/resource-path/runtime/vk_texture_registrations.h
+@@
+ struct TextureRegistration {
+     TextureRegistration *retired_next;
++    Tex *source;
++    TextureRegistration *source_next, **source_previous;
+     RcRegistryHandle handle;
+     RcRegistryCapture retained_record;
+@@
+     VkTexImage exact, selected;
+     uint64_t selected_instance;
++    int native_slot;
+     uint8_t has_view, has_exact_view, has_selected_view;
+ };
+@@
+ typedef struct { uint64_t owner; int logical; } TextureRegistrationChange;
+ static TextureRegistrationChange texture_registration_slots[TEXTURE_REGISTRATION_CHANGES];
++
++static Tex *texture_registration_source(const TexSlot *slot) {
++    return slot->registration ? slot->registration->source : NULL;
++}
++
++static void texture_registration_source_unlink(TextureRegistration *record) {
++    if (!record->source) return;
++    *record->source_previous = record->source_next;
++    if (record->source_next) record->source_next->source_previous = record->source_previous;
++    record->source = NULL;
++    record->source_next = NULL;
++    record->source_previous = NULL;
++}
++
++// The registration owns logical selection. Contents, current mapping and the native instance
++// have separate proof and lifetime checks at the actual consumer.
++static int texture_registration_source_attach(const TexSlot *slot, Tex *e) {
++    TextureRegistration *record = slot->registration;
++    if (!record || !e->source_canonical || !e->source_mapping || !source_private_sample(e) ||
++        e->released || record->descriptor.serial != e->t.serial || record->descriptor.L.size != e->t.L.size)
++        return 0;
++    if (record->source == e) return 1;
++    TexKey key;
++    make_key(&record->descriptor, &key);
++    if (memcmp(&e->key, &key, sizeof key)) return 0;
++    texture_registration_source_unlink(record);
++    record->source = e;
++    record->source_previous = &e->source_registrations;
++    record->source_next = e->source_registrations;
++    if (record->source_next) record->source_next->source_previous = &record->source_next;
++    e->source_registrations = record;
++    return 1;
++}
++
++static void texture_registration_source_clear(Tex *e) {
++    if (!e->source_registrations) return;
++    do {
++        TextureRegistration *record = e->source_registrations;
++        dirty_push((uint32_t)record->native_slot);
++        texture_registration_source_unlink(record);
++    } while (e->source_registrations);
++    slots_gen++;
++}
++
++static void texture_registration_source_dirty(Tex *e, void (*visit)(int, void *), void *arg) {
++    for (TextureRegistration *record = e->source_registrations; record; record = record->source_next)
++        visit(record->native_slot, arg);
++}
+ 
+ static uint64_t texture_registration_key(uint64_t pool, uint32_t slot) {
+@@
+         }
+     }
+-    if (slot->sample_owned && slot->ce && slot->cgen == agen[sinfo[id] & 0xffff]) {
+-        const Tex *entry = slot->ce;
++    const Tex *entry = record->source;
++    if (!entry && slot->sample_owned && slot->cgen == agen[sinfo[id] & 0xffff]) entry = slot->ce;
++    if (entry) {
+         if (entry->t.serial == record->descriptor.serial && entry->material && entry->material_version.id &&
+             entry->uploaded && !entry->up_retry && entry->pub.image && !entry->pub.gpu_owned && !entry->pub.skip &&
+             entry->pub.type == VK_IMAGE_TYPE_2D && content_use_image_find(entry->pub.image)) {
+-            *view = slot->cview;
+-            *has_view = (uint8_t)slot->chas_view;
++            if (record->source) {
++                int has_current_view;
++                slot_result_view(slot, entry, view, &has_current_view);
++                *has_view = has_current_view != 0;
++            } else {
++                *view = slot->cview;
++                *has_view = slot->chas_view;
++            }
+             return &entry->pub;
+         }
+@@
+ static void texture_registration_queue_retirement(TextureRegistration *old) {
+     if (!old) return;
++    texture_registration_source_unlink(old);
+     if (texture_retired_registration_tail) texture_retired_registration_tail->retired_next = old;
+     else texture_retired_registration = old;
+@@
+     if (!record) rt_fatal("vk: texture registration payload allocation failed");
+     record->descriptor = *t;
++    record->native_slot = id;
+     if (view) { record->view = *view; record->has_view = 1; }
+     RcSourceRange range = {RC_GUEST_COMPATIBILITY_BACKING, (uint64_t)(uintptr_t)t->mem, t->L.size};
+@@
+     if (id < 0 || id >= ntslots || !tslots[id].registration) return;
+     TexSlot *slot = &tslots[id];
+-    const Tex *entry = slot->ce;
++    TextureRegistration *record = slot->registration;
++    const Tex *entry = record->source ? record->source : slot->ce;
+     const TextureMaterialInstance *instance = content_use_image_find(image->image);
+     if (!instance || !entry || &entry->pub != image || entry->t.serial != slot->t.serial ||
+         !entry->material_version.id || !entry->uploaded || entry->up_retry) return;
+-    TextureRegistration *record = slot->registration;
+     record->selected = *image;
+     record->selected_view = *view;
+@@
+     vk_texture_publication_release(texture_registration_images);
+     texture_registration_images = NULL;
+-    for (int i = 0; i < ntslots; ++i) free(tslots[i].registration);
++    for (int i = 0; i < ntslots; ++i) {
++        TextureRegistration *record = tslots[i].registration;
++        if (record) texture_registration_source_unlink(record);
++        free(record);
++        tslots[i].registration = NULL;
++    }
+     while (texture_retired_registration) {
+         TextureRegistration *retired = texture_retired_registration;
+*** Update File: E:/OOT Remake Recomp Project/.worktrees/resource-path/runtime/vk_exec_draw.c
+@@
+     int id = vk_texture_pool_logical_locked(PL.registration_pool, native);
+     PL.n_visit++;
+-    if (id >= d->n) return;
++    if (id < 0 || id >= d->n) return;
+     if(pool_association_install_existing((uint32_t)id,d->used))return;
+     uint64_t t = pool_slot_token(id);
+*** Update File: E:/OOT Remake Recomp Project/.worktrees/resource-path/tests/texture_resource_check.py
+@@
+ typedef struct { unsigned value; } view_t;
+ typedef struct { uint64_t addr; unsigned format; } TexKey;
+-typedef struct { void *mem; unsigned format, cpu; uint64_t serial; } tex_t;
++typedef struct { void *mem; unsigned format, cpu; uint64_t serial; struct { uint64_t size; } L; } tex_t;
+ typedef struct { unsigned mirrored,gpu_owned,gone,image; } VkTexImage;
++typedef struct TextureRegistration TextureRegistration;
+ typedef struct Tex { VkTexImage pub; TexKey key; tex_t t; unsigned sfill,superseded,overwritten;
+ void *material; unsigned ordered,current;struct {uint64_t id;} material_version;
++void *source_mapping;TextureRegistration *source_registrations;unsigned material_writable;
+ unsigned released,retiring,uploaded,up_retry,checked,touches,source_blocked,source_canonical; uint64_t checked_authority; struct Tex *next_at; } Tex;
+ static int source_binding_ordered(const Tex *e){return e->ordered;}
+@@
+ static uint64_t rc_registry_authority_epoch(void *r) { (void)r; return authority_epoch; }
+ typedef struct { Tex *ce; uint32_t cgen,cepoch; view_t cview; unsigned chas_view,used,has_view,finalized;
+-unsigned cheld,cwant,sample_owned; uint64_t absent_mapping,absent_protection; view_t v; tex_t t; } TexSlot;
++unsigned cheld,cwant,sample_owned; uint64_t absent_mapping,absent_protection; view_t v; tex_t t; TextureRegistration *registration; } TexSlot;
++struct TextureRegistration { Tex *source;TextureRegistration *source_next,**source_previous;tex_t descriptor;int native_slot; };
+ static TexSlot tslots[2]; static int ntslots=2;
++static TextureRegistration registrations[2];
+ static unsigned agen[2]={1,1},submit_epoch=1; static uint64_t sinfo[2]={0,1};
+ static Tex image,alias; static int by_key,by_addr;
+ static unsigned creates,uploads,deferred,fail_create,fail_upload,certificate,mutate_upload,round_checks;
+ static Tex *existing,*address_head; static int in_lookup;
++static unsigned slots_gen,key_lookups,dirty_slots;
+ static int tex_mirrored(const tex_t *t) { return t->cpu; }
+ static void make_key(const tex_t *t,TexKey *k) { memset(k,0,sizeof *k); k->addr=(uintptr_t)t->mem; k->format=t->format; }
+ static void *nvn_hm_get(const int *map,const void *key) {
+     if(map==&by_addr)return address_head;
++    key_lookups++;
+     return existing&&!memcmp(&existing->key,key,sizeof(TexKey))?existing:NULL;
+ }
+@@
+ static void slot_result_view(const TexSlot *s,const Tex *e,view_t *v,int *have) { (void)e; *v=s->v; *have=s->has_view; }
+ static void touch(Tex *e) { e->touches++; }
++static int source_private_sample(const Tex *e){return e->pub.mirrored && !e->pub.gpu_owned && !e->material_writable && !e->pub.gone;}
++static void dirty_push(uint32_t slot){dirty_slots|=1u<<slot;}
+ '''
+ HEADER = "\n".join(line for line in (ROOT / "runtime/texture_resource.h").read_text().splitlines()
+                    if not line.startswith("#"))
+-SAMPLE = SAMPLE_PREFIX + HEADER + section("SAMPLE") + r'''
++registrations = (ROOT / "runtime/vk_texture_registrations.h").read_text()
++REGISTRATION_SOURCE = registrations[registrations.index("static Tex *texture_registration_source("):
++                                   registrations.index("static uint64_t texture_registration_key(")]
++SAMPLE = SAMPLE_PREFIX + HEADER + REGISTRATION_SOURCE + section("SAMPLE") + r'''
+ static void reset(void) {
+     memset(tslots,0,sizeof tslots); memset(&image,0,sizeof image); memset(&alias,0,sizeof alias);
+     existing=address_head=NULL; creates=uploads=deferred=fail_create=fail_upload=certificate=mutate_upload=0;
++    memset(registrations,0,sizeof registrations);key_lookups=dirty_slots=slots_gen=0;
+     agen[0]=submit_epoch=1; round_checks=0;
+-    tslots[0]=(TexSlot){.used=1,.has_view=1,.v={7},.t={(void *)(uintptr_t)4096,3,1,100}};
++    tslots[0]=(TexSlot){.used=1,.has_view=1,.v={7},.t={(void *)(uintptr_t)4096,3,1,100,{64}}};
+ }
++static void collect_dirty(int slot,void *arg){*(unsigned *)arg|=1u<<slot;}
+ int main(void) {
+     VkTextureSample out; reset();
+@@
+     tslots[0].ce=(Tex *)(uintptr_t)1; agen[0]++;
+     assert(vk_texture_sample_query_locked(0,&out)==VK_TEXTURE_SAMPLE_PREPARE);
++    reset();
++    assert(vk_texture_sample_prepare_locked(0,&out)==VK_TEXTURE_SAMPLE_READY);
++    image.source_canonical=image.ordered=image.current=1;
++    image.source_mapping=&image;
++    registrations[0]=(TextureRegistration){.descriptor=tslots[0].t,.native_slot=0};
++    tslots[0].registration=&registrations[0];
++    assert(vk_texture_sample_prepare_locked(0,&out)==VK_TEXTURE_SAMPLE_READY&&out.canonical);
++    assert(registrations[0].source==&image && !tslots[0].ce && !tslots[0].sample_owned);
++    n=key_lookups; agen[0]++;tslots[0].ce=(Tex *)(uintptr_t)1;
++    assert(vk_texture_sample_query_locked(0,&out)==VK_TEXTURE_SAMPLE_READY && out.image==&image.pub);
++    assert(out.view.value==7&&key_lookups==n);
++    image.current=0;
++    assert(vk_texture_sample_query_locked(0,&out)==VK_TEXTURE_SAMPLE_PREPARE&&key_lookups==n);
++    image.current=1;image.pub.image=0;image.material=&image;
++    assert(vk_texture_sample_query_locked(0,&out)==VK_TEXTURE_SAMPLE_PREPARE);
++    assert(vk_texture_sample_prepare_locked(0,&out)==VK_TEXTURE_SAMPLE_READY&&out.canonical&&key_lookups==n);
++    tslots[1]=tslots[0];registrations[1]=(TextureRegistration){.descriptor=tslots[1].t,.native_slot=1};
++    tslots[1].registration=&registrations[1];
++    assert(texture_registration_source_attach(&tslots[1],&image));
++    unsigned visited=0;
++    texture_registration_source_dirty(&image,collect_dirty,&visited);assert(visited==3);
++    texture_registration_source_unlink(&registrations[0]);assert(!registrations[0].source);
++    visited=0;texture_registration_source_dirty(&image,collect_dirty,&visited);assert(visited==2);
++    texture_registration_source_clear(&image);assert(!image.source_registrations && !registrations[1].source);
++    assert(dirty_slots==2&&slots_gen==1);
++    image.material_writable=1;
++    assert(!texture_registration_source_attach(&tslots[0],&image));
++    image.material_writable=0;image.t.serial++;
++    assert(!texture_registration_source_attach(&tslots[0],&image));
+     puts("texture query/preparation/use: passed"); return 0;
+ }
+*** Update File: E:/OOT Remake Recomp Project/.worktrees/resource-path/tests/resource_binding_receipt_check.py
+@@
+ typedef struct { struct { uint64_t size; } L; int mirrored; unsigned pool_flags; uint64_t serial; } tex_t;
+ typedef struct {uint64_t registration;int native_slot;uint8_t canonical,refused;} VkTextureReadKey;
+-typedef struct {RcRegistryHandle handle;uint64_t publication;tex_t descriptor;} TextureRegistration;
++typedef struct {RcRegistryHandle handle;uint64_t publication;tex_t descriptor;struct Tex *source;} TextureRegistration;
+ typedef struct TextureFlat3D {
+     struct { VkImage image; int gone; } image;
+@@
+ static uint64_t vk_exec_texture_pool(void){return selected_pool;}
+ static int from_storage(const Tex *e){return e->storage;}
++static int source_private_sample(const Tex *e){return e->storage && !e->pub.gone && !e->pub.gpu_owned && !e->material_writable;}
++static Tex *texture_registration_source(const TexSlot *s){return s->registration?s->registration->source:NULL;}
+ static int tex_mirrored(const tex_t *t){return t->mirrored;}
+ static RcRegistryPosition vk_exec_resource_position(void){return position;}
+@@
+     selected.canonical=1;
+     assert(!vk_texture_resolved_receipt_locked(selected,7,&next)); // The exact provider withdrew qualified mode.
+-    e.source_canonical=1;
++    registration.source=&e;e.source_canonical=1;
++    // Qualified consumers validate the actual registration even with a dead old cache pointer at this bucket.
++    tslots[1].ce=(Tex *)(uintptr_t)1;agen[1]++;
+     assert(vk_texture_resolved_receipt_locked(selected,7,&next)==VK_TEXTURE_BINDING_SOURCE);
++    assert(!vk_texture_resolved_receipt_locked(selected,17,&next));
++    VkTextureReadKey earlier=selected;earlier.registration--;
++    assert(!vk_texture_resolved_receipt_locked(earlier,7,&next));
++    current=0;
++    assert(!vk_texture_resolved_receipt_locked(selected,7,&next));
++    current=1;
+     e.material_writable=1;
+     assert(!vk_texture_resolved_receipt_locked(selected,7,&next));
+@@
+     assert(!vk_texture_resolved_receipt_locked(selected,7,&next));
+     e.pub.gpu_owned=0;
+-    e.source_canonical=0;
++    e.source_canonical=0;registration.source=NULL;
++    tslots[1].ce=&e;tslots[1].cgen=agen[1];
+     assert(e.source_access._read.next_write.ordinal==5&&e.source_access._content.ordered.next_write.ordinal==99);
+     // A sealed READ phase is inclusive. Its exclusive boundary is the following ordinal, not this input itself.
+@@
+     assert(rc_registry_cpu_changed(registry,(RcSourceRange){1,100,1})==RC_REGISTRY_OK);
+     assert(!vk_texture_binding_schedule_locked(1,7,&next));
++
++    RcRegistrySourceAccess access[2]={0};
++    RcSourceRange intervals[2]={{3,100,32},{4,100,32}};
++    RcRegistrySourceProof source_proof[2];
++    for(unsigned i=0;i<2;i++) {
++        assert(rc_registry_source_access_acquire(registry,17,intervals[i],&access[i])==RC_REGISTRY_OK);
++    }
++    TextureSourceMapping backing={.access=access,.count=2};
++    assert(rc_registry_source_access_observe_extents(registry,access,2,1,position,source_proof)==RC_REGISTRY_OK);
++    assert(rc_registry_source_access_commit_extents(registry,access,source_proof,2,0,&changed)==RC_REGISTRY_OK);
++    e=(Tex){.pub={.image=18,.addr=100},.t={.L.size=64,.serial=17},.source_canonical=1,
++        .source_mapping=&backing,.storage=1,.uploaded=1};
++    assert(rc_registry_source_access_read_extents(registry,access,2,1,position,&e.source_vector_read)==RC_REGISTRY_OK);
++    registration=(TextureRegistration){.handle={78,1},.publication=2,.descriptor.serial=17,.source=&e};
++    tslots[1]=(TexSlot){.used=1,.ce=(Tex *)(uintptr_t)1,.cgen=0,.pool_owner=9,.registration=&registration};
++    selected=(VkTextureReadKey){.registration=78,.native_slot=1,.canonical=1};
++    assert(vk_texture_resolved_schedule_locked(selected,18,&next)==VK_TEXTURE_BINDING_SOURCE&&!next.scene);
++    assert(rc_registry_write_begin_at(registry,intervals[1],RC_REGISTRY_BUFFER,(RcRegistryPosition){1,9},&upcoming)==RC_REGISTRY_OK);
++    assert(vk_texture_resolved_schedule_locked(selected,18,&next)==VK_TEXTURE_BINDING_SOURCE&&next.ordinal==8);
++    assert(rc_registry_write_cancel(registry,upcoming)==RC_REGISTRY_OK);
++    assert(rc_registry_cpu_changed(registry,intervals[1])==RC_REGISTRY_OK);
++    assert(!vk_texture_resolved_schedule_locked(selected,18,&next));
+     rc_registry_destroy(registry);
+     puts("texture binding receipts: ordered boundaries, schedule certificates, exact finalized images, GPU contents and compatibility positions passed");
+@@
+ def main():
+     source = (ROOT / "runtime/vk_texture.c").read_text()
+-    start = source.index("int vk_texture_binding_receipt_locked(")
++    start = source.index("static int source_binding_receipt(")
+     end = source.index("static int source_binding_ready(Tex *e)", start)
+     compatibility_start = source.index("typedef struct {\n    RcRegistryBindingObservation observation;")
+*** End Patch

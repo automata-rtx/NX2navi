@@ -1,0 +1,22 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -3991,11 +3991,14 @@
+ 
+ static int gpa_dispatch_same(const GpaDispatchBinding *expected, const GpaDispatchBinding *current,
+                              const VkMemSpan *indirect, VkMemSpanCapture *argument) {
+-    return expected->shader == current->shader && expected->pipeline == current->pipeline &&
+-           expected->info == current->info && expected->selected == current->selected &&
+-           expected->native_argument == current->native_argument && !!indirect == !!expected->argument &&
+-           (!argument || expected->argument == argument) &&
+-           (!indirect || vk_mem_span_capture_current(expected->argument, indirect));
++    if (expected->shader != current->shader || expected->pipeline != current->pipeline ||
++        expected->info != current->info || expected->selected != current->selected ||
++        !!indirect != !!expected->argument) return 0;
++    // A previously exact input must reuse its actual receipt. A compatibility input may gain a native
++    // receipt now that its mirror is installed, provided both prove the same physical bytes and mapping.
++    if (expected->native_argument && expected->argument != argument) return 0;
++    return !indirect || (vk_mem_span_capture_current(expected->argument, indirect) &&
++                         (!argument || vk_mem_span_capture_current(argument, indirect)));
+ }
+ 
+ int vk_exec_gpa_dispatch_binding(VkExec *ex, const GfxShader *shader, VkPipeline pipeline, const VkPipeInfo *info,

@@ -1,0 +1,388 @@
+--- a/runtime/texture_resource.h
++++ b/runtime/texture_resource.h
+@@ -92,6 +92,10 @@
+     // Current independently placed GPU material with complete ordered native coverage.
+     int projected;
+ } VkTextureSample;
++
++// Temporary direct-sample failure observer. The caller holds the texture lock.
++void vk_texture_sample_failure_identity_locked(int logical, int native, int history,
++    const VkTextureSample *, RcRegistryPosition read);
+ 
+ // A historical READY sample carries its finalized registration and an immutable provider. No current native slot.
+ int vk_texture_history_sample_current_locked(int logical, uint64_t registration, VkImage image);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -13012,14 +13012,24 @@
+     return VK_EXEC_GRAPHICS_READY;
+ }
+ 
++typedef struct {
++    VkTextureSampleStatus initial;
++    int examined_alias, alias_result, required;
++} GraphicsDirectSampleRoute;
++
+ static VkTextureSampleStatus graphics_select_sample_locked(int logical, unsigned flags, VkTextureSample *sample,
+-    VkTextureAliasRead **alias, VkTexImage *alias_shape, VkTextureAliasFailure *failure) {
++    VkTextureAliasRead **alias, VkTexImage *alias_shape, VkTextureAliasFailure *failure, GraphicsDirectSampleRoute *route) {
+     VkTextureSampleStatus status = vk_texture_select_sample_locked(logical, flags, sample);
++    if (route) route->initial = status;
+     // These exact materials already carry ordered source proof.
+     if (status == VK_TEXTURE_SAMPLE_ABSENT || sample->historical ||
+         (status == VK_TEXTURE_SAMPLE_READY && (sample->canonical || sample->projected))) return status;
+     const unsigned options = flags & VK_TEXTURE_READ_LINEAR_RGBA8_VIEW ? VK_TEXTURE_ALIAS_SAMPLE_LINEAR_RGBA8_VIEW : 0;
+     int composed = vk_texture_alias_sample_capture_locked(logical, alias, sample, alias_shape, options, failure);
++    if (route) {
++        route->examined_alias = 1;
++        route->alias_result = composed;
++    }
+     if (composed < 0) return VK_TEXTURE_SAMPLE_UNAVAILABLE;
+     return composed > 0 ? VK_TEXTURE_SAMPLE_READY : status;
+ }
+@@ -13112,6 +13122,135 @@
+         return graphics_sample_failure(draw, VK_EXEC_GRAPHICS_INVALIDATED, VK_EXEC_PREPARATION_ATTACHMENT,
+                                        RC_REGISTRY_STALE, UINT32_MAX, UINT32_MAX, (RcInterval){0});
+     return VK_EXEC_GRAPHICS_READY;
++}
++
++static unsigned graphics_first_attachment_seed(const VkExecGraphicsDraw *draw) {
++    unsigned slot = 0;
++    while (slot < 9 && !draw->attachment_seeds[slot]) ++slot;
++    return slot;
++}
++
++static void direct_sample_failure_log(const VkExecGraphicsDraw *draw, const VkExecDispatch *dispatch,
++    int compatibility, const GfxShader *shader, const GfxShaderRes *resource, int nvn_stage,
++    int member, uint64_t handle, unsigned flags, int ordered, VkExecGraphicsResult outcome,
++    const char *gate, const GraphicsDirectSampleRoute *route, VkTextureSampleStatus status,
++    int expected_native, int history, const VkTextureSample *sample, const VkTextureAliasFailure *alias,
++    const VkTextureSampleRefusal *refused) {
++    const unsigned seed_slot = draw ? graphics_first_attachment_seed(draw) : 9;
++    if (!ordered || (outcome != VK_EXEC_GRAPHICS_UNAVAILABLE &&
++        (outcome != VK_EXEC_GRAPHICS_COMPAT || seed_slot == 9))) return;
++
++    const RcRegistryPosition read = draw ? draw->read_position : dispatch->read_position;
++    const uint64_t program = draw ? draw->program_serial : dispatch->program_serial;
++    const uint64_t publication = draw ? draw->registration : dispatch->registration;
++    const uint32_t opcode = draw ? draw->opcode : dispatch->opcode;
++    const GfxShaderRes *resources;
++    int reflected = -1;
++    const int count = gfx_shader_resources(shader, GFX_RES_TEX, &resources);
++    for (int i = 0; i < count; ++i) if (&resources[i] == resource) {
++        reflected = i;
++        break;
++    }
++    const uint64_t scene = read.scene, ordinal = read.ordinal;
++    const int logical = NVN_HANDLE_TEX(handle);
++    const uint8_t *key = gfx_shader_key(shader);
++    char shader_key[65];
++    if (key) {
++        static const char hex[] = "0123456789abcdef";
++        for (unsigned i = 0; i < 32; ++i) {
++            shader_key[2 * i] = hex[key[i] >> 4];
++            shader_key[2 * i + 1] = hex[key[i] & 15];
++        }
++        shader_key[64] = 0;
++    }
++    rt_log("vk: direct sample failure read=%llu/%llu program=%llu op=%u compatibility=%d gate=%s result=%d "
++        "stage=%d shader=%s reflected=%d set=%u binding=%u member=%d type=%#x slot=%d handle=%#llx "
++        "logical=%d draw-publication=%llu flags=%#x initial=%d alias=%s resolve=%s status=%d seed-veto=%d",
++        (unsigned long long)scene, (unsigned long long)ordinal, (unsigned long long)program,
++        opcode, compatibility, gate, outcome, nvn_stage, key ? shader_key : "unobserved",
++        reflected, (unsigned)resource->set, (unsigned)resource->binding, member, (unsigned)resource->type,
++        resource->slot + member, (unsigned long long)handle, logical, (unsigned long long)publication,
++        flags, route->initial,
++        !route->examined_alias ? "unobserved" : route->alias_result < 0 ? "refused" :
++            route->alias_result > 0 ? "captured" : "not-applicable",
++        route->required ? "required" : "unobserved", status, outcome == VK_EXEC_GRAPHICS_COMPAT && seed_slot < 9);
++    vk_texture_sample_failure_identity_locked(logical, expected_native, history, sample, read);
++
++    const VkTexImage *image = sample->image;
++    if (image) {
++        ViewKey view = {0};
++        const int has_recipe = image->image && texture_view_key(image, &sample->view, sample->has_view,
++            resource->type, 0, &view);
++        rt_log("vk: direct sample selected read=%llu/%llu logical=%d registration=%llu native=%d canonical=%d "
++            "projected=%d history=%d image=%p format=%u image-mips=%u image-layers=%u view=%s "
++            "recipe=%s view-type=%d view-format=%d view-mips=%d/%d view-layers=%d/%d",
++            (unsigned long long)scene, (unsigned long long)ordinal, logical, (unsigned long long)sample->registration,
++            sample->native_slot, sample->canonical, sample->projected, sample->historical, (void *)image->image,
++            (unsigned)image->format, image->levels, image->layers, sample->has_view ? "explicit" : "none",
++            has_recipe ? "available" : image->image ? "unavailable" : "unobserved",
++            has_recipe ? (int)view.type : -1, has_recipe ? (int)view.format : -1,
++            has_recipe ? (int)view.level0 : -1, has_recipe ? (int)view.levels : -1,
++            has_recipe ? (int)view.layer0 : -1, has_recipe ? (int)view.layers : -1);
++    } else {
++        rt_log("vk: direct sample selected read=%llu/%llu logical=%d registration=%llu native=%d "
++            "image=unobserved view=unobserved", (unsigned long long)scene, (unsigned long long)ordinal, logical,
++            (unsigned long long)sample->registration, sample->native_slot);
++    }
++    if (route->examined_alias && (alias->registration || alias->status || alias->coverage.gate || alias->raw_attempted)) {
++        const RcRegistryNativeImageFailure *coverage = &alias->coverage;
++        rt_log("vk: direct sample alias read=%llu/%llu logical=%d registration=%llu receiver-serial=%llu "
++            "image=%p phase=%d registry=%d layout=%s mapping=%llu backing=%llu offset=%#llx bytes=%#llx "
++            "coverage=%d cause=%d demand=%u winner=%#llx hold=%llu/%u winner-output=%llu/%llu "
++            "blocker=%llu/%u writer=%u/%u guard=%u blocker-output=%llu/%llu "
++            "blocker-range=%llu/%llu/%#llx/%#llx raw-status=%d raw-spans=%u raw-provider=%llu/%llu offset=%#llx",
++            (unsigned long long)scene, (unsigned long long)ordinal, logical, (unsigned long long)alias->registration,
++            (unsigned long long)alias->material_serial, (void *)alias->image,
++            alias->status ? (int)alias->phase : -1, alias->status ? (int)alias->status : -1,
++            alias->layout_gate ? alias->layout_gate : "unobserved",
++            (unsigned long long)alias->receiver.mapping, (unsigned long long)alias->receiver.range.backing,
++            (unsigned long long)alias->receiver.range.offset, (unsigned long long)alias->receiver.range.size,
++            coverage->gate ? (int)coverage->gate : -1, coverage->gate ? (int)coverage->cause : -1,
++            coverage->demand, (unsigned long long)coverage->selected.image,
++            (unsigned long long)coverage->selected.hold.id, coverage->selected.hold.index,
++            (unsigned long long)coverage->selected_output.scene, (unsigned long long)coverage->selected_output.ordinal,
++            (unsigned long long)coverage->blocker.id, coverage->blocker.index, coverage->writer_kind,
++            coverage->writer_state, coverage->guard_reason, (unsigned long long)coverage->blocking_output.scene,
++            (unsigned long long)coverage->blocking_output.ordinal, (unsigned long long)coverage->blocking_interval.mapping,
++            (unsigned long long)coverage->blocking_interval.range.backing,
++            (unsigned long long)coverage->blocking_interval.range.offset,
++            (unsigned long long)coverage->blocking_interval.range.size,
++            alias->raw_attempted ? (int)alias->raw_status : -1, alias->raw_spans,
++            (unsigned long long)alias->raw_origin.allocation, (unsigned long long)alias->raw_origin.incarnation,
++            (unsigned long long)alias->raw_origin.offset);
++    }
++    if (refused->stage) {
++        rt_log("vk: direct sample resolver read=%llu/%llu logical=%d cause=%s cause-recorded=%u cause-read=%llu/%llu "
++            "registry=%d registration=%llu material=%llu image=%p uploaded=%d retry=%llu "
++            "tracking=%u material-version=%llu payload=%llu provider=%d copy-version=%llu",
++            (unsigned long long)scene, (unsigned long long)ordinal, logical, refused->stage, refused->recorded,
++            (unsigned long long)refused->position.scene, (unsigned long long)refused->position.ordinal,
++            refused->recorded ? (int)refused->result : -1, (unsigned long long)refused->registration,
++            (unsigned long long)refused->material, (void *)refused->image, refused->material ? refused->uploaded : -1,
++            (unsigned long long)refused->upload_retry, refused->tracking_failure,
++            (unsigned long long)refused->material_version, (unsigned long long)refused->material_payload,
++            refused->material_payload ? refused->material_provider : -1, (unsigned long long)refused->source_copy_version);
++    }
++    for (unsigned slot = seed_slot; slot < 9; ++slot) {
++        const VkTextureAliasRead *seed = draw->attachment_seeds[slot];
++        if (!seed) continue;
++        const VkTexImage *target = vk_texture_alias_target_image(seed);
++        const VkTexImage *replacement = vk_texture_alias_target_replacement(seed);
++        uint32_t intervals = 0;
++        const RcInterval *range = vk_texture_alias_read_intervals(seed, &intervals);
++        rt_log("vk: direct sample LOAD seed read=%llu/%llu logical=%d attachment=%u target=%p replacement=%p "
++            "intervals=%u first-mapping=%llu first-backing=%llu first-offset=%#llx first-bytes=%#llx",
++            (unsigned long long)scene, (unsigned long long)ordinal, logical, slot,
++            (void *)(target ? target->image : VK_NULL_HANDLE), (void *)(replacement ? replacement->image : VK_NULL_HANDLE),
++            intervals, (unsigned long long)(intervals ? range[0].mapping : 0),
++            (unsigned long long)(intervals ? range[0].range.backing : 0),
++            (unsigned long long)(intervals ? range[0].range.offset : 0),
++            (unsigned long long)(intervals ? range[0].range.size : 0));
++    }
+ }
+ 
+ static VkExecGraphicsResult graphics_stage_samples(VkExec *ex, VkExecGraphicsDraw *draw,
+@@ -13144,9 +13283,11 @@
+                 VkTextureAliasRead *alias = NULL;
+                 VkTexImage alias_shape;
+                 VkTextureAliasFailure alias_failure = {0};
++                GraphicsDirectSampleRoute route = {.initial = VK_TEXTURE_SAMPLE_PREPARE};
+                 VkTextureSampleStatus status = restoring ? VK_TEXTURE_SAMPLE_PREPARE :
+-                    graphics_select_sample_locked(logical, flags, &sample, &alias, &alias_shape, &alias_failure);
++                    graphics_select_sample_locked(logical, flags, &sample, &alias, &alias_shape, &alias_failure, &route);
+                 const int historical = sample.historical;
++                int expected_native = restoring ? -1 : sample.native_slot;
+                 if (status == VK_TEXTURE_SAMPLE_UNAVAILABLE) {
+                     VkExecGraphicsResult result = ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+                     vk_exec_graphics_failure_set(draw, &(VkExecPreparationFailure){.owner = VK_EXEC_PREPARATION_IMAGE,
+@@ -13155,6 +13296,9 @@
+                         .role = nvn_stage, .slot = logical, .range = alias_failure.receiver,
+                         .registration = alias_failure.registration, .material_serial = alias_failure.material_serial,
+                         .image = alias_failure.image, .coverage = alias_failure.coverage, .stage = "capture"});
++                    direct_sample_failure_log(draw, NULL, draw->compatibility, shader, resource, nvn_stage, k, handle, flags,
++                        ordered, result, "capture", &route, status, expected_native, historical, &sample,
++                        &alias_failure, &refused);
+                     return result;
+                 }
+                 if (alias) {
+@@ -13183,7 +13327,9 @@
+                     VkExecGraphicsResult outcome = graphics_restore_sample(ex, draw, &sample, nvn_stage);
+                     if (outcome != VK_EXEC_GRAPHICS_READY) return outcome;
+                     status = VK_TEXTURE_SAMPLE_READY;
++                    expected_native = sample.native_slot;
+                 } else if (ordered && status != VK_TEXTURE_SAMPLE_READY && status != VK_TEXTURE_SAMPLE_ABSENT) {
++                    route.required = 1;
+                     status = vk_texture_resolve_sample_report_locked(logical,
+                         VK_TEXTURE_READ_REQUIRED | flags, &sample, &refused);
+                 }
+@@ -13200,6 +13346,9 @@
+                         graphics_sample_wait(ex, logical, attempted, pending)) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+                     const VkExecGraphicsResult result = ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE :
+                         VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                    direct_sample_failure_log(draw, NULL, draw->compatibility, shader, resource, nvn_stage, k, handle, flags,
++                        ordered, result, "resolve", &route, status, expected_native, historical, &sample,
++                        &alias_failure, &refused);
+                     if (!refused.registration) refused.registration = sample.registration;
+                     vk_exec_graphics_failure_set(draw, &(VkExecPreparationFailure){.owner = VK_EXEC_PREPARATION_IMAGE,
+                         .reason = status == VK_TEXTURE_SAMPLE_GONE ? VK_EXEC_PREPARATION_MAPPING :
+@@ -13218,8 +13367,11 @@
+                         ? VK_EXEC_PREPARATION_ORDER : VK_EXEC_PREPARATION_PLACEMENT;
+                     int detail = status == VK_TEXTURE_SAMPLE_READY
+                         ? (sample.image ? RC_REGISTRY_UNSUPPORTED : RC_REGISTRY_STALE) : (int)status;
+-                    return graphics_sample_failure(draw, ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED,
+-                                                   reason, detail, nvn_stage, logical, (RcInterval){0});
++                    const VkExecGraphicsResult result = ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                    direct_sample_failure_log(draw, NULL, draw->compatibility, shader, resource, nvn_stage, k, handle, flags,
++                        ordered, result, "prepared-receipt", &route, status, expected_native, historical, &sample,
++                        &alias_failure, &refused);
++                    return graphics_sample_failure(draw, result, reason, detail, nvn_stage, logical, (RcInterval){0});
+                 }
+ 
+                 uint64_t token = sample.registration || sample.historical ? 0 : token_of(handle);
+@@ -13240,6 +13392,9 @@
+                         if (!restoring && graphics_sample_wait(ex, logical, attempted, pending))
+                             return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+                     }
++                    direct_sample_failure_log(draw, NULL, draw->compatibility, shader, resource, nvn_stage, k, handle, flags,
++                        ordered, outcome, "admit", &route, status, expected_native, historical, &sample,
++                        &alias_failure, &refused);
+                     return graphics_sample_failure(draw, outcome, VK_EXEC_PREPARATION_MAPPING,
+                                                    RC_REGISTRY_STALE, nvn_stage, logical, (RcInterval){0});
+                 }
+@@ -13248,11 +13403,14 @@
+                     : vk_texture_present_retain_image(sample.image, sample.image->image);
+                 if (!selected.hold) {
+                     if (!shape && !sample.canonical && !sample.projected && !sample.historical && !restoring) continue;
+-                    VkExecGraphicsResult refused = ordered
++                    VkExecGraphicsResult result = ordered
+                         ? (sample.canonical || sample.projected || sample.historical || restoring ?
+                             VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_COMPAT)
+                         : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-                    return graphics_sample_failure(draw, refused, VK_EXEC_PREPARATION_PLACEMENT,
++                    direct_sample_failure_log(draw, NULL, draw->compatibility, shader, resource, nvn_stage, k, handle, flags,
++                        ordered, result, "retain", &route, status, expected_native, historical, &sample,
++                        &alias_failure, &refused);
++                    return graphics_sample_failure(draw, result, VK_EXEC_PREPARATION_PLACEMENT,
+                                                    RC_REGISTRY_STALE, nvn_stage, logical, (RcInterval){0});
+                 }
+                 if (sample.projected && rt_knob("GRAPHICS_PREP_TRACE", "0")) {
+@@ -15004,8 +15162,7 @@
+ }
+ 
+ static int graphics_compatibility_begin(VkExecGraphicsDraw *draw) {
+-    for (unsigned i = 0; i < 9; ++i)
+-        if (draw->attachment_seeds[i]) return 0;
++    if (graphics_first_attachment_seed(draw) < 9) return 0;
+     // Sample and argument receipts still name this operation's original read. Keep them while
+     // dropping the abandoned pipeline, pass and other dependent preparation.
+     GraphicsSample *samples = draw->samples;
+@@ -19954,7 +20111,7 @@
+     return result;
+ }
+ 
+-static VkExecGraphicsResult compute_samples_select(VkExec *ex, VkExecDispatch *dispatch,
++static VkExecGraphicsResult compute_samples_select(VkExec *ex, VkExecDispatch *dispatch, int compatibility,
+     RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+     VkExecDispatchImages *selection = dispatch->selection;
+     if (vk_texture_deferred()) return VK_EXEC_GRAPHICS_READY;
+@@ -20004,11 +20161,19 @@
+             if (resource->type == 3) flags |= VK_TEXTURE_READ_LINEAR_RGBA8_VIEW;
+             GraphicsSample picked = {.shader = dispatch->shader, .resource = resource, .stage = NVN_STAGE_CS,
+                                      .member = (int)j, .handle = handle};
++            GraphicsDirectSampleRoute route = {0};
++            VkTextureAliasFailure alias_failure = {0};
++            VkTextureSampleRefusal refused = {0};
+             VkTextureSampleStatus status = graphics_select_sample_locked(logical, flags, &picked.sample,
+-                &picked.alias, &picked.image, NULL);
++                &picked.alias, &picked.image, &alias_failure, &route);
++            const int expected_native = picked.sample.native_slot;
++            const int history = picked.sample.historical;
+             if (status == VK_TEXTURE_SAMPLE_PREPARE || status == VK_TEXTURE_SAMPLE_FALLBACK ||
+-                status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED)
+-                status = vk_texture_resolve_sample_locked(logical, flags | VK_TEXTURE_READ_REQUIRED, &picked.sample);
++                status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED) {
++                route.required = 1;
++                status = vk_texture_resolve_sample_report_locked(logical, flags | VK_TEXTURE_READ_REQUIRED,
++                    &picked.sample, &refused);
++            }
+             if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED) {
+                 if (graphics_sample_wait(ex, logical, attempted, pending)) {
+                     result = VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+@@ -20017,6 +20182,9 @@
+                 if (required) {
+                     result = compute_sample_selection_failure(dispatch, binding, &picked, status, "sample-source-order",
+                                                                VK_EXEC_GRAPHICS_UNAVAILABLE);
++                    direct_sample_failure_log(NULL, dispatch, compatibility, dispatch->shader, resource, NVN_STAGE_CS,
++                        picked.member, handle, flags, 1, result, dispatch->input_failure.reason, &route, status,
++                        expected_native, history, &picked.sample, &alias_failure, &refused);
+                     break;
+                 }
+                 continue; // The existing binder owns refusal when a provisional prefix was unavailable.
+@@ -20024,6 +20192,9 @@
+             if (status == VK_TEXTURE_SAMPLE_UNAVAILABLE || status == VK_TEXTURE_SAMPLE_GONE) {
+                 result = compute_sample_selection_failure(dispatch, binding, &picked, status, "sample-source-unavailable",
+                                                            VK_EXEC_GRAPHICS_UNAVAILABLE);
++                direct_sample_failure_log(NULL, dispatch, compatibility, dispatch->shader, resource, NVN_STAGE_CS,
++                    picked.member, handle, flags, 1, result, dispatch->input_failure.reason, &route, status,
++                    expected_native, history, &picked.sample, &alias_failure, &refused);
+                 break;
+             }
+             // Legacy substitutions still resolve and may defer in the descriptor collection pass.
+@@ -20154,7 +20325,8 @@
+         return dispatch_record_input_stage(dispatch, "initial-selection", VK_EXEC_GRAPHICS_UNAVAILABLE);
+     if (shader_skipped(dispatch->shader) || (dispatch->info->pool && !pool_on()))
+         return VK_EXEC_GRAPHICS_READY;
+-    VkExecGraphicsResult result = dispatch_record_input_stage(dispatch, "sample-capture", compute_samples_select(ex, dispatch, attempted, pending));
++    VkExecGraphicsResult result = dispatch_record_input_stage(dispatch, "sample-capture",
++        compute_samples_select(ex, dispatch, 1, attempted, pending));
+     if (result == VK_EXEC_GRAPHICS_READY)
+         result = dispatch_record_input_stage(dispatch, "sample-restore", compute_aliases_prepare(ex, dispatch->selection->samples));
+     if (result == VK_EXEC_GRAPHICS_INVALIDATED)
+@@ -20176,7 +20348,8 @@
+     const GfxShader *shader = dispatch->shader;
+     const RcEffectProgram *program = dispatch->info->compute_effect_shader == shader ? gfx_shader_effects(shader) : NULL;
+     const p_dispatch *direct = dispatch->opcode == OP_DISPATCH ? dispatch->payload : NULL;
+-    VkExecGraphicsResult result = dispatch_record_input_stage(dispatch, "sample-capture", compute_samples_select(ex, dispatch, attempted, pending));
++    VkExecGraphicsResult result = dispatch_record_input_stage(dispatch, "sample-capture",
++        compute_samples_select(ex, dispatch, 0, attempted, pending));
+     if (result == VK_EXEC_GRAPHICS_READY) result = dispatch_record_input_stage(dispatch, "device-pointers", dispatch_device_pointers_prepare(ex, dispatch));
+     VkExecDispatchImages *selection = dispatch->selection;
+     if (result == VK_EXEC_GRAPHICS_READY)
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -11857,6 +11857,42 @@
+             slot->registration->descriptor.serial == alias->receiver->serial;
+     const Tex *entry = image_alias_sample_entry_locked(slot, native);
+     return entry && entry->t.serial == alias->receiver->serial;
++}
++
++// Examine only the recorded namespace slot and the exact sample pointer already returned.
++void vk_texture_sample_failure_identity_locked(int logical, int native, int history,
++    const VkTextureSample *sample, RcRegistryPosition read) {
++    const uint64_t pool = vk_exec_texture_pool();
++    const uint64_t publication = vk_texture_registration_publication();
++    const TexSlot *slot = native >= 0 && native < ntslots ? &tslots[native] : NULL;
++    if (slot && (!slot->used || slot->logical_id != logical || slot->pool_owner != pool)) slot = NULL;
++    const TextureRegistration *record = !history && slot && !slot->finalized ? slot->registration : NULL;
++    if (record && record->publication > publication) record = NULL;
++    const Tex *entry = record ? record->source : NULL;
++    if (slot && (!entry || &entry->pub != sample->image)) entry = slot->ce;
++    if (entry && &entry->pub != sample->image) entry = NULL;
++    const char *identity = record ? "current" : history == VK_TEXTURE_REGISTRATION_EXACT ? "historical"
++        : history == VK_TEXTURE_REGISTRATION_ABSENT || (!history && native < 0) ? "absent" : "unobserved";
++    uint64_t registration = record ? record->handle.id :
++        history == VK_TEXTURE_REGISTRATION_EXACT ? sample->registration : 0;
++    rt_log("vk: direct sample expected read=%llu/%llu logical=%d pool=%llu publication=%llu history=%d "
++        "identity=%s native=%d registration=%llu descriptor=%llu selected-material=%llu",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, logical, (unsigned long long)pool,
++        (unsigned long long)publication, history, identity, native, (unsigned long long)registration,
++        (unsigned long long)(record ? record->descriptor.serial : 0), (unsigned long long)(entry ? entry->t.serial : 0));
++    if (record) {
++        const tex_t *t = &record->descriptor;
++        const view_t *v = &record->view;
++        rt_log("vk: direct sample registered view read=%llu/%llu logical=%d guest-format=%d "
++            "texture-mips=%d texture-layers=%d view=%s view-format=%d view-mips=%d/%d view-layers=%d/%d",
++            (unsigned long long)read.scene, (unsigned long long)read.ordinal, logical,
++            t->d.format, t->d.levels, t->L.layers, record->has_view ? "explicit" : "none",
++            record->has_view && v->set_format ? (int)v->format : -1,
++            record->has_view && v->set_levels ? (int)v->base_level : -1,
++            record->has_view && v->set_levels ? (int)v->nlevels : -1,
++            record->has_view && v->set_layers ? (int)v->min_layer : -1,
++            record->has_view && v->set_layers ? (int)v->nlayers : -1);
++    }
+ }
+ 
+ int vk_texture_alias_sample_current_locked(int logical, VkTextureAliasRead *alias) {

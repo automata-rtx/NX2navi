@@ -1,0 +1,511 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -555,7 +555,10 @@
+ int vk_mem_bind_image_alias(VkImage image, uint64_t addr, uint64_t size, const VkMemSpan *selected);
+ typedef struct VkMemoryImageHold VkMemoryImageHold;
+ VkMemoryImageHold *vk_mem_image_hold(VkImage image);
++VkMemoryImageHold *vk_mem_image_hold_retain(VkMemoryImageHold *);
++int vk_mem_image_hold_retired(const VkMemoryImageHold *);
+ int vk_mem_image_held(VkImage image);
++void vk_defer_image_owned_view(VkImage image, VkImageView view);
+ void vk_mem_image_release(VkMemoryImageHold *hold);
+ // Changes whenever vk_mem_resolve plus VK_MEM_USE may give another span for an address: a pool added, finalized or
+ // mapped, a mirror created, refused or forgotten, a submission started.
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -5771,9 +5771,14 @@
+ } Batch;
+ 
+ enum { DEAD_IMAGE = 1, DEAD_IMAGE_VMA, DEAD_VIEW, DEAD_BUFFER_VMA, DEAD_HOST };
++typedef struct OwnedImageView {
++    struct OwnedImageView *next;
++    VkImageView view;
++} OwnedImageView;
+ struct VkMemoryImageHold {
+     VkImage image;
+     PoolRec *pool;
++    OwnedImageView *views;
+     uint32_t readers;
+     int detached;
+ };
+@@ -5957,6 +5962,21 @@
+     return hold;
+ }
+ 
++VkMemoryImageHold *vk_mem_image_hold_retain(VkMemoryImageHold *hold) {
++    plat_rmutex_lock(&cmd_lock);
++    if (!hold->readers || hold->readers == UINT32_MAX) rt_fatal("vk: invalid native image reader retain");
++    hold->readers++;
++    plat_rmutex_unlock(&cmd_lock);
++    return hold;
++}
++
++int vk_mem_image_hold_retired(const VkMemoryImageHold *hold) {
++    plat_rmutex_lock(&cmd_lock);
++    int retired = hold->detached;
++    plat_rmutex_unlock(&cmd_lock);
++    return retired;
++}
++
+ int vk_mem_image_held(VkImage image) {
+     if (!__atomic_load_n(&image_readers, __ATOMIC_ACQUIRE)) return 0;
+     plat_rmutex_lock(&cmd_lock);
+@@ -5974,7 +5994,7 @@
+     if (!--hold->readers) {
+         __atomic_fetch_sub(&image_readers, 1, __ATOMIC_RELEASE);
+         reclaim = hold->detached;
+-        if (!hold->detached && !hold->pool) {
++        if (!hold->detached && !hold->pool && !hold->views) {
+             nvn_hm_del(&image_holds, &hold->image);
+             free(hold);
+         }
+@@ -5986,6 +6006,12 @@
+ static void destroy_dead(VkCtx *c, const Dead *d) {
+     if (d->image_hold && d->image_hold->readers)
+         rt_fatal("vk: deferred image still has a present reader");
++    if (d->image_hold) while (d->image_hold->views) {
++        OwnedImageView *view = d->image_hold->views;
++        d->image_hold->views = view->next;
++        vkDestroyImageView(c->device, view->view, NULL);
++        free(view);
++    }
+     switch (d->kind) {
+     case DEAD_IMAGE: vkDestroyImage(c->device, (VkImage)(uintptr_t)d->handle, NULL); break;
+     case DEAD_IMAGE_VMA: resource_core_vma_destroy_image(c->vma, (VkImage)(uintptr_t)d->handle, d->alloc); break;
+@@ -6674,6 +6700,20 @@
+     defer_notify(alloc ? DEAD_IMAGE_VMA : DEAD_IMAGE, (uint64_t)(uintptr_t)img, alloc, bytes, destroyed, context);
+ }
+ void vk_defer_view(VkImageView view) { if (view) defer(DEAD_VIEW, (uint64_t)(uintptr_t)view, NULL, 0); }
++
++void vk_defer_image_owned_view(VkImage image, VkImageView view) {
++    if (!view) return;
++    plat_once(&cmd_once, cmd_init, NULL);
++    plat_rmutex_lock(&cmd_lock);
++    VkMemoryImageHold *hold = nvn_hm_get(&image_holds, &image);
++    if (hold && (hold->readers || hold->views)) {
++        OwnedImageView *retired = malloc(sizeof *retired);
++        if (!retired) rt_fatal("vk: allocating retired native image view ownership");
++        *retired = (OwnedImageView){hold->views, view};
++        hold->views = retired;
++    } else vk_defer_view(view);
++    plat_rmutex_unlock(&cmd_lock);
++}
+ void vk_defer_free(void *p) { if (p) defer(DEAD_HOST, (uint64_t)(uintptr_t)p, NULL, 0); }
+ void vk_defer_buffer(VkBuffer buf, VmaAllocation alloc) {
+     if (buf) defer(DEAD_BUFFER_VMA, (uint64_t)(uintptr_t)buf, alloc, 0);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -2127,7 +2127,7 @@
+     for (ViewNode *n = nvn_hm_del(&views_by_image, &image), *next; n; n = next, purged++) {
+         next = n->next;
+         nvn_hm_del(&view_of, &n->k);
+-        vk_defer_view(n->view);
++        vk_defer_image_owned_view(image, n->view);
+         free(n);
+     }
+     return purged;
+@@ -4252,7 +4252,7 @@
+ }
+ typedef struct {
+     uint64_t generation,authority,token,legacy_authority;
+-    uint32_t kinds,source,source_epoch;
++    uint32_t kinds,source,native,source_epoch;
+     RcRegistryPosition origin,next;
+ } PoolMemberReceipt;
+ static PoolMemberReceipt pool_member[VK_POOL_TEX];
+@@ -4367,7 +4367,7 @@
+ static void pool_member_schedule(uint32_t id) {
+     PoolMemberReceipt *r=&pool_member[id];
+     uint32_t bit=1u<<(id%32);
+-    if(r->source)pool_source_members[id/32]|=bit;else pool_source_members[id/32]&=~bit;
++    if(r->source || r->native)pool_source_members[id/32]|=bit;else pool_source_members[id/32]&=~bit;
+     int was_legacy=(pool_legacy_members[id/32]&bit)!=0,is_legacy=r->legacy_authority!=0;
+     if(is_legacy)pool_legacy_members[id/32]|=bit;else pool_legacy_members[id/32]&=~bit;
+     if(was_legacy!=is_legacy) {
+@@ -4411,7 +4411,7 @@
+     return pool_member_guard.generation;
+ }
+ 
+-static const TextureImagePublication *pool_member_installed_images(void) {
++static TextureImagePublication *pool_member_installed_images(void) {
+     int set = PL.cur;
+     if (PL.set_rebuild[set] || PL.wanted_reconcile || (PL.publication_updates & (1u << set)) ||
+         PL.set_synced[set] != PL.logn || PL.registration_target != PL.registration_publication ||
+@@ -4452,6 +4452,31 @@
+     return VK_TEXTURE_BINDING_SOURCE;
+ }
+ 
++// A live GPU producer can have no immutable CPU material. Claim this as a distinct native provider only
++// for the synchronized descriptor and receiver view; the ordinary scope and source proofs still run.
++static int pool_gpu_binding(uint32_t id, uint32_t kind, VkImage expected, RcRegistryPosition *until) {
++    if (!graphics_pool_restore) return 0;
++    VkTextureSample sample;
++    if (!vk_texture_pool_gpu_sample_locked(id, expected, &sample)) return 0;
++    TextureImagePublication *images = pool_member_installed_images();
++    if (!images || !view_of.klen || in_fbl(graphics_pool_restore->ex, expected)) return -1;
++    const uint32_t index = kind * VK_POOL_TEX + id;
++    ViewKey key;
++    if (!texture_view_key(sample.image, &sample.view, sample.has_view, pool_kind_type(kind), 0, &key) ||
++        (VkImageView)nvn_hm_get(&view_of, &key) != PL.view[index] ||
++        !vk_texture_pool_gpu_hold_locked(images, index, &sample)) return -1;
++    RcRegistryPosition read = vk_exec_resource_position();
++    *until = (RcRegistryPosition){read.scene, read.ordinal + 1};
++    static uint32_t logged;
++    if (logged < 16) {
++        ++logged;
++        rt_log("vk: bindless GPU producer retained scene %llu read %llu logical %u registration %llu kind %u image %p view %p",
++               (unsigned long long)read.scene, (unsigned long long)read.ordinal, id,
++               (unsigned long long)sample.registration, kind, (void *)expected, (void *)PL.view[index]);
++    }
++    return 1;
++}
++
+ static int pool_slot_binding_receipt(uint32_t id,uint32_t kinds,RcRegistryPosition *next) {
+     // A positionless refresh or earlier producer can leave a current source unavailable. Recheck it at
+     // the actual read before sealing that slot. A stand-in from maintenance carries no source receipt.
+@@ -4521,7 +4546,7 @@
+     if(generation && receipt->generation==generation && receipt->kinds==kinds &&
+         receipt->token==token && (!receipt->source || receipt->authority==authority || pool_source_authority==authority) &&
+        (!receipt->legacy_authority || receipt->legacy_authority==legacy) &&
+-       (!receipt->source || (receipt->source_epoch==epoch && position.scene==receipt->origin.scene &&
++       ((!receipt->source && !receipt->native) || (receipt->source_epoch==epoch && position.scene==receipt->origin.scene &&
+         rc_registry_position_compare(position,receipt->origin)>=0 &&
+         (!receipt->next.scene || rc_registry_position_compare(position,receipt->next)<0)))) {
+         pool_member_hits++;if(next)*next=receipt->next;return 1;
+@@ -4529,24 +4554,30 @@
+     pool_member_checks++;pool_member_invalidate(id);
+     vk_pool_frontier_set(&pool_frontier,id,0);
+     if(!generation || !position.scene)return 0;
+-    uint32_t source=0,uses_legacy=0;
++    uint32_t source=0,native=0,uses_legacy=0;
+     for(uint32_t k=0;k<VK_POOL_KINDS;k++)if(kinds>>k&1) {
+         VkImage image=PL.image[(size_t)k*VK_POOL_TEX+id];RcRegistryPosition part={0};
+         if(image) {
+-            int proof = slot->selected.registration && (slot->selected_kinds >> k & 1) ?
+-                pool_selected_schedule(slot, k * VK_POOL_TEX + id, &part) :
+-                vk_texture_binding_schedule_locked(pool_native_slot((int)id), image, &part);
+-            if(!proof)return 0;
+-            source|=(proof&VK_TEXTURE_BINDING_SOURCE)!=0;
+-            uses_legacy|=(proof&VK_TEXTURE_BINDING_LEGACY)!=0;
++            int gpu = pool_gpu_binding(id, k, image, &part);
++            if (gpu < 0) return 0;
++            if (gpu) native = 1;
++            else {
++                int proof = slot->selected.registration && (slot->selected_kinds >> k & 1) ?
++                    pool_selected_schedule(slot, k * VK_POOL_TEX + id, &part) :
++                    vk_texture_binding_schedule_locked(pool_native_slot((int)id), image, &part);
++                if (!proof) return 0;
++                source |= (proof & VK_TEXTURE_BINDING_SOURCE) != 0;
++                uses_legacy |= (proof & VK_TEXTURE_BINDING_LEGACY) != 0;
++            }
+         }
+         if(part.scene && (!edge.scene || rc_registry_position_compare(part,edge)<0))edge=part;
+     }
+     if(generation!=pool_member_generation() || token!=pool_slot_token((int)id) ||
+-       (source && (authority!=rc_registry_authority_epoch(rc_registry_runtime()) || epoch!=vk_texture_epoch())) ||
++       ((source || native) && (authority!=rc_registry_authority_epoch(rc_registry_runtime()) || epoch!=vk_texture_epoch())) ||
+        (uses_legacy && (!legacy || legacy!=rc_registry_authority_epoch(rc_registry_runtime()))))return 0;
+     *receipt=(PoolMemberReceipt){.generation=generation,.authority=authority,.token=token,
+-        .legacy_authority=uses_legacy?legacy:0,.kinds=kinds,.source=source,.source_epoch=source?epoch:0,.origin=position,.next=edge};
++        .legacy_authority=uses_legacy?legacy:0,.kinds=kinds,.source=source,.native=native,
++        .source_epoch=(source || native)?epoch:0,.origin=position,.next=edge};
+     pool_member_schedule(id);
+     if(next)*next=edge;return 1;
+ }
+@@ -4606,7 +4637,7 @@
+ static void pool_frontier_source_slot(int native,void *unused) {
+     (void)unused;
+     int id = vk_texture_pool_logical_locked(PL.registration_pool, native);
+-    if(id>=0 && id<VK_POOL_TEX && pool_member[id].source) {
++    if(id>=0 && id<VK_POOL_TEX && (pool_member[id].source || pool_member[id].native)) {
+         pool_member_invalidate((uint32_t)id);pool_frontier_source_invalidations++;
+     }
+ }
+@@ -4725,14 +4756,15 @@
+     for (unsigned i = 0; i < pending; ++i) {
+         uint32_t id = pool_frontier_work[i];
+         uint64_t token = pool_slot_token(id);
+-        int installed = token == PL.tok[id] && !PL.registration_gone[id];
++        int installed = token == PL.tok[id] && !PL.registration_gone[id] &&
++                        pool_slot_binding_receipt(id, PL.kinds, NULL);
+         for (uint32_t k = 0; installed && k < VK_POOL_KINDS; ++k) if (PL.kinds >> k & 1) {
+             uint32_t descriptor = k * VK_POOL_TEX + id;
+             VkImage image = PL.image[descriptor];
+             if (image && !vk_texture_publication_contains_image_locked(images, descriptor, image)) installed = 0;
+         }
+-        if (installed && pool_slot_binding_receipt(id, PL.kinds, NULL)) pool_member_schedule(id);
+-        else vk_pool_frontier_set(&pool_frontier, id, 0);
++        if (installed) pool_member_schedule(id);
++        else pool_member_invalidate(id);
+     }
+ }
+ 
+@@ -8270,7 +8302,8 @@
+     VkExecPoolGrant *grant = pool_binding.grant;
+     plat_mutex_lock(&pool_mt);
+     if (pool_binding.info == info && grant && grant->held && graphics_pool_identity_locked(ex, grant) &&
+-        !PL.set_registration_gone[grant->index]) {
++        !PL.set_registration_gone[grant->index] &&
++        vk_texture_pool_gpu_layout_current(PL.publication[grant->index], ex->fbl_img, (uint32_t)ex->nfbl)) {
+         vk_texture_publication_use(PL.publication[grant->index]);
+         PL.sealed = PL.registration_bound = 1;
+         PL.set_prefix_complete[grant->index] = 0;
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -193,6 +193,7 @@
+     uint64_t gpu_fence;           // fence of the submission that made that write (0: not recorded in one)
+     uint64_t run_frame;           // mirrored: the frame of the newest GPU write
+     uint8_t run;                  // frames in a row up to run_frame with a GPU write, counted up to WB_RUN
++    RcRegistryPosition native_write;
+     uint64_t wr_fence;            // any entry: newest submission recorded to write its image (render, copy, clear,
+                                   // storage binding); ReadTexels waits for it instead of draining the replay queue
+     uint64_t content_revision;    // every recorded image write, including multiple writes in one scene
+@@ -935,6 +936,7 @@
+     // Range authority can outlive a particular allocation. Revoke its typed association before replacement,
+     // including a detach to NULL, so later Vulkan handle recycling cannot resurrect the old physical identity.
+     if (e->pub.image == next) return;
++    e->native_write = (RcRegistryPosition){0};
+     if (e->image_authority.id) rc_registry_image_hold_forget(rc_registry_runtime(), e->image_authority);
+     image_holds_end(e);
+     if (e->pub.image) {
+@@ -1098,6 +1100,7 @@
+ // A reused image (create_tex) was another texture's: the transition waits for every earlier command, which may still
+ // read or write it.
+ static void init_image(Tex *e, VkCommandBuffer cb) {
++    e->native_write = (RcRegistryPosition){0};
+     if (e->uploaded || e->material) content_image_forget(e);
+     e->upload_mapping = 0;
+     VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+@@ -2445,6 +2448,7 @@
+     e->image_device_count = 0;
+     if (e->material) content_release(e, e->reclaim);
+     else {
++        if (vk_mem_image_held(e->pub.image)) vk_exec_texture_publications_request_reclaim();
+         if (e->pub.image) vk_exec_image_gone(e->pub.image);
+         vk_defer_image_reclaim(e->pub.image, e->alloc, e->reclaim ? e->bytes : 0);
+     }
+@@ -6908,6 +6912,7 @@
+ // could replace the destination or upload old CPU bytes over the GPU result that the command will produce.
+ static void gpu_written_prepared(Tex *e) {
+     texture_registration_source_clear(e);
++    e->native_write = vk_exec_resource_position();
+     if (!++e->content_revision) rt_fatal("vk: texture content revision exhausted");
+     resource_image_written((uint64_t)(uintptr_t)e->pub.image, e->pub.addr);
+     vk_exec_frame_written(&e->t);
+@@ -8461,6 +8466,47 @@
+     *source = &entry->pub;
+     *next_read = until;
+     return 1;
++}
++
++int vk_texture_pool_gpu_sample_locked(int logical, VkImage expected, VkTextureSample *sample) {
++    if (!expected) return 0;
++    const RcRegistryPosition read = vk_exec_resource_position();
++    if (!rc_registry_position_valid(read) || read.ordinal == UINT64_MAX) return 0;
++    const TextureRegistration *history;
++    int native;
++    if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT || native < 0)
++        return 0;
++    const TexSlot *slot = &tslots[native];
++    const TextureRegistration *record = slot->registration;
++    const Tex *entry = texture_binding_entry(slot, native);
++    if (!record || slot->finalized || !entry || entry->t.serial != record->descriptor.serial ||
++        entry->t.L.size != record->descriptor.L.size || entry->pub.image != expected || !entry->pub.gpu_owned ||
++        entry->material || !entry->alloc || entry->bound_to || entry->image_device_count || from_storage(entry) ||
++        entry->pub.gone || entry->released || entry->retiring || entry->superseded || entry->overwritten ||
++        !(entry->pub.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || entry->pub.skip ||
++        (entry->image_host_backing && !mem_backing_current(entry->image_host_backing))) return 0;
++    TexKey receiver;
++    make_key(&record->descriptor, &receiver);
++    if (!same_but_swizzle(&receiver, &entry->key)) return 0;
++    const RcRegistryPosition producer = entry->native_write;
++    if (!rc_registry_position_valid(producer) || rc_registry_position_compare(producer, read) >= 0 ||
++        (producer.scene != read.scene && !rc_registry_position_handed(rc_registry_runtime(), producer))) return 0;
++    *sample = (VkTextureSample){.image = &entry->pub, .registration = record->handle.id, .native_slot = native};
++    slot_result_view(slot, entry, &sample->view, &sample->has_view);
++    return 1;
++}
++
++int vk_texture_pool_gpu_hold_locked(TextureImagePublication *images, uint32_t descriptor, const VkTextureSample *sample) {
++    return sample->image && texture_publication_native_retain_locked(images, descriptor, sample->image->image);
++}
++
++int vk_texture_pool_gpu_layout_current(const TextureImagePublication *images, const VkImage *feedback, uint32_t count) {
++    lock();
++    int current = 1;
++    for (const TextureNativeUse *p = images ? images->native : NULL; current && p; p = p->next)
++        for (uint32_t i = 0; i < count; ++i) if (feedback[i] == p->image) { current = 0; break; }
++    unlock();
++    return current;
+ }
+ 
+ static int source_binding_ready(Tex *e) {
+@@ -10235,6 +10281,7 @@
+     vk_dlaa_hud_write(img->image);
+     Tex *e = (Tex *)img;   // pub is the first member
+     texture_registration_source_clear(e);
++    e->native_write = vk_exec_resource_position();
+     if (!++e->content_revision) rt_fatal("vk: texture content revision exhausted");
+     e->material_writable = 1;
+     content_image_forget(e);
+--- a/runtime/vk_texture_uses.h
++++ b/runtime/vk_texture_uses.h
+@@ -20,11 +20,19 @@
+     const tex_t *pin;
+ } TexturePinnedUse;
+ 
++typedef struct TextureNativeUse {
++    struct TextureNativeUse *next;
++    VkMemoryImageHold *hold;
++    VkImage image;
++    uint32_t descriptor;
++} TextureNativeUse;
++
+ struct TextureUseBatch {
+     uint64_t id, fence, upload_submitted;
+     uint32_t handover;
+     TextureUseNode *head, *buckets[TEXTURE_USE_BUCKETS];
+     TexturePinnedUse *pinned;
++    TextureNativeUse *native;
+     struct TextureUseBatch *next, *active_next;
+ };
+ struct TextureImagePublication {
+@@ -32,6 +40,7 @@
+     uint64_t last_batch;
+     struct TexturePublicationEntry *entries;
+     TextureUseNode *pending;
++    TextureNativeUse *native, *pending_native;
+     uint32_t entry_limit, entry_count, entry_capacity;
+ };
+ typedef struct TexturePublicationEntry { uint32_t index; TextureUseNode *use; } TexturePublicationEntry;
+@@ -154,7 +163,29 @@
+     texture_uses.nodes++;
+ }
+ 
++static void texture_native_uses_free(TextureNativeUse **head) {
++    while (*head) {
++        TextureNativeUse *use = *head;
++        *head = use->next;
++        vk_mem_image_release(use->hold);
++        free(use);
++        texture_uses.nodes--;
++    }
++}
++
++static void texture_native_use_batch(TextureUseBatch *batch, const TextureNativeUse *choice) {
++    for (const TextureNativeUse *use = batch->native; use; use = use->next)
++        if (use->hold == choice->hold) return;
++    if (texture_uses.nodes >= TEXTURE_USE_LIMIT) rt_fatal("vk: recorded native image-use capacity exhausted");
++    TextureNativeUse *use = malloc(sizeof *use);
++    if (!use) rt_fatal("vk: allocating native recording image use");
++    *use = (TextureNativeUse){batch->native, vk_mem_image_hold_retain(choice->hold), choice->image, 0};
++    batch->native = use;
++    texture_uses.nodes++;
++}
++
+ static void texture_use_batch_free(TextureUseBatch *batch) {
++    texture_native_uses_free(&batch->native);
+     while (batch->pinned) {
+         TexturePinnedUse *use = batch->pinned;
+         batch->pinned = use->next;
+@@ -227,7 +258,36 @@
+ 
+ int vk_texture_publication_contains_image_locked(const TextureImagePublication *set, uint32_t descriptor,
+                                                   VkImage expected) {
+-    return texture_publication_image_locked(set, descriptor, expected) != NULL;
++    if (texture_publication_image_locked(set, descriptor, expected)) return 1;
++    for (const TextureNativeUse *use = set ? set->native : NULL; use; use = use->next)
++        if (use->descriptor == descriptor && use->image == expected) return 1;
++    return 0;
++}
++
++// The producer adapter supplies a live GPU-only image and real synchronized descriptor selection.
++// Deduplicate across views only on actual recording use, while every indexed entry owns its own replacement edge.
++static int texture_publication_native_retain_locked(TextureImagePublication *set, uint32_t descriptor, VkImage image) {
++    if (!set || descriptor >= set->entry_limit || !image || texture_uses.nodes >= TEXTURE_USE_LIMIT) return 0;
++    for (const TextureNativeUse *p = set->native; p; p = p->next)
++        if (p->descriptor == descriptor) return p->image == image && !vk_mem_image_hold_retired(p->hold);
++    TextureNativeUse *use = malloc(sizeof *use);
++    if (!use) return 0;
++    *use = (TextureNativeUse){set->native, vk_mem_image_hold(image), image, descriptor};
++    set->native = use;
++    texture_uses.nodes++;
++    TextureUseBatch *batch = texture_use_active(vk_exec_recording_fence(), 0);
++    if (batch && set->last_batch == batch->id) texture_native_use_batch(batch, use);
++    return 1;
++}
++
++static void texture_publication_native_replaced(TextureImagePublication *set, uint32_t index, VkImage image) {
++    TextureNativeUse **link = &set->native;
++    while (*link && (*link)->descriptor != index) link = &(*link)->next;
++    TextureNativeUse *use = *link;
++    if (!use || use->image == image) return;
++    *link = use->next;
++    use->next = set->pending_native;
++    set->pending_native = use;
+ }
+ 
+ static void texture_publication_entry_reserve(TextureImagePublication *publication) {
+@@ -273,6 +333,7 @@
+     if (!publication || !publication->entry_limit || entry >= publication->entry_limit)
+         rt_fatal("vk: invalid indexed publication update");
+     lock();
++    texture_publication_native_replaced(publication, entry, image);
+     TextureMaterialInstance *instance = image ? content_use_image_find(image) : NULL;
+     uint32_t at = publication->entry_capacity ? texture_publication_entry_at(publication, entry) : 0;
+     TextureUseNode *old = publication->entry_capacity ? publication->entries[at].use : NULL;
+@@ -315,6 +376,7 @@
+         node->publication_pending_next = NULL; node->publication_pending = 0;
+         if (!node->publication_refs) texture_publication_use_remove(publication, node);
+     }
++    texture_native_uses_free(&publication->pending_native);
+     unlock();
+ }
+ void vk_texture_publication_clear(TextureImagePublication *publication) {
+@@ -328,6 +390,7 @@
+             publication->pending = p;
+         }
+     }
++    while (publication->native) texture_publication_native_replaced(publication, publication->native->descriptor, VK_NULL_HANDLE);
+     if (publication->entry_capacity)
+         memset(publication->entries, 0, publication->entry_capacity * sizeof *publication->entries);
+     publication->entry_count = 0;
+@@ -341,6 +404,8 @@
+     if (batch && publication->last_batch != batch->id) {
+         for (TextureUseNode *p = publication->head; p; p = p->next)
+             texture_use_insert(&batch->head, batch->buckets, p->use.instance, &p->use);
++        for (const TextureNativeUse *use = publication->native; use; use = use->next)
++            texture_native_use_batch(batch, use);
+         publication->last_batch = batch->id;
+     }
+ }
+@@ -402,6 +467,8 @@
+     int retired = 0;
+     for (TextureUseNode *p = publication->head; p; p = p->next)
+         if (p->use.instance->queued) { retired = 1; break; }
++    for (const TextureNativeUse *use = publication->native; !retired && use; use = use->next)
++        retired = vk_mem_image_hold_retired(use->hold);
+     unlock();
+     return retired;
+ }
+@@ -409,6 +476,8 @@
+     if (!publication) return;
+     RWT_REGION_CALL(RWT_REGION_PUBLICATION_LOCK, lock());
+     RWT_REGION_CALL(RWT_REGION_PUBLICATION_CANCEL, texture_use_nodes_cancel(publication->head));
++    texture_native_uses_free(&publication->native);
++    texture_native_uses_free(&publication->pending_native);
+     free(publication->entries);
+     free(publication); texture_uses.publications--;
+     RWT_REGION_CALL(RWT_REGION_PUBLICATION_COLLECT, content_collect(64));
+--- a/runtime/texture_resource.h
++++ b/runtime/texture_resource.h
+@@ -130,5 +130,9 @@
+ int vk_texture_published_alias_schedule_locked(const TextureImagePublication *, uint32_t descriptor, int logical,
+     VkTextureReadKey receiver, VkImage expected, const VkTexImage **source, view_t *, int *has_view,
+     RcRegistryPosition *next_read);
++// Live GPU-native producer. Its actual writer must precede the read, and its published pool view must still match.
++int vk_texture_pool_gpu_sample_locked(int logical, VkImage expected, VkTextureSample *);
++int vk_texture_pool_gpu_hold_locked(TextureImagePublication *, uint32_t descriptor, const VkTextureSample *);
++int vk_texture_pool_gpu_layout_current(const TextureImagePublication *, const VkImage *feedback, uint32_t count);
+ // Indexed physical ownership only. The caller must still prove the selected source at its read position.
+ int vk_texture_publication_contains_image_locked(const TextureImagePublication *, uint32_t descriptor, VkImage expected);

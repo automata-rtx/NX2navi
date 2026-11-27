@@ -1,0 +1,93 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4426,7 +4426,32 @@
+         return VK_TEXTURE_BINDING_SOURCE;
+     // Before catch-up this validates only a currently resident exact image. Detached cached descriptors
+     // can renew their read permission only at their actual indexed native publication.
+-    return vk_texture_resolved_schedule_locked(slot->selected, image, next);
++    int proof = vk_texture_resolved_schedule_locked(slot->selected, image, next);
++    if (proof || slot->selected.canonical || !slot->selected.registration) return proof;
++    installed = pool_member_installed_images();
++    if (!installed || !view_of.klen) return 0;
++    const VkTexImage *source;
++    view_t view;
++    int has_view;
++    RcRegistryPosition until;
++    if (!vk_texture_published_alias_schedule_locked(installed, descriptor, descriptor % VK_POOL_TEX,
++            slot->selected, image, &source, &view, &has_view, &until)) return 0;
++    ViewKey key;
++    uint32_t kind = descriptor / VK_POOL_TEX;
++    if (!texture_view_key(source, &view, has_view, pool_kind_type(kind), 0, &key) ||
++        (VkImageView)nvn_hm_get(&view_of, &key) != PL.view[descriptor]) return 0;
++    static uint32_t logged;
++    if (logged < 32) {
++        ++logged;
++        RcRegistryPosition read = vk_exec_resource_position();
++        rt_log("vk: bindless alias view certified read %llu/%llu logical %u registration %llu kind %u image %p "
++               "native view %p swizzle %#x limit %llu/%llu",
++               (unsigned long long)read.scene, (unsigned long long)read.ordinal, descriptor % VK_POOL_TEX,
++               (unsigned long long)slot->selected.registration, kind, (void *)image, (void *)PL.view[descriptor],
++               key.swz, (unsigned long long)until.scene, (unsigned long long)until.ordinal);
++    }
++    if (next) *next = until;
++    return VK_TEXTURE_BINDING_SOURCE;
+ }
+ 
+ static int pool_slot_binding_receipt(uint32_t id,uint32_t kinds,RcRegistryPosition *next) {
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8250,6 +8250,43 @@
+                (unsigned long long)entry->checked_authority,
+                (unsigned long long)rc_registry_authority_epoch(rc_registry_runtime()), entry->checked, submit_epoch,
+                entry->pub.type);
++}
++
++int vk_texture_published_alias_schedule_locked(const TextureImagePublication *images, uint32_t descriptor,
++    int logical, VkTextureReadKey receiver, VkImage expected, const VkTexImage **source, view_t *view,
++    int *has_view, RcRegistryPosition *next_read) {
++    RcRegistryPosition read = vk_exec_resource_position();
++    if (receiver.canonical || !rc_registry_position_valid(read) || read.ordinal == UINT64_MAX) return 0;
++    const TexSlot *slot = texture_read_key_slot(receiver);
++    if (!slot) return 0;
++    const TextureRegistration *history, *record = slot->registration;
++    int native;
++    if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT ||
++        native != receiver.native_slot || !texture_registration_ordinary(&record->descriptor)) return 0;
++    Tex *entry = texture_binding_entry(slot, native);
++    if (!entry || entry != slot->ce || !expected || entry->pub.image != expected || entry->released ||
++        entry->retiring || entry->superseded || !entry->source_canonical || !source_private_sample(entry) ||
++        !entry->uploaded || entry->up_retry || !texture_registration_ordinary(&entry->t) ||
++        entry->t.serial == record->descriptor.serial || entry->t.L.size != record->descriptor.L.size) return 0;
++    TexKey receiver_key;
++    make_key(&record->descriptor, &receiver_key);
++    if (!same_but_swizzle(&receiver_key, &entry->key)) return 0;
++    const TextureMaterialInstance *installed = texture_publication_image_locked(images, descriptor, expected);
++    const TextureMaterial *material = entry->material;
++    if (!installed || !material || installed != material->resident.instance || installed->material != material ||
++        !material->ready || material->retired || !material->provider || !rc_input_exact(&material->input)) return 0;
++
++    RcRegistryPosition edge = {0};
++    if (vk_texture_binding_receipt_locked(native, expected, &edge) != VK_TEXTURE_BINDING_SOURCE) return 0;
++    // Receiver membership does not subscribe to the supplying entry's future topology. This receipt authorizes
++    // only the current read. The source proof above can still end earlier or refuse for an overlapping writer.
++    RcRegistryPosition until = {read.scene, read.ordinal + 1};
++    if (edge.scene && rc_registry_position_compare(edge, until) < 0) until = edge;
++    if (rc_registry_position_compare(read, until) >= 0) return 0;
++    slot_result_view(slot, entry, view, has_view);
++    *source = &entry->pub;
++    *next_read = until;
++    return 1;
+ }
+ 
+ static int source_binding_compat_current(Tex *e) {
+--- a/runtime/texture_resource.h
++++ b/runtime/texture_resource.h
+@@ -127,5 +127,8 @@
+ // held by that descriptor can renew its scoped source permission after logical residency is detached.
+ int vk_texture_published_sample_schedule_locked(const TextureImagePublication *set_images, uint32_t descriptor,
+                                                VkTextureReadKey key, VkImage expected, RcRegistryPosition *next_read);
++int vk_texture_published_alias_schedule_locked(const TextureImagePublication *, uint32_t descriptor, int logical,
++    VkTextureReadKey receiver, VkImage expected, const VkTexImage **source, view_t *, int *has_view,
++    RcRegistryPosition *next_read);
+ // Indexed physical ownership only. The caller must still prove the selected source at its read position.
+ int vk_texture_publication_contains_image_locked(const TextureImagePublication *, uint32_t descriptor, VkImage expected);

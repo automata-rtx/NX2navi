@@ -1,0 +1,7 @@
+private-ubo-fragments/edit/runtime/vk_exec.h	files/ae/ae17d449d5ea63d3304822fd2590b7c11c58911e2229c4edcb7ed24f82d902d4.h
+private-ubo-fragments/edit/runtime/vk_exec_draw.c	files/1c/1ce62042a468e6c08e70c13c3707a08ee858b175fb6d157e260af2833c6ec2c1.c
+private-ubo-fragments/inline_uniform_backing_check.py	files/a4/a452d3c663e2df4d76cac7a017145b0e00a73fc022659845897833b337c1a882.py
+private-ubo-fragments/reviewed.patch	files/a7/a7144503a7d879a4154f4e473ff46f27c9f9045e7613cd736679881b9a213214.patch
+private-ubo-fragments/stage-tests.py	files/3b/3b037cef51d133578673db6d8393113160fab1bfd3a820d4595acb5972715b31.py
+private-ubo-fragments/stage.py	files/44/44898f8945ee0268ed56e4db57b68feba28b7325cbb271a3635b479c234fe0a9.py
+private-ubo-fragments/tests.patch	files/d3/d30ffd2ae8b1461ee7feb6c9cb9ed1b272f9e99773f5ef5d214ac5026def5d8b.patch

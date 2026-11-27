@@ -1,0 +1,257 @@
+--- a/tests/resource_core_check.py
++++ b/tests/resource_core_check.py
+@@ -18,7 +18,7 @@
+ with tempfile.TemporaryDirectory(prefix="resource-core-", dir=work) as temporary:
+     for name in ("observation", "lifetime", "admission", "integration", "registry", "multibacking", "writer_census",
+                  "source_access", "backing", "budget", "material", "scene", "vma", "texture_allocation", "effects", "inventory",
+-                 "gpu_capture", "native_image", "buffer_phase"):
++                 "gpu_capture", "native_image", "buffer_phase", "buffer_producer"):
+         source = ROOT / "tests" / f"resource_core_{name}_check.c"
+         if not source.is_file():
+             raise FileNotFoundError(f"Required contract fixture missing: {source}")
+--- /dev/null
++++ b/tests/resource_core_buffer_producer_check.c
+@@ -0,0 +1,139 @@
++#include <assert.h>
++#include <stdio.h>
++
++#define RC_REGISTRY_SINGLE_THREADED 1
++#include "../runtime/resource_core_registry.c"
++
++#define OK(call) assert((call) == RC_REGISTRY_OK)
++static RcRegistryPosition at(uint64_t ordinal) { return (RcRegistryPosition){1, ordinal}; }
++
++static RcRegistryBufferSpan span(uint64_t map, uint64_t address, uint64_t offset, uint64_t size, uint64_t native) {
++    return (RcRegistryBufferSpan){{address, map, {4, offset, size}}, {90, 2, native}};
++}
++
++static RcRegistryWrite reserve(RcRegistry *r, RcRegistryBufferSpan write, uint64_t ordinal) {
++    RcRegistryWrite ticket;
++    OK(rc_registry_write_begin_at(r, write.interval.range, RC_REGISTRY_BUFFER, at(ordinal), &ticket));
++    return ticket;
++}
++
++static void query(RcRegistry *r, RcRegistryGpuCapture capture, RcRegistryBufferSpan read, uint64_t ordinal,
++                  RcRegistryBufferFragment *fragments, uint32_t capacity, uint32_t count) {
++    uint32_t n;
++    OK(rc_registry_gpu_capture_buffer_fragments(r, capture, &read, 1, at(ordinal), fragments, capacity, &n));
++    assert(n == count);
++}
++
++static void expect(RcRegistryBufferFragment f, uint64_t address, uint64_t bytes, uint64_t position) {
++    assert(f.interval.address == address && f.interval.mapping == 9 && f.interval.range.size == bytes);
++    assert(f.output.scene == 1 && f.output.ordinal == position && !f.demand);
++}
++
++static void prior_native_fragments(void) {
++    RcRegistry *r = rc_registry_create((RcRegistryConfig){16, 16, 4});
++    assert(r);
++    const RcRegistryBufferSpan demanded = span(9, 0x2000, 100, 64, 1000);
++    const RcRegistryBufferSpan first = span(7, 0x1004, 104, 32, 1004);
++    const RcRegistryBufferSpan later = span(8, 0x1010, 116, 16, 1016);
++    RcRegistryGpuCapture snapshot = {0};
++    OK(rc_registry_gpu_capture_begin(r, &demanded.interval.range, 1, &snapshot));
++    RcRegistryWrite a = reserve(r, first, 3), b = reserve(r, later, 7);
++    RcRegistryWrite uncertain = reserve(r, span(7, 0x1008, 108, 4, 1008), 11);
++    RcRegistryWrite guard;
++    OK(rc_registry_write_guard_begin_at(r, RC_REGISTRY_UNKNOWN, at(15), &guard));
++    OK(rc_registry_declare_through(r, at(16)));
++    RcRegistryBufferFragment f[4];
++    uint32_t count = 22;
++    assert(rc_registry_gpu_capture_buffer_fragments(r, snapshot, &demanded, 1, at(4), f, 4, &count) ==
++        RC_REGISTRY_BLOCKED && !count);
++    RcRegistryBufferSpan wrong = first;
++    wrong.interval.range.size--;
++    assert(rc_registry_buffer_write_record(r, a, wrong, at(3)) == RC_REGISTRY_STALE);
++    OK(rc_registry_buffer_write_record(r, a, first, at(3)));
++    OK(rc_registry_buffer_write_record(r, b, later, at(7)));
++    query(r, snapshot, demanded, 4, f, 4, 1);
++    expect(f[0], 0x2004, 32, 3);
++    query(r, snapshot, demanded, 8, f, 4, 3);
++    expect(f[0], 0x2004, 12, 3);
++    expect(f[1], 0x2010, 16, 7);
++    expect(f[2], 0x2020, 4, 3);
++    assert(rc_registry_gpu_capture_buffer_fragments(r, snapshot, &demanded, 1, at(8), f, 2, &count) ==
++        RC_REGISTRY_CAPACITY && !count);
++    wrong = demanded;
++    ++wrong.native.incarnation;
++    assert(rc_registry_gpu_capture_buffer_fragments(r, snapshot, &wrong, 1, at(8), f, 4, &count) ==
++        RC_REGISTRY_BLOCKED && !count);
++    ++wrong.interval.range.backing;
++    assert(rc_registry_gpu_capture_buffer_fragments(r, snapshot, &wrong, 1, at(8), f, 4, &count) ==
++        RC_REGISTRY_INVALID && !count);
++    assert(rc_registry_gpu_capture_buffer_fragments(r, snapshot, &demanded, 1, at(12), f, 4, &count) ==
++        RC_REGISTRY_BLOCKED && !count);
++    OK(rc_registry_write_cancel(r, uncertain));
++    OK(rc_registry_handoff_through(r, at(7)));
++    OK(rc_registry_write_submit(r, a, 1));
++    OK(rc_registry_write_complete_effects(r, a, &first.interval.range, 1, NULL, 0));
++    OK(rc_registry_write_submit(r, b, 1));
++    OK(rc_registry_write_complete_effects(r, b, &later.interval.range, 1, &later.interval.range, 1));
++    query(r, snapshot, demanded, 12, f, 4, 3);
++    expect(f[0], 0x2004, 12, 3);
++    expect(f[1], 0x2010, 16, 7);
++    expect(f[2], 0x2020, 4, 3);
++    assert(rc_registry_gpu_capture_buffer_fragments(r, snapshot, &demanded, 1, at(16), f, 4, &count) ==
++        RC_REGISTRY_BLOCKED && !count);
++    OK(rc_registry_write_cancel(r, guard));
++    query(r, snapshot, demanded, 16, f, 4, 3);
++    OK(rc_registry_gpu_capture_end(r, &snapshot));
++    rc_registry_destroy(r);
++}
++
++static void cancellation_and_retention(void) {
++    for (int uncertain = 0; uncertain != 2; ++uncertain) {
++        RcRegistry *r = rc_registry_create((RcRegistryConfig){4, 8, 4});
++        assert(r);
++        const RcRegistryBufferSpan demanded = span(9, 0x2000, 100, 64, 1000);
++        RcRegistryGpuCapture snapshot = {0};
++        OK(rc_registry_gpu_capture_begin(r, &demanded.interval.range, 1, &snapshot));
++        RcRegistryWrite writer = reserve(r, demanded, 3);
++        OK(rc_registry_declare_through(r, at(8)));
++        OK(rc_registry_buffer_write_record(r, writer, demanded, at(3)));
++        RcRegistryBufferFragment f;
++        uint32_t count = 1;
++        if (uncertain) {
++            OK(rc_registry_write_abandon(r, writer, 1));
++            assert(rc_registry_gpu_capture_buffer_fragments(r, snapshot, &demanded, 1, at(6), &f, 1, &count) ==
++                RC_REGISTRY_BLOCKED && !count);
++        } else {
++            OK(rc_registry_write_cancel(r, writer));
++            query(r, snapshot, demanded, 6, &f, 1, 0);
++        }
++        OK(rc_registry_gpu_capture_end(r, &snapshot));
++        rc_registry_destroy(r);
++    }
++    RcRegistry *r = rc_registry_create((RcRegistryConfig){4, 4, 4});
++    assert(r);
++    const RcRegistryBufferSpan demanded = span(9, 0x2000, 100, 64, 1000);
++    RcRegistryGpuCapture snapshot = {0};
++    OK(rc_registry_gpu_capture_begin(r, &demanded.interval.range, 1, &snapshot));
++    for (unsigned i = 0; i < 5; ++i) {
++        uint64_t ordinal = i * 2u + 3u;
++        RcRegistryWrite writer = reserve(r, demanded, ordinal);
++        OK(rc_registry_declare_through(r, at(ordinal + 1)));
++        OK(rc_registry_buffer_write_record(r, writer, demanded, at(ordinal)));
++        OK(rc_registry_handoff_through(r, at(ordinal)));
++        OK(rc_registry_write_submit(r, writer, 1));
++        OK(rc_registry_write_complete(r, writer, 1));
++    }
++    uint32_t count = 1;
++    RcRegistryBufferFragment f;
++    assert(rc_registry_gpu_capture_buffer_fragments(r, snapshot, &demanded, 1, at(12), &f, 1, &count) ==
++        RC_REGISTRY_CAPACITY && !count);
++    OK(rc_registry_gpu_capture_end(r, &snapshot));
++    rc_registry_destroy(r);
++}
++
++int main(void) {
++    prior_native_fragments();
++    cancellation_and_retention();
++    puts("native buffer producers: selected alias, affine offsets, actual latest slices, settled history, unknown and cancel passed");
++}
++
+--- a/tests/ordered_buffer_transfer_check.py
++++ b/tests/ordered_buffer_transfer_check.py
+@@ -49,7 +49,7 @@
+ static Window windows[]={{16,8,10,21,100,1,0,0},{24,8,11,22,101,1,0,0},
+                          {64,4,30,31,200,1,0,0},{68,8,31,32,201,1,0,1},{76,0,32,33,202,1,0,0}};
+ typedef struct { Window *window; uint64_t mapping,address; int recorded; } VkMemSpanCapture;
+-struct ResourceCommandEffects { unsigned count, raw, prepared, commits; RcInterval parts[8]; };
++struct ResourceCommandEffects { unsigned count, raw, prepared, commits, native; RcInterval parts[8]; };
+ static ResourceCommandEffects effects;
+ static int pending, done, barrier_calls, pass_ends, failures, warnings, emitted, batches, native_lookups;
+ static unsigned completion_count;
+@@ -93,6 +93,20 @@
+     assert(ex->cb&&(*capture)->recorded&&batches<8);
+     batch[batches++]=*capture;*capture=NULL;
+ }
++static int vk_mem_span_buffer_location(const VkMemSpanCapture *capture, const VkMemSpan *span,
++                                         RcRegistryBufferLocation *value) {
++    assert(capture->recorded && vk_mem_span_capture_current(capture, span));
++    *value=(RcRegistryBufferLocation){span->buffer, capture->window->mirror, span->offset};
++    return 1;
++}
++void resource_effects_buffer_prepare_native(const RcInterval *intervals, uint32_t count, uint64_t address,
++                                           RcRegistryBufferLocation value) {
++    Window *w=lookup(address);
++    assert(count==1&&intervals->address==address&&intervals->mapping==w->mapping);
++    assert(value.allocation==w->buffer&&value.incarnation==(uint64_t)w->mirror&&value.offset==address-w->addr);
++    assert(!emitted&&!batches);
++    effects.native++;
++}
+ static int vk_mem_span_input_cpu_visible(const VkMemSpanCapture *capture) { return !capture->window->mirror; }
+ static uint32_t vk_mem_span_input_intervals(const VkMemSpanCapture *capture,uint64_t address,uint64_t size,RcInterval **out) {
+     assert(address==capture->address&&size);
+@@ -188,7 +202,7 @@
+     assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK&&effects.count==3&&effects.raw==3);
+     buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+     assert(emitted_size==12&&emitted==3&&completion_count==3&&pending==3&&batches==6);
+-    assert(barrier_calls==1&&pass_ends==1&&native_lookups==2&&warnings==1&&!failures&&effects.commits==1);
++    assert(barrier_calls==1&&pass_ends==1&&native_lookups==2&&warnings==1&&!failures&&effects.commits==1&&effects.native==3);
+     for(unsigned i=0;i<completion_count;i++)
+         assert(callbacks[i].range->cpu_visible==(i==0)&&callbacks[i].range->back==(i!=0));
+     finish(1);assert(done==3);
+@@ -199,7 +213,7 @@
+     assert(vk_exec_buffer_transfer_prepare(OP_CLEAR_BUF,&clear,&plan)==RC_REGISTRY_OK&&plan->count==2);
+     assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK&&effects.count==2);
+     buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+-    assert(emitted==3&&emitted_size==12&&pending==2&&batches==2&&completion_count==2&&!failures);
++    assert(emitted==3&&emitted_size==12&&pending==2&&batches==2&&completion_count==2&&!failures&&effects.native==2);
+     finish(0);assert(!done);
+     stats=vk_exec_buffer_transfer_probe_stats();
+     assert(stats.copies==1 && stats.clears==1 && stats.legs==5 && stats.bytes==24 && stats.partial==2 && stats.mirror_twin==1);
+--- a/tests/resource_command_effects_check.py
++++ b/tests/resource_command_effects_check.py
+@@ -167,6 +167,43 @@
+   assert((move==RC_REGISTRY_OK)==(mode==WHOLE));
+   assert(rc_registry_native_image_covers(registry,779,&interval,1,next_read)==(mode==WHOLE));
+   assert(rc_registry_stats(registry).writer_foreign==(unsigned)(mode==UNCERTAIN));
++  rc_registry_destroy(registry);
++ }
++}
++static void native_buffer_output_fate(void) {
++ const RcRegistryPosition output={1,5},read={1,6};
++ const RcRegistryBufferSpan write={{0x9014,14,{42,100,24}},{30,1,208}};
++ RcRegistryBufferSpan selected={{0xa000,15,{42,96,32}},{30,1,204}};
++ for (int action=0;action<4;action++) {
++  registry=rc_registry_create((RcRegistryConfig){8,12,3});assert(registry);
++  RcRegistryGpuCapture base={0};
++  assert(rc_registry_gpu_capture_begin(registry,&selected.interval.range,1,&base)==RC_REGISTRY_OK);
++  ResourceCommandEffects *e=command(output.scene,output.ordinal);
++  assert(resource_effects_add_intervals(e,&write.interval,1,&write.interval,1,RC_REGISTRY_BUFFER)==RC_REGISTRY_OK);
++  seal(output.scene,read.ordinal);
++  ResourceCommandEffects *prior=resource_effects_enter(e);
++  assert(resource_effects_buffer_prepare_intervals(&write.interval,1,1));
++  resource_effects_buffer_prepare_native(&write.interval,1,write.interval.address,write.native);
++  RcRegistryBufferFragment f;
++  uint32_t count;
++  assert(rc_registry_gpu_capture_buffer_fragments(registry,base,&selected,1,read,&f,1,&count)==RC_REGISTRY_BLOCKED&&!count);
++  if (action!=3) {
++   resource_effects_buffers_commit(); /* analogous to actual VK copy/fill emitted immediately before */
++   assert(rc_registry_gpu_capture_buffer_fragments(registry,base,&selected,1,read,&f,1,&count)==RC_REGISTRY_OK&&count==1);
++   assert(f.interval.address==0xa004&&f.interval.mapping==15&&f.interval.range.size==24&&f.output.ordinal==5);
++  }
++  resource_effects_leave(prior);
++  resource_effects_release(e);
++  assert(nq==(unsigned)(action!=3));
++  if (action==0) {
++   handoff(output.scene,output.ordinal);q[0].done(q[0].arg);
++  } else if (action==1) q[0].cancel(q[0].arg,0);
++  else if (action==2) q[0].cancel(q[0].arg,1);
++  nq=0;
++  assert(rc_registry_gpu_capture_buffer_fragments(registry,base,&selected,1,read,&f,1,&count)==
++    (action==2?RC_REGISTRY_BLOCKED:RC_REGISTRY_OK));
++  assert(count==(unsigned)(action==0));
++  assert(rc_registry_gpu_capture_end(registry,&base)==RC_REGISTRY_OK);
+   rc_registry_destroy(registry);
+  }
+ }
+@@ -781,6 +818,7 @@
+  captured_image_extent();
+  projected_native_image_fate();
+  bound_whole_image_fate();
++ native_buffer_output_fate();
+  sampled_input_before_gpa();
+  puts("ordered command effects: shared images, mapping-aware recording, atomic mixed-backing completion and abandonment passed");
+ }

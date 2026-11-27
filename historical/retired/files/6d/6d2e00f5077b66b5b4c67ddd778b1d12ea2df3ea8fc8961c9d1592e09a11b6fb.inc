@@ -1,0 +1,680 @@
+// A named table projects its retained authored cut into the same typed Vulkan image arrays used by
+// compatibility. The desired projection and sealed descriptor sets own separate references to views.
+#include "texture_table_watch.h"
+
+typedef struct {
+    VkImage image;
+    VkImageView view;
+    VkTextureTableViewHold *hold;
+} TextureTableView;
+
+typedef struct {
+    uint32_t id;
+    uint64_t registration;
+    RcSourceRange authored, resolved;
+    RcRegistryPosition refresh_by;
+    TextureTableView views[VK_POOL_KINDS];
+    uint8_t resolved_view, retry, cold;
+} TextureTableCell;
+
+typedef struct {
+    RcSourceRange authored, resolved;
+    RcRegistryPosition refresh_by;
+    uint64_t registration;
+    uint32_t id, first_view, view_count;
+    uint8_t retry;
+} NamedTableBaseCell;
+
+typedef struct {
+    TextureTableView selected;
+    uint32_t kind;
+} NamedTableBaseView;
+
+typedef struct {
+    NamedTableBaseCell *cells;
+    NamedTableBaseView *views;
+    uint64_t epoch;
+    uint32_t refs, ncells, nviews;
+} NamedTableBase;
+
+struct TextureTableRefresh {
+    VkTextureTableCut *cut;
+    TextureTableCell *cells;
+    NamedTableBase *base;
+    RcRegistryPosition position;
+    uint32_t count, kinds, cold, failed_cell;
+    uint64_t frame, plan_ns;
+    uint64_t creation_deadline;
+    uint8_t full, changed, wait_turn, failure, replay;
+};
+
+static struct {
+    VkTextureTableCut *cut;
+    TextureTableWatch watch;
+    VkPoolFrontier frontier;
+    RcRegistryPosition position;
+    NamedTableBase *frozen;
+    uint64_t projection_epoch;
+    uint64_t sequence, set_sequence[POOL_SETS], physical_generation, set_generation[POOL_SETS];
+    uint32_t kinds, epoch, live, backlog, retries;
+    uint32_t native_by_kind[VK_POOL_KINDS];
+    uint64_t sampled_retry_frame;
+    uint8_t retry[VK_POOL_TEX];
+    uint64_t pending[(VK_POOL_TEX + 63) / 64];
+    uint64_t dirty[(VK_POOL_TEX + 63) / 64];
+    uint64_t registrations[VK_POOL_TEX];
+    RcSourceRange authored[VK_POOL_TEX], resolved[VK_POOL_TEX];
+    VkTextureTableViewHold *holds[VK_POOL_TEX * VK_POOL_KINDS];
+    int installed;
+} named_table;
+
+static PlatMutex named_table_planning = PLAT_MUTEX_INIT;
+
+#include "texture_table_marks.inc"
+
+static void named_table_dirty(uint32_t cell, void *unused) {
+    (void)unused;
+    named_table.dirty[cell / 64] |= UINT64_C(1) << (cell % 64);
+}
+
+static void named_table_retry_cell(uint32_t id, uint8_t reason) {
+    const uint8_t old = named_table.retry[id];
+    const uint64_t bit = UINT64_C(1) << (id % 64);
+    named_table.backlog -= old == VK_TEXTURE_TABLE_BUDGET;
+    named_table.backlog += reason == VK_TEXTURE_TABLE_BUDGET;
+    named_table.retries -= old != 0;
+    named_table.retries += reason != 0;
+    named_table.retry[id] = reason;
+    if (reason) named_table.pending[id / 64] |= bit;
+    else named_table.pending[id / 64] &= ~bit;
+}
+
+static void named_table_base_release(NamedTableBase *base) {
+    if (!base || __atomic_sub_fetch(&base->refs, 1, __ATOMIC_ACQ_REL)) return;
+    for (uint32_t i = 0; i < base->nviews; ++i) vk_texture_table_view_hold_release(base->views[i].selected.hold);
+    free(base->views);
+    free(base->cells);
+    free(base);
+}
+
+static void named_table_projection_changed(void) {
+    if (!++named_table.projection_epoch) rt_fatal("vk: texture table projection epoch exhausted");
+    named_table_base_release(named_table.frozen);
+    named_table.frozen = NULL;
+}
+
+static NamedTableBase *named_table_base_capture(void) {
+    NamedTableBase *base = named_table.frozen;
+    if (!base) {
+        base = calloc(1, sizeof *base);
+        if (!base) rt_fatal("vk: retaining named texture table projection");
+        base->refs = 1;
+        base->epoch = named_table.projection_epoch;
+        uint32_t views = 0;
+        for (uint32_t kind = 0; kind < VK_POOL_KINDS; ++kind) views += named_table.native_by_kind[kind];
+        if (named_table.live) base->cells = calloc(named_table.live, sizeof *base->cells);
+        if (views) base->views = calloc(views, sizeof *base->views);
+        if ((named_table.live && !base->cells) || (views && !base->views))
+            rt_fatal("vk: retaining named texture table members");
+        for (uint32_t id = 0; id < VK_POOL_TEX; ++id) {
+            if (!named_table.registrations[id]) continue;
+            NamedTableBaseCell *cell = &base->cells[base->ncells++];
+            *cell = (NamedTableBaseCell){.id = id, .registration = named_table.registrations[id],
+                .authored = named_table.authored[id], .resolved = named_table.resolved[id],
+                .retry = named_table.retry[id], .first_view = base->nviews};
+            if (named_table.frontier.at[id])
+                cell->refresh_by = (RcRegistryPosition){named_table.position.scene, named_table.frontier.deadline[id]};
+            for (uint32_t pending = named_table.kinds; pending; pending &= pending - 1) {
+                uint32_t kind = (uint32_t)__builtin_ctz(pending);
+                uint32_t entry = kind * VK_POOL_TEX + id;
+                if (!PL.image[entry] || !named_table.holds[entry]) continue;
+                if (base->nviews == views) rt_fatal("vk: inconsistent named texture table view count");
+                NamedTableBaseView *view = &base->views[base->nviews++];
+                *view = (NamedTableBaseView){{PL.image[entry], PL.view[entry], named_table.holds[entry]}, kind};
+                vk_texture_table_view_hold_retain(view->selected.hold);
+                cell->view_count++;
+            }
+        }
+        named_table.frozen = base;
+    }
+    __atomic_add_fetch(&base->refs, 1, __ATOMIC_RELAXED);
+    return base;
+}
+
+static void named_table_collect_retired(void) {
+    // Progress/capacity code can run while another thread prepares a captured version. Reclamation must
+    // never wait for that planner; already sealed sets always own their own physical references.
+    if (!plat_mutex_trylock(&named_table_planning)) { vk_exec_texture_publications_request_reclaim(); return; }
+    if (named_table.installed) {
+        int changed = 0;
+        vk_texture_lock();
+        for (uint32_t i = 0; i < VK_POOL_TEX * VK_POOL_KINDS; i++) {
+            VkTextureTableViewHold *hold = named_table.holds[i];
+            if (!vk_texture_table_view_retired_locked(hold)) continue;
+            named_table_dirty(i % VK_POOL_TEX, NULL);
+            named_table.holds[i] = NULL;
+            vk_texture_table_view_hold_release(hold);
+            changed = 1;
+        }
+        if (changed) named_table_projection_changed();
+        vk_texture_unlock();
+    }
+    plat_mutex_unlock(&named_table_planning);
+}
+
+static void named_table_release_cell(TextureTableCell *cell) {
+    for (uint32_t k = 0; k < VK_POOL_KINDS; k++) {
+        if (cell->views[k].hold) vk_texture_table_view_hold_release(cell->views[k].hold);
+    }
+}
+
+static VkImageView named_table_default(uint32_t kind);
+
+static void named_table_discard_idle_base(void) {
+    NamedTableBase *base = named_table.frozen;
+    if (!base || __atomic_load_n(&base->refs, __ATOMIC_ACQUIRE) != 1) return;
+    named_table.frozen = NULL;
+    named_table_base_release(base);
+}
+
+static void named_table_refresh_release(TextureTableRefresh *refresh) {
+    if (!refresh->cut) return;
+    for (uint32_t i = 0; i < refresh->count; i++) named_table_release_cell(&refresh->cells[i]);
+    free(refresh->cells);
+    named_table_base_release(refresh->base);
+    named_table_discard_idle_base();
+    vk_texture_lock();
+    vk_texture_table_cut_release_locked(refresh->cut);
+    vk_texture_unlock();
+    *refresh = (TextureTableRefresh){0};
+}
+
+static void named_table_retry_release(DrawCtx *draw) {
+    TextureTableRefresh *retry = draw->table_retry;
+    if (!retry) return;
+    draw->table_retry = NULL;
+    plat_mutex_lock(&named_table_planning);
+    named_table_refresh_release(retry);
+    plat_mutex_unlock(&named_table_planning);
+    free(retry);
+}
+
+// A waiting read shares the compact nondefault projection of its desired base. Its own changed
+// entries remain a separate delta, with physical views retained through completion of the older prefix.
+static void named_table_retry_save(VkExec *ex, TextureTableRefresh *r) {
+    if (!r->full && !r->base) r->base = named_table_base_capture();
+    TextureTableRefresh *retry = malloc(sizeof *retry);
+    if (!retry) rt_fatal("vk: retaining deferred named texture table cut");
+    *retry = *r;
+    retry->failure = 0;
+    retry->replay = 1;
+    ex->dc->table_retry = retry;
+    *r = (TextureTableRefresh){.failure = VK_TEXTURE_SAMPLE_DEFERRED};
+}
+
+static void named_table_retry_rebase(TextureTableRefresh *r) {
+    const NamedTableBase *base = r->base;
+    if (!base || base->epoch == named_table.projection_epoch || r->full) return;
+    if (base->ncells) {
+        TextureTableCell *cells = realloc(r->cells, (r->count + base->ncells) * sizeof *cells);
+        if (!cells) rt_fatal("vk: rebasing deferred named texture table projection");
+        r->cells = cells;
+    }
+    uint64_t override[(VK_POOL_TEX + 63) / 64] = {0};
+    for (uint32_t i = 0; i < r->count; ++i) {
+        uint32_t id = r->cells[i].id;
+        override[id / 64] |= UINT64_C(1) << (id % 64);
+    }
+    for (uint32_t i = 0; i < base->ncells; ++i) {
+        const NamedTableBaseCell *old = &base->cells[i];
+        if ((override[old->id / 64] >> (old->id % 64)) & 1) continue;
+        TextureTableCell *cell = &r->cells[r->count++];
+        *cell = (TextureTableCell){.id = old->id, .registration = old->registration, .authored = old->authored,
+            .resolved = old->resolved, .refresh_by = old->refresh_by, .resolved_view = 1, .retry = old->retry};
+        for (uint32_t pending = r->kinds; pending; pending &= pending - 1) {
+            uint32_t kind = (uint32_t)__builtin_ctz(pending);
+            cell->views[kind].view = named_table_default(kind);
+        }
+        for (uint32_t j = 0; j < old->view_count; ++j) {
+            const NamedTableBaseView *view = &base->views[old->first_view + j];
+            cell->views[view->kind] = view->selected;
+            vk_texture_table_view_hold_retain(view->selected.hold);
+        }
+    }
+    r->full = 1;
+}
+
+static int named_table_matches(int index, const TextureTableRefresh *refresh) {
+    return refresh->cut && !refresh->changed && named_table.set_sequence[index] == named_table.sequence;
+}
+
+static void named_table_compare(TextureTableRefresh *r) {
+    if (!r->cut) return;
+    r->changed = r->full || r->cut != named_table.cut;
+    for (uint32_t i = 0; !r->changed && i < r->count; i++) {
+        const TextureTableCell *cell = &r->cells[i];
+        for (uint32_t pending = r->kinds; pending; pending &= pending - 1) {
+            uint32_t k = (uint32_t)__builtin_ctz(pending);
+            uint32_t entry = k * VK_POOL_TEX + cell->id;
+            const TextureTableView *view = &cell->views[k];
+            if (PL.image[entry] != view->image || PL.view[entry] != view->view || named_table.holds[entry] != view->hold) {
+                r->changed = 1;
+                break;
+            }
+        }
+    }
+}
+
+static VkImageView named_table_default(uint32_t kind) {
+    uint16_t type = pool_kind_type((int)kind);
+    return Z.img[dummy_index(res_view_type(type), 0)].view;
+}
+
+static void named_table_reason(const VkTextureTableCut *cut, const TextureTableCell *cell,
+                              const VkTextureTableSample *sample, uint8_t reason, int kind) {
+    static unsigned reports[VK_TEXTURE_TABLE_CAPACITY + 1];
+    static unsigned selected_reports[VK_TEXTURE_TABLE_CAPACITY + 1];
+    static int selected_cell = -2;
+    if (selected_cell == -2) {
+        const char *setting = cfg_get("NX2NAVI_TEXTURE_TABLE_TRACE_CELL");
+        char *end = NULL;
+        long cell = setting ? strtol(setting, &end, 10) : -1;
+        selected_cell = end && end != setting && !*end && cell >= 0 && cell < VK_POOL_TEX ? (int)cell : -1;
+    }
+    const int selected = selected_cell >= 0 && cell->id == (uint32_t)selected_cell;
+    if (!sample->registration || (!selected && reason == VK_TEXTURE_TABLE_MATERIAL) ||
+        (reason == VK_TEXTURE_TABLE_CAPACITY && !sample->admission)) return;
+    unsigned *count = selected ? &selected_reports[reason] : &reports[reason];
+    if (*count >= (selected ? 2u : 4u)) return;
+    ++*count;
+    static const char *const names[] = {
+        "material", "unregistered", "unsupported", "unmapped", "disused", "work-window",
+        "native-missing", "view-creation", "incompatible-kind", "custody", "worker-turn", "upload-retry", "shared-capacity",
+    };
+    RcRegistryPosition position = vk_exec_resource_position();
+    rt_log("resource-core texture-table outcome=%s pool_id=%llu authored=%llu cell=%u registration=%llu serial=%llu "
+                        "nvn_format=%u target=%u address=%#llx bytes=%llu native=%p ordinary=%u kind=%d scene=%llu ordinal=%llu frame=%llu domain=%s mapping=%llu admission=%u",
+        names[reason], (unsigned long long)vk_texture_table_cut_pool(cut),
+        (unsigned long long)vk_texture_table_cut_publication(cut), cell->id, (unsigned long long)sample->registration,
+        (unsigned long long)sample->serial, sample->format, sample->target, (unsigned long long)sample->authored.offset,
+        (unsigned long long)sample->authored.size, sample->sample.image ? (void *)sample->sample.image->image : NULL,
+        sample->ordinary, kind, (unsigned long long)position.scene,
+        (unsigned long long)position.ordinal, (unsigned long long)__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED),
+        sample->gpu ? "gpu" : "host", (unsigned long long)sample->chosen_mapping, sample->admission);
+}
+
+static int named_table_resolve(const VkTextureTableCut *cut, VkExec *ex, uint32_t kinds, TextureTableCell *cell,
+                               uint64_t creation_deadline, uint64_t refused_registration) {
+    VkTextureTableSample sample;
+    extern uint64_t focused_named_snapshot_refusals(void);
+    extern void focused_named_source(unsigned, uint64_t, unsigned);
+    uint64_t refused_before = focused_named_snapshot_refusals();
+    int status = vk_texture_table_sample_locked(cut, cell->id, creation_deadline, refused_registration, &sample);
+    focused_named_source(cell->id, focused_named_snapshot_refusals() - refused_before, sample.ordinary);
+    cell->registration = sample.registration;
+    cell->authored = sample.authored;
+    cell->resolved = sample.resolved;
+    cell->refresh_by = sample.refresh_by;
+    cell->retry = 0;
+    cell->cold = 0;
+    named_table_reason(cut, cell, &sample, sample.outcome, -1);
+    if (status != VK_TEXTURE_SAMPLE_READY) return status;
+    if (sample.outcome == VK_TEXTURE_TABLE_BUDGET || sample.outcome == VK_TEXTURE_TABLE_CAPACITY ||
+            sample.outcome == VK_TEXTURE_TABLE_NATIVE_MISSING ||
+            sample.outcome == VK_TEXTURE_TABLE_UPLOAD_RETRY)
+        cell->retry = sample.outcome;
+    for (uint32_t pending = kinds; pending; pending &= pending - 1) {
+        uint32_t kind = (uint32_t)__builtin_ctz(pending);
+        uint16_t type = pool_kind_type((int)kind);
+        TextureTableView *selected = &cell->views[kind];
+        if (sample.sample.image) {
+            selected->view = get_view_actual(ex, sample.sample.image, &sample.sample.view, sample.sample.has_view,
+                type, 0, &selected->image, flat3d_pool_consuming);
+            if (vk_texture_deferred()) return VK_TEXTURE_SAMPLE_DEFERRED;
+            if (selected->view) {
+                selected->hold = vk_texture_table_view_hold_locked(selected->image);
+                if (!selected->hold) {
+                    named_table_reason(cut, cell, &sample, VK_TEXTURE_TABLE_NO_HOLD, (int)kind);
+                    return VK_TEXTURE_SAMPLE_UNAVAILABLE;
+                }
+                cell->cold |= sample.cold;
+                // Flat 3D is an operation-scoped GPU copy rather than another typed view of this image.
+                if (selected->image != sample.sample.image->image) {
+                    RcRegistryPosition position = vk_exec_resource_position();
+                    if (position.ordinal == UINT64_MAX) return VK_TEXTURE_SAMPLE_UNAVAILABLE;
+                    cell->refresh_by = (RcRegistryPosition){position.scene, position.ordinal + 1};
+                }
+            } else {
+                uint8_t missing = selected->image ? VK_TEXTURE_TABLE_MISSING_VIEW : VK_TEXTURE_TABLE_WRONG_KIND;
+                named_table_reason(cut, cell, &sample, missing, (int)kind);
+                if (missing == VK_TEXTURE_TABLE_MISSING_VIEW) cell->retry = missing;
+            }
+        }
+        if (!selected->view) *selected = (TextureTableView){.view = named_table_default(kind)};
+    }
+    cell->resolved_view = 1;
+    return VK_TEXTURE_SAMPLE_READY;
+}
+
+static int named_table_resolve_pending(VkExec *ex, TextureTableRefresh *r) {
+    for (uint32_t i = 0; i < r->count; i++) {
+        TextureTableCell *cell = &r->cells[i];
+        if (cell->resolved_view) continue;
+        // A dependency can expose a prepared image or a newer registration before the next frame.
+        // Revalidating the unchanged refused registration cannot open another allocation attempt.
+        uint64_t refused = !r->full && named_table.sampled_retry_frame == r->frame &&
+            named_table.retry[cell->id] == VK_TEXTURE_TABLE_CAPACITY ? named_table.registrations[cell->id] : 0;
+        int status = named_table_resolve(r->cut, ex, r->kinds, cell, r->creation_deadline, refused);
+        if (status == VK_TEXTURE_SAMPLE_READY) { r->cold += cell->cold; continue; }
+        named_table_release_cell(cell);
+        memset(cell->views, 0, sizeof cell->views);
+        r->failure = (uint8_t)status;
+        r->failed_cell = cell->id;
+        return 0;
+    }
+    return 1;
+}
+
+static int named_table_watch_ready(void) {
+    if (named_table.watch.ranges) return 1;
+    named_table.watch.ranges = fresh_deps_create(TABLE_REGION_COUNT, TABLE_REGION_SHIFT);
+    if (!named_table.watch.ranges) return 0;
+    vk_mem_dependency_watch();
+    return 1;
+}
+
+static void named_table_open_window(TextureTableRefresh *r) {
+    r->frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    plat_mutex_lock(&pool_mt);
+    named_marks_collect();
+    if (PL.frame != r->frame) PL.frame = r->frame, PL.frame_ns = 0;
+    uint64_t limit = pool_create_ns();
+    if (limit) {
+        uint64_t now = kern_now_ns();
+        r->creation_deadline = now + (PL.frame_ns < limit ? limit - PL.frame_ns : 0);
+    }
+    plat_mutex_unlock(&pool_mt);
+}
+
+static void named_table_schedule_pending(const TextureTableRefresh *r) {
+    if (!named_table.retries) return;
+    const int later_frame = named_table.sampled_retry_frame != r->frame;
+    if (!later_frame && (!named_table.backlog ||
+            (r->creation_deadline && kern_now_ns() >= r->creation_deadline))) return;
+    for (uint32_t word = 0; word < (VK_POOL_TEX + 63) / 64; word++) {
+        for (uint64_t left = named_table.pending[word]; left; left &= left - 1) {
+            uint32_t id = word * 64 + (uint32_t)__builtin_ctzll(left);
+            if (later_frame || named_table.retry[id] == VK_TEXTURE_TABLE_BUDGET) named_table_dirty(id, NULL);
+        }
+    }
+}
+
+// Planning serializes logical desired state only. Completion, old set reclamation, texture retirement and
+// upload progress never need this lock. In particular a converted source may release the texture lock here.
+static TextureTableRefresh named_table_prepare(VkExec *ex, const VkPipeInfo *info) {
+    TextureTableRefresh r = {0};
+    uint64_t started = 0;
+    RcRegistryPosition position = vk_exec_resource_position();
+    TextureTableRefresh *retry = ex->dc->table_retry;
+    if (retry) {
+        if (rc_registry_position_compare(position, retry->position)) rt_fatal("vk: texture table replay changed original position");
+        ex->dc->table_retry = NULL;
+        r = *retry;
+        free(retry);
+        r.plan_ns = 0;
+        vk_texture_lock();
+        if (!named_table_watch_ready()) { r.failure = VK_TEXTURE_SAMPLE_UNAVAILABLE; goto incomplete; }
+        named_table_retry_rebase(&r);
+        started = kern_now_ns();
+        if (!named_table_resolve_pending(ex, &r)) goto incomplete;
+        r.plan_ns = kern_now_ns() - started;
+        vk_texture_unlock();
+        return r;
+    }
+    r.position = position;
+    if (!rc_registry_position_valid(position) || !rc_registry_position_open(rc_registry_runtime(), position) ||
+        (!ex->dc->table_prefix_cut && !nvn_texture_pool_publication_identity(ex->tex_pool).incarnation) ||
+        ex->dc->flat3d_pool_ready) return r;
+    r.kinds = (uint32_t)info->pool & ((1u << VK_POOL_KINDS) - 1u);
+    if (info->pool & (1u << (VK_POOL_KINDS + 1))) return r;
+    named_table_open_window(&r);
+    vk_texture_lock();
+    r.cut = ex->dc->table_prefix_cut;
+    if (r.cut) vk_texture_table_cut_retain_locked(r.cut);
+    else r.cut = vk_texture_table_cut_locked(ex->tex_pool);
+    if (!r.cut) { vk_texture_unlock(); return r; }
+    uint64_t pool = vk_texture_table_cut_pool(r.cut);
+    if (pool == vk_texture_table_cut_pool(named_table.cut)) r.kinds |= named_table.kinds;
+    if (!r.kinds) goto incomplete;
+    if (!named_table_watch_ready()) goto incomplete;
+    r.full = !named_table.installed || named_table.kinds != r.kinds ||
+        vk_texture_table_cut_pool(r.cut) != vk_texture_table_cut_pool(named_table.cut);
+    if (!r.full && r.cut != named_table.cut && !vk_texture_table_changes_locked(named_table.cut, r.cut, named_table_dirty, NULL))
+        r.full = 1;
+    if (r.full) vk_texture_table_members_locked(r.cut, named_table_dirty, NULL);
+    else named_table_schedule_pending(&r);
+    if (position.scene != named_table.position.scene || position.ordinal < named_table.position.ordinal) {
+        // Position-scoped receipts may cross an earlier writer even when neither the bytes nor registration changed.
+        for (uint32_t i = 0; i < named_table.frontier.count; i++) named_table_dirty(named_table.frontier.ids[i], NULL);
+    } else if (named_table.frontier.count && named_table.frontier.deadline[named_table.frontier.ids[0]] <= position.ordinal) {
+        for (uint32_t i = 0; i < named_table.frontier.count; i++) {
+            uint32_t id = named_table.frontier.ids[i];
+            if (named_table.frontier.deadline[id] <= position.ordinal) named_table_dirty(id, NULL);
+        }
+    }
+    texture_table_watch_changes(&named_table.watch);
+    if (named_table.epoch != vk_texture_epoch()) {
+        vk_mem_gen_lock_shared();
+        texture_table_watch_scene(&named_table.watch, vk_texture_epoch());
+        vk_mem_gen_unlock_shared();
+    }
+    for (uint32_t node = fresh_deps_first(named_table.watch.ranges); node; node = fresh_deps_next(named_table.watch.ranges, node))
+        named_table_dirty((uint32_t)fresh_deps_owner(named_table.watch.ranges, node) - 1, NULL);
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < (VK_POOL_TEX + 63) / 64; i++) count += (uint32_t)__builtin_popcountll(named_table.dirty[i]);
+    if (count && !(r.cells = calloc(count, sizeof *r.cells))) { r.failure = VK_TEXTURE_SAMPLE_UNAVAILABLE; goto incomplete; }
+    for (uint32_t word = 0; word < (VK_POOL_TEX + 63) / 64; word++) {
+        for (uint64_t cells = named_table.dirty[word]; cells; cells &= cells - 1) {
+            TextureTableCell *cell = &r.cells[r.count++];
+            cell->id = word * 64 + (uint32_t)__builtin_ctzll(cells);
+        }
+    }
+    if (count && vk_exec_turn_due()) { r.wait_turn = 1; goto incomplete; }
+    if (count) started = kern_now_ns();
+    if (!named_table_resolve_pending(ex, &r)) goto incomplete;
+    if (started) r.plan_ns = kern_now_ns() - started;
+    vk_texture_unlock();
+    return r;
+
+incomplete:
+    if (started) r.plan_ns = kern_now_ns() - started;
+    vk_texture_unlock();
+    if (r.plan_ns) {
+        plat_mutex_lock(&pool_mt);
+        if (PL.frame == r.frame) PL.frame_ns += r.plan_ns;
+        plat_mutex_unlock(&pool_mt);
+        r.plan_ns = 0;
+    }
+    if (r.failure == VK_TEXTURE_SAMPLE_DEFERRED) { named_table_retry_save(ex, &r); return r; }
+    uint8_t wait = r.wait_turn, failure = r.failure;
+    uint32_t failed_cell = r.failed_cell;
+    named_table_refresh_release(&r);
+    r.wait_turn = wait;
+    r.failure = failure;
+    r.failed_cell = failed_cell;
+    return r;
+}
+
+static int named_table_view(uint32_t entry, const VkTextureTableViewHold **hold) {
+    *hold = named_table.installed ? named_table.holds[entry] : NULL;
+    return named_table.installed;
+}
+
+static void named_table_forget(void) {
+    if (!named_table.installed && !named_table.watch.ranges) return;
+    named_table_projection_changed();
+    vk_texture_lock();
+    vk_texture_table_cut_release_locked(named_table.cut);
+    named_table.cut = NULL;
+    vk_texture_unlock();
+    for (uint32_t i = 0; i < VK_POOL_TEX * VK_POOL_KINDS; i++) {
+        if (named_table.holds[i]) vk_texture_table_view_hold_release(named_table.holds[i]);
+        named_table.holds[i] = NULL;
+    }
+    fresh_deps_destroy(named_table.watch.ranges);
+    named_table.watch = (TextureTableWatch){0};
+    vk_pool_frontier_reset(&named_table.frontier);
+    memset(named_table.registrations, 0, sizeof named_table.registrations);
+    memset(named_table.dirty, 0, sizeof named_table.dirty);
+    memset(named_table.native_by_kind, 0, sizeof named_table.native_by_kind);
+    memset(named_table.pending, 0, sizeof named_table.pending);
+    memset(named_table.retry, 0, sizeof named_table.retry);
+    named_table.live = named_table.backlog = named_table.retries = 0;
+    named_table.installed = 0;
+}
+
+static void named_table_install(VkExec *ex, int index, TextureTableRefresh *r) {
+    if (PL.frame == r->frame) PL.frame_ns += r->plan_ns;
+    uint64_t from = PL.set_synced[index];
+    uint64_t before_writes = PL.logn;
+    int take = PL.cur != index || PL.cur_fence != ex->fence;
+    if (take) sampler_pool_observer_rotate(index);
+    PL.cur = index;
+    PL.set = PL.sets[index];
+    PL.set_fence[index] = PL.cur_fence = ex->fence;
+    if (take) PL.sealed = 0;
+    if (!PL.publication[index]) PL.publication[index] = vk_texture_publication_create_indexed(VK_POOL_KINDS * VK_POOL_TEX);
+    __atomic_store_n(&pool_ready_generation, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&pool_ready_authority, 0, __ATOMIC_RELEASE);
+    vk_texture_lock();
+    if (r->full || r->count || r->cut != named_table.cut || r->base) named_table_projection_changed();
+    if (!named_table.installed) {
+        pool_association_clear();
+        for (uint32_t id = 0; id < VK_POOL_TEX; id++) pool_hold(id, 0);
+    }
+    if (r->full) {
+        // A namespace change must also overwrite cells omitted by the new pool, including unregistered
+        // high cells and unused types. Each typed default is the existing shader-visible stand-in.
+        for (uint32_t k = 0; k < VK_POOL_KINDS; k++) for (uint32_t id = 0; id < VK_POOL_TEX; id++) {
+            uint32_t entry = k * VK_POOL_TEX + id;
+            VkTextureTableViewHold *old = named_table.holds[entry];
+            named_table.holds[entry] = NULL;
+            pool_set_image(k, id, VK_NULL_HANDLE, named_table_default(k));
+            if (old) vk_texture_table_view_hold_release(old);
+        }
+        for (uint32_t id = 0; id < VK_POOL_TEX; id++) {
+            if (named_table.registrations[id]) texture_table_watch_set(&named_table.watch, id, (RcSourceRange){0}, (RcSourceRange){0});
+            named_table.registrations[id] = 0;
+        }
+        memset(named_table.native_by_kind, 0, sizeof named_table.native_by_kind);
+        memset(named_table.pending, 0, sizeof named_table.pending);
+        memset(named_table.retry, 0, sizeof named_table.retry);
+        named_table.live = named_table.backlog = named_table.retries = 0;
+        vk_pool_frontier_reset(&named_table.frontier);
+    }
+    named_table.installed = 1;
+    for (uint32_t i = 0; i < r->count; i++) {
+        TextureTableCell *cell = &r->cells[i];
+        for (uint32_t pending = r->kinds; pending; pending &= pending - 1) {
+            uint32_t k = (uint32_t)__builtin_ctz(pending);
+            uint32_t entry = k * VK_POOL_TEX + cell->id;
+            TextureTableView *view = &cell->views[k];
+            VkTextureTableViewHold *old = named_table.holds[entry];
+            named_table.holds[entry] = view->hold;
+            view->hold = NULL;
+            named_table.native_by_kind[k] -= PL.image[entry] != VK_NULL_HANDLE;
+            named_table.native_by_kind[k] += view->image != VK_NULL_HANDLE;
+            // The selected source can change custody while the Vulkan image and view stay equal.
+            // Send that new use through the same descriptor history as a changed Vulkan view.
+            if (old != named_table.holds[entry] && PL.image[entry] == view->image && PL.view[entry] == view->view)
+                pool_write(k, cell->id, view->view, VK_NULL_HANDLE);
+            else pool_set_image(k, cell->id, view->image, view->view);
+            if (old) vk_texture_table_view_hold_release(old);
+        }
+        named_table.live -= named_table.registrations[cell->id] != 0;
+        named_table.live += cell->registration != 0;
+        named_table.registrations[cell->id] = cell->registration;
+        named_table.authored[cell->id] = cell->authored;
+        named_table.resolved[cell->id] = cell->resolved;
+        named_table_retry_cell(cell->id, cell->retry);
+        if (!texture_table_watch_set(&named_table.watch, cell->id, cell->authored, cell->resolved))
+            named_table.dirty[cell->id / 64] |= UINT64_C(1) << (cell->id % 64);
+        else named_table.dirty[cell->id / 64] &= ~(UINT64_C(1) << (cell->id % 64));
+        if (cell->refresh_by.scene) vk_pool_frontier_set(&named_table.frontier, cell->id, cell->refresh_by.ordinal);
+        else vk_pool_frontier_remove(&named_table.frontier, cell->id);
+    }
+    if (named_table.cut) vk_texture_table_cut_release_locked(named_table.cut);
+    named_table.cut = r->cut;
+    r->cut = NULL;
+    if (r->count) named_table.sampled_retry_frame = r->frame;
+    pool_note_load(named_table.backlog, PL.frame);
+    named_table.kinds = r->kinds;
+    named_table.position = vk_exec_resource_position();
+    named_table.epoch = vk_texture_epoch();
+    if (r->changed && !++named_table.sequence) rt_fatal("vk: texture table generation exhausted");
+    if (named_table.set_sequence[index] != named_table.sequence || PL.set_rebuild[index]) {
+        if (!++named_table.physical_generation) rt_fatal("vk: texture table set generation exhausted");
+        named_table.set_generation[index] = named_table.physical_generation;
+    }
+    if (take || PL.set_rebuild[index] || from != before_writes) pool_catch_up(from, before_writes);
+    else pool_flush();
+    PL.set_synced[index] = PL.logn;
+    named_table.set_sequence[index] = named_table.sequence;
+    PL.ready = 1;
+    PL.wanted_reconcile = 0;
+    vk_texture_unlock();
+    named_table_base_release(r->base);
+    free(r->cells);
+    *r = (TextureTableRefresh){0};
+}
+
+static void named_table_bind(VkExec *ex, const VkPipeInfo *info, int index, uint64_t part, int replay, uint32_t cold) {
+    ex->dc->table_issue = (TextureTableIssued){0};
+    uint32_t kinds = (uint32_t)info->pool & ((1u << VK_POOL_KINDS) - 1u);
+    if (!named_table.installed || !part || !kinds) return;
+    uint32_t native_views = 0;
+    for (uint32_t pending = kinds; pending; pending &= pending - 1)
+        native_views += named_table.native_by_kind[(uint32_t)__builtin_ctz(pending)];
+    ex->dc->table_issue = (TextureTableIssued){.exec = ex, .position = vk_exec_resource_position(),
+        .pool = vk_texture_table_cut_pool(named_table.cut), .authored = vk_texture_table_cut_publication(named_table.cut),
+        .generation = named_table.sequence, .part = part, .set = PL.sets[index], .index = (uint32_t)index,
+        .queue_prefix = ex->dc->table_prefix_point,
+        .set_generation = named_table.set_generation[index], .live = named_table.live, .kinds = kinds,
+        .cold = cold, .native_views = native_views, .pending = named_table.retries, .compute = info->bind_point == VK_PIPELINE_BIND_POINT_COMPUTE, .replay = (uint8_t)replay};
+}
+
+static void named_table_issued(const VkExec *ex) {
+    TextureTableIssued issue = ex->dc->table_issue;
+    ex->dc->table_issue = (TextureTableIssued){0};
+    RcRegistryPosition position = vk_exec_resource_position();
+    if (issue.exec != ex || !issue.pool || rc_registry_position_compare(issue.position, position)) return;
+    if (PL.marks) named_marks_issue((int)issue.index, issue.kinds);
+    if (!issue.live || !issue.native_views) return;
+    extern uint64_t focused_named_actual_material(const TextureImagePublication *, uint32_t, uint64_t *);
+    extern void focused_named_bound(uint64_t, uint64_t, unsigned, VkImage, VkImageView, uint64_t, uint64_t);
+    const uint32_t member = VK_POOL_TEX * 2 + 18;
+    uint64_t native = 0;
+    const uint64_t material = focused_named_actual_material(PL.publication[issue.index], member, &native);
+    focused_named_bound(position.scene, issue.part, issue.index, PL.image[member], PL.view[member],
+                        material, native);
+    static uint64_t reported[2];
+    static int trace_mode;
+    static unsigned trace_count, prefix_count;
+    int trace = __atomic_load_n(&trace_mode, __ATOMIC_RELAXED);
+    if (!trace) {
+        trace = rt_knob("TEXTURE_TABLE_TRACE", "0") == 1 ? 2 : 1;
+        __atomic_store_n(&trace_mode, trace, __ATOMIC_RELAXED);
+    }
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    uint64_t window = frame / 120 + 1;
+    if (trace == 2) {
+        if (__atomic_fetch_add(&trace_count, 1, __ATOMIC_RELAXED) >= 256) return;
+    } else if ((!issue.queue_prefix || __atomic_fetch_add(&prefix_count, 1, __ATOMIC_RELAXED) >= 128) &&
+               __atomic_exchange_n(&reported[issue.compute], window, __ATOMIC_RELAXED) == window) return;
+    rt_log("resource-core texture-table issued pool_id=%llu authored=%llu generation=%llu part=%llu "
+           "descriptor_set=2 set=%p set_index=%u set_gen=%llu active=%u native_views=%u pending=%u kinds=%#x consumer=%s replay=%u cold=%u scene=%llu ordinal=%llu frame=%llu queue_prefix=%llu",
+        (unsigned long long)issue.pool, (unsigned long long)issue.authored, (unsigned long long)issue.generation,
+        (unsigned long long)issue.part, (void *)issue.set, issue.index, (unsigned long long)issue.set_generation,
+        issue.live, issue.native_views, issue.pending, issue.kinds, issue.compute ? "compute" : "graphics", issue.replay, issue.cold, (unsigned long long)position.scene,
+        (unsigned long long)position.ordinal, (unsigned long long)frame, (unsigned long long)issue.queue_prefix);
+}

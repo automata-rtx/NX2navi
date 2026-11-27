@@ -1,0 +1,67 @@
+--- a/tests/temporal_size_check.py
++++ b/tests/temporal_size_check.py
+@@ -60,7 +60,7 @@
+     VkDlaaCamera fg_cam;
+     float fg_jx, fg_jy;
+     uint64_t presents, fg_at, evals, why[3];
+-    int failed, reset, early, previous_early, preset, preset_dirty, fg_fresh, fg_reset, fg_cam_ok;
++    int failed, reset, early, previous_early, preset, preset_dirty, fg_fresh, fg_reset, fg_cam_ok, ids_ok;
+ } D;
+ static struct { VkDlaaHudSource *open; } hud_sources;
+ static uint64_t size_generation;
+@@ -557,6 +557,21 @@
+ uint64_t perf_mark_begin(void) { return 1; }
+ void perf_mark_end(int kind, uint64_t start, uint64_t bytes) { assert(kind == PERF_M_NGX && start && !bytes); }
+ #define RESOURCE_IMAGE_SCOPE(name, f) (void)(f)
++// This fixture executes the ordinary SR/FG path. The prepared target ownership
++// and its native cancellation are exercised independently by the target receipt fixture.
++typedef struct { VkTexImage image; } DlaaTargetOwner;
++enum { DLAA_TARGET_COLOR, DLAA_TARGET_DEPTH, DLAA_TARGET_IDS };
++static DlaaTargetOwner *frame_targets[3];
++static void dlaa_frame_targets_close(void) {
++    for (unsigned i=0;i<3;i++) assert(frame_targets[i]==NULL);
++}
++static void dlaa_target_record(VkExec *ex,DlaaTargetOwner *owner,int publishes) {
++    assert(ex && !owner && !publishes);
++}
++static int dlaa_target_valid(const DlaaTargetOwner *owner) { return owner == NULL; }
++static VkTexturePresentSource *dlaa_present_target(const DlaaTargetOwner *owner,VkImage image) {
++    (void)owner;(void)image;assert(0);return NULL;
++}
+ ''' + motion + generation + features + r'''
+ 
+ static void attempt_size(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) {
+--- a/tests/tensor_effect_outputs_check.py
++++ b/tests/tensor_effect_outputs_check.py
+@@ -78,7 +78,11 @@
+ static struct {RcSourceRange ranges[8];RcRegistryWrite tickets[8];unsigned count;RcRegistryPosition position;} emitted;
+ static void resource_effects_add(void*c,RcSourceRange r,RcSourceRange full,RcRegistryWriterKind kind){(void)c;assert(rc_range_equal(r,full)&&kind==RC_REGISTRY_IMAGE);unsigned i=emitted.count++;assert(i<8);emitted.ranges[i]=r;assert(rc_registry_write_begin_at(registry,r,kind,emitted.position,&emitted.tickets[i])==RC_REGISTRY_OK);}
+ static struct {VkExecTarget color,depth;int armed,gbuf,done,early,composite,up,promoted,ended;uint64_t early_outputs,full_size_outputs,evals;} D;
+-static struct {VkImage color;struct {unsigned width,height;} size;} post;
++enum { POST_COLOR };
++typedef struct {struct {VkImage image;} member[1];struct {unsigned width,height;} size;} DlaaPostImages;
++static struct {DlaaPostImages *frame;} post;
++static int post_current(DlaaPostImages *images){return images!=NULL;}
++static void post_scene_use(VkExec *ex,DlaaPostImages *images){assert(ex&&images);}
+ static unsigned copy_count,write_count,owned_count,storage_count,prepare_count,events[64],event_count,barriers,evaluate_count,blits;
+ static int active=1,mutate_hook,evaluate_result;
+ static void rt_log(const char*s,...){(void)s;}
+@@ -100,8 +104,8 @@
+ static void vk_exec_barrier(VkExec*e){assert(e);}
+ static void blit_scene(VkCommandBuffer cb,VkImage s,unsigned sw,unsigned sh,VkImage d,unsigned dw,unsigned dh){assert(cb&&s&&d&&sw&&sh&&dw&&dh);blits++;}
+ static int vk_dlaa_hudless_wanted;
+-static void hudless(VkExec *ex,VkImage s,VkImage d,const VkTexImage *texture,unsigned w,unsigned h)
+-{(void)ex;(void)s;(void)d;(void)texture;(void)w;(void)h;}
++static void hudless(VkExec *ex,VkImage s,VkImage d,const VkTexImage *texture,void *reconstruction,unsigned w,unsigned h)
++{(void)reconstruction;(void)ex;(void)s;(void)d;(void)texture;(void)w;(void)h;}
+ static struct { int forward_pending; } hud_sources;
+ '''
+ 
+@@ -111,6 +115,7 @@
+ body += function(draw, 'fallback_destination_locked') + function(draw, 'effect_emit') + function(draw, 'effect_tensor_outputs')
+ body += function(dlaa, 'edge_fill')
+ body += r'''
++static int dlaa_targets_armed(void){return D.armed;}
+ static int evaluate(VkExec*ex,const VkExecTarget*out,const VkDlaaSceneEffects*effects,int early){assert(out->image&&!early);evaluate_count++;edge_fill(ex->cb,&D.color,&D.depth,-0.25f,-0.25f,effects);return evaluate_result;}
+ '''
+ body += function(dlaa, 'vk_dlaa_scene_upscale')

@@ -1,0 +1,5 @@
+resource-core-hybrid-indirect-spare/check.c	files/da/da3759cc272c9b9a48918d8537686a59245822520dc7fe940099dab1d068065c.c
+resource-core-hybrid-indirect-spare/lane/runtime/texture_indirect_arena.inc	files/56/56681a503babbaa9d85f3fb78ddd2e778a1cf454810aba239d97e797ad0ee475.inc
+resource-core-hybrid-indirect-spare/lane/runtime/vk_exec_draw.c	files/44/441c9e7a2c0009f7951e06f2f5cfd82d13530bccf13a4b1de7c7806c443d05c7.c
+resource-core-hybrid-indirect-spare/production_available.inc	files/81/813fa7b6ec0f9b0b3c4a576c697bdf9a17f41930ea6ee64843028ea7d69f077d.inc
+resource-core-hybrid-indirect-spare/production_permit.inc	files/35/3582732edc9d9f9dcd2adc09e2025b0500cbc3f2696b568168588197596083a8.inc

@@ -1,0 +1,6 @@
+diagnostic-next7-writer-transitions/probe-only.patch	files/93/93f248de3193a83614e0c659aaa0cde20924410be8122dc561bb55dbe69c4833.patch
+diagnostic-next7-writer-transitions/reviewed-writer-transitions.patch	files/93/93f248de3193a83614e0c659aaa0cde20924410be8122dc561bb55dbe69c4833.patch
+diagnostic-next7-writer-transitions/run_correctness.py	files/bb/bbee297fb22831d3bf67aeb7495db0d2ac4bae5e8ef6ba913b39bbd2be482385.py
+diagnostic-next7-writer-transitions/source-checkpoint.zip/probe-only.patch	files/93/93f248de3193a83614e0c659aaa0cde20924410be8122dc561bb55dbe69c4833.patch
+diagnostic-next7-writer-transitions/source-checkpoint.zip/reviewed-writer-transitions.patch	files/93/93f248de3193a83614e0c659aaa0cde20924410be8122dc561bb55dbe69c4833.patch
+diagnostic-next7-writer-transitions/source-checkpoint.zip/runtime/resource_core_registry.c	files/df/df590a7b65fc9778ca01b37cc44eaf60ab28b23146a3d10fcdad845629ba42b8.c

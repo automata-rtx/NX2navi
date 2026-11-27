@@ -1,0 +1,45 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -7484,12 +7484,18 @@
+                                 VkExecGpaSampleScope **pending) {
+     if (!pending) return 0;
+     VkExecGpaSampleScope *scope = vk_exec_gpa_sample_enter(ex, attempted);
+-    vk_texture_sample_wait_gpa_locked(ex, logical);
++    int provider = vk_texture_sample_wait_gpa_locked(ex, logical);
+     if (vk_exec_gpa_sample_leave(scope)) {
+         *pending = scope;
+         return 1;
+     }
+     vk_exec_gpa_sample_cancel(scope);
++    RcRegistryPosition read = vk_exec_resource_position();
++    rt_log("vk: required graphics sample did not obtain prefix receipt: slot %d read %llu/%llu "
++           "previous attempt %llu/%llu, scope %d provider %d deferred %d",
++           logical, (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++           (unsigned long long)attempted.scene, (unsigned long long)attempted.ordinal, scope != NULL,
++           provider, vk_texture_deferred());
+     return 0;
+ }
+ 
+@@ -7545,8 +7551,11 @@
+                 if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED || status == VK_TEXTURE_SAMPLE_GONE) {
+                     if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED &&
+                         graphics_sample_wait(ex, logical, attempted, pending)) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-                    rt_log("vk: required graphics sample unavailable: status %d stage %d logical slot %d",
+-                           status, stage, logical);
++                    rt_log("vk: required graphics sample unavailable: status %d stage %d logical slot %d, "
++                           "ordered %d force compat %d native %d/%d member %d historical %d",
++                           status, stage, logical, ordered, resource->exact, native, sample.native_slot,
++                           k, historical);
++                    if (ordered) vk_texture_registration_report_unavailable(logical);
+                     return ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+                 }
+                 if (status != VK_TEXTURE_SAMPLE_READY || !sample.image ||
+@@ -7570,6 +7579,8 @@
+                         if (!restoring && graphics_sample_wait(ex, logical, attempted, pending))
+                             return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+                         graphics_log_sample(draw, &selected, "has no exact admission receipt");
++                        rt_log("vk: required graphics sample last provider status %d", status);
++                        if (ordered) vk_texture_registration_report_unavailable(logical);
+                     }
+                     return outcome;
+                 }

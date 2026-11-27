@@ -1,0 +1,58 @@
+#pragma once
+#include <stdint.h>
+
+typedef enum {
+    VK_FALLBACK_WRITER_SCOPE,
+    VK_FALLBACK_STORAGE_PREDECESSOR,
+    VK_FALLBACK_IMAGE_COPY_CUSTODY,
+    VK_FALLBACK_HISTORICAL_VIEW,
+    VK_FALLBACK_UNPROVEN_IMAGE_COVERAGE,
+    VK_FALLBACK_KIND_COUNT
+} VkFallbackKind;
+
+enum { VK_FALLBACK_SHADER_NONE, VK_FALLBACK_SHADER_DECLARED, VK_FALLBACK_SHADER_PENDING,
+       VK_FALLBACK_SHADER_UNAVAILABLE, VK_FALLBACK_SHADER_UNKEYED, VK_FALLBACK_SHADER_BOUND };
+
+typedef enum {
+    VK_WRITER_GATE_NONE,
+    VK_WRITER_GATE_COMPATIBILITY,
+    VK_WRITER_GATE_UNKNOWN_INVENTORY,
+    VK_WRITER_GATE_NO_COMPANION,
+    VK_WRITER_GATE_WRITE_CLASS,
+    VK_WRITER_GATE_GPA,
+    VK_WRITER_GATE_EMISSION,
+    VK_WRITER_GATE_HELPER,
+    VK_WRITER_GATE_GPA_CAPTURE,
+    VK_WRITER_GATE_ORIGINAL_SHADER,
+    VK_WRITER_GATE_POOL,
+    VK_WRITER_GATE_INVENTORY,
+    VK_WRITER_GATE_PASS,
+    VK_WRITER_GATE_DESC_COUNT,
+    VK_WRITER_GATE_DESC_SHAPE,
+    VK_WRITER_GATE_TABLE,
+    VK_WRITER_GATE_MISSING_BUFFER,
+    VK_WRITER_GATE_BUFFER_RANGE,
+    VK_WRITER_GATE_CARRIER,
+    VK_WRITER_GATE_AUTHORITY,
+    VK_WRITER_GATE_PLACEMENT,
+    VK_WRITER_GATE_IMAGE,
+    VK_WRITER_GATE_KIND,
+    VK_WRITER_GATE_CLAIMS,
+    VK_WRITER_GATE_ALLOC,
+    VK_WRITER_GATE_ATTACH,
+    VK_WRITER_GATE_PART,
+    VK_WRITER_GATE_GRAPHICS,
+    VK_WRITER_GATE_COUNT
+} VkWriterScopeGate;
+
+typedef struct {
+    VkFallbackKind kind;
+    uint64_t program;
+    uint32_t operation, format, width, height, depth, set, binding, cell, reason;
+    uint32_t shader_stage;
+    uint8_t shader_key[32], shader_status, writer_gate;
+} VkFallbackSite;
+
+void vk_fallback_report_note(VkFallbackSite, uint64_t scene, uint64_t ordinal);
+// Normal exits use this explicitly because plat_exit bypasses atexit.
+void vk_fallback_report_flush(void);

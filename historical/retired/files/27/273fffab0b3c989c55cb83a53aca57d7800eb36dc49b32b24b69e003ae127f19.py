@@ -1,0 +1,256 @@
+"""Exercise the production segmented buffer-transfer plan and its recording handoff."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--source", type=Path, default=ROOT / "runtime/vk_exec_xfer.c")
+parser.add_argument("--runtime", type=Path, default=ROOT / "runtime")
+args = parser.parse_args()
+xfer = args.source.read_text(encoding="utf-8")
+begin = xfer.index("typedef struct {\n    VkMemSpan source, destination;")
+end = xfer.index("static void copy_b2b(", begin)
+
+STUBS = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "resource_command_effects.h"
+
+typedef uint64_t VkBuffer;
+typedef struct { VkBuffer buffer; uint64_t offset,avail; int cls; void *pool; } VkMemSpan;
+typedef struct { uint64_t srcOffset,dstOffset,size; } VkBufferCopy;
+typedef struct { uint64_t src,dst,size; } p_copy_b2b;
+typedef struct { uint64_t addr,size; uint32_t value; } p_clear_buf;
+typedef struct { uint64_t fence,cb,recorded; } VkExec;
+typedef struct {
+    uint64_t addr,size,fence;
+    int back,gpu_only,cpu_visible;
+    void *provider;
+    VkBuffer buffer;
+} Range;
+typedef struct VkExecBufferTransfer VkExecBufferTransfer;
+typedef struct {
+    uint64_t copies, clears, legs, bytes, partial, mirror_twin;
+} VkBufferTransferProbeStats;
+enum { OP_COPY_B2B=1, OP_CLEAR_BUF, W_OVERLAP,W_BUFFER, VK_GAP_COPY_B2B,VK_GAP_CLEAR_BUF,
+       VK_MUSE_COPY_SRC,VK_MUSE_GPU_WRITE };
+
+typedef struct {
+    uint64_t addr,size,backing,mapping;
+    VkBuffer buffer;
+    int supported,refs,mirror;
+} Window;
+static Window windows[]={{16,8,10,21,100,1,0,0},{24,8,11,22,101,1,0,0},
+                         {64,4,30,31,200,1,0,0},{68,8,31,32,201,1,0,1},{76,0,32,33,202,1,0,0}};
+typedef struct { Window *window; uint64_t mapping,address; int recorded; } VkMemSpanCapture;
+struct ResourceCommandEffects { unsigned count, raw, prepared, commits; RcInterval parts[8]; };
+static ResourceCommandEffects effects;
+static int pending, done, barrier_calls, pass_ends, failures, warnings, emitted, batches, native_lookups;
+static unsigned completion_count;
+static struct { Range *range; void (*done)(void *); void (*cancel)(void *,int); } callbacks[8];
+static VkMemSpanCapture *batch[8];
+static uint64_t emitted_size;
+static void warn_once(int key,const char *fmt,...) { assert((key==W_BUFFER||key==W_OVERLAP)&&fmt); warnings++; }
+static Window *lookup(uint64_t address) {
+    for(size_t i=0;i<sizeof windows/sizeof windows[0];i++)
+        if(address>=windows[i].addr&&address-windows[i].addr<windows[i].size) return &windows[i];
+    return NULL;
+}
+static int vk_mem_lookup(uint64_t address,uint64_t size,VkMemSpan *out) {
+    assert(size==1&&out);native_lookups++;return lookup(address)!=NULL;
+}
+static RcRegistryResult vk_mem_span_native_input(uint64_t address,uint64_t size,int clamp,VkMemSpan *out,
+                                                 VkMemSpanCapture **capture) {
+    assert(clamp&&size&&!*capture);
+    Window *w=lookup(address);
+    if(!w||!w->supported)return RC_REGISTRY_UNSUPPORTED;
+    uint64_t offset=address-w->addr,available=w->size-offset;
+    *out=(VkMemSpan){.buffer=w->buffer,.offset=offset,.avail=size<available?size:available,.pool=w};
+    *capture=malloc(sizeof **capture);assert(*capture);
+    **capture=(VkMemSpanCapture){w,w->mapping,address,0};w->refs++;
+    return RC_REGISTRY_OK;
+}
+static void vk_mem_span_capture_release(VkMemSpanCapture **capture) {
+    if(!*capture)return;
+    assert((*capture)->window->refs>0);
+    (*capture)->window->refs--;free(*capture);*capture=NULL;
+}
+static int vk_mem_span_capture_current(const VkMemSpanCapture *capture,const VkMemSpan *span) {
+    return capture&&capture->window==span->pool&&capture->window->buffer==span->buffer&&
+           lookup(capture->address)==capture->window&&capture->mapping==capture->window->mapping;
+}
+static int vk_mem_span_record_input(VkMemSpanCapture *capture,const VkMemSpan *span) {
+    if(!vk_mem_span_capture_current(capture,span))return 0;
+    capture->recorded=1;return 1;
+}
+static void vk_exec_record_native_input_provider(VkExec *ex,VkMemSpanCapture **capture) {
+    assert(ex->cb&&(*capture)->recorded&&batches<8);
+    batch[batches++]=*capture;*capture=NULL;
+}
+static int vk_mem_span_input_cpu_visible(const VkMemSpanCapture *capture) { return !capture->window->mirror; }
+static uint32_t vk_mem_span_input_intervals(const VkMemSpanCapture *capture,uint64_t address,uint64_t size,RcInterval **out) {
+    assert(address==capture->address&&size);
+    *out=malloc(sizeof **out);assert(*out);
+    **out=(RcInterval){address,capture->mapping,{capture->window->backing,address-capture->window->addr,size}};
+    return 1;
+}
+RcRegistryResult resource_effects_add_intervals(ResourceCommandEffects *scope,const RcInterval *actual,
+                                                uint32_t n,const RcInterval *bounds,uint32_t nd,RcRegistryWriterKind kind) {
+    assert(scope==&effects&&actual==bounds&&kind==RC_REGISTRY_BUFFER&&n==nd&&n<=8);
+    scope->count=n;memcpy(scope->parts,actual,n*sizeof *actual);
+    return RC_REGISTRY_OK;
+}
+void resource_effects_add(ResourceCommandEffects *scope,RcSourceRange actual,RcSourceRange bounds,RcRegistryWriterKind kind) {
+    assert(scope==&effects&&actual.backing==RC_GUEST_COMPATIBILITY_BACKING&&rc_range_equal(actual,bounds)&&
+           kind==RC_REGISTRY_BUFFER&&actual.size);
+    scope->raw++;
+}
+int resource_effects_buffer_prepare_intervals(const RcInterval *parts,uint32_t count,int visible) {
+    assert(count==1&&(visible==0||visible==1));
+    for(unsigned i=0;i<effects.count;i++)
+        if(parts->mapping==effects.parts[i].mapping&&rc_range_equal(parts->range,effects.parts[i].range)) {
+            effects.prepared++;return 1;
+        }
+    return 0;
+}
+int resource_effects_buffer_prepare(uint64_t address,uint64_t count,int visible) {
+    assert(effects.raw&&address>=64&&count&&(visible==0||visible==1));return 1;
+}
+void resource_effects_buffers_commit(void) { effects.commits++; }
+static void vk_exec_required_graphics_unavailable(VkExec *ex,uint32_t opcode,const char *reason) {
+    assert(ex->fence&&(opcode==OP_COPY_B2B||opcode==OP_CLEAR_BUF)&&reason);failures++;
+}
+static void vk_gpu_gap_note(int reason,uint64_t size) { assert(reason==VK_GAP_COPY_B2B||reason==VK_GAP_CLEAR_BUF);(void)size; }
+static void vk_exec_pass_end(VkExec *ex) { assert(ex->cb);pass_ends++; }
+static void vk_exec_barrier(VkExec *ex) { assert(ex->cb);barrier_calls++; }
+static int nvn_gpu_only(uint64_t address) { (void)address;return 0; }
+static int vk_mem_recorded_write_mirrored(const VkMemSpan *span) { return ((Window *)span->pool)->mirror; }
+static void *vk_mem_recorded_provider_acquire(const VkMemSpan *span) { return span->pool; }
+static VkBuffer vk_mem_guest_twin(const VkMemSpan *span) { return ((Window *)span->pool)->mirror?301:0; }
+static void vkCmdCopyBuffer(uint64_t cb,VkBuffer src,VkBuffer dst,uint32_t n,const VkBufferCopy *copy) {
+    assert(cb&&(src==100||src==101)&&(dst==200||dst==201)&&n==1&&copy->size==4&&batch[0]);
+    assert(effects.prepared==effects.count);
+    emitted++;emitted_size+=copy->size;
+}
+static void vkCmdFillBuffer(uint64_t cb,VkBuffer dst,uint64_t offset,uint64_t size,uint32_t value) {
+    assert(cb&&(dst==200||dst==201||dst==301)&&!offset&&value==0x12345678);
+    assert(size==(dst==200?4:8)&&effects.prepared==effects.count);
+    emitted++;if(dst!=301)emitted_size+=size;
+}
+static void vk_mem_count(int cls,int kind,uint64_t size){(void)cls;assert(kind&&size);}
+static void vk_usnap_drop(uint64_t address,uint64_t size) { assert(address>=64&&size); }
+static void vk_mem_gpu_pending_span(const VkMemSpan *span,uint64_t address,uint64_t size) {
+    assert(span->pool==lookup(address)&&size);pending++;
+}
+static void vk_mem_gpu_wrote(const VkMemSpan *span,uint64_t size) { assert(span->pool&&size); }
+static void guest_written_cb(void *p) {
+    Range *r=p;assert(r->provider&&r->fence==7&&r->size&&!r->gpu_only);done++;free(r);
+}
+static void guest_written_cancel(void *p,int may_have_executed) { assert(!may_have_executed);free(p); }
+static void vk_completion_add_owned(uint64_t fence,void (*done_fn)(void *),void (*cancel)(void *,int),void *p) {
+    assert(fence==7&&completion_count<8&&p);
+    callbacks[completion_count].range=p;
+    callbacks[completion_count].done=done_fn;
+    callbacks[completion_count++].cancel=cancel;
+}
+'''
+
+CASES = r'''
+static void finish(int submit) {
+    for(unsigned i=0;i<completion_count;i++)
+        if(submit)callbacks[i].done(callbacks[i].range);
+        else callbacks[i].cancel(callbacks[i].range,0);
+    completion_count=0;
+    for(int i=0;i<batches;i++)vk_mem_span_capture_release(&batch[i]);
+    batches=0;
+    for(size_t i=0;i<sizeof windows/sizeof windows[0];i++)assert(!windows[i].refs);
+}
+static void reset(void) {
+    assert(!completion_count&&!batches);
+    effects=(ResourceCommandEffects){0};
+    pending=done=barrier_calls=pass_ends=failures=warnings=emitted=native_lookups=0;
+    emitted_size=0;
+}
+int main(void) {
+    const p_copy_b2b copy={16,64,16};
+    const p_clear_buf clear={64,16,0x12345678};
+    VkExecBufferTransfer *plan=NULL;
+    VkExec ex={7,71,0};
+    vk_exec_buffer_transfer_probe_arm(1);
+    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,&plan)==RC_REGISTRY_OK);
+    assert(plan->count==3&&plan->missing&&plan->missing_address==76&&native_lookups==1);
+    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK&&effects.count==3&&effects.raw==3);
+    buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+    assert(emitted_size==12&&emitted==3&&completion_count==3&&pending==3&&batches==6);
+    assert(barrier_calls==1&&pass_ends==1&&native_lookups==2&&warnings==1&&!failures&&effects.commits==1);
+    for(unsigned i=0;i<completion_count;i++)
+        assert(callbacks[i].range->cpu_visible==(i==0)&&callbacks[i].range->back==(i!=0));
+    finish(1);assert(done==3);
+    VkBufferTransferProbeStats stats=vk_exec_buffer_transfer_probe_stats();
+    assert(stats.copies==1 && !stats.clears && stats.legs==3 && stats.bytes==12 && stats.partial==1 && !stats.mirror_twin);
+
+    reset();
+    assert(vk_exec_buffer_transfer_prepare(OP_CLEAR_BUF,&clear,&plan)==RC_REGISTRY_OK&&plan->count==2);
+    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK&&effects.count==2);
+    buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+    assert(emitted==3&&emitted_size==12&&pending==2&&batches==2&&completion_count==2&&!failures);
+    finish(0);assert(!done);
+    stats=vk_exec_buffer_transfer_probe_stats();
+    assert(stats.copies==1 && stats.clears==1 && stats.legs==5 && stats.bytes==24 && stats.partial==2 && stats.mirror_twin==1);
+
+    reset();windows[3].supported=0;
+    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,&plan)==RC_REGISTRY_UNSUPPORTED&&!plan);
+    assert(!emitted&&!pending&&!effects.count);finish(0);
+    windows[3].supported=1;
+
+    reset();
+    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,&plan)==RC_REGISTRY_OK);
+    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK);
+    windows[4].size=4;
+    buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+    assert(failures==1&&!emitted&&!pending&&!effects.commits&&!batches);
+    finish(0);windows[4].size=0;
+
+    reset();
+    assert(vk_exec_buffer_transfer_prepare(OP_CLEAR_BUF,&clear,&plan)==RC_REGISTRY_OK);
+    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK);
+    windows[3].mapping++;
+    buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+    assert(failures==1&&!emitted&&!pending&&!effects.commits&&!batches);
+    finish(0);windows[3].mapping--;
+    stats=vk_exec_buffer_transfer_probe_stats();
+    assert(stats.legs==5 && stats.bytes==24); // Rejected pre-emission plans are absent from the witness.
+    vk_exec_buffer_transfer_probe_arm(0);
+
+    const p_copy_b2b overlap={16,18,4};
+    reset();
+    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&overlap,&plan)==RC_REGISTRY_OK&&plan->stop==BUFFER_TRANSFER_OVERLAP);
+    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK&&!effects.count);
+    buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+    assert(warnings==1&&!emitted&&!batches&&!failures);finish(0);
+    reset();
+    const p_copy_b2b empty={16,64,0};
+    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&empty,&plan)==RC_REGISTRY_OK&&!plan->count);
+    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK);
+    buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+    assert(!emitted&&!warnings&&!batches&&!native_lookups);finish(0);
+    puts("Ordered buffer transfer: issued prefix, retained mappings, mirror twin, handoff and cancellation passed");
+}
+'''
+
+cc = Path(os.environ["CC"])
+env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))
+with tempfile.TemporaryDirectory(prefix="ordered-buffer-transfer-") as temp:
+    c = Path(temp) / "check.c"
+    c.write_text(STUBS + xfer[begin:end] + CASES, encoding="utf-8")
+    exe = c.with_suffix(".exe")
+    subprocess.run([str(cc), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=undefined", "-fsanitize-trap=all", "-I" + str(args.runtime),
+                    str(c), "-o", str(exe)], env=env, check=True)
+    subprocess.run([str(exe)], env=env, check=True)

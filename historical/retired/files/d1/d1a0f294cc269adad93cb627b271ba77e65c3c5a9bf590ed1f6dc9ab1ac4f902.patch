@@ -1,0 +1,10 @@
+--- a/tests/resource_core_scene_check.c
++++ b/tests/resource_core_scene_check.c
+@@ -552,6 +552,7 @@
+     vk_texture_publication_release(publication);
+     vk_texture_uses_handed(handed);
+     vk_texture_uses_abandon(unissued);
++    vk_texture_uses_cancel_unsubmitted(101);
+     vk_texture_uses_complete(100, 0);
+     assert(alias.refs == 1 && !native_owner.refs);
+     vk_texture_uses_complete(101, 0);

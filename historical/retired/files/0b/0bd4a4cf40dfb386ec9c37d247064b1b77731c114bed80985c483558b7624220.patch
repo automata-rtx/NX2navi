@@ -1,0 +1,107 @@
+--- a/tests/ordered_pool_draw_check.py
++++ b/tests/ordered_pool_draw_check.py
+@@ -8,6 +8,7 @@
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ SOURCE = (ROOT / 'runtime/vk_exec_draw.c').read_text()
++EXEC_SOURCE = (ROOT / 'runtime/vk_exec.c').read_text()
+ CC = Path(os.environ['CC'])
+ 
+ PREFIX = r'''
+@@ -44,7 +45,7 @@
+ typedef struct {VkImage installed[VK_POOL_KINDS * VK_POOL_TEX];} TextureImagePublication;
+ typedef int VkExecGraphicsPass;
+ typedef int VkExecGpaSampleScope;
+-typedef enum {VK_EXEC_GRAPHICS_NOOP,VK_EXEC_GRAPHICS_READY,VK_EXEC_GRAPHICS_NEEDS_ORDERED,
++typedef enum {VK_EXEC_GRAPHICS_COMPAT,VK_EXEC_GRAPHICS_NOOP,VK_EXEC_GRAPHICS_READY,VK_EXEC_GRAPHICS_NEEDS_ORDERED,
+  VK_EXEC_GRAPHICS_STOPPED,VK_EXEC_GRAPHICS_UNAVAILABLE,VK_EXEC_GRAPHICS_INVALIDATED} VkExecGraphicsResult;
+ typedef enum {VK_EXEC_RESTORE_READY,VK_EXEC_RESTORE_STOPPED,VK_EXEC_RESTORE_STALE,VK_EXEC_RESTORE_FAILED} VkExecRestoreResult;
+ typedef enum {VK_SYNC_PROGRESS_UNAVAILABLE,VK_SYNC_PROGRESS_COMPLETE,VK_SYNC_PROGRESS_STOPPED,
+@@ -194,6 +195,38 @@
+ }
+ '''
+ 
++GROUP = r'''
++typedef struct {uint32_t op;} op_hdr;
++typedef struct {int appended;} Group;
++enum {GRAPHICS_BOUNDARY_REPLAN=1,GRAPHICS_BOUNDARY_ORDERED=2};
++static VkExecGraphicsDraw *front_draw;
++static int graphics_opcode(uint32_t opcode){return opcode==25;}
++static VkExecGraphicsResult graphics_input(VkExec *ex,const op_hdr *op,int ordered,RcRegistryPosition attempted,
++    VkExecGpaSampleScope **pending,VkExecGraphicsDraw **draw){
++ assert(op->op==25&&!ordered&&!pending&&!*draw);
++ *draw=front_draw;
++ return graphics_pool_prepare(ex,*draw,ordered,1,attempted,pending);
++}
++static int graphics_input_finished(VkExec *ex,const op_hdr *op,VkExecGraphicsResult result){
++ (void)ex;(void)op;return result==VK_EXEC_GRAPHICS_READY||result==VK_EXEC_GRAPHICS_NOOP;
++}
++static void vk_exec_graphics_draw_cancel(VkExecGraphicsDraw **draw){
++ vk_exec_pool_grant_release(&(*draw)->pool_grant);*draw=NULL;
++}
++static void resource_group_append(Group *g,VkExec *ex,const op_hdr *op,unsigned count,
++    VkExecGraphicsDraw *draw,int noop){
++ (void)ex;(void)op;assert(count==1&&draw&&!draw->pool_grant&&!noop);g->appended++;
++}
++static const op_hdr *exercise_group_front(Group *g,VkExec *ex,const op_hdr *o,
++    VkExecGraphicsDraw **boundary,int *ordered_boundary){
++ const op_hdr *end=NULL;
++ do {
++ /* production group-front decision */
++ } while (0);
++ return end;
++}
++'''
++
+ MAIN = r'''
+ static const GfxShader vs={{{1,3},{2,0}},2}, fs={{{1,0x103},{0,0}},1};
+ static const VkPipeInfo pooled={1}, unpooled={0};
+@@ -213,6 +246,16 @@
+ int main(void){
+  VkExec ex;
+  VkExecGraphicsDraw draw;
++ reset(&ex,&draw);
++ const op_hdr op={25};Group group={0};int ordered_boundary=0;VkExecGraphicsDraw *boundary=NULL;
++ front_draw=&draw;
++ assert(exercise_group_front(&group,&ex,&op,&boundary,&ordered_boundary)==&op);
++ assert(boundary==&draw&&ordered_boundary==GRAPHICS_BOUNDARY_ORDERED&&!group.appended&&!draw.pool_grant);
++ assert(!captures&&!native_restores&&!native_effects);
++ draw.use.info=&unpooled;boundary=NULL;ordered_boundary=0;
++ assert(!exercise_group_front(&group,&ex,&op,&boundary,&ordered_boundary));
++ assert(!boundary&&!ordered_boundary&&group.appended==1);
++
+  reset(&ex,&draw);
+  assert((vk_exec_pool_shader_kinds(draw.state.vs)|vk_exec_pool_shader_kinds(draw.state.fs))==((1u<<2)|(1u<<3)));
+  assert(graphics_pool_prepare(&ex,&draw,0,1,none,NULL)==VK_EXEC_GRAPHICS_NEEDS_ORDERED);
+@@ -293,7 +336,7 @@
+  draw.pass=NULL;
+  assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL)==VK_EXEC_GRAPHICS_READY&&prefix_cuts==1);
+  vk_exec_pool_grant_release(&draw.pool_grant);
+- puts("ordered pool grant: relevant staged member, exact generation, abort, GPA, prior and covered set lifetime passed");
++ puts("ordered pool grant: group boundary, relevant staged member, exact generation, abort, GPA, prior and covered set lifetime passed");
+ }
+ '''
+ 
+@@ -317,6 +360,11 @@
+ text += '\n'.join(definition(name) for name in names[:7])
+ text += NATIVE
+ text += '\n'.join(definition(name) for name in names[7:])
++group = function(EXEC_SOURCE, 'group_start')
++start = group.index('        VkExecGraphicsDraw *draw = NULL;')
++cut = group.index('        if (cut)', start)
++append = group.index('        resource_group_append(g, ex, o, 1, draw, graphics_noop);', cut)
++text += GROUP.replace('/* production group-front decision */', group[start:cut] + group[append:group.index('\n', append)])
+ text += MAIN
+ 
+ with tempfile.TemporaryDirectory(prefix='ordered-pool-', dir=ROOT / 'build/test') as tmp:
+--- a/docs/resource-core-hooks.md
++++ b/docs/resource-core-hooks.md
+@@ -56,6 +56,8 @@
+ 
+ The private graphics bindless probe used `--probe-vkexec` with `NX2NAVI_PROBE_POOL_RESTORE=1`, `NX2NAVI_FEEDBACK=0` and `NX2NAVI_DLAA=0`. On executable SHA-256 `d632a15e` with archive `5ff141e9`, a fragment shader dynamically selected two slots from the native descriptor set. The initial draw, a direct draw after `WriteTexels`, and the next bindless draw after physical detachment each matched all 1,024 expected pixels. The fresh set retained the original left `VkImage` from the outgoing set, and the updated right slot issued exactly one staged restoration. The run used NGX off and the standard Vulkan validation layer was unavailable. Multi-phase compute and mesh fallback consumers require separate checks.
+ 
++Prepared pool grants belong to the ordered recorder. The group front starts each draw without a grant and sends required pooled draws to the ordered boundary before declaring their effects or publishing their work to recording workers. A pool leader records and releases its chosen draw before handing the remaining group to workers. The group's existing `VkExecPoolView` supplies its legacy publication.
++
+ Required graphics can keep the selected render attachments through pipeline preparation. Warm ordinary passes retain the actual native image, mip, layer range and format without opening rendering. The ordered owner materializes cold attachments before compilation. When contact or temporal hooks can choose the native shape, the existing ordered hook prepares the actual pass first. An already-open hook-selected pass is tied to its command buffer and pass generation. Opening a LOAD pass adds native ownership but performs no guest write. A 3D BC stand-in retains both the native block image and its exact copy-back destination. An actual draw or clear makes the old selected mip and planes eligible for copy-back.
+ 
+ Run the focused BC ownership probe with `NX2NAVI_PROBE_BC_PASS=1` and `NX2NAVI_BLOCK_VIEWS_3D=0` using `--probe-vkexec`. On executable SHA-256 `179f9265` (prefix), the real recorder parked while a new guest texture reused the address, then cleared four blocks through the retained pass and verified all 576 blocks of both native allocations. The run used NGX off and the standard Vulkan validation layer was unavailable. The host attachment and pass-end checks also passed. This probe issues a native clear through the retained pass and tests its copy-back. Configured temporal shapes and the complete graphics draw and compiler path need their own native checks.

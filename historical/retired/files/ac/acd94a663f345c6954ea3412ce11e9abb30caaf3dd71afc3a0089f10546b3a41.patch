@@ -1,0 +1,11 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -3547,7 +3547,7 @@
+                                         FRAGMENT_RMW_PRIOR_RES);
+     const GfxShader *paint = gfx_shader_own(fragment_rmw_paint_spv,
+         sizeof fragment_rmw_paint_spv/sizeof *fragment_rmw_paint_spv,
+-        "{\"key\":\"fragment-rmw-open-paint\",\"stage\":\"fs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
++        "{\"key\":\"fragment-rmw-open-paint\",\"stage\":\"ps\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
+     CHECK(vs && fs && cs && paint, "ordinary vertex/fragment and actual earlier compute fixture modules");
+     ProbeSampleProgram graphics = {0}, first = {0};
+     probe_sample_program(&graphics,vs,fs);

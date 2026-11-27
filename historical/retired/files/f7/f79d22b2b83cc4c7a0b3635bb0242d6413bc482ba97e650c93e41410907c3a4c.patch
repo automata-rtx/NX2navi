@@ -1,0 +1,189 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -6837,6 +6837,8 @@
+         .image = source->image, .coverage = source->coverage, .stage = stage};
+ }
+ 
++void vk_texture_probe_alias_pool_inventory_locked(uint64_t pool, uint32_t kinds, int failed_logical, RcRegistryPosition read);
++
+ static int pool_need_alias_locked(GraphicsPoolRestore *request, uint32_t id, uint32_t kind, int force) {
+     if (!request->aliases) return 0;
+     PoolAliasMember *member = pool_alias_member(request->aliases, id);
+@@ -6845,7 +6847,13 @@
+     VkTextureAliasFailure source = {0};
+     int status = vk_texture_alias_sample_capture_locked((int)id, &selected.read, &selected.sample, &selected.image, force, &source);
+     if (status <= 0) {
+-        if (status < 0) pool_alias_refuse(request->aliases, id, kind, "capture", &source);
++        if (status < 0) {
++            const int first = !request->aliases->refused;
++            pool_alias_refuse(request->aliases, id, kind, "capture", &source);
++            if (first && !request->indices && source.phase == VK_TEXTURE_ALIAS_LAYOUT &&
++                source.status == RC_REGISTRY_UNSUPPORTED)
++                vk_texture_probe_alias_pool_inventory_locked(request->ex->tex_pool, request->kinds, (int)id, request->read);
++        }
+         return status;
+     }
+     const uint32_t kinds = pool_request_kinds(request, id);
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -9059,6 +9059,42 @@
+     VkMemImageAliasBaseline **prepared_baseline;
+ } ImageAliasReceiver;
+ 
++static void image_alias_probe_receiver_limit(const ImageAliasReceiver *receiver, VkTextureAliasRead *alias,
++                                              const char *reason) {
++    uint32_t demand_count = 0, plane = 0, slice = 0;
++    int range_failed = 0, generated = 0;
++    if (!strcmp(reason, "mapped-demand")) {
++        VkTextureAliasDemand trace;
++        generated = texture_alias_demand_setup(alias->receiver_mapping, alias->mapping_count, alias->result.addr,
++            alias->guest_bytes, alias->demands, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &trace);
++        for (uint32_t i = 0; generated && !trace.failed && i < alias->receiver_layout.count; i++) {
++            const VkTextureAliasPlane *p = &alias->receiver_layout.planes[i];
++            plane = i;
++            for (uint32_t z = 0; !trace.failed && z < p->slices; z++) {
++                slice = z;
++                if (nvn_texels_slice_ranges(&receiver->texture->d, p->copy.imageSubresource.mipLevel,
++                    p->copy.imageSubresource.baseArrayLayer, z, texture_alias_demand_range, &trace)) {
++                    generated = -1;
++                    break;
++                }
++            }
++            if (generated < 0) break;
++        }
++        demand_count = generated ? trace.count : 0;
++        range_failed = generated ? trace.failed : 0;
++    }
++    rt_log("vk: image alias receiver refusal read=%llu/%llu reason=%s guest=%p+%#llx kind=%d format=%d "
++        "native=%p format=%u size=%ux%ux%u samples=%u mip=%u layers=%u layout-planes=%u layout-bytes=%llu "
++        "selected-plane=%u slice=%u maps=%u demands=%u demand-limit=%u generated=%d range-failed=%d",
++        (unsigned long long)alias->read.scene, (unsigned long long)alias->read.ordinal, reason,
++        receiver->texture->mem, (unsigned long long)alias->guest_bytes, receiver->texture->d.target,
++        receiver->texture->d.format, (void *)receiver->image.image, (unsigned)receiver->image.format,
++        receiver->image.width, receiver->image.height, receiver->image.depth, receiver->image.samples,
++        receiver->image.levels, receiver->image.layers, alias->receiver_layout.count,
++        (unsigned long long)alias->receiver_layout.bytes, plane, slice, alias->mapping_count, demand_count,
++        IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, generated, range_failed);
++}
++
+ static int image_alias_read_prepare_locked(const ImageAliasReceiver *receiver, const Tex *target_entry,
+     VkTextureAliasRead **out, VkTexImage *shape, int force, int target, VkTextureAliasFailure *failure) {
+     const tex_t *t = receiver->texture;
+@@ -9108,10 +9144,13 @@
+     }
+     int layout = prospective ? texture_alias_layout(&t->d, &receiver->image, &alias->receiver_layout)
+                              : image_alias_material_layout(target_entry, &alias->receiver_layout);
+-    if (!layout || !(receiver->load_planes ? texture_alias_clear_planes(alias->load_planes, &receiver->image, &alias->receiver_layout) :
+-                    texture_alias_selected_planes(receiver->view, &receiver->image, &alias->receiver_layout)) ||
+-        !texture_alias_demand(&t->d, &alias->receiver_layout, alias->receiver_mapping, alias->mapping_count,
++    const int planes = layout && (receiver->load_planes ?
++        texture_alias_clear_planes(alias->load_planes, &receiver->image, &alias->receiver_layout) :
++        texture_alias_selected_planes(receiver->view, &receiver->image, &alias->receiver_layout));
++    if (!planes || !texture_alias_demand(&t->d, &alias->receiver_layout, alias->receiver_mapping, alias->mapping_count,
+             alias->result.addr, alias->guest_bytes, alias->demands, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->demand_count)) {
++        if (failure && out)
++            image_alias_probe_receiver_limit(receiver, alias, !layout ? "native-layout" : !planes ? "selected-planes" : "mapped-demand");
+         image_alias_release(alias);
+         return image_alias_refuse(failure, VK_TEXTURE_ALIAS_LAYOUT, RC_REGISTRY_UNSUPPORTED, mapped);
+     }
+@@ -11657,6 +11696,100 @@
+ static int image_alias_sample_entry_stale(const Tex *entry, const TextureRegistration *record) {
+     return entry->t.serial != record->descriptor.serial || !entry->pub.image || entry->pub.gone ||
+         entry->released || entry->retiring || entry->superseded || entry->overwritten;
++}
++
++static const char *image_alias_probe_recipe_class(const TextureRegistration *record, VkTexImage *shape) {
++    const tex_t *t = &record->descriptor;
++    const nvn_texdesc *d = &t->d;
++    TexVkFormat f;
++    if (!tex_vk_format(d->format, &f)) return "guest-format";
++    shader_metadata_cold(t, shape);
++    if (d->target != NVN_TEXTURE_TARGET_2D && d->target != NVN_TEXTURE_TARGET_2D_ARRAY) return "target";
++    if (record->has_view && record->view.set_format && record->view.format != d->format) return "view-format";
++    if (f.depth || f.stencil) return "depth-stencil";
++    if (f.vk != f.ideal || f.expand_rgb || f.astc_bw || f.astc_bc) return "converted-format";
++    if (!shape->format) return "native-format";
++    if (shape->samples != 1) return "multisample";
++    shape->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
++    VkTextureAliasLayout layout;
++    if (!texture_alias_layout(d, shape, &layout)) return "native-layout";
++    if (!texture_alias_selected_planes(record->has_view ? &record->view : NULL, shape, &layout)) return "selected-planes";
++    return "alias-recipe";
++}
++
++static void image_alias_probe_shape(const char *event, RcRegistryPosition read, int logical,
++    const TextureRegistration *record, const VkTexImage *native, const char *reason, uint32_t count) {
++    const tex_t *t = &record->descriptor;
++    const nvn_texdesc *d = &t->d;
++    const view_t *v = &record->view;
++    TexVkFormat f = {0};
++    tex_vk_format(d->format, &f);
++    rt_log("vk: image alias %s read=%llu/%llu logical=%d class=%s count=%u reg=%llu mat=%llu "
++        "guest=%p+%#llx target=%d format=%d size=%dx%dx%d levels=%d samples=%d layers=%d flags=%#x "
++        "native=%p format=%u ideal=%u type=%u aspect=%#x size=%ux%ux%u mip=%u layers=%u samples=%u usage=%#x "
++        "view=%u set/target=%u/%d set/format=%u/%d levels=%u/%u/%u layers=%u/%u/%u ds=%u/%d depth-stencil=%u/%u",
++        event, (unsigned long long)read.scene, (unsigned long long)read.ordinal, logical, reason, count,
++        (unsigned long long)record->handle.id, (unsigned long long)t->serial, t->mem, (unsigned long long)t->L.size,
++        d->target, d->format, d->width, d->height, d->depth, d->levels, d->samples, t->L.layers, (unsigned)d->flags,
++        (void *)native->image, (unsigned)native->format, (unsigned)f.ideal, (unsigned)native->type, native->aspect,
++        native->width, native->height, native->depth, native->levels, native->layers, native->samples, native->usage,
++        (unsigned)record->has_view, (unsigned)v->set_target, v->target, (unsigned)v->set_format, v->format,
++        (unsigned)v->set_levels, (unsigned)v->base_level, (unsigned)v->nlevels,
++        (unsigned)v->set_layers, (unsigned)v->min_layer, (unsigned)v->nlayers,
++        (unsigned)v->set_dsmode, v->dsmode, (unsigned)f.depth, (unsigned)f.stencil);
++}
++
++void vk_texture_probe_alias_pool_inventory_locked(uint64_t pool, uint32_t kinds,
++    int failed_logical, RcRegistryPosition read) {
++    if (pool != vk_exec_texture_pool() || rc_registry_position_compare(read, vk_exec_resource_position())) return;
++    const int visible = vk_texture_pool_count_locked(pool);
++    const int limit = visible < VK_POOL_TEX ? visible : VK_POOL_TEX;
++    struct AliasShapeClass {
++        const char *name;
++        const TextureRegistration *example;
++        VkTexImage shape;
++        int logical, has_native;
++        uint32_t count;
++    } classes[32] = {0};
++    uint32_t class_count = 0, missing = 0, historical = 0, active = 0, overflow = 0;
++    for (int logical = 0; logical < limit; logical++) {
++        const TextureRegistration *record;
++        int slot;
++        const int history = texture_registration_resolve(logical, &record, &slot);
++        if (history == VK_TEXTURE_REGISTRATION_EXACT && record) {
++            historical++;
++            if (logical == failed_logical)
++                image_alias_probe_shape("failed shape", read, logical, record, &record->exact, "historical-native", 1);
++            continue;
++        }
++        if (history != VK_TEXTURE_REGISTRATION_CURRENT || slot < 0 || !(record = tslots[slot].registration)) {
++            missing++;
++            continue;
++        }
++        active++;
++        const Tex *entry = image_alias_sample_entry_locked(&tslots[slot], slot);
++        const int resident = entry && !image_alias_sample_entry_stale(entry, record);
++        VkTexImage cold = {0};
++        const char *kind = image_alias_probe_recipe_class(record, &cold);
++        VkTexImage shape = resident ? entry->pub : cold;
++        if (logical == failed_logical)
++            image_alias_probe_shape("failed shape", read, logical, record, &shape, kind, 1);
++        uint32_t n = 0;
++        while (n < class_count && (classes[n].has_native != resident || strcmp(classes[n].name, kind))) n++;
++        if (n == class_count) {
++            if (n == sizeof classes / sizeof *classes) { overflow++; continue; }
++            classes[n] = (struct AliasShapeClass){kind, record, shape, logical, resident, 0};
++            class_count++;
++        }
++        classes[n].count++;
++    }
++    rt_log("vk: image alias pool inventory read=%llu/%llu pool=%llu kinds=%#x slots=%d active=%u historical=%u absent-or-gone=%u classes=%u overflow=%u",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)pool,
++        kinds, limit, active, historical, missing, class_count, overflow);
++    for (uint32_t i = 0; i < class_count; i++) {
++        const struct AliasShapeClass *c = &classes[i];
++        image_alias_probe_shape("pool class", read, c->logical, c->example, &c->shape, c->name, c->count);
++    }
+ }
+ 
+ static int image_alias_sample_select_locked(int logical, RcRegistryPosition read, VkTextureAliasRead **alias,

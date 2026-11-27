@@ -1,0 +1,142 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -8935,13 +8935,21 @@
+     return 1;
+ }
+ 
++static int finite_probe_trace(void) {
++    const char *flag = cfg_get("NX2NAVI_PROBE_POOL_FINITE");
++    return flag && !strcmp(flag, "1");
++}
++
+ static int pool_index_uniform_capture(VkExec *ex, RcRegistryPosition read, PoolIndexInput *input) {
+     if (input->slot < 3 || input->slot - 3 >= 18) return 0;
+     input->bound = ex->ubo[input->stage][input->slot - 3];
+     uint64_t size = input->bound.size < LIM.ubo_max ? input->bound.size : LIM.ubo_max;
++    if (finite_probe_trace()) rt_log("vk: finite uniform source stage %d slot %d binding %u addr %#llx bytes %llu",
++        input->stage, input->slot, input->resource->binding, (unsigned long long)input->bound.addr, (unsigned long long)size);
+     if (!input->bound.addr || !size) return 0;
+     VkUsnapResolveResult result = vk_usnap_resolve_at(input->bound.addr, size, LIM.ubo_align, read,
+                                                     &input->descriptor, &input->lease);
++    if (finite_probe_trace()) rt_log("vk: finite uniform snapshot result %d ready %d", result, VK_USNAP_RESOLVE_READY);
+     if (result == VK_USNAP_RESOLVE_READY) {
+         const uint8_t *map = vk_usnap_map();
+         if (!map) return 0;
+@@ -9209,7 +9217,11 @@
+                                  const GfxShaderRes *resource, uint32_t byte_offset, uint32_t *out) {
+     if (!draw || !resource || !out || stage < 0 || stage >= 8 || draw->fallback ||
+         ex->dc->mo_ovr_on || ex->dc->sf_mvprev || (byte_offset & 3) ||
+-        rc_registry_position_compare(draw->read_position, vk_exec_resource_position())) return 0;
++        rc_registry_position_compare(draw->read_position, vk_exec_resource_position())) {
++        if (finite_probe_trace()) rt_log("vk: finite input eligibility refused stage %d kind %d offset %#x",
++                                         stage, resource_kind, byte_offset);
++        return 0;
++    }
+     if (!__atomic_load_n(&LIM.ubo_max, __ATOMIC_ACQUIRE)) limits_init();
+     PoolIndexInputs *inputs = draw->pool_index_inputs;
+     if (!inputs) return 0;
+@@ -9234,6 +9246,8 @@
+         } else if (resource_kind == GFX_RES_SSBO) {
+             valid = pool_index_storage_capture(ex, draw->read_position, inputs, input);
+         }
++        if (finite_probe_trace()) rt_log("vk: finite captured stage %d kind %d binding %u slot %d result %d",
++            stage, resource_kind, resource->binding, input->slot, valid);
+         if (!valid) {
+             pool_index_snapshot_release(input->snapshot);
+             vk_mem_span_capture_release(&input->native);
+@@ -9242,7 +9256,11 @@
+         }
+         inputs->count++;
+     }
+-    if (!pool_index_input_current(ex, draw->read_position, input)) return 0;
++    if (!pool_index_input_current(ex, draw->read_position, input)) {
++        if (finite_probe_trace()) rt_log("vk: finite input no longer current stage %d kind %d binding %u",
++                                         stage, resource_kind, resource->binding);
++        return 0;
++    }
+     if (input->source) {
+         input = input->source;
+         if (!pool_index_input_current(ex, draw->read_position, input)) return 0;
+@@ -9257,6 +9275,8 @@
+         return upd_read_uniform(ex, input->bound.addr + byte_offset, sizeof *out, out) == VK_EXEC_UNIFORM_UPDATE_READY;
+     if (input->bytes) {
+         memcpy(out, input->bytes + byte_offset, sizeof *out);
++        if (finite_probe_trace()) rt_log("vk: finite bound input word stage %d binding %u offset %#x value %#x",
++                                         stage, resource->binding, byte_offset, *out);
+         return 1;
+     }
+     for (uint32_t i = 0; i < input->word_count; i++) if (input->offsets[i] == byte_offset) {
+@@ -9419,6 +9439,10 @@
+     unsigned missing = identity && !grant->finite ? PL.set_registration_gone[grant->index] : 0;
+     int layout = identity && !missing && (!grant->finite || graphics_pool_grant_read_current(grant)) &&
+         graphics_pool_layout_matches(ex,grant);
++
++    if (finite_probe_trace())
++        rt_log("vk: finite actual bind same %d held %d identity %d layout %d finite %d kinds %#x",
++            same_info, held, identity, layout, held && grant->finite, held ? grant->kinds : 0);
+     if (layout) {
+         vk_texture_publication_use(PL.publication[grant->index]);
+         PL.sealed = PL.registration_bound = 1;
+@@ -10403,12 +10427,20 @@
+     vk_texture_lock();
+     for (uint32_t i = 0; current && i < indices->count; i++) {
+         uint32_t failed_kind;
+-        current = pool_selected_member_status(indices->entries[i].slot, indices->entries[i].kinds,
+-                                              &failed_kind) == POOL_EXACT_READY;
++        unsigned status = pool_selected_member_status(indices->entries[i].slot, indices->entries[i].kinds, &failed_kind);
++        if (finite_probe_trace()) {
++            uint32_t id = indices->entries[i].slot;
++            rt_log("vk: finite selected member %u kinds %#x status %u failed kind %u token %llu/%llu",
++                   id, indices->entries[i].kinds, status, failed_kind,
++                   (unsigned long long)pool_slot_token(id), (unsigned long long)PL.tok[id]);
++        }
++        current = status == POOL_EXACT_READY;
+     }
+     current &= authority == rc_registry_authority_epoch(registry) && mapping == mem_mapping_serial() &&
+         protection == mem_protection_serial() && rc_registry_position_open(registry, read);
+     vk_texture_unlock();
++    if (finite_probe_trace()) rt_log("vk: finite member proof %llu/%llu count %u current %d",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, indices->count, current);
+     return current;
+ }
+ 
+@@ -10569,6 +10601,8 @@
+         PoolIndexRead read={ex,draw,stages[stage]};
+         int selected_state=gfx_shader_pool_indices(shaders[stage],pool_draw_index_word,&read,selected,
+                                                    GFX_SHADER_POOL_INDEX_LIMIT,&n);
++        if (finite_probe_trace()) rt_log("vk: finite evaluated stage %d plan %d kinds %#x result %d indices %u",
++            stages[stage], gfx_shader_has_pool_index_plan(shaders[stage]), needed, selected_state, n);
+         if (!selected_state) return 0;
+         if (selected_state==2) {
+             deferred=1;
+@@ -10611,7 +10645,11 @@
+ 
+ static int graphics_pool_capture_indices(VkExec *ex,VkExecGraphicsDraw *draw,const GfxShader *const shaders[3]) {
+     RcRegistryPosition read=vk_exec_resource_position();
+-    if (!vk_pool_set_layout() || !PL.partially_bound) return 0;
++    VkDescriptorSetLayout layout = vk_pool_set_layout();
++    if (finite_probe_trace()) rt_log("vk: finite begin %llu/%llu program %llu partial %d layout %p pass %d",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)draw->program_serial,
++        PL.partially_bound, (void *)layout, draw->pass != NULL);
++    if (!layout || !PL.partially_bound) return 0;
+     if (draw->pool_indices.count && !rc_registry_position_compare(draw->pool_index_read,read) &&
+         !memcmp(draw->pool_index_shaders, shaders, sizeof draw->pool_index_shaders) &&
+         vk_exec_pool_index_inputs_current(ex, draw)) return 1;
+@@ -10628,6 +10666,7 @@
+             available=graphics_pool_indices(ex,draw,shaders,&draw->pool_indices);
+         else available=0;
+     }
++    if (finite_probe_trace()) rt_log("vk: finite candidate result %d count %u", available, draw->pool_indices.count);
+     if (available != 1 || !vk_exec_pool_index_inputs_current(ex, draw)) {
+         vk_exec_pool_index_inputs_commit(draw,0);
+         return 0;
+@@ -10649,6 +10688,9 @@
+     if (finite_only && !finite) return VK_EXEC_GRAPHICS_COMPAT;
+     VkExecGraphicsResult result = pool_prepare_indices(ex, kinds, &draw->pool_grant, ordered, allow_prefix,
+         attempted, pending, draw->pass, finite ? &draw->pool_indices : NULL);
++    if (finite_probe_trace()) rt_log("vk: finite prepare ordered %d requested %d success %d kinds %#x result %d "
++        "finite receipt %d compat-only %d", ordered, want_finite, finite, kinds, result,
++        draw->pool_grant && draw->pool_grant->finite, finite_only);
+     if (finite && (result == VK_EXEC_GRAPHICS_UNAVAILABLE ||
+         (result == VK_EXEC_GRAPHICS_READY && draw->pool_grant->finite &&
+          !vk_exec_pool_index_inputs_current(ex, draw)))) {

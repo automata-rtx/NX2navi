@@ -1,0 +1,137 @@
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -619,9 +619,9 @@
+     native_projection_clear(r, w);
+ }
+ 
+-static void native_projection_cancel(RcRegistry *r, RcRegistryImageBinding binding, RcRegistryPosition output) {
++static void native_projection_drop(RcRegistry *r, RcRegistryImageBinding binding, RcRegistryPosition output) {
+     Writer *held = writer_of(r, binding.hold);
+-    if (!held || held->image != binding.image || rc_registry_position_compare(output, r->handed) <= 0) return;
++    if (!held || held->image != binding.image) return;
+     for (NativeImageProjection **at = &held->native_projection; *at; at = &(*at)->next) {
+         if (rc_registry_position_compare((*at)->output, output)) continue;
+         native_projection_remove(r, at);
+@@ -668,7 +668,7 @@
+         const ImageProducer *p = &w->image_positions[i];
+         if (!p->active) continue;
+         if (rc_registry_position_compare(p->position, r->handed) > 0) {
+-            if (p->image.image) native_projection_cancel(r, p->image, p->position);
++            if (p->image.image) native_projection_drop(r, p->image, p->position);
+             if (p->unknown && r->native_projection_spans) {
+                 RcRegistryPosition output = p->position;
+                 overlaps(r, &r->authority, r->authority.root, w->interval.range,
+@@ -816,6 +816,49 @@
+     // source-wide invalidation; additions and contradictory/late updates still invalidate explicitly.
+     unlock_registry(r); return RC_REGISTRY_OK;
+ }
++static ImageProducer *image_producer_affecting_projection(RcRegistry *r, Writer *writer,
++    RcRegistryPosition output, RcRegistryImageBinding binding) {
++    if (!writer || writer->state != WRITE_PENDING || writer->kind != RC_REGISTRY_IMAGE) return NULL;
++    uint32_t at = image_position_lower(writer, output);
++    if (at == writer->image_count) return NULL;
++    ImageProducer *producer = &writer->image_positions[at];
++    if (producer->unresolved || producer->unknown || !producer->active ||
++        rc_registry_position_compare(producer->position, output) || !image_binding_equal(producer->image, binding)) return NULL;
++    const Writer *held = writer_of(r, producer->image.hold);
++    return producer->projected || (held && held->native_projected) ? producer : NULL;
++}
++
++int rc_registry_image_producer_projection_pending(RcRegistry *r, RcRegistryWrite ticket,
++    RcRegistryPosition output, RcRegistryImageBinding binding) {
++    if (!r) return 0;
++    lock_registry(r);
++    int pending = image_producer_affecting_projection(r, writer_of(r, ticket), output, binding) != NULL;
++    unlock_registry(r);
++    return pending;
++}
++
++int rc_registry_image_producer_projection_abandon(RcRegistry *r, RcRegistryWrite ticket,
++    RcRegistryPosition output, RcRegistryImageBinding binding, int may_have_executed) {
++    if (!r) return 0;
++    lock_registry(r);
++    Writer *writer = writer_of(r, ticket);
++    ImageProducer *producer = image_producer_affecting_projection(r, writer, output, binding);
++    int found = producer != NULL;
++    if (producer) {
++        native_projection_drop(r, binding, output);
++        producer->projected = 0;
++        if (may_have_executed) {
++            producer->unknown = 1;
++            native_projection_invalidate(r, writer->interval.range, output, NULL);
++        } else producer->active = 0;
++        uint32_t at = (uint32_t)(producer - writer->image_positions);
++        if (at < writer->image_dirty) writer->image_dirty = at;
++        invalidate_content(r, writer->interval.range, 0);
++    }
++    unlock_registry(r);
++    return found;
++}
++
+ void rc_registry_image_producer_invalidate(RcRegistry *r, RcRegistryWrite ticket) {
+     if (!r) return;
+     lock_registry(r); Writer *w = writer_of(r, ticket);
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -415,6 +415,12 @@
+ RcRegistryResult rc_registry_image_producer_add(RcRegistry *, RcRegistryWrite, RcRegistryPosition);
+ RcRegistryResult rc_registry_image_producer_resolve(RcRegistry *, RcRegistryWrite, RcRegistryPosition,
+     const RcRegistryImageBinding *, int canceled);
++// An image that carries projected coverage was recorded. Its command-local reservation carries actual native fate even
++// when the persistent image hold already owns the bytes and ordinary effect completion has no work left.
++int rc_registry_image_producer_projection_pending(RcRegistry *, RcRegistryWrite writer,
++    RcRegistryPosition output, RcRegistryImageBinding);
++int rc_registry_image_producer_projection_abandon(RcRegistry *, RcRegistryWrite writer,
++    RcRegistryPosition output, RcRegistryImageBinding, int may_have_executed);
+ // A recording adapter discovered that its previously resolved claim was incomplete. This never consumes another
+ // reference or fabricates cancellation; the shared writer remains an exclusion until real disposal.
+ void rc_registry_image_producer_invalidate(RcRegistry *, RcRegistryWrite);
+--- a/runtime/resource_command_effects.c
++++ b/runtime/resource_command_effects.c
+@@ -585,6 +585,11 @@
+         if(c->shared) {
+             if(!c->position_resolved)
+                 rc_registry_image_producer_resolve(rc_registry_runtime(),c->shared->ticket,e->position,NULL,!e->emitted && !recorded);
++            if (!completed) for (EffectActual *a=c->actual;a;a=a->next) {
++                if (a->recorded && a->owned && rc_registry_image_producer_projection_abandon(rc_registry_runtime(),
++                        c->shared->ticket,e->position,(RcRegistryImageBinding){a->image,a->hold},may_have_executed) &&
++                    may_have_executed) a->owned=0;
++            }
+             shared_image_release(c->shared,c->actual,completed,may_have_executed);
+         }
+         if (c->ticket.id && !c->descriptor.mapping) {
+@@ -611,9 +616,10 @@
+ }
+ static void completed(void *arg) {dispose(arg,1,0);}
+ static void canceled(void *arg,int may_have_executed) {dispose(arg,0,may_have_executed);}
+-static int claim_needs_completion(const EffectClaim *claim) {
++static int claim_needs_completion(const EffectClaim *claim,RcRegistryPosition position) {
+     for (const EffectActual *a=claim->actual;a;a=a->next)
+-        if (a->recorded && !a->owned) return 1;
++        if (a->recorded && (!a->owned || (claim->shared && rc_registry_image_producer_projection_pending(
++                rc_registry_runtime(),claim->shared->ticket,position,(RcRegistryImageBinding){a->image,a->hold})))) return 1;
+     return 0;
+ }
+ static void cancel_normalized_idle(ResourceCommandEffects *e,uint32_t count) {
+@@ -623,10 +629,10 @@
+     if (!tickets) return; // Leaving the declarations through completion remains conservative.
+     uint32_t i=0;
+     for (EffectClaim *c=e->claims;c;c=c->next)
+-        if (c->descriptor.mapping && c->ticket.id && !claim_needs_completion(c)) tickets[i++]=c->ticket;
++        if (c->descriptor.mapping && c->ticket.id && !claim_needs_completion(c,e->position)) tickets[i++]=c->ticket;
+     if (rc_registry_write_cancel_extents(rc_registry_runtime(),tickets,count)==RC_REGISTRY_OK)
+         for (EffectClaim *c=e->claims;c;c=c->next)
+-            if (c->descriptor.mapping && c->ticket.id && !claim_needs_completion(c)) c->ticket=(RcRegistryWrite){0};
++            if (c->descriptor.mapping && c->ticket.id && !claim_needs_completion(c,e->position)) c->ticket=(RcRegistryWrite){0};
+     if (tickets!=local) free(tickets);
+ }
+ void resource_effects_release(ResourceCommandEffects *e) {
+@@ -636,7 +642,7 @@
+     int opaque_recorded=e->emitted;
+     uint32_t idle=0;
+     for(EffectClaim *c=e->claims;c;c=c->next) {
+-        int needs_completion=claim_needs_completion(c);
++        int needs_completion=claim_needs_completion(c,e->position);
+         opaque_recorded |= c->opaque && needs_completion;
+         // An image's persistent ownership hold was installed before the recording callback marked it owned.
+         // Retiring the temporary declaration now avoids keeping duplicate per-draw reservations until the fence.

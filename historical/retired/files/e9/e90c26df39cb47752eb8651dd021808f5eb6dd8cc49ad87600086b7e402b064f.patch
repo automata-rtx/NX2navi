@@ -1,0 +1,19 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -3417,12 +3417,14 @@
+         const ds_st first_depth = {.dt = 1, .dw = 1, .df = NVN_DEPTH_FUNC_LESS};
+         memcpy(state.bytes, &first_depth, sizeof first_depth);
+         q = put(q, OP_BIND_STATE, &state, sizeof state);
+-        viewport.v[0][4] = 0.625f;
++        const p_depth_range first_range = {0.625f, 1.0f};
++        q = put(q, OP_DEPTH_RANGE, &first_range, sizeof first_range);
+         q = put(q, OP_VIEWPORTS, &viewport, sizeof viewport);
+         q = put(q, OP_SCISSOR, &first_scissor, sizeof first_scissor);
+         q = put(q, OP_BIND_PROGRAM, &first, sizeof first);
+         q = put(q, OP_DRAW, &draw, sizeof draw);
+-        viewport.v[0][4] = 0.0f;
++        const p_depth_range atomic_range = {0.0f, 1.0f};
++        q = put(q, OP_DEPTH_RANGE, &atomic_range, sizeof atomic_range);
+     }
+     memcpy(state.bytes, &selected_depth, sizeof selected_depth);
+     q = put(q, OP_BIND_STATE, &state, sizeof state);

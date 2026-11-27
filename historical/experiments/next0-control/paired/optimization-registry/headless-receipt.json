@@ -1,0 +1,218 @@
+{
+  "field/spread/1": {
+    "baseline": {
+      "blocked": 0,
+      "visited": 522061,
+      "ms": 14.124
+    },
+    "certificate": {
+      "blocked": 0,
+      "visited": 522061,
+      "ms": 14.483
+    }
+  },
+  "field/spread/4": {
+    "baseline": {
+      "blocked": 0,
+      "visited": 2220454,
+      "ms": 25.1136
+    },
+    "certificate": {
+      "blocked": 0,
+      "visited": 1750379,
+      "ms": 22.8741
+    }
+  },
+  "field/spread/8": {
+    "baseline": {
+      "blocked": 0,
+      "visited": 3911290,
+      "ms": 36.006
+    },
+    "certificate": {
+      "blocked": 0,
+      "visited": 2446017,
+      "ms": 28.6804
+    }
+  },
+  "field/dense/1": {
+    "baseline": {
+      "blocked": 17490,
+      "visited": 554419,
+      "ms": 14.6647
+    },
+    "certificate": {
+      "blocked": 17490,
+      "visited": 554419,
+      "ms": 14.3669
+    }
+  },
+  "field/dense/4": {
+    "baseline": {
+      "blocked": 55403,
+      "visited": 1808812,
+      "ms": 22.4344
+    },
+    "certificate": {
+      "blocked": 55403,
+      "visited": 1592739,
+      "ms": 21.6458
+    }
+  },
+  "field/dense/8": {
+    "baseline": {
+      "blocked": 170200,
+      "visited": 3935511,
+      "ms": 33.7175
+    },
+    "certificate": {
+      "blocked": 170200,
+      "visited": 3319539,
+      "ms": 30.8825
+    }
+  },
+  "field/foreign/1": {
+    "baseline": {
+      "blocked": 0,
+      "visited": 2254397,
+      "ms": 32.7079
+    },
+    "certificate": {
+      "blocked": 0,
+      "visited": 2254397,
+      "ms": 32.5151
+    }
+  },
+  "field/foreign/4": {
+    "baseline": {
+      "blocked": 0,
+      "visited": 9113198,
+      "ms": 94.5133
+    },
+    "certificate": {
+      "blocked": 0,
+      "visited": 7193464,
+      "ms": 79.4563
+    }
+  },
+  "field/foreign/8": {
+    "baseline": {
+      "blocked": 0,
+      "visited": 18184827,
+      "ms": 179.4858
+    },
+    "certificate": {
+      "blocked": 0,
+      "visited": 11380210,
+      "ms": 120.6561
+    }
+  },
+  "kokiri/spread/1": {
+    "baseline": {
+      "blocked": 0,
+      "visited": 418009,
+      "ms": 12.9535
+    },
+    "certificate": {
+      "blocked": 0,
+      "visited": 418009,
+      "ms": 12.9853
+    }
+  },
+  "kokiri/spread/4": {
+    "baseline": {
+      "blocked": 0,
+      "visited": 1959723,
+      "ms": 22.8572
+    },
+    "certificate": {
+      "blocked": 0,
+      "visited": 1472933,
+      "ms": 20.8407
+    }
+  },
+  "kokiri/spread/8": {
+    "baseline": {
+      "blocked": 0,
+      "visited": 3540809,
+      "ms": 33.2977
+    },
+    "certificate": {
+      "blocked": 0,
+      "visited": 2130033,
+      "ms": 26.2327
+    }
+  },
+  "kokiri/dense/1": {
+    "baseline": {
+      "blocked": 9274,
+      "visited": 392843,
+      "ms": 12.5761
+    },
+    "certificate": {
+      "blocked": 9274,
+      "visited": 392843,
+      "ms": 12.5242
+    }
+  },
+  "kokiri/dense/4": {
+    "baseline": {
+      "blocked": 30010,
+      "visited": 1973590,
+      "ms": 22.5344
+    },
+    "certificate": {
+      "blocked": 30010,
+      "visited": 1570791,
+      "ms": 20.7504
+    }
+  },
+  "kokiri/dense/8": {
+    "baseline": {
+      "blocked": 65747,
+      "visited": 3399199,
+      "ms": 31.3322
+    },
+    "certificate": {
+      "blocked": 65747,
+      "visited": 2376597,
+      "ms": 26.4296
+    }
+  },
+  "kokiri/foreign/1": {
+    "baseline": {
+      "blocked": 0,
+      "visited": 1626041,
+      "ms": 24.2821
+    },
+    "certificate": {
+      "blocked": 0,
+      "visited": 1626041,
+      "ms": 24.3178
+    }
+  },
+  "kokiri/foreign/4": {
+    "baseline": {
+      "blocked": 0,
+      "visited": 6737340,
+      "ms": 65.9697
+    },
+    "certificate": {
+      "blocked": 0,
+      "visited": 5071269,
+      "ms": 53.995
+    }
+  },
+  "kokiri/foreign/8": {
+    "baseline": {
+      "blocked": 0,
+      "visited": 13338818,
+      "ms": 120.1192
+    },
+    "certificate": {
+      "blocked": 0,
+      "visited": 7998962,
+      "ms": 80.0539
+    }
+  }
+}

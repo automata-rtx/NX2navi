@@ -1,0 +1,53 @@
+--- a/tests/mapped_draw_scratch_check.py
++++ b/tests/mapped_draw_scratch_check.py
+@@ -464,7 +464,7 @@
+ }
+ ''' + r'''
+ typedef struct {
+-    unsigned prepares, indexed, plain, binds, writes;
++    unsigned prepares, indexed, plain, binds, writes, storage_begins, storage_records;
+     VkBuffer buffer;
+     VkDeviceSize offset;
+     uint32_t count, instances, first, first_instance;
+@@ -474,6 +474,17 @@
+ static VkExec *observed_scene;
+ static const p_draw *observed_draw;
+ static unsigned deferred_draws;
++static VkExecGraphicsDraw *graphics_current;
++
++static int graphics_storage_begin(VkExec *ex, VkExecGraphicsDraw *draw) {
++    assert(ex == observed_scene && !draw && !draw_trace.indexed && !draw_trace.plain);
++    assert(!draw_trace.storage_begins++ && !draw_trace.storage_records);
++    return 1;
++}
++static void graphics_storage_recorded(VkExec *ex, VkExecGraphicsDraw *draw) {
++    assert(ex == observed_scene && !draw && draw_trace.storage_begins == 1);
++    assert(draw_trace.indexed + draw_trace.plain == 1 && !draw_trace.storage_records++);
++}
+ 
+ static int prepare_draw(VkExec *ex, int primitive, int count, int restart) {
+     assert(ex == observed_scene && primitive == observed_draw->prim && count == observed_draw->count && !restart);
+@@ -491,6 +502,7 @@
+ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer cb, uint32_t count, uint32_t instances,
+                                            uint32_t first, int32_t vertex_offset, uint32_t first_instance) {
+     assert(cb == observed_scene->cb && draw_trace.binds == 1 && !draw_trace.plain && !draw_trace.indexed++);
++    assert(draw_trace.storage_begins == 1 && !draw_trace.storage_records);
+     draw_trace.count = count;
+     draw_trace.instances = instances;
+     draw_trace.first = first;
+@@ -500,6 +512,7 @@
+ VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer cb, uint32_t count, uint32_t instances,
+                                     uint32_t first, uint32_t first_instance) {
+     assert(cb == observed_scene->cb && !draw_trace.binds && !draw_trace.indexed && !draw_trace.plain++);
++    assert(draw_trace.storage_begins == 1 && !draw_trace.storage_records);
+     draw_trace.count = count;
+     draw_trace.instances = instances;
+     draw_trace.first = first;
+@@ -507,6 +520,7 @@
+ }
+ static void storage_images_written(VkExec *ex) {
+     assert(ex == observed_scene && draw_trace.indexed + draw_trace.plain == 1 && !draw_trace.writes++);
++    assert(draw_trace.storage_begins == 1 && draw_trace.storage_records == 1);
+ }
+ ''' + '\n'.join((pending, provider, callbacks, updates, draw_index, group_declarations, group_scan)) + r'''
+ 

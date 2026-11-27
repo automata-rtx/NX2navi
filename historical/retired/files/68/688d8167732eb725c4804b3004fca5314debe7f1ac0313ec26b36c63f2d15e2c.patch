@@ -1,0 +1,89 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -8342,8 +8342,9 @@
+     VmaAllocation allocation;
+ } PoolIndexSnapshot;
+ 
+-typedef struct {
++typedef struct PoolIndexInput {
+     const GfxShaderRes *resource;
++    struct PoolIndexInput *source;
+     p_bind_buf bound;
+     VkDescriptorBufferInfo descriptor;
+     VkUsnapLease lease;
+@@ -8528,7 +8529,19 @@
+     return NULL;
+ }
+ 
+-static int pool_index_storage_capture(VkExec *ex, RcRegistryPosition read, PoolIndexInput *input) {
++static PoolIndexInput *pool_index_storage_alias(PoolIndexInputs *inputs, const PoolIndexInput *input) {
++    for (uint32_t i = 0; i < inputs->count; i++) {
++        PoolIndexInput *bound = &inputs->values[i];
++        if (bound->kind == POOL_INDEX_STORAGE && bound->native &&
++            bound->span.buffer == input->span.buffer && bound->span.alloc == input->span.alloc &&
++            bound->span.offset == input->span.offset && bound->descriptor.range == input->descriptor.range)
++            return bound->source ? bound->source : bound;
++    }
++    return NULL;
++}
++
++static int pool_index_storage_capture(VkExec *ex, RcRegistryPosition read, PoolIndexInputs *inputs,
++                                      PoolIndexInput *input) {
+     const GfxShaderRes *res = input->resource;
+     const p_bind_buf *bound = effect_storage_fixed(ex, input->stage, res);
+     if (!bound || (res->flags & 1) || !rc_registry_provisional_read_current(rc_registry_runtime(), read)) return 0;
+@@ -8549,6 +8562,11 @@
+     input->range_count = vk_mem_span_input_intervals(input->native, address, size, &input->ranges);
+     if (!input->range_count) return 0;
+     input->descriptor.range = size;
++    input->source = pool_index_storage_alias(inputs, input);
++    if (input->source) {
++        pool_index_trace(read, "shared-provider", 1, input, input->source->stage);
++        return 1;
++    }
+     int cpu_visible = vk_mem_span_input_cpu_visible(input->native);
+     pool_index_trace(read, "native-cpu-visible", cpu_visible, input, input->range_count);
+     if (!cpu_visible) return 1;
+@@ -8658,7 +8676,7 @@
+         } else if (resource_kind == GFX_RES_UBO) {
+             valid = pool_index_uniform_capture(ex, draw->read_position, input);
+         } else if (resource_kind == GFX_RES_SSBO) {
+-            valid = pool_index_storage_capture(ex, draw->read_position, input);
++            valid = pool_index_storage_capture(ex, draw->read_position, inputs, input);
+         }
+         if (!valid) {
+             pool_index_snapshot_release(input->snapshot);
+@@ -8669,6 +8687,10 @@
+         inputs->count++;
+     }
+     if (!pool_index_input_current(ex, draw->read_position, input)) return 0;
++    if (input->source) {
++        input = input->source;
++        if (!pool_index_input_current(ex, draw->read_position, input)) return 0;
++    }
+     if (input->kind == POOL_INDEX_C0) {
+         *out = input->word;
+         return 1;
+@@ -8728,7 +8750,11 @@
+             (resource ? (input->kind != POOL_INDEX_STORAGE || input->resource != resource) :
+                         (input->kind == POOL_INDEX_STORAGE || input->slot != slot))) continue;
+         int valid = pool_index_input_current(ex, draw->read_position, input);
+-        if (!valid) {
++        if (input->source) {
++            input = input->source;
++            valid = valid && pool_index_input_current(ex, draw->read_position, input);
++        }
++        if (!valid || !input->descriptor.buffer) {
+             vk_exec_required_graphics_unavailable(ex, draw->opcode, "finite pool input descriptor changed");
+             *out = (VkDescriptorBufferInfo){0};
+             return 1;
+@@ -10097,7 +10123,8 @@
+     RcRegistryPosition read=vk_exec_resource_position();
+     pool_index_trace(read, "evaluator-enter", PL.partially_bound, NULL, draw->program_serial);
+     if (!PL.partially_bound) return 0;
+-    if (draw->pool_indices.count && !rc_registry_position_compare(draw->pool_index_read,read) &&
++    if (draw->pool_index_inputs && draw->pool_indices.count &&
++        !rc_registry_position_compare(draw->pool_index_read,read) &&
+         !memcmp(draw->pool_index_shaders,shaders,sizeof draw->pool_index_shaders)) return 1;
+     vk_exec_pool_index_inputs_commit(draw,0);
+     int available=graphics_pool_indices(ex,draw,shaders,&draw->pool_indices);

@@ -1,0 +1,127 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2580,7 +2580,115 @@
+     return 0;
+ }
+ 
++static int test_layered_depth_load(const GfxBackend *b, uint8_t *guest) {
++    enum { PAGE = 0x10000, SIDE = 128, LAYERS = 3, LEVELS = 2, GUARD = 16, CAPACITY = 6 * PAGE };
++    pool_t physical = {.magic = NVN_POOL_MAGIC, .flags = 0x18c, .size = CAPACITY,
++        .mem = (uint8_t *)(uintptr_t)RT_GPU_VA_BASE, .game_mem = guest + 0xa00000};
++    pool_t mapped = {.magic = NVN_POOL_MAGIC, .flags = 0x2a1, .size = CAPACITY, .span = CAPACITY,
++        .mem = (uint8_t *)(uintptr_t)(RT_GPU_VA_BASE + CAPACITY)};
++    pool_t imported = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .size = 0x100000,
++        .mem = guest + 0xc00000, .game_mem = guest + 0xc00000};
++    CHECK(b->pool_init(&physical, &physical) && b->pool_init(&mapped, &mapped) && b->pool_init(&imported, &imported),
++        "ordinary D16 fixed native, virtual and host-visible pools initialized");
++    const nvn_mapping_t map = {(const NVNmemoryPool *)(const void *)&physical, 0, 0, CAPACITY};
++    CHECK(b->pool_map_virtual(&mapped, 1, &map) && (!vk_mirror_on || vk_mem_mirror_probe((uintptr_t)imported.mem)),
++        "retained native physical D16 backing and host staging");
++    tex_t depth;
++    init_tex(&depth, &mapped, PAGE, NVN_FORMAT_DEPTH16);
++    depth.serial = nvn_new_serial();
++    depth.d.target = NVN_TEXTURE_TARGET_2D_ARRAY;
++    depth.d.width = depth.d.height = SIDE;
++    depth.d.depth = LAYERS;
++    depth.d.levels = LEVELS;
++    depth.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
++    nvn_tex_layout(&depth.d, &depth.L);
++    CHECK(depth.L.layers == LAYERS && depth.L.bpb == 2 && depth.L.size < 3 * PAGE &&
++        !vk_texture_alias_probe_receiver_image(&depth), "cold true layered D16 image with two mips");
++
++    uint16_t pixels[SIDE * SIDE];
++    uint8_t *upload = imported.mem + PAGE, *read = imported.mem + 6 * PAGE;
++    size_t bytes = depth.L.size + 2 * GUARD;
++    uint8_t *expected = malloc(bytes);
++    CHECK(expected, "expected exact guest payload allocation");
++    memset(expected, 0xad, bytes);
++    memset(expected, 0x39, GUARD);
++    memset(expected + GUARD + depth.L.size, 0x71, GUARD);
++    for (unsigned layer = 0; layer < LAYERS; ++layer) for (unsigned level = 0; level < LEVELS; ++level) {
++        unsigned side = SIDE >> level;
++        for (unsigned y = 0; y < side; ++y) for (unsigned x = 0; x < side; ++x)
++            pixels[y * side + x] = (uint16_t)(0x1100 + layer * 0x1100 + level * 0x400 + ((5 * x + 11 * y) & 0xff));
++        CHECK(!nvn_swizzle(&depth.d, level, layer, pixels, side * 2, expected + GUARD), "authored raw layer/mip %u/%u", layer, level);
++    }
++    memcpy(upload, expected, bytes);
++    b->guest_written((uintptr_t)upload, bytes);
++    const p_copy_b2b seed = {(uintptr_t)upload, (uintptr_t)depth.mem - GUARD, bytes};
++    _Alignas(8) uint8_t stream[4096];
++    uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_COPY_B2B, &seed, sizeof seed);
++    CHECK(xf_submit(b, stream, next), "typed physical upload covering all initial authored bytes and external guards");
++    memset(upload, 0x26, bytes);
++    b->guest_written((uintptr_t)upload, bytes);
++
++    const p_scissor boxes[3] = {{5, 7, 9, 11}, {23, 27, 7, 13}, {19, 23, 15, 9}};
++    const uint16_t changes[3] = {UINT16_MAX, 0, UINT16_MAX};
++    const unsigned layer[3] = {1, 1, 2}, level[3] = {1, 1, 0};
++    const p_set_rt none = {0};
++    VkImage placements[3] = {0};
++    uint64_t baseline_writes, baseline_compositions, writes, compositions;
++    vk_texture_alias_probe_counts(&baseline_writes, &baseline_compositions);
++    for (unsigned step = 0; step < 3; ++step) {
++        const view_t selected = {.set_format=1,.format=NVN_FORMAT_DEPTH16,.set_target=1,.target=NVN_TEXTURE_TARGET_2D,
++                                 .set_levels=1,.base_level=level[step],.nlevels=1,
++                                 .set_layers=1,.min_layer=layer[step],.nlayers=1};
++        const p_set_rt render = {.depth=&depth,.dview=selected,.has_dview=1};
++        const p_clear_ds clear = {.depth=step == 1 ? 0.0f : 1.0f,.depth_mask=1};
++        next = put(stream, OP_BEGIN, NULL, 0);
++        next = put(next, OP_SET_RT, &render, sizeof render);
++        next = put(next, OP_SCISSOR, &boxes[step], sizeof boxes[step]);
++        next = put(next, OP_CLEAR_DS, &clear, sizeof clear);
++        next = put(next, OP_SET_RT, &none, sizeof none);
++        CHECK(xf_submit(b, stream, next), "ordinary actual layer/mip LOAD/STORE and depth clear %u", step);
++        placements[step] = vk_texture_alias_probe_receiver_image(&depth);
++        CHECK(placements[step], "real depth native placement %u", step);
++        vk_texture_alias_probe_counts(&writes, &compositions);
++        CHECK(writes == baseline_writes + step + 1 &&
++              compositions == baseline_compositions + (step == 2 ? 2 : 1),
++              "exact selected output and native materialization count %u", step);
++        unsigned side = SIDE >> level[step];
++        CHECK(!nvn_deswizzle(&depth.d, level[step], layer[step], expected + GUARD, pixels, side * 2),
++            "read expected original selected layer");
++        const p_scissor box = boxes[step];
++        for (int y = box.y; y < box.y + box.h; ++y) for (int x = box.x; x < box.x + box.w; ++x)
++            pixels[y * side + x] = changes[step];
++        CHECK(!nvn_swizzle(&depth.d, level[step], layer[step], pixels, side * 2, expected + GUARD),
++            "change only the selected known depth pixels");
++    }
++    CHECK(placements[0] == placements[1] && placements[1] != placements[2],
++        "retained same-layer LOAD and a different native image for the other layer's seed");
++    memset(read, 0x81, bytes);
++    b->guest_written((uintptr_t)read, bytes);
++    const p_copy_b2b complete_read = {seed.dst, (uintptr_t)read, bytes};
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_COPY_B2B, &complete_read, sizeof complete_read);
++    CHECK(xf_submit(b, stream, next), "actual device read of native target overlays and retained raw sibling planes");
++    b->guest_read((uintptr_t)read, bytes);
++    for (size_t i = 0; i < bytes; ++i)
++        CHECK(read[i] == expected[i], "exact D16 selected and sibling byte %llu got %#x expected %#x",
++              (unsigned long long)i, read[i], expected[i]);
++    printf("probe-vkexec: layered D16 native %p retained then replaced by %p, tested 325 selected texels and %llu exact "
++           "texture bytes across 3 layers and 2 mips, 32 external RAW guards preserved\n",
++           (void *)placements[0], (void *)placements[2], (unsigned long long)depth.L.size);
++    free(expected);
++    b->texture_release(&depth);
++    b->finish();
++    b->pool_fini(&imported);
++    b->pool_fini(&mapped);
++    b->pool_fini(&physical);
++    return 0;
++}
++
+ static int test_current_image_alias(const GfxBackend *b, uint8_t *guest, int mode) {
++    if (mode == 31) return test_layered_depth_load(b, guest);
+     int canceled_load = mode == 9 || mode == 13;
+     const int dormant_load = mode == 16;
+     const int mrt_load = mode == 15;
+@@ -3194,7 +3302,7 @@
+     const char *alias_setting = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS");
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+-    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 22);
++    const int current_alias_only = alias_end && !*alias_end && ((current_alias >= 1 && current_alias <= 22) || current_alias == 31);
+     if (current_alias_only && current_alias == 20) {
+         bad = test_current_bound_d32_alias(b, guest);
+     } else if (current_alias_only) {

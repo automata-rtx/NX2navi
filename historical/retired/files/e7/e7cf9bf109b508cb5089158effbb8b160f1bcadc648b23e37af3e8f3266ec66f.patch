@@ -1,0 +1,314 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4505,7 +4505,8 @@
+ // A live GPU producer can have no immutable CPU material. Claim this as a distinct native provider only
+ // for the synchronized descriptor and receiver view; the ordinary scope and source proofs still run.
+ static int pool_gpu_binding(uint32_t id, uint32_t kind, VkImage expected, RcRegistryPosition *until) {
+-    if (!graphics_pool_restore || !(pool_request_kinds(graphics_pool_restore,id) >> kind & 1)) return 0;
++    if (!graphics_pool_restore || (graphics_pool_restore->indices &&
++        !(pool_request_kinds(graphics_pool_restore,id) >> kind & 1))) return 0;
+     TextureImagePublication *images = pool_member_installed_images();
+     if (!images || !view_of.klen) return 0;
+     VkTextureSample sample;
+@@ -8405,6 +8406,26 @@
+ static _Thread_local VkExecGraphicsDraw *graphics_current;
+ static _Thread_local VkExecPoolBindScope pool_binding;
+ 
++static void pool_index_trace(RcRegistryPosition read, const char *phase, int result,
++                             const PoolIndexInput *input, uint64_t value) {
++    const char *enabled = cfg_get("NX2NAVI_POOL_INDEX_INPUT_TRACE");
++    if (!enabled || strcmp(enabled, "1")) return;
++    if (read.ordinal != 1376 && read.ordinal != 2082 && read.ordinal != 11546 &&
++        __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) < 1900) return;
++    static volatile int32_t logged;
++    if (plat_inc32(&logged) > 400) return;
++    rt_log("vk: pool index provider %llu/%llu %s result %d stage %d binding %u kind %d "
++           "guest %#llx+%#llx native %p offset %#llx cls %d descriptor %p range %#llx detail %#llx",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal, phase, result,
++           input ? input->stage : -1, input && input->resource ? input->resource->binding : UINT32_MAX,
++           input ? (int)input->kind : -1, input ? (unsigned long long)input->bound.addr : 0,
++           input ? (unsigned long long)input->bound.size : 0, input ? (void *)input->span.buffer : NULL,
++           input ? (unsigned long long)input->span.offset : 0, input ? input->span.cls : 0,
++           input ? (void *)input->descriptor.buffer : NULL,
++           input ? (unsigned long long)input->descriptor.range : 0,
++           (unsigned long long)value);
++}
++
+ static void pool_index_snapshot_release(void *arg) {
+     PoolIndexSnapshot *snapshot = arg;
+     if (!snapshot || __atomic_sub_fetch(&snapshot->refs, 1, __ATOMIC_ACQ_REL)) return;
+@@ -8420,11 +8441,16 @@
+ 
+ void vk_exec_pool_index_inputs_commit(VkExecGraphicsDraw *draw, int finite) {
+     PoolIndexInputs *inputs = draw->pool_index_inputs;
++    if (inputs) pool_index_trace(draw->read_position, finite ? "grant" : "abandon", finite, NULL, inputs->count);
++    if (finite) {
++        if (inputs) inputs->finite = 1;
++        return;
++    }
++    // The computed indices are only reusable while the exact shader inputs are still owned.
++    draw->pool_indices = (VkExecPoolIndices){0};
++    memset(draw->pool_index_shaders, 0, sizeof draw->pool_index_shaders);
++    draw->pool_index_read = (RcRegistryPosition){0};
+     if (!inputs) return;
+-    if (finite) {
+-        inputs->finite = 1;
+-        return;
+-    }
+     for (uint32_t i = 0; i < inputs->count; i++) {
+         PoolIndexInput *input = &inputs->values[i];
+         pool_index_snapshot_release(input->snapshot);
+@@ -8474,7 +8500,10 @@
+     input->bound = ex->ubo[input->stage][input->slot - 3];
+     uint64_t size = input->bound.size < LIM.ubo_max ? input->bound.size : LIM.ubo_max;
+     if (!input->bound.addr || !size) return 0;
+-    if (!vk_usnap_find_lease_at(input->bound.addr, size, LIM.ubo_align, read, &input->descriptor, &input->lease)) return 0;
++    if (!vk_usnap_find_lease_at(input->bound.addr, size, LIM.ubo_align, read, &input->descriptor, &input->lease)) {
++        pool_index_trace(read, "uniform-lease", 0, input, size);
++        return 0;
++    }
+     const uint8_t *map = vk_usnap_map();
+     if (!map) return 0;
+     input->kind = POOL_INDEX_UNIFORM;
+@@ -8512,14 +8541,17 @@
+     if (!address || bound->size > UINT64_MAX - lead) return 0;
+     uint64_t size = bound->size + lead;
+     if (size > LIM.sbo_max) size = LIM.sbo_max;
+-    if (vk_mem_span_prepare_native_input(address, size, 1, vk_exec_mirror_input_policy(ex, 1),
+-                                        &input->span, &input->native) != RC_REGISTRY_OK ||
+-        input->span.offset % LIM.sbo_align) return 0;
++    RcRegistryResult selected = vk_mem_span_prepare_native_input(address, size, 1, vk_exec_mirror_input_policy(ex, 1),
++                                                                  &input->span, &input->native);
++    pool_index_trace(read, "selected-native", selected, input, size);
++    if (selected != RC_REGISTRY_OK || input->span.offset % LIM.sbo_align) return 0;
+     if (size > input->span.avail) size = input->span.avail;
+     input->range_count = vk_mem_span_input_intervals(input->native, address, size, &input->ranges);
+     if (!input->range_count) return 0;
+     input->descriptor.range = size;
+-    if (!vk_mem_span_input_cpu_visible(input->native)) return 1;
++    int cpu_visible = vk_mem_span_input_cpu_visible(input->native);
++    pool_index_trace(read, "native-cpu-visible", cpu_visible, input, input->range_count);
++    if (!cpu_visible) return 1;
+ 
+     VmaAllocationInfo mapped;
+     PoolIndexSnapshot *snapshot = pool_index_snapshot_create(size, 1, &mapped);
+@@ -8577,6 +8609,12 @@
+                                  words, input->word_count, pool_index_snapshot_record, snapshot};
+     VkSyncProgressResult progress = vk_exec_copy_native_input(ex, &input->span, input->native, input->ranges,
+                                                                input->range_count, draw->read_position, &copy);
++    pool_index_trace(draw->read_position, "native-copy", progress, input, input->word_count);
++    if (progress == VK_SYNC_PROGRESS_UNAVAILABLE && input->range_count) {
++        RcRegistryReadBlocker blocker;
++        if (rc_registry_diagnose_read_blocker(rc_registry_runtime(), input->ranges[0].range, draw->read_position, &blocker))
++            pool_index_trace(draw->read_position, "overlap-kind", blocker.reason, input, blocker.guard_reason);
++    }
+     if (progress == VK_SYNC_PROGRESS_COMPLETE) {
+         result = vmaInvalidateAllocation(vk_ctx()->vma, snapshot->readback.allocation, 0, bytes);
+         if (result == VK_SUCCESS) memcpy(input->words, snapshot->readback.map, (size_t)bytes);
+@@ -8648,6 +8686,7 @@
+     }
+     if (input->gpu_words_ready || input->word_count == sizeof input->offsets / sizeof input->offsets[0]) return 0;
+     input->offsets[input->word_count++] = byte_offset;
++    pool_index_trace(draw->read_position, "ordered-word", 2, input, byte_offset);
+     return 2;
+ }
+ 
+@@ -9706,61 +9745,82 @@
+     return VK_EXEC_GRAPHICS_UNAVAILABLE;
+ }
+ 
+-static int pool_selected_member_current(uint32_t id,uint32_t kinds) {
++enum {
++    POOL_EXACT_READY, POOL_EXACT_SET, POOL_EXACT_TOKEN, POOL_EXACT_REGISTERED_MISSING, POOL_EXACT_VIEW,
++    POOL_EXACT_ABSENT_IMAGE, POOL_EXACT_IMAGE, POOL_EXACT_HISTORY, POOL_EXACT_NATIVE, POOL_EXACT_SOURCE,
++    POOL_EXACT_OWNER, POOL_EXACT_EDGE, POOL_EXACT_READ
++};
++
++static unsigned pool_selected_member_status(uint32_t id,uint32_t kinds,uint32_t *failed_kind) {
++    *failed_kind=UINT32_MAX;
+     const TextureImagePublication *images=pool_member_installed_images();
+-    if (!images || pool_slot_token(id)!=PL.tok[id] || PL.registration_gone[id]) return 0;
++    if (!images) return POOL_EXACT_SET;
++    if (pool_slot_token(id)!=PL.tok[id]) return POOL_EXACT_TOKEN;
++    if (PL.registration_gone[id]) return POOL_EXACT_REGISTERED_MISSING;
+     VkImage historical_image;
+     int history=vk_texture_registration_expected_locked((int)id,&historical_image);
+     const PoolSlot *slot=&PL.ps[id];
+     for (uint32_t k=0;k<VK_POOL_KINDS;++k) if (kinds>>k&1) {
+         uint32_t at=k*VK_POOL_TEX+id;
+         VkImage image=PL.image[at];
+-        if (!PL.view[at]) return 0;
++        *failed_kind=k;
++        if (!PL.view[at]) return POOL_EXACT_VIEW;
+         if (history==VK_TEXTURE_REGISTRATION_ABSENT) {
+-            if (image) return 0;
++            if (image) return POOL_EXACT_ABSENT_IMAGE;
+             continue;
+         }
+-        if (!image || history==VK_TEXTURE_REGISTRATION_GONE) return 0;
++        if (!image) return POOL_EXACT_IMAGE;
++        if (history==VK_TEXTURE_REGISTRATION_GONE) return POOL_EXACT_HISTORY;
+         if (history==VK_TEXTURE_REGISTRATION_EXACT) {
+             // Retained exact flat-3D copies still use their existing ordered compatibility selector.
+-            if (image!=historical_image ||
+-                !vk_texture_publication_contains_image_locked(images,at,image)) return 0;
++            if (image!=historical_image) return POOL_EXACT_HISTORY;
++            if (!vk_texture_publication_contains_image_locked(images,at,image)) return POOL_EXACT_OWNER;
+             continue;
+         }
+         RcRegistryPosition edge={0};
+         int native=pool_gpu_binding(id,k,image,&edge);
+-        if (native<0) return 0;
++        if (native<0) return POOL_EXACT_NATIVE;
+         if (!native) {
+             int proof=slot->selected.registration && (slot->selected_kinds>>k&1) ?
+                 pool_selected_schedule(slot,at,&edge) :
+                 vk_texture_binding_schedule_locked(pool_native_slot((int)id),image,&edge);
+-            if (!proof) return 0;
+-        }
+-        if (!vk_texture_publication_contains_image_locked(images,at,image) ||
+-            (edge.scene && rc_registry_position_compare(vk_exec_resource_position(),edge)>=0)) return 0;
+-    }
+-    return 1;
++            if (!proof) return POOL_EXACT_SOURCE;
++        }
++        if (!vk_texture_publication_contains_image_locked(images,at,image)) return POOL_EXACT_OWNER;
++        if (edge.scene && rc_registry_position_compare(vk_exec_resource_position(),edge)>=0) return POOL_EXACT_EDGE;
++    }
++    *failed_kind=UINT32_MAX;
++    return POOL_EXACT_READY;
+ }
+ 
+ static int pool_selected_members_current(const VkExecPoolIndices *indices,RcRegistryPosition read) {
+-    int current=rc_registry_position_open(rc_registry_runtime(),read);
++    int open=rc_registry_position_open(rc_registry_runtime(),read);
++    uint32_t failed[VK_EXEC_POOL_MEMBER_LIMIT];
++    unsigned status[VK_EXEC_POOL_MEMBER_LIMIT];
++    int current=open;
+     vk_texture_lock();
+-    for (uint32_t i=0;current && i<indices->count;++i) {
+-        uint32_t slot=indices->entries[i].slot, kinds=indices->entries[i].kinds;
+-        current=pool_selected_member_current(slot,kinds);
+-        if (read.ordinal==1376 || read.ordinal==2082)
++    for (uint32_t i=0;i<indices->count;++i) {
++        failed[i]=UINT32_MAX;
++        status[i]=open ? pool_selected_member_status(indices->entries[i].slot,indices->entries[i].kinds,&failed[i]) :
++                         POOL_EXACT_READ;
++        current &= status[i]==POOL_EXACT_READY;
++    }
++    current &= rc_registry_position_open(rc_registry_runtime(),read);
++    static uint32_t logs;
++    if ((!current || read.ordinal==1376 || read.ordinal==2082) && logs++<8)
++        for (uint32_t i=0;i<indices->count;++i) {
++            uint32_t slot=indices->entries[i].slot, kinds=indices->entries[i].kinds;
+             for (uint32_t k=0;k<VK_POOL_KINDS;++k) if (kinds>>k&1) {
+                 uint32_t at=k*VK_POOL_TEX+slot;
+-                rt_log("vk: exact pool proof read %llu/%llu slot %u kind %u status %d missing %u token %llu "
+-                       "selected registration %llu image %p view %p",
+-                       (unsigned long long)read.scene,(unsigned long long)read.ordinal,slot,k,current,
++                rt_log("vk: exact pool proof read %llu/%llu slot %u kind %u status %u failed kind %u "
++                       "missing %u token %llu selected registration %llu image %p view %p",
++                       (unsigned long long)read.scene,(unsigned long long)read.ordinal,slot,k,status[i],failed[i],
+                        PL.registration_gone[slot],(unsigned long long)PL.tok[slot],
+-                       (unsigned long long)PL.ps[slot].selected.registration,
+-                       (void *)PL.image[at],(void *)PL.view[at]);
++                       (unsigned long long)PL.ps[slot].selected.registration,(void *)PL.image[at],(void *)PL.view[at]);
+             }
+-    }
++        }
+     vk_texture_unlock();
+-    return current && rc_registry_position_open(rc_registry_runtime(),read);
++    return current;
+ }
+ 
+ static VkExecGraphicsResult pool_prepare_indices(VkExec *ex, uint32_t kinds, VkExecPoolGrant **out,
+@@ -9839,6 +9899,7 @@
+                 break;
+             }
+         }
++        const uint32_t full_missing=missing;
+         if (indices) {
+             missing=0;
+             reason=0;
+@@ -9851,17 +9912,29 @@
+                 }
+             }
+         }
+-        int ready=!request.restore && !missing && eligible && !vk_texture_deferred() &&
+-            (indices ? pool_selected_members_current(indices,read) : pool_order_current());
++        const int settled=!request.restore && eligible && !vk_texture_deferred();
++        const int whole=!indices && settled && !full_missing && pool_order_current();
++        const int finite=indices && settled && !missing && pool_selected_members_current(indices,read);
++        if (indices && !whole && !finite) {
++            static uint32_t logs;
++            if (logs++<8) {
++                rt_log("vk: exact pool preparation refused %llu/%llu selected %u eligible %d whole missing %u "
++                       "selected missing %u restore %d deferred %d order current %d",
++                       (unsigned long long)read.scene,(unsigned long long)read.ordinal,indices->count,eligible,
++                       full_missing,missing,request.restore!=NULL,vk_texture_deferred(),pool_order_current());
++                for (uint32_t i=0;i<indices->count;++i)
++                    rt_log("vk: exact pool requested slot %u kinds %#x",indices->entries[i].slot,indices->entries[i].kinds);
++            }
++        }
+         graphics_pool_restore = NULL;
+-        if (ready) {
++        if (whole || finite) {
+             if (PL.set_prepare_refs[PL.cur] == UINT32_MAX) rt_fatal("vk: prepared bindless set reference overflow");
+             VkExecPoolGrant *grant = malloc(sizeof *grant);
+             if (!grant) rt_fatal("vk: allocating bindless preparation receipt");
+             *grant = request.base;
+             vk_texture_registration_scope_retain(grant->scope_lease);
+             grant->held = 1;
+-            if (indices) {
++            if (finite) {
+                 grant->finite=1;
+                 grant->read=read;
+                 grant->indices=*indices;
+@@ -10021,12 +10094,12 @@
+ }
+ 
+ static int graphics_pool_capture_indices(VkExec *ex,VkExecGraphicsDraw *draw,const GfxShader *const shaders[3]) {
++    RcRegistryPosition read=vk_exec_resource_position();
++    pool_index_trace(read, "evaluator-enter", PL.partially_bound, NULL, draw->program_serial);
+     if (!PL.partially_bound) return 0;
+-    RcRegistryPosition read=vk_exec_resource_position();
+     if (draw->pool_indices.count && !rc_registry_position_compare(draw->pool_index_read,read) &&
+         !memcmp(draw->pool_index_shaders,shaders,sizeof draw->pool_index_shaders)) return 1;
+     vk_exec_pool_index_inputs_commit(draw,0);
+-    draw->pool_indices=(VkExecPoolIndices){0};
+     int available=graphics_pool_indices(ex,draw,shaders,&draw->pool_indices);
+     if (available==2) {
+         draw->pool_indices=(VkExecPoolIndices){0};
+@@ -10042,8 +10115,8 @@
+         rt_log("vk: final index slice %llu/%llu program %llu state %d members %u",
+                (unsigned long long)read.scene,(unsigned long long)read.ordinal,
+                (unsigned long long)draw->program_serial,available,draw->pool_indices.count);
++    pool_index_trace(read, "evaluator-exit", available, NULL, draw->pool_indices.count);
+     if (available!=1) {
+-        draw->pool_indices.count=0;
+         vk_exec_pool_index_inputs_commit(draw,0);
+         return 0;
+     }
+@@ -10080,9 +10153,20 @@
+     }
+     VkExecGraphicsResult ready=pool_prepare_indices(ex,kinds,&draw->pool_grant,ordered,allow_prefix,attempted,pending,
+                                                    draw->pass,finite ? indices : NULL);
+-    int consumed=finite && ready==VK_EXEC_GRAPHICS_READY && draw->pool_grant->finite;
++    if (finite && ready==VK_EXEC_GRAPHICS_UNAVAILABLE) {
++        // Run the original whole-set path on its own request. Tentative shader inputs and the
++        // narrowed refill are not an ordinary aggregate certificate.
++        vk_exec_pool_index_inputs_commit(draw,0);
++        ready=pool_prepare_indices(ex,kinds,&draw->pool_grant,ordered,allow_prefix,attempted,pending,draw->pass,NULL);
++        RcRegistryPosition read=vk_exec_resource_position();
++        static uint32_t logs;
++        if (logs++<12)
++            rt_log("vk: whole bindless preparation after finite refusal %llu/%llu program %llu result %d",
++                   (unsigned long long)read.scene,(unsigned long long)read.ordinal,
++                   (unsigned long long)draw->program_serial,ready);
++    }
++    int consumed=ready==VK_EXEC_GRAPHICS_READY && draw->pool_grant->finite;
+     vk_exec_pool_index_inputs_commit(draw,consumed);
+-    if (!consumed) draw->pool_indices.count=0;
+     return ready;
+ }
+ 

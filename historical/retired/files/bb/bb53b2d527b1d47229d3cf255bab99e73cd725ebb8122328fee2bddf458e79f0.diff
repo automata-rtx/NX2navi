@@ -1,0 +1,61 @@
+--- tests\resource_binding_receipt_check.py
++++ build\flat3d-resource-owner\tests\resource_binding_receipt_check.py
+@@ -28,8 +28,12 @@
+ typedef struct {uint64_t registration;int native_slot;uint8_t canonical,refused;} VkTextureReadKey;
+ typedef struct {int set_layers;uint32_t min_layer;} view_t;
+ typedef struct {RcRegistryHandle handle;uint64_t publication;tex_t descriptor;struct Tex *source;view_t view;} TextureRegistration;
++typedef struct { struct { uint64_t id; } value; } FakeInstance;
++typedef struct { struct { FakeInstance *instance; } resident; } TextureMaterial;
+ typedef struct TextureFlat3D {
+     struct { VkImage image; int gone; } image;
++    TextureMaterial *material;
++    uint64_t source_instance;
+     VkImage source;
+     uint64_t revision;
+     uint32_t upload,layer;
+@@ -46,6 +50,7 @@
+     uint64_t checked_authority;
+     uint64_t content_revision;
+     uint32_t n_up;
++    TextureMaterial *material;
+     int material_writable;
+     TextureFlat3D *flat3d;
+     RcRegistrySourceAccess source_access;
+@@ -434,11 +439,28 @@
+     selected=(VkTextureReadKey){.registration=78,.native_slot=1,.canonical=1};
+     assert(vk_texture_resolved_schedule_locked(selected,18,&next)==VK_TEXTURE_BINDING_SOURCE&&!next.scene);
+     assert(vk_texture_binding_schedule_locked(1,18,&next)==VK_TEXTURE_BINDING_SOURCE&&!next.scene);
++    FakeInstance source_instance={.value.id=401};
++    TextureMaterial source_material={.resident.instance=&source_instance},copy_owner={0};
++    TextureFlat3D selected_child={.image.image=44,.material=&copy_owner,.source_instance=401,
++        .source=18,.position=position,.layer=1};
++    e.material=&source_material;e.flat3d=&selected_child;
++    registration.view=(view_t){.set_layers=1,.min_layer=1};
++    assert(vk_texture_flat3d_selected_current_locked(selected,44));
++    assert(vk_texture_resolved_receipt_locked(selected,44,&next)==VK_TEXTURE_BINDING_SOURCE);
++    assert(vk_texture_resolved_schedule_locked(selected,44,&next)==VK_TEXTURE_BINDING_SOURCE&&!next.scene);
++    source_instance.value.id++;
++    assert(!vk_texture_resolved_receipt_locked(selected,44,&next));
++    source_instance.value.id--;registration.view.min_layer=2;
++    assert(!vk_texture_resolved_receipt_locked(selected,44,&next));
++    registration.view.min_layer=1;tslots[1].finalized=1;
++    assert(!vk_texture_resolved_receipt_locked(selected,44,&next));
++    tslots[1].finalized=0;
+     assert(rc_registry_write_begin_at(registry,intervals[1],RC_REGISTRY_BUFFER,(RcRegistryPosition){1,11},&upcoming)==RC_REGISTRY_OK);
+     assert(vk_texture_resolved_schedule_locked(selected,18,&next)==VK_TEXTURE_BINDING_SOURCE&&next.ordinal==10);
+     assert(rc_registry_write_cancel(registry,upcoming)==RC_REGISTRY_OK);
+     assert(rc_registry_cpu_changed(registry,intervals[1])==RC_REGISTRY_OK);
+     assert(!vk_texture_resolved_schedule_locked(selected,18,&next));
++    assert(!vk_texture_resolved_schedule_locked(selected,44,&next));
+     rc_registry_destroy(registry);
+     puts("texture binding receipts: ordered boundaries, schedule certificates, exact finalized images, GPU contents and compatibility positions passed");
+ }
+@@ -461,7 +483,7 @@
+     ordered_start = source.index("static int source_binding_ordered(const Tex *e)")
+     ordered_end = source.index("static TextureBindingProof source_binding_proof(", ordered_start)
+     derived_start = source.index("static int flat3d_current(")
+-    derived_end = source.index("const VkTexImage *vk_texture_flat3d_locked(", derived_start)
++    derived_end = source.index("\n}\n", derived_start) + 3
+     receipt_start = source.index("static int source_binding_compat_receipt(Tex *e,")
+     proof_end = source.index("} TextureBindingProof;") + len("} TextureBindingProof;")
+     proof_start = source.rfind("typedef struct {", 0, proof_end)

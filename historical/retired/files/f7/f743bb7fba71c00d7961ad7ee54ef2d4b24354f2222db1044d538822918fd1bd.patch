@@ -1,0 +1,19 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4357,6 +4357,7 @@
+ // The short pool lock protects the publication pointer while the scene obtains independent lifetime captures.
+ static VkDescriptorSet pool_sync_draw(VkExec *ex) {
+     VkDescriptorSet set = pool_sync_draw_resolve(ex);
++    if (vk_texture_deferred()) return VK_NULL_HANDLE;
+     int locked = vk_exec_shared();
+     RWT_REGION(work_use, RWT_REGION_POOL_USE);
+     if (locked) RWT_REGION_CALL(RWT_REGION_POOL_LOCK, plat_mutex_lock(&pool_mt));
+@@ -5793,7 +5794,7 @@
+         pool = pool_sync_draw(ex);
+         flat3d_pool_consuming = saved_flat3d;
+         PC_TIME(cx, PCT_POOL, prep_pool_start);
+-        if (vk_exec_recording_failed()) {
++        if (vk_texture_deferred() || vk_exec_recording_failed()) {
+             binding_manifest_cancel(ex);
+             PC_END(cx, prep_bind_start);
+             return;

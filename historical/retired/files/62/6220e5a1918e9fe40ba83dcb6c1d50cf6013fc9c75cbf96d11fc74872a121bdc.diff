@@ -1,0 +1,95 @@
+--- tests\resource_pool_receipts_check.py
++++ build\flat3d-resource-owner\tests\resource_pool_receipts_check.py
+@@ -33,10 +33,13 @@
+ static void vk_texture_pool_hold_locked(uint32_t old,uint32_t next){(void)old;(void)next;}
+ typedef struct {uint64_t scene,ordinal;} RcRegistryPosition;
+ typedef struct {uint64_t registration;int native_slot,canonical;} VkTextureReadKey;
+-typedef struct {VkImage selected_image;VkTextureReadKey selected;uint32_t selected_kinds;} PoolSlot;
++typedef struct {VkTextureReadKey selected;uint32_t selected_kinds;} PoolSlot;
++typedef struct {VkImage images[8];} TextureImagePublication;
+ static PoolSlot selected_slots[VK_POOL_TEX];
+ static struct {VkImage image[8];uint32_t kinds;uint64_t registration_scope,registration_pool;
+-               int cur;uint8_t set_registration_gone[1],registration_gone[VK_POOL_TEX];PoolSlot *ps;uint64_t tok[VK_POOL_TEX];}
++               int cur,wanted_reconcile;uint8_t set_registration_gone[2],registration_gone[VK_POOL_TEX],set_rebuild[2];
++               PoolSlot *ps;uint64_t tok[VK_POOL_TEX],set_synced[2],logn,registration_target,registration_publication;
++               TextureImagePublication *publication[2];uint32_t publication_updates;}
+     PL={.kinds=1,.ps=selected_slots};
+ enum {POOL_SOURCE_REFUSED=2};
+ enum { VK_TEXTURE_REGISTRATION_CURRENT=0, VK_TEXTURE_REGISTRATION_EXACT=1, VK_TEXTURE_REGISTRATION_GONE=-2 };
+@@ -125,6 +128,15 @@
+ static int vk_texture_resolved_schedule_locked(VkTextureReadKey key,VkImage image,RcRegistryPosition *next){
+  assert(key.registration==812&&key.native_slot==0);selected_checks++;
+  return vk_texture_binding_schedule_locked(key.native_slot,image,next);
++}
++static unsigned published_checks[8];
++static int vk_texture_published_sample_schedule_locked(const TextureImagePublication *set,uint32_t descriptor,
++                                                       VkTextureReadKey key,VkImage image,RcRegistryPosition *next){
++ assert(key.registration==812&&key.native_slot==0&&key.canonical&&descriptor<8);
++ published_checks[descriptor]++;
++ if(set->images[descriptor]!=image)return 0;
++ *next=(RcRegistryPosition){position.scene,descriptor==0?31:29};
++ return VK_TEXTURE_BINDING_SOURCE;
+ }
+ '''
+ start=source.index("typedef struct {\n    uint64_t generation,authority,token,legacy_authority;")
+@@ -146,7 +158,7 @@
+   for(unsigned j=0;j<count;j++){assert(oracle.at[oracle.ids[j]]==j+1);if(j)assert(!vk_pool_frontier_less(&oracle,oracle.ids[j],oracle.ids[(j-1)/2]));}
+  }
+  PL.image[0]=11;PL.image[1]=12;
+- PL.ps[0]=(PoolSlot){.selected_image=11,.selected={.registration=812,.native_slot=0}};
++ PL.ps[0]=(PoolSlot){.selected={.registration=812,.native_slot=0},.selected_kinds=1};
+  assert(pool_slot_binding_current(0,1)&&pool_slot_binding_current(1,1));
+  assert(validations[0]==1&&validations[1]==1&&selected_checks==1);
+  PL.registration_gone[0]=POOL_SOURCE_REFUSED;
+@@ -432,7 +444,7 @@
+  assert(pool_slot_binding_current(3,1)&&validations[3]==checked+1);
+  vk_texture_pool_logical_locked(PL.registration_pool,15);
+  PL.registration_pool=0;PL.image[0]=11;PL.tok[0]=tokens[0];proof_type[0]=VK_TEXTURE_BINDING_SOURCE;
+- PL.ps[0]=(PoolSlot){.selected_image=11,.selected={.registration=812,.native_slot=0,.canonical=1},.selected_kinds=1};
++ PL.ps[0]=(PoolSlot){.selected={.registration=812,.native_slot=0,.canonical=1},.selected_kinds=1};
+  unsigned old_history_queries=history_queries,old_token_queries=token_queries,old_selected_checks=selected_checks;
+  slots++;authority++; // A global change is not a replacement of this selected source.
+  assert(pool_slot_binding_current(0,1)&&selected_checks==old_selected_checks+1);
+@@ -442,6 +454,21 @@
+  assert(history_queries==old_history_queries&&token_queries==old_token_queries);
+  stale[0]=0;
+  assert(pool_slot_binding_current(0,3)&&history_queries==old_history_queries+1);
++ TextureImagePublication installed={.images={11,0,0,0,67}}, wrong={.images={11,0,0,0,56}};
++ PL.ps[0].selected_kinds=3;PL.image[VK_POOL_TEX]=67;
++ PL.publication[0]=&installed;PL.publication[1]=&wrong;
++ stale[0]=1;old_selected_checks=selected_checks;
++ RcRegistryPosition edge={0};
++ assert(pool_slot_binding_receipt(0,3,&edge)&&edge.ordinal==29&&selected_checks==old_selected_checks);
++ assert(published_checks[0]==1&&published_checks[VK_POOL_TEX]==1&&pool_keep_selected(0,3));
++ PL.publication_updates=1;
++ assert(!pool_keep_selected(0,3)&&!pool_slot_binding_receipt(0,3,&edge));
++ PL.publication_updates=0;PL.logn=2;
++ assert(!pool_keep_selected(0,3)&&!pool_slot_binding_receipt(0,3,&edge));
++ PL.cur=1;PL.set_synced[1]=2;
++ assert(!pool_keep_selected(0,3)); // Indexed mismatch in the set actually selected.
++ PL.cur=0;PL.set_synced[0]=2;
++ assert(pool_keep_selected(0,3));
+  puts("pool member receipts: exact producer cutoff, selective revalidation, external guards and replacement passed");
+ }
+ '''
+@@ -504,6 +531,8 @@
+  (void)kinds;for(int id=0;id<count;id++)if(!slot_current[id])vk_pool_frontier_set(&pool_frontier,id,0);return 1;
+ }
+ static int pool_slot_binding_receipt(uint32_t id,uint32_t kinds,void *edge){(void)edge;return pool_slot_binding_current(id,kinds);}
++static int selected_ready[VK_POOL_TEX];
++static int pool_keep_selected(uint32_t id,uint32_t kinds){(void)kinds;return selected_ready[id];}
+ static void pool_member_schedule(uint32_t id){if(slot_current[id])vk_pool_frontier_remove(&pool_frontier,id);else vk_pool_frontier_set(&pool_frontier,id,0);}
+ '''
+ base+=source[source.index('#define POOL_DIAG_GROUPS '):source.index('#include "vk_pool_frontier.h"')]
+@@ -516,6 +545,11 @@
+  rt_trace=RT_TRACE_PERF;
+  PL.dirty_pos=1;vk_pool_kinds_used=gen=ep=sg=1;slot_count=VK_POOL_TEX;walk_ok=1;
+  for(int i=0;i<VK_POOL_TEX;i++){slot_current[i]=1;PL.tok[i]=tokens[i]=1;}
++ PoolDirty selected_dirty={&ex,1,VK_POOL_TEX,0,0};
++ selected_ready[0]=1;tokens[0]=2; // Unrelated compatibility generation changed, current exact selection is valid.
++ pool_dirty_slot(0,&selected_dirty);
++ assert(!fills[0]&&pool_refill(&ex,0,1,2,1)&&!fills[0]);
++ selected_ready[0]=0;tokens[0]=1;
+  slot_current[3]=0;refresh_position=(RcRegistryPosition){0};
+  pool_sync_entries(&ex);assert(!fills[3]&&!pool_member_refills);
+  // A maintenance update cannot consume the pending read boundary. The next real consumer must repair it.

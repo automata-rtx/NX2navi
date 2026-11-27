@@ -1,0 +1,199 @@
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -343,6 +343,7 @@
+     VK_EXEC_PREPARATION_NONE,
+     VK_EXEC_PREPARATION_IMAGE,
+     VK_EXEC_PREPARATION_DESCRIPTOR,
++    VK_EXEC_PREPARATION_SCRATCH,
+ } VkExecPreparationOwner;
+ 
+ typedef enum {
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -11997,6 +11997,13 @@
+     }
+ }
+ 
++static VkExecGraphicsResult graphics_scratch_failure(VkExecGraphicsDraw *draw, VkExecPreparationReason reason,
++                                                       VkExecGraphicsResult result, int detail, uint32_t role) {
++    vk_exec_graphics_failure_set(draw, &(VkExecPreparationFailure){.owner = VK_EXEC_PREPARATION_SCRATCH,
++        .reason = reason, .result = result, .detail = detail, .role = role, .slot = UINT32_MAX});
++    return result;
++}
++
+ static VkExecGraphicsResult graphics_scratch_ready(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
+     if (draw->scratch) {
+         if (graphics_ubo_merges_current(ex, draw->scratch)) return VK_EXEC_GRAPHICS_READY;
+@@ -12025,9 +12032,10 @@
+         if (result == VK_ERROR_DEVICE_LOST) vk_device_lost_check(result, "preparing graphics binding scratch");
+         if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_GRAPHICS_STOPPED;
+         if (source != VK_EXEC_HOST_INPUT_READY) {
+-            if (source == VK_EXEC_HOST_INPUT_UNSUPPORTED && draw->byte_index_qualified)
+-                return VK_EXEC_GRAPHICS_INVALIDATED;
+-            VkExecGraphicsResult route = graphics_widen_route(source, ordered);
++            VkExecGraphicsResult route = source == VK_EXEC_HOST_INPUT_UNSUPPORTED && draw->byte_index_qualified ?
++                VK_EXEC_GRAPHICS_INVALIDATED : graphics_widen_route(source, ordered);
++            if (route == VK_EXEC_GRAPHICS_INVALIDATED || route == VK_EXEC_GRAPHICS_UNAVAILABLE)
++                return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_MAPPING, route, source, VK_MUSE_IB);
+             if (route != VK_EXEC_GRAPHICS_COMPAT) return route;
+             draw->byte_index_compat = 1;
+             if (!draw->compatibility) return route;
+@@ -12037,18 +12045,13 @@
+             if (draw->scratch && draw->scratch->widen_draw) draw->byte_index_qualified = 1;
+             return VK_EXEC_GRAPHICS_READY;
+         }
+-        if (result != VK_NOT_READY) {
+-            rt_log("vk: required graphics scratch refused: op %u program %llu, status %d, %llu bytes, selected %d",
+-                   draw->opcode, (unsigned long long)draw->program_serial, result,
+-                   (unsigned long long)wait.bytes, dependency.selected);
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-        }
++        if (result != VK_NOT_READY)
++            return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_PLACEMENT,
++                                            VK_EXEC_GRAPHICS_UNAVAILABLE, result, UINT32_MAX);
+         if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-        if (!dependency.selected) {
+-            rt_log("vk: required graphics scratch has no ordered capacity dependency: op %u program %llu, %llu bytes",
+-                   draw->opcode, (unsigned long long)draw->program_serial, (unsigned long long)wait.bytes);
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-        }
++        if (!dependency.selected)
++            return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_PRESSURE,
++                                            VK_EXEC_GRAPHICS_UNAVAILABLE, result, UINT32_MAX);
+         RcBudgetReadiness now;
+         resource_core_budget_readiness(1, &now);
+         uint64_t older = vk_exec_draw_graphics_scratch_prior_useful(ex, wait.bytes, &dependency, &now);
+@@ -12065,11 +12068,9 @@
+         }
+         if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
+             return VK_EXEC_GRAPHICS_STOPPED;
+-        if (progress != VK_SYNC_PROGRESS_COMPLETE) {
+-            rt_log("vk: required graphics scratch capacity made no progress: op %u program %llu, %llu bytes",
+-                   draw->opcode, (unsigned long long)draw->program_serial, (unsigned long long)wait.bytes);
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-        }
++        if (progress != VK_SYNC_PROGRESS_COMPLETE)
++            return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_PRESSURE,
++                                            VK_EXEC_GRAPHICS_UNAVAILABLE, result, UINT32_MAX);
+     }
+ }
+ 
+@@ -12117,6 +12118,24 @@
+     return progress;
+ }
+ 
++static VkExecGraphicsResult graphics_descriptor_failure(VkExecGraphicsDraw *draw, uint32_t set,
++                                                          VkExecGraphicsResult result, VkResult detail) {
++    const VkPipeInfo *info = draw->use.info;
++    uint32_t role = UINT32_MAX;
++    for (uint32_t i = 0; set != UINT32_MAX && i < info->n_bindings; ++i) {
++        const VkPipeBinding *binding = &info->bindings[i];
++        if (binding->set != set) continue;
++        if (role == UINT32_MAX) role = binding->stage;
++        else if (role != binding->stage) {
++            role = UINT32_MAX;
++            break;
++        }
++    }
++    vk_exec_graphics_failure_set(draw, &(VkExecPreparationFailure){.owner = VK_EXEC_PREPARATION_DESCRIPTOR,
++        .reason = VK_EXEC_PREPARATION_DESCRIPTOR_SET, .result = result, .detail = detail, .role = role, .slot = set});
++    return result;
++}
++
+ static VkExecGraphicsResult graphics_descriptors_ready(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
+     DrawDescriptorGrant *grant = &draw->descriptors;
+     const VkPipeInfo *info = draw->use.info;
+@@ -12127,7 +12146,8 @@
+     uint32_t mask = draw_descriptor_set_mask(info);
+     if (!mask) return VK_EXEC_GRAPHICS_READY;
+     if (!grant->owner) grant->owner = cb_res(ex);
+-    if (grant->owner->fence != ex->fence) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (grant->owner->fence != ex->fence)
++        return graphics_descriptor_failure(draw, UINT32_MAX, VK_EXEC_GRAPHICS_INVALIDATED, VK_ERROR_VALIDATION_FAILED_EXT);
+     int retry = 0;
+     for (uint32_t i = 0; i < 2; ++i) if (mask & (1u << i)) {
+         VkDescriptorSetLayout layout = i ? info->set_layout1 : info->set_layout;
+@@ -12145,9 +12165,7 @@
+                 if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
+                     return VK_EXEC_GRAPHICS_STOPPED;
+             }
+-            rt_log("vk: selected graphics descriptor set %u unavailable (submission %llu operation %llu, result %d)",
+-                   i, (unsigned long long)ex->fence, (unsigned long long)ex->resource_op, (int)result);
+-            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            return graphics_descriptor_failure(draw, i, VK_EXEC_GRAPHICS_UNAVAILABLE, result);
+         }
+     }
+     return VK_EXEC_GRAPHICS_READY;
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -3911,14 +3911,15 @@
+         const VkExecPreparationFailure *failure = vk_exec_graphics_failure(draw);
+         char details[448];
+         if (failure) {
+-            static const char *const owners[] = {"none", "image", "descriptor"};
++            static const char *const owners[] = {"none", "image", "descriptor", "scratch"};
+             static const char *const reasons[] = {"mapping", "order", "placement", "pressure", "attachment",
+                 "feedback", "descriptor-source", "descriptor-set"};
+             snprintf(details, sizeof details,
+-                "%s/%s result=%d stage-result=%d detail=%d role=%u slot=%u "
++                "%s/%s program=%llu result=%d stage-result=%d detail=%d role=%u slot=%u "
+                 "range={mapping=%llu backing=%llu offset=0x%llx size=0x%llx} "
+                 "peer={mapping=%llu backing=%llu offset=0x%llx size=0x%llx}",
+-                owners[failure->owner], reasons[failure->reason], result, failure->result, failure->detail,
++                owners[failure->owner], reasons[failure->reason], (unsigned long long)(ex->prog ? ex->prog->serial : 0),
++                result, failure->result, failure->detail,
+                 failure->role, failure->slot,
+                 (unsigned long long)failure->range.mapping, (unsigned long long)failure->range.range.backing,
+                 (unsigned long long)failure->range.range.offset, (unsigned long long)failure->range.range.size,
+--- a/tests/descriptor_grant_check.py
++++ b/tests/descriptor_grant_check.py
+@@ -22,7 +22,7 @@
+ 
+ typedef struct CbRes CbRes;
+ typedef struct { void *device; int validation; } VkCtx;
+-typedef struct { unsigned set; } VkPipeBinding;
++typedef struct { unsigned set, stage; } VkPipeBinding;
+ typedef struct {
+     const VkPipeBinding *bindings;
+     VkDescriptorSetLayout set_layout, set_layout1;
+@@ -40,7 +40,9 @@
+     VK_SYNC_PROGRESS_STOPPED_AFTER_CUT
+ } VkSyncProgressResult;
+ typedef enum {VK_EXEC_GRAPHICS_READY, VK_EXEC_GRAPHICS_NEEDS_ORDERED,
+-    VK_EXEC_GRAPHICS_UNAVAILABLE, VK_EXEC_GRAPHICS_STOPPED} VkExecGraphicsResult;
++    VK_EXEC_GRAPHICS_UNAVAILABLE, VK_EXEC_GRAPHICS_STOPPED, VK_EXEC_GRAPHICS_INVALIDATED} VkExecGraphicsResult;
++enum { VK_EXEC_PREPARATION_DESCRIPTOR, VK_EXEC_PREPARATION_DESCRIPTOR_SET };
++typedef struct { int owner, reason, result, detail; uint32_t role, slot; } VkExecPreparationFailure;
+ typedef int PlatMutex, PlatOnce, PlatCond;
+ #define PLAT_ONCE_INIT 0
+ #define SPARE_POOLS 4
+@@ -169,6 +171,11 @@
+     struct { const VkPipeInfo *info; } use;
+     DrawDescriptorGrant descriptors;
+ } VkExecGraphicsDraw;
++static VkExecPreparationFailure failure;
++static void vk_exec_graphics_failure_set(VkExecGraphicsDraw *draw, const VkExecPreparationFailure *cause) {
++    assert(draw && !has_effect && !locked && !failure.detail);
++    failure = *cause;
++}
+ '''
+ 
+ TEST = r'''
+@@ -176,7 +183,7 @@
+ static void release_old_scene(void) { draw_descriptor_pools_complete(old_scene); }
+ 
+ int main(void) {
+-    const VkPipeBinding bindings[] = {{0}, {1}};
++    const VkPipeBinding bindings[] = {{0, 0}, {1, 4}};
+     const VkPipeInfo select = {.bindings = bindings, .n_sets = 2, .n_bindings = 2, .push = 1,
+         .set_layout = (VkDescriptorSetLayout)(uintptr_t)1, .set_layout1 = (VkDescriptorSetLayout)(uintptr_t)2};
+     VkPipeInfo different = select;
+@@ -236,6 +243,8 @@
+     fail_create = 1;
+     assert(graphics_descriptors_ready(&ex, &draw, 1) == VK_EXEC_GRAPHICS_UNAVAILABLE);
+     assert(creates == 2 && reserves == 4 && !charge[4] && !c.pools);
++    assert(failure.owner == VK_EXEC_PREPARATION_DESCRIPTOR && failure.reason == VK_EXEC_PREPARATION_DESCRIPTOR_SET &&
++           failure.detail == VK_ERROR_OUT_OF_DEVICE_MEMORY && failure.role == 4 && failure.slot == 1);
+     draw_descriptor_grant_release(&draw.descriptors);
+     vk_exec_draw_descriptor_shutdown();
+     puts("descriptor grant: selected layout, unused reuse, cancellation, completion and charge passed");

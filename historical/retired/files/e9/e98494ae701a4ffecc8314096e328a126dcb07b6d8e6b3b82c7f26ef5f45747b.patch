@@ -1,0 +1,428 @@
+--- a/runtime/vk_dlaa.c
++++ b/runtime/vk_dlaa.c
+@@ -3401,25 +3401,31 @@
+         if (ex->color[i].image == use->target) vk_dlaa_hud_incomplete();
+ }
+ 
++static const VkExecTarget *hud_attachment_target(const VkDlaaHudSource *use, const VkExecTarget *colors,
++    uint32_t count) {
++    if (!use || !use->target || !use->coverage.view || use->turn != D.presents) return NULL;
++    for (uint32_t i = 0; i < count; ++i) {
++        const VkExecTarget *target = &colors[i];
++        if (target->image == use->target && !target->level && !target->base_layer) return target;
++    }
++    return NULL;
++}
++
+ int vk_dlaa_hud_attachment(const VkExec *ex, VkRenderingAttachmentInfo *a) {
+     VkDlaaHudSource *use = hud_sources.open;
+-    if (!use || !use->target || !use->coverage.view || use->turn != D.presents) return 0;
+-    for (uint32_t i = 0; i < ex->pass_ncolor; i++) {
+-        const VkExecTarget *t = &ex->color[i];
+-        if (t->image != use->target || t->level || t->base_layer) continue;
+-        if (ex->pass_ncolor != 1 || ex->pass_layers != 1 || t->samples > 1 ||
+-            t->width != use->coverage.w || t->height != use->coverage.h) {
+-            vk_dlaa_hud_incomplete();
+-            return 0;
+-        }
+-        hud_group_record(ex, use);
+-        __atomic_store_n(&use->alpha_seen, 1, __ATOMIC_RELEASE);
+-        *a = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+-            .imageView = use->coverage.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+-            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+-        return 1;
+-    }
+-    return 0;
++    const VkExecTarget *t = hud_attachment_target(use, ex->color, ex->pass_ncolor);
++    if (!t) return 0;
++    if (ex->pass_ncolor != 1 || ex->pass_layers != 1 || t->samples > 1 ||
++        t->width != use->coverage.w || t->height != use->coverage.h) {
++        vk_dlaa_hud_incomplete();
++        return 0;
++    }
++    hud_group_record(ex, use);
++    __atomic_store_n(&use->alpha_seen, 1, __ATOMIC_RELEASE);
++    *a = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
++        .imageView = use->coverage.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
++        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
++    return 1;
+ }
+ 
+ void vk_dlaa_present_alpha_unrecorded(unsigned slot) {
+@@ -3571,12 +3577,17 @@
+                    sw == dw && sh == dh ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+ }
+ 
+-int vk_dlaa_tonemap_target(const VkExec *ex) {
+-    return D.composite && vk_dlaa_swap_img && ex->color[0].image == D.composite && D.last &&
++static int dlaa_tonemap_targets(const VkExec *ex, const VkExecTarget *color, const VkExecTarget *depth,
++    uint32_t color_count) {
++    return D.composite && vk_dlaa_swap_img && color[0].image == D.composite && D.last &&
+            (D.last->ow != D.color.width || D.last->oh != D.color.height) &&
+-           ex->pass_ncolor == 1 && ex->depth.image == D.depth.image && post_current(post.frame) &&
++           color_count == 1 && depth->image == D.depth.image && post_current(post.frame) &&
+            post.frame->size.width == D.last->ow && post.frame->size.height == D.last->oh &&
+            !ex->pipe.ds.dt && !ex->pipe.ds.dw && !(ex->pipe.color.blend_en & 1) && samples_scene(ex, 1);
++}
++
++int vk_dlaa_tonemap_target(const VkExec *ex) {
++    return dlaa_tonemap_targets(ex, ex->color, &ex->depth, ex->pass_ncolor);
+ }
+ 
+ void vk_dlaa_tonemap_begin(VkExec *ex, VkRenderingAttachmentInfo *color, VkRenderingAttachmentInfo *depth,
+@@ -3716,147 +3727,183 @@
+ 
+ double wide_dlss_share(void);   // widescreen.c: the DLSS mode's share of the picture (1 DLAA), 0 off
+ 
+-void vk_dlaa_pass(VkExec *ex) {
+-    const VkExecTarget *c = &ex->color[0], *z = &ex->depth;
+-    if (!dl_active()) return;
++static int dlaa_deferred;   // at least one scene-size G-buffer established the deferred frame shape
++
++typedef enum {
++    DLAA_PASS_NONE, DLAA_PASS_COMPOSITE, DLAA_PASS_GBUFFER, DLAA_PASS_ARM, DLAA_PASS_BLOOM,
++    DLAA_PASS_OUTPUT, DLAA_PASS_NATIVE_OUTPUT, DLAA_PASS_ENCODE, DLAA_PASS_DEFER_WAIT,
++    DLAA_PASS_DEFER_OUTPUT, DLAA_PASS_NEEDS_OUTPUT
++} DlaaPassAction;
++
++typedef struct {
++    const VkExecTarget *color, *depth;
++    uint32_t color_count, width, layers;
++} DlaaPassTargets;
++
++typedef struct {
++    DlaaPassAction action;
++    int second_scene, one_color, wrong_shape;
++} DlaaPassDecision;
++
++// The same exact view, format, shader input and size predicates drive preview and execution.
++// The preview reports the need for an ordered hook without committing this frame's state.
++static DlaaPassDecision dlaa_pass_select(const VkExec *ex, DlaaPassTargets targets, const unsigned output[2]) {
++    const VkExecTarget *c = &targets.color[0], *z = targets.depth;
++    const uint32_t n = targets.color_count;
++    DlaaPassDecision decision = {0};
++    if (!dl_active()) return decision;
+     if (D.early) {
+-        if (!D.composite && ex->pass_ncolor == 1 && ex->pass_layers == 1 && c->image && c->image != D.color.image &&
++        if (!D.composite && n == 1 && targets.layers == 1 && c->image && c->image != D.color.image &&
+             c->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && c->width == D.color.width && c->height == D.color.height &&
+             !c->level && !c->base_layer && c->samples <= 1 && z->image == D.depth.image && !ex->pipe.ds.dt &&
+-            !ex->pipe.ds.dw && !(ex->pipe.color.blend_en & 1) && samples_scene(ex, 1)) {
+-            vk_exec_hook_turn();
+-            D.composite = c->image;
+-            if (!D.debug_image && (D.last->ow != c->width || D.last->oh != c->height) &&
+-                post_images(ex, (VkExtent2D){D.last->ow, D.last->oh})) {
+-                D.swap_size = D.last;
+-                vk_dlaa_swap_img = D.color.img;
+-                vk_dlaa_swap_view = D.last->out_view;
+-                vk_dlaa_swap_output = D.last->out;
+-            }
+-        }
++            !ex->pipe.ds.dw && !(ex->pipe.color.blend_en & 1) && samples_scene(ex, 1))
++            decision.action = DLAA_PASS_COMPOSITE;
++        return decision;
++    }
++    if (D.done) {
++        decision.second_scene = n == 1 && c->image && scene_color(c->format) && z->image &&
++            z->format == VK_FORMAT_D32_SFLOAT && c->width == D.color.width && c->height == D.color.height &&
++            z->width == c->width;
++        return decision;
++    }
++    const int scene = z->image && z->format == VK_FORMAT_D32_SFLOAT && z->width >= DLAA_SCENE_MIN_W;
++    // A half-size effects buffer must not replace the armed light/depth pair.
++    if (n >= 3 && scene && !(D.armed && (z->width < D.color.width || z->height < D.color.height)))
++        decision.action = DLAA_PASS_GBUFFER;
++    else if ((D.gbuf || !dlaa_deferred) && n == 1 && c->image && scene_color(c->format) && scene &&
++        c->width == z->width && c->height == z->height &&
++        (!D.armed || (c->width >= D.color.width && c->height >= D.color.height)) && c->samples <= 1 && !c->is3d)
++        decision.action = DLAA_PASS_ARM;
++    if (decision.action || !D.armed) return decision;
++    if (before_bloom && !dlaa_deferred && !use_fsr() && n == 2 && !z->image &&
++        c->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && targets.color[1].format == c->format &&
++        c->width == targets.color[1].width && c->height == targets.color[1].height &&
++        c->width < D.color.width && c->height < D.color.height && samples_scene(ex, 0)) {
++        decision.action = DLAA_PASS_BLOOM;
++        return decision;
++    }
++    if (!dlaa_deferred) {
++        decision.one_color = n == 1 && c->image && !z->image && c->image != D.color.image && c->samples <= 1 && !c->is3d;
++        if (!decision.one_color) return decision;
++        const double share = wide_dlss_share();
++        const int native = share <= 0 || share >= 1;
++        const int big = D.share_off || native || c->width >= 0.95 * D.color.width / share;
++        const int same = c->width == D.color.width && c->height == D.color.height;
++        const int larger = c->width > D.color.width && c->height > D.color.height;
++        // The output shares the scene aspect ratio. A large square minimap must keep its own content.
++        const int shape = (double)c->width * D.color.height <= 1.03 * (double)c->height * D.color.width &&
++                          (double)c->height * D.color.width <= 1.03 * (double)c->width * D.color.height;
++        decision.wrong_shape = !shape && big && larger;
++        if (shape && big && larger) decision.action = DLAA_PASS_OUTPUT;
++        else if (same && native && scene_color(c->format)) decision.action = DLAA_PASS_NATIVE_OUTPUT;
++        else if (same && output_target(c->format)) decision.action = DLAA_PASS_ENCODE;
++        return decision;
++    }
++    if (!D.ended) {
++        if (targets.width && targets.width * 4 <= D.color.width)
++            decision.action = !output ? DLAA_PASS_NEEDS_OUTPUT :
++                D.color.width >= output[0] ? DLAA_PASS_ENCODE : DLAA_PASS_DEFER_WAIT;
++    } else if (n == 1 && c->image && !z->image && scene_color(c->format) && c->width > D.color.width &&
++        c->samples <= 1 && !c->is3d) {
++        if (!output) decision.action = DLAA_PASS_NEEDS_OUTPUT;
++        else if (c->width == output[0] && c->height == output[1]) decision.action = DLAA_PASS_DEFER_OUTPUT;
++    }
++    return decision;
++}
++
++uint32_t vk_dlaa_graphics_pass_work(const VkExec *ex, const VkExecGraphicsPassShape *shape) {
++    const DlaaPassTargets targets = {shape->color, &shape->depth, shape->pass_ncolor, shape->pass_w, shape->pass_layers};
++    unsigned output[2];
++    const unsigned *size = dlaa_deferred && res_output_size_current(output) ? output : NULL;
++    const DlaaPassAction action = dlaa_pass_select(ex, targets, size).action;
++    uint32_t work = 0;
++    if (action == DLAA_PASS_GBUFFER || action == DLAA_PASS_ARM) work = VK_DLAA_GRAPHICS_PASS_OBSERVE;
++    else if (action) work = VK_DLAA_GRAPHICS_PASS_HOOK;
++    if (dlaa_tonemap_targets(ex, targets.color, targets.depth, targets.color_count)) work |= VK_DLAA_GRAPHICS_PASS_TONEMAP;
++    if (hud_attachment_target(hud_sources.open, targets.color, targets.color_count)) work |= VK_DLAA_GRAPHICS_PASS_HUD;
++    return work;
++}
++
++void vk_dlaa_pass(VkExec *ex) {
++    if (!dl_active()) return;
++    const DlaaPassTargets targets = {ex->color, &ex->depth, ex->pass_ncolor, ex->pass_w, ex->pass_layers};
++    const VkExecTarget *c = &targets.color[0], *z = targets.depth;
++    unsigned out[2], scene[2];
++    const unsigned *size = NULL;
++    if (!D.early && !D.done) {
++        // Ocarina takes sizes from this frame. Other supported patch sets have an explicit output size.
++        res_sizes(out, scene);
++        size = out;
++    }
++    const DlaaPassDecision decision = dlaa_pass_select(ex, targets, size);
++    if (decision.second_scene) F.second++, F.second_img = c->image;
++    if (decision.one_color) F.one_n++, F.one_w = c->width, F.one_h = c->height, F.one_fmt = c->format;
++    if (decision.wrong_shape && D.shape_logged < 8)
++        D.shape_logged++, rt_log("dlaa: a %ux%u pass is not the output pass: its shape is not the scene's %ux%u",
++                                 c->width, c->height, D.color.width, D.color.height);
++    switch (decision.action) {
++    case DLAA_PASS_NONE: case DLAA_PASS_NEEDS_OUTPUT:
+         return;
+-    }
+-    if (D.done) {   // diagnostics: another scene drawn into a light target in the same present interval
+-        if (ex->pass_ncolor == 1 && c->image && scene_color(c->format) && z->image && z->format == VK_FORMAT_D32_SFLOAT &&
+-            c->width == D.color.width && c->height == D.color.height && z->width == c->width)
+-            F.second++, F.second_img = c->image;
++    case DLAA_PASS_COMPOSITE:
++        vk_exec_hook_turn();
++        D.composite = c->image;
++        if (!D.debug_image && (D.last->ow != c->width || D.last->oh != c->height) &&
++            post_images(ex, (VkExtent2D){D.last->ow, D.last->oh})) {
++            D.swap_size = D.last;
++            vk_dlaa_swap_img = D.color.img;
++            vk_dlaa_swap_view = D.last->out_view;
++            vk_dlaa_swap_output = D.last->out;
++        }
+         return;
+-    }
+-    static int deferred;   // a scene-size G-buffer was seen: the deferred shape
+-    unsigned o[2], s[2];
+-    res_sizes(o, s);
+-    // Ocarina's builds carry no scene or output patch sets, so res_sizes reports placeholders there: the sizes come
+-    // from the frame itself (the light target's, and the output pass's).
+-    int scene = z->image && z->format == VK_FORMAT_D32_SFLOAT && z->width >= DLAA_SCENE_MIN_W;
+-    // The G-buffer: several colour targets with the D32F scene depth. Only the light target drawn after it arms the
+-    // frame; at night the game draws into the light target alone with the scene depth before the G-buffer too, and
+-    // DLAA then ran at a small pass ahead of the whole scene, which reached the screen jittered.
+-    // A pass of that shape smaller than the light target already armed is not one: Ocarina draws a half-size effect
+-    // into three targets with a half-size D32F depth after its scene, and taking that for a G-buffer switched every
+-    // later frame to the deferred shape, where DLSS's and FSR 3.1's smaller modes never found their output pass.
+-    if (ex->pass_ncolor >= 3 && scene && !(D.armed && (z->width < D.color.width || z->height < D.color.height))) {
+-        if (!deferred)
++    case DLAA_PASS_GBUFFER:
++        if (!dlaa_deferred)
+             rt_log("dlaa: a G-buffer pass (%d colour targets, depth %ux%u, target 0 format %d): the deferred frame shape",
+-                   ex->pass_ncolor, z->width, z->height, c->image ? (int)c->format : 0);
+-        D.gbuf = 1, D.armed = 0, deferred = 1;
+-        // target 0 is the object-class buffer (RGBA8, the scene size): the characters' bias mask reads its green. A
+-        // smaller pass of the same shape (640x360, seen while loading) does not replace the scene's in the same frame.
++                   targets.color_count, z->width, z->height, c->image ? (int)c->format : 0);
++        D.gbuf = 1;
++        D.armed = 0;
++        dlaa_deferred = 1;
++        // Keep the largest matching object-class buffer for the character bias mask.
+         if (c->image && c->format == VK_FORMAT_R8G8B8A8_UNORM && c->width == z->width && c->height == z->height &&
+             c->samples <= 1 && !c->is3d && (!D.ids_ok || c->width >= D.ids.width))
+             D.ids = *c, D.ids_ok = 1;
+         return;
+-    }
+-    // the scene depth is D32F; a D16 target of the scene size also serves one composite pass before the transparents.
+-    // A smaller pair never takes over an armed one: the camera rune draws a half-size RGBA16F target with a half-size
+-    // D32F depth after the lighting (852x480 under a 1704x960 scene), and DLSS ran on that and wrote its picture into
+-    // the scene's own light target, which left every object black.
+-    if ((D.gbuf || !deferred) && ex->pass_ncolor == 1 && c->image && scene_color(c->format) && scene &&
+-        c->width == z->width && c->height == z->height &&
+-        (!D.armed || (c->width >= D.color.width && c->height >= D.color.height)) && c->samples <= 1 && !c->is3d) {
++    case DLAA_PASS_ARM: {
+         int first = !D.armed;
+         D.color = *c, D.depth = *z, D.armed = 1;
+         static int told;
+         if (first && !told++)
+             rt_log("dlaa: first scene armed: light target %ux%u format %d, depth %ux%u", c->width, c->height, (int)c->format,
+                    z->width, z->height);
+-        if (first) mask_snapshot(ex);   // the lit scene, before the transparents (reactive mask)
++        if (first) mask_snapshot(ex);
+         return;
+     }
+-    if (!D.armed) return;
+-    if (before_bloom && !deferred && !use_fsr() && ex->pass_ncolor == 2 && !z->image &&
+-        c->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && ex->color[1].format == c->format &&
+-        c->width == ex->color[1].width && c->height == ex->color[1].height &&
+-        c->width < D.color.width && c->height < D.color.height && samples_scene(ex, 0)) {
+-        // Bloom extraction writes the bright scene to two small float targets.
+-        // Earlier low-resolution effects have other inputs or attachments.
++    case DLAA_PASS_BLOOM:
+         vk_exec_hook_turn();
+         if (evaluate(ex, NULL, NULL, 1)) D.done = D.ended = 1;
+         else D.early = 0;
+         return;
+-    }
+-    if (!deferred) {   // Ocarina's shape: the output pass ends the scene and runs DLSS
+-        int one = ex->pass_ncolor == 1 && c->image && !z->image && c->image != D.color.image && c->samples <= 1 &&
+-                  !c->is3d;
+-        if (one) F.one_n++, F.one_w = c->width, F.one_h = c->height, F.one_fmt = c->format;
+-        // the output pass is the picture's size, the scene over the mode's share: at Ultra Performance (854 wide) a
+-        // 960x540 post pass comes first, and DLSS wrote there, which left a 540-line picture stretched to the output
+-        // A frame whose scene is not at that share (the first presents before the scale patch takes, a dynamic
+-        // resolution step) has no such pass: after a frame that missed DLSS the first pass wider than the scene is
+-        // taken for 120 frames (D.share_off, vk_dlaa_frame), so a mismatch costs one frame rather than every frame.
+-        double share = wide_dlss_share();
+-        int native = share <= 0 || share >= 1;   // no upscaling share: the scene is as large as the picture
+-        int big = D.share_off || native || c->width >= 0.95 * D.color.width / share;
+-        int same = c->width == D.color.width && c->height == D.color.height;
+-        // The output pass has the scene's shape: the game redraws its 2000x2000 area map into an RGBA8 target of its
+-        // own on a room change and on the pause menu, one colour target and no depth, larger than the scene both ways.
+-        // Taken for the output pass, DLSS wrote the game's picture into the map, and the minimap showed that picture
+-        // behind its room shapes until the pause menu drew the map again. A pass whose width over height is more than
+-        // 3% from the scene's (sizes round to multiples of 8) is not the output; the ultrawide sets widen the scene
+-        // with the picture, so their output pass still matches.
+-        int shape = (double)c->width * D.color.height <= 1.03 * (double)c->height * D.color.width &&
+-                    (double)c->height * D.color.width <= 1.03 * (double)c->width * D.color.height;
+-        if (one && !shape && big && c->width > D.color.width && c->height > D.color.height && D.shape_logged < 8)
+-            D.shape_logged++, rt_log("dlaa: a %ux%u pass is not the output pass: its shape is not the scene's %ux%u",
+-                                     c->width, c->height, D.color.width, D.color.height);
+-        if (one && shape && big && c->width > D.color.width && c->height > D.color.height) {
+-            // DLSS runs: the replay workers' draws read the jitter and its end, and list the per-object motion it
+-            // takes (vk_exec.c "replay workers"); the G-buffer and the arming above change nothing they read
+-            vk_exec_hook_turn();
+-            if (evaluate(ex, c, NULL, 0)) D.ended = D.done = D.up = 1;
+-        } else if (one && same && native && scene_color(c->format)) {
+-            // DLAA in gameplay: the pass the HUD is drawn into is also at the scene's size, in the light format, and
+-            // the game's upscaler (its stand-in here) has just written the picture there. Waiting for the 8-bit output
+-            // pass, as in a frame without it, put DLSS's picture back into the armed light target (the bloom
+-            // composite's), which nothing reads after the upscaler took it: the frame showed no DLAA at all. With an
+-            // upscaling share the HUD's pass is the larger one above, so a pass of this shape is not it and is ignored
+-            // there as before.
+-            static int told;
+-            if (!told++)
+-                rt_log("dlaa: the pass the HUD is drawn into is at the scene's size (%ux%u, format %d): DLSS writes there",
+-                       c->width, c->height, (int)c->format);
+-            vk_exec_hook_turn();
+-            if (evaluate(ex, c, NULL, 0)) D.ended = D.done = D.up = 1;
+-        } else if (one && same && output_target(c->format)) {
+-            vk_exec_hook_turn();
+-            if (evaluate(ex, NULL, NULL, 0)) D.ended = D.done = 1;
+-        }
++    case DLAA_PASS_NATIVE_OUTPUT: {
++        static int told;
++        if (!told++)
++            rt_log("dlaa: the pass the HUD is drawn into is at the scene's size (%ux%u, format %d): DLSS writes there",
++                   c->width, c->height, (int)c->format);
++        break;
++    }
++    case DLAA_PASS_OUTPUT: case DLAA_PASS_ENCODE: case DLAA_PASS_DEFER_WAIT: case DLAA_PASS_DEFER_OUTPUT:
++        break;
++    }
++    vk_exec_hook_turn();
++    if (decision.action == DLAA_PASS_DEFER_WAIT) {
++        D.ended = 1;
+         return;
+     }
+-    if (!D.ended) {
+-        if (!ex->pass_w || ex->pass_w * 4 > D.color.width) return;
+-        vk_exec_hook_turn();
+-        if (D.color.width >= o[0]) {
+-            if (evaluate(ex, NULL, NULL, 0)) D.done = D.ended = 1;
+-        } else {
+-            D.ended = 1;   // wait for the scaling pass
+-        }
++    if (decision.action == DLAA_PASS_ENCODE) {
++        if (evaluate(ex, NULL, NULL, 0)) D.ended = D.done = 1;
+         return;
+     }
+-    // the game's scaling pass: one colour target of the output size, no depth
+-    if (ex->pass_ncolor == 1 && c->image && !z->image && scene_color(c->format) && c->width > D.color.width &&
+-        c->width == o[0] && c->height == o[1] && c->samples <= 1 && !c->is3d) {
+-        vk_exec_hook_turn();
+-        if (evaluate(ex, c, NULL, 0)) D.done = D.up = 1;
++    if (evaluate(ex, c, NULL, 0)) {
++        D.done = D.up = 1;
++        if (decision.action != DLAA_PASS_DEFER_OUTPUT) D.ended = 1;
+     }
+ }
+ 
+--- a/runtime/vk_dlaa.h
++++ b/runtime/vk_dlaa.h
+@@ -75,6 +75,17 @@
+ // frame (vk_dlaa_frame).
+ typedef struct VkExec VkExec;
+ void vk_dlaa_pass(VkExec *ex);
++typedef struct VkExecGraphicsPassShape VkExecGraphicsPassShape;
++enum {
++    VK_DLAA_GRAPHICS_PASS_HOOK = 1 << 0,
++    VK_DLAA_GRAPHICS_PASS_TONEMAP = 1 << 1,
++    VK_DLAA_GRAPHICS_PASS_HUD = 1 << 2,
++    VK_DLAA_GRAPHICS_PASS_OBSERVE = 1 << 3,
++};
++// Read-only classification of selected attachment identities before beginning rendering.
++// Shader texture substitution still uses its actual captured sample provider.
++uint32_t vk_dlaa_graphics_pass_work(const VkExec *, const VkExecGraphicsPassShape *);
++
+ int vk_dlaa_hud_attachment(const VkExec *ex, VkRenderingAttachmentInfo *attachment);
+ int vk_hud_alpha_pipeline(VkPipeState *s);
+ void vk_dlaa_hud_incomplete(void);
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -309,7 +309,7 @@
+     VK_EXEC_GRAPHICS_PASS_UNAVAILABLE,
+ } VkExecGraphicsPassResult;
+ 
+-typedef struct {
++typedef struct VkExecGraphicsPassShape {
+     VkExecTarget color[8], depth;
+     VkFormat pass_color[8], pass_depth, pass_stencil;
+     int32_t pipe_color_fmt[8], pipe_depth_fmt;
+--- a/runtime/resolution.c
++++ b/runtime/resolution.c
+@@ -487,6 +487,13 @@
+     return 1;
+ }
+ 
++int res_output_size_current(unsigned out[2]) {
++    if (!R.decided) return 0;
++    out[0] = R.on ? R.ow : BASE_W;
++    out[1] = R.on ? R.oh : BASE_H;
++    return 1;
++}
++
+ void res_sizes(unsigned out[2], unsigned scene[2]) {
+     decide();
+     out[0] = R.on ? R.ow : BASE_W, out[1] = R.on ? R.oh : BASE_H;
+--- a/runtime/host.h
++++ b/runtime/host.h
+@@ -423,6 +423,7 @@
+ const char *dynres_override(void);                         // the DLSS mode dynamic resolution uses now, NULL: the setting's
+ void res_fn_hit(uint64_t addr, uint64_t x0);               // main.c fnprof_hit: catches the renderer at start
+ void res_present(Cpu *c);                                  // nvnQueuePresentTexture: applies a pending scene size
++int res_output_size_current(unsigned out[2]);          // already published size, without deciding settings
+ void res_sizes(unsigned out[2], unsigned scene[2]);      // the output and scene sizes in effect (the game's own
+                                                            // until res_init switched the sets on)
+ int res_adjustable(void);                                  // the build has the output and scene patch sets

@@ -1,0 +1,118 @@
+--- a/tests/storage_phase_consumers_check.py
++++ b/tests/storage_phase_consumers_check.py
+@@ -36,6 +36,13 @@
+     assert "vk_exec_storage_phase_cancel(&draw->storage)" in extract(source, "vk_exec_graphics_draw_release_gpa_inputs")
+     dependencies = extract(source, "mfb_dependencies_ready")
+     assert dependencies.index("mfb_scratch_cohort_ready(") < dependencies.index("mfb_storage_phase_ready(")
++    assert dependencies.index("mfb_storage_phase_ready(") < dependencies.index("graphics_phase_descriptors_ready(")
++    assert all(part in dependencies for part in ("&mfb->task.descriptors", "&mfb->mesh.descriptors",
++                                                 "graphics_descriptors_ready(ex, draw, 1)"))
++    late_final = extract(source, "mfb_final_late")
++    assert late_final.index("graphics_pipeline_ready(") < late_final.index("graphics_descriptors_ready(")
++    final = extract(source, "mfb_draw")
++    assert final.index("draw_descriptor_grant_current(ex, draw->use.info") < final.index("graphics_record_state(")
+     plan = extract(source, "mfb_storage_phase_ready")
+     assert "mfb->final_mode != MFB_FINAL_EXACT && !mfb->final_disabled ? 2 : 3" in plan
+     assert "stage_override = NVN_STAGE_TASK" in plan and "stage_override = NVN_STAGE_MESH" in plan
+@@ -55,6 +62,7 @@
+     VkPipeline pipeline;
+     const VkPipeInfo *info;
+     VkExecGraphicsScratch *scratch;
++    DrawDescriptorGrant descriptors;
+ } MfbPhaseUse;
+ struct VkExecGraphicsDraw { MfbDraw *fallback; VkExecStoragePhase *storage; uint32_t opcode; };
+ struct VkExecStoragePhase { unsigned issued; };
+@@ -70,6 +78,14 @@
+ static VkExecGraphicsScratch *selected_scratch;
+ static VkExecPoolBindScope selected_pool;
+ static const VkPipeInfo *selected_info;
++static DrawDescriptorGrant *descriptor_binding_grant;
++static struct DrawDescriptorCell *consumed[4];
++static uint32_t nconsumed;
++static int draw_descriptor_grant_current(const VkExec *ex, const VkPipeInfo *info, const DrawDescriptorGrant *grant,
++                                         uint64_t ordinal) {
++    assert(ex->fence == 5);
++    return grant->info == info && grant->ordinal == ordinal && grant->set[0];
++}
+ 
+ static void note(unsigned event) { assert(nevents < sizeof events / sizeof *events); events[nevents++] = event; }
+ void vk_exec_required_graphics_unavailable(VkExec *ex, uint32_t opcode, const char *why) {
+@@ -133,7 +149,14 @@
+ }
+ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
+     assert(ex->dc->mfb_stage && scoped && selected_info == info && !selected_draw);
++    assert(descriptor_binding_grant && descriptor_binding_grant->info == info &&
++           descriptor_binding_grant->ordinal == ex->resource_op && descriptor_binding_grant->set[0]);
+     note(BIND);
++    if (failed_binding) return;
++    for (uint32_t i = 0; i < nconsumed; i++) assert(consumed[i] != descriptor_binding_grant->set[0]);
++    assert(nconsumed < sizeof consumed / sizeof *consumed);
++    consumed[nconsumed++] = descriptor_binding_grant->set[0];
++    descriptor_binding_grant->set[0] = NULL;
+ }
+ int vk_texture_deferred(void) { return 0; }
+ int vk_exec_recording_failed(void) { return failed_binding; }
+@@ -156,36 +179,50 @@
+     fixture += r'''
+ int main(void) {
+     struct DrawCtx dc = {0};
+-    VkExec ex = {.dc = &dc, .cb = (VkCommandBuffer)(uintptr_t)1, .fence = 5};
++    VkExec ex = {.dc = &dc, .cb = (VkCommandBuffer)(uintptr_t)1, .fence = 5, .resource_op = 12};
+     VkExecStoragePhase owner = {0};
+     VkExecGraphicsDraw draw = {.storage = &owner, .opcode = OP_DRAW_MESH};
+     VkPipeInfo phase_info = {.pool = 1};
+-    MfbPhaseUse phase = {.info = &phase_info, .pipeline = (VkPipeline)(uintptr_t)4,
+-        .shader = (const GfxShader *)(uintptr_t)3, .scratch = (VkExecGraphicsScratch *)(uintptr_t)2};
++    MfbPhaseUse task = {.info = &phase_info, .pipeline = (VkPipeline)(uintptr_t)4,
++        .shader = (const GfxShader *)(uintptr_t)3, .scratch = (VkExecGraphicsScratch *)(uintptr_t)2,
++        .descriptors = {.info = &phase_info, .ordinal = ex.resource_op, .set = {(struct DrawDescriptorCell *)(uintptr_t)5}}};
++    MfbPhaseUse mesh = task;
++    mesh.descriptors.set[0] = (struct DrawDescriptorCell *)(uintptr_t)6;
+     VkExecPoolGrant *grant = (VkExecPoolGrant *)(uintptr_t)8;
+     VkBuffer indirect = (VkBuffer)(uintptr_t)9;
+     selected_draw = &draw;
+-    assert(mfb_dispatch(&ex, OP_DRAW_MESH, &phase, grant, &owner, 0, NVN_STAGE_TASK, indirect, 0, 0));
++    assert(mfb_dispatch(&ex, OP_DRAW_MESH, &task, grant, &owner, 0, NVN_STAGE_TASK, indirect, 0, 0));
+     assert(!memcmp(events, (unsigned[]){ENTER, BIND, LEAVE, BEGIN, EMIT, RECORDED, LEGACY, END}, 8 * sizeof(unsigned)));
+-    assert(owner.issued == 1 && selected_draw == &draw && !dc.mfb_stage && ex.recorded == 1);
+-
+-    nevents = 0;
++    assert(owner.issued == 1 && selected_draw == &draw && !dc.mfb_stage && ex.recorded == 1 &&
++           !descriptor_binding_grant && !task.descriptors.set[0] && mesh.descriptors.set[0] && nconsumed == 1);
++
++    // The next actual native part has a different command buffer but the same frame and logical operation.
++    ex.cb = (VkCommandBuffer)(uintptr_t)2;
++    nevents = 0;
++    mesh.descriptors.ordinal++;
++    assert(!mfb_dispatch(&ex, OP_DRAW_MESH, &mesh, grant, &owner, 1, NVN_STAGE_MESH, indirect, 16, 1));
++    assert(!nevents && nconsumed == 1 && owner.issued == 1);
++    mesh.descriptors.ordinal--;
++
+     failed_binding = 1;
+-    assert(!mfb_dispatch(&ex, OP_DRAW_MESH, &phase, grant, &owner, 1, NVN_STAGE_MESH, indirect, 16, 1));
++    assert(!mfb_dispatch(&ex, OP_DRAW_MESH, &mesh, grant, &owner, 1, NVN_STAGE_MESH, indirect, 16, 1));
+     assert(nevents == 3 && events[2] == LEAVE && owner.issued == 1 && checked_pool == 1 && !dc.mfb_stage);
+     failed_binding = 0;
+     nevents = 0;
+     rejected_enter = 1;
+-    assert(!mfb_dispatch(&ex, OP_DRAW_MESH, &phase, grant, &owner, 1, NVN_STAGE_MESH, indirect, 16, 1));
++    assert(!mfb_dispatch(&ex, OP_DRAW_MESH, &mesh, grant, &owner, 1, NVN_STAGE_MESH, indirect, 16, 1));
+     assert(nevents == 1 && events[0] == ENTER && owner.issued == 1 && !dc.mfb_stage);
+     rejected_enter = 0;
+     rejected_begin = 1;
+     nevents = 0;
+-    assert(!mfb_dispatch(&ex, OP_DRAW_MESH, &phase, grant, &owner, 1, NVN_STAGE_MESH, indirect, 16, 1));
+-    assert(nevents == 5 && events[3] == BEGIN && events[4] == END && owner.issued == 1);
++    assert(!mfb_dispatch(&ex, OP_DRAW_MESH, &mesh, grant, &owner, 1, NVN_STAGE_MESH, indirect, 16, 1));
++    assert(nevents == 5 && events[3] == BEGIN && events[4] == END && owner.issued == 1 && nconsumed == 2);
++    assert(!mesh.descriptors.set[0] && !descriptor_binding_grant);
++    // A distinct trial prepares a new set. A bind recorded before a failed native phase is not reusable.
++    mesh.descriptors.set[0] = (struct DrawDescriptorCell *)(uintptr_t)7;
+     rejected_begin = 0;
+-    assert(mfb_dispatch(&ex, OP_DRAW_MESH, &phase, grant, &owner, 1, NVN_STAGE_MESH, indirect, 16, 1));
+-    assert(owner.issued == 3);
++    assert(mfb_dispatch(&ex, OP_DRAW_MESH, &mesh, grant, &owner, 1, NVN_STAGE_MESH, indirect, 16, 1));
++    assert(owner.issued == 3 && nconsumed == 3 && !descriptor_binding_grant);
+ 
+     MfbDraw late = {.final_mode = MFB_FINAL_PASS_COMPAT};
+     draw.fallback = &late;

@@ -1,0 +1,5 @@
+diagnostic-next7-depth-storage-selected-coverage/archive-overlay/runtime/vk_exec.c	files/b2/b2faf748792592fa12cfeaa54af81ab534bddb2b019da8f00876661b7c10ec88.c
+diagnostic-next7-depth-storage-selected-coverage/archive-overlay/runtime/vk_memory.c	files/dd/dd76a76157d8999c431106b2ed7b0e869431f4ec794238c60ddf4b5a8b6635f2.c
+diagnostic-next7-depth-storage-selected-coverage/archive-overlay/runtime/vk_texture.c	files/ae/ae66306cdb66bf0ee018c1f33b52421edd9477266acc4449d4e6cc17c1b619b5.c
+diagnostic-next7-depth-storage-selected-coverage/probe-only.patch	files/77/7725d27f33d062b12978bde218b3695eaa6ba379433347da4a24681ead785150.patch
+diagnostic-next7-depth-storage-selected-coverage/run_correctness.py	files/de/de6353938459483d8622b2b060a37c34265ed40d431c5994e01fd37a1a2f9b64.py

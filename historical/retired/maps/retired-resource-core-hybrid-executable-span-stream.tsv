@@ -1,0 +1,12 @@
+resource-core-hybrid-executable-span-stream/check.ps1	files/10/107489f3741856d82a9953e85d233b6365039469781971a434b9825946554a49.ps1
+resource-core-hybrid-executable-span-stream/fixture.c	files/0b/0bd43af8fc774d19fa1908bd5f340da5c5df4a92e5ef033a2d66301ed336c8e8.c
+resource-core-hybrid-executable-span-stream/lane/runtime/nvn_api_cmd.c	files/48/4891ebf0b4a3e46c826e35e4d87c9fce3ec4baaad89117d3869ea8ac62c704ed.c
+resource-core-hybrid-executable-span-stream/lane/runtime/nvn_exec_span_origins.inc	files/20/20707b97918e638448a57124414d09351a99384dd0fcec503d082b654a14f8fb.inc
+resource-core-hybrid-executable-span-stream/lane/runtime/texture_indirect_arena.inc	files/48/48d7bdd16be95737308e3b99a3fec70c306bf80a202d082e3b53c973e1e73eb3.inc
+resource-core-hybrid-executable-span-stream/lane/runtime/vk_exec.c	files/74/746bacea1df351a341a3e4696aa5925a304a6da01d9a2fa947ffe766888cfd9d.c
+resource-core-hybrid-executable-span-stream/lane/runtime/vk_exec_draw.c	files/36/36e55e12e74e484232556d296584d46ee22af5180ac92acddcdc5faeea532a10.c
+resource-core-hybrid-executable-span-stream/lane/runtime/vk_exec_span_draw_capture.inc	files/83/83aca4e0cf9a34f57d0f720ca94816dcd891e8ba5fb2f8521456b732b3758130.inc
+resource-core-hybrid-executable-span-stream/lane/runtime/vk_exec_span_stream.inc	files/c3/c34acb5d284a8afe08a00607679f76e7f593d7393ff6078c2147a002f86074c4.inc
+resource-core-hybrid-executable-span-stream/lane/runtime/vk_exec_span_trace.h	files/b7/b71b78c37b14888657fc21296bf430e024528ccc3711b4c9f34ca75b7890c1da.h
+resource-core-hybrid-executable-span-stream/lane/runtime/vk_exec_span_trace.inc	files/1d/1df93ed03e2ed9ca0c8f9a0941a0b07d7b40a1d34dae601fa07c0ba8e7e8d77a.inc
+resource-core-hybrid-executable-span-stream/read-span.ps1	files/95/950470ed30fde4e6f1da5feec584ba3be101daf071fa6c74ac16226226620421.ps1

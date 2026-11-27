@@ -1,0 +1,5 @@
+resource-core-hybrid-buffer-image-on-bound/build_candidate.py	files/83/833ed3ef099c40635e2ef68c958ad6079e44076ba5f0b2261328cda7e4855756.py
+resource-core-hybrid-buffer-image-on-bound/integrated-inputs/afeb5fe897f7c01f/lane/runtime/vk_copy_buffer_image_rows.inc	files/e5/e511cfc71c67861c906a929218f028dcfd25caa66673ae14c57b6d5a71a63527.inc
+resource-core-hybrid-buffer-image-on-bound/integrated-inputs/afeb5fe897f7c01f/lane/runtime/vk_exec_draw.c	files/28/28a7026780b828feb27372b0adc972589e385b6e89dfc4e0a99b9a5d943a6b47.c
+resource-core-hybrid-buffer-image-on-bound/integrated-inputs/afeb5fe897f7c01f/lane/runtime/vk_exec_xfer.c	files/2a/2a7a52270624ae8fdf4b5eac00f294e4880bb4c16ff7cf76cc241f36a89f1316.c
+resource-core-hybrid-buffer-image-on-bound/integrated-inputs/f30b073f3a2a3d95/lane/runtime/vk_exec_draw.c	files/58/58400e4154f6c0ebcff94d669fea956f516da6b06d6ad888922d242289afa917.c

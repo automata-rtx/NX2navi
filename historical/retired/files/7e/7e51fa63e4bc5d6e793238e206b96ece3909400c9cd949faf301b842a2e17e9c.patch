@@ -1,0 +1,1238 @@
+diff --git a/runtime/vk.h b/runtime/vk.h
+index b7e649d..4aacd84 100644
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -596,6 +596,20 @@ uint32_t vk_mem_span_input_intervals(const VkMemSpanCapture *, uint64_t address,
+ int vk_mem_span_input_cpu_visible(const VkMemSpanCapture *);
+ // Value identity only, from this exact original allocation rather than a new VA selection.
+ int vk_mem_span_buffer_location(const VkMemSpanCapture *, const VkMemSpan *, RcRegistryBufferLocation *);
++typedef struct VkMemNativeRmwWord VkMemNativeRmwWord;
++struct RcVmaDependency;
++VkResult vk_mem_native_rmw_word_prepare(VkMemSpanCapture *, const VkMemSpan *, uint64_t descriptor_size,
++    uint64_t word_address, RcRegistryPosition, struct RcVmaDependency *, VkMemNativeRmwWord **);
++int vk_mem_native_rmw_word_current(const VkMemNativeRmwWord *, const VkMemSpan *, uint64_t word_address,
++    RcRegistryPosition);
++VkDescriptorBufferInfo vk_mem_native_rmw_word_marker(const VkMemNativeRmwWord *);
++RcRegistryResult vk_mem_native_rmw_word_declare(VkMemNativeRmwWord *, RcRegistryPosition output);
++int vk_mem_native_rmw_word_bind(VkMemNativeRmwWord *, VkCommandBuffer);
++int vk_mem_native_rmw_word_order(VkMemNativeRmwWord *, VkCommandBuffer);
++void vk_mem_native_rmw_word_issued(VkMemNativeRmwWord **, VkCommandBuffer);
++void vk_mem_native_rmw_word_cancel(VkMemNativeRmwWord **);
++// Value provenance of the mirror actually selected by the native write. The recording owns the span.
++int vk_mem_span_mirror_access_location(const VkMemSpan *, RcRegistryBufferLocation *);
+ // An installed and already synchronized mirror with its real imported twin. This never refreshes it.
+ int vk_mem_span_gpa_donor(const VkMemSpanCapture *, const VkMemSpan *, RcRegistryBufferLocation *, VkBuffer *twin);
+ // The caller keeps the captured provider alive and proves/reuses the same span when recording the transfer.
+diff --git a/runtime/host.h b/runtime/host.h
+index ffcdf30..144e596 100644
+--- a/runtime/host.h
++++ b/runtime/host.h
+@@ -292,6 +292,8 @@ uint64_t mem_lazy_arm(uint64_t a, uint64_t n, uint64_t h0, uint64_t h1, uint64_t
+ int mem_lazy_skip(uint64_t a, uint64_t n, uint64_t h0, int64_t delta, void *provider, uint64_t out[][2], int max);
+ int mem_lazy_armed(uint64_t a, uint64_t n);
+ // Check a retained native provider without fetching. A successful try holds lazy topology through end.
++// Read-only pre-admission check for the exact guest/native range. Lock contention refuses the check.
++int mem_lazy_range_unborrowed(uint64_t address, uint64_t size, uint64_t native_buffer, uint64_t native_offset);
+ int mem_lazy_provider_transition_try(void);
+ int mem_lazy_provider_borrowed(const void *provider, uint64_t native_buffer);
+ void mem_lazy_provider_transition_end(void);
+diff --git a/runtime/vk_exec.c b/runtime/vk_exec.c
+index 81d1f74..6352957 100644
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -6259,7 +6259,13 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t
+         ex->dirty = VK_EXEC_DIRTY_ALL;
+         vk_exec_draw_new_cb();
+     }
+-    if (!stopped && synced) ex->recorded += vk_mem_mirror_end(ex->cb, fence); // VRAM mirror bytes the GPU wrote go back to guest memory
++    if (!stopped && synced) {
++        const int writebacks = vk_mem_mirror_end(ex->cb, fence);
++        if (writebacks < 0) {
++            vk_exec_required_graphics_unavailable(ex, 0, "ordered mesh word writeback lost its exact tail");
++            stopped = 1;
++        } else ex->recorded += writebacks;
++    }
+     vk_usnap_end(fence);
+     views_release(ex, fence);
+     ex->cb = VK_NULL_HANDLE;
+diff --git a/runtime/vk_exec_draw.c b/runtime/vk_exec_draw.c
+index cbc8eeb..350628a 100644
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -1331,6 +1331,9 @@ static void note_buffer_written(VkExec *ex, uint64_t addr, uint64_t size, const
+     uint32_t count = captured ? captured_count : canonical ? vk_mem_writer_intervals(span, addr, size, &intervals) : 0;
+     int canonical_declared = count &&
+         resource_effects_buffer_prepare_intervals(captured ? captured : intervals, count, visible);
++    RcRegistryBufferLocation native_access;
++    if (canonical_declared && vk_mem_span_mirror_access_location(span, &native_access))
++        resource_effects_buffer_access_native(captured ? captured : intervals, count, addr, native_access);
+     for (int i = 0; i < r->nwritten; i++) {
+         Range *w = &r->written[i];
+         if (w->addr != addr || w->size != size || w->provider != provider || w->buffer != buffer) continue;
+@@ -3414,6 +3417,10 @@ typedef struct {
+     RcBudgetTicket budget;
+     RcRegistryPosition read;
+     const VkPipeInfo *info;
++    VkMemNativeRmwWord *rmw;
++    RcNativeRmwWord rmw_plan;
++    uint64_t rmw_word;
++    int rmw_bound;
+     SelectedStorageStore *stores;
+     uint32_t count, store_count;
+     SelectedStorageWriter entries[];
+@@ -4350,6 +4357,7 @@ static void selected_storage_writers_release(SelectedStorageWriters **owned) {
+     if (!writers) return;
+     *owned = NULL;
+     RcBudgetTicket budget = writers->budget;
++    vk_mem_native_rmw_word_cancel(&writers->rmw);
+     for (uint32_t i = 0; i < writers->count; ++i)
+         vk_mem_span_capture_release(&writers->entries[i].storage.native);
+     if (budget.token.ledger && resource_core_budget_retire(&budget) != RC_ADMISSION_OK)
+@@ -4374,6 +4382,9 @@ static int selected_storage_writers_current(const VkExec *ex, const SelectedStor
+                                             const VkPipeInfo *info, RcRegistryPosition read) {
+     if (!writers) return 1;
+     if (writers->info != info || rc_registry_position_compare(writers->read, read)) return 0;
++    if (writers->rmw && (!info->native_mesh_rmw_binding ||
++        !vk_mem_native_rmw_word_current(writers->rmw, &writers->entries[0].storage.span, writers->rmw_word, read)))
++        return 0;
+     for (uint32_t i = 0; i < writers->count; ++i) {
+         const SelectedStorageWriter *entry = &writers->entries[i];
+         const EffectStorageCapture *storage = &entry->storage;
+@@ -4388,13 +4399,29 @@ static int selected_storage_writers_current(const VkExec *ex, const SelectedStor
+ typedef struct {
+     VkMemImportInputPlan native;
+     MemBackingCapturePlan mapping;
+-    uint64_t range;
++    uint64_t range, rmw_word;
+     p_bind_buf binding;
+     const GfxShaderRes *resource;
+     int stage;
+ } SelectedStoragePlan;
+ 
+-static int selected_storage_plan(VkExec *ex, const VkPipeBinding *pipe, SelectedStoragePlan *plan,
++static uint64_t selected_storage_rmw_word(const VkPipeInfo *info, const VkPipeBinding *pipe, p_bind_buf binding,
++                                           uint64_t address, uint64_t size, int stage) {
++    const GfxShaderRes *r = pipe->res;
++    const RcNativeRmwWord *plan = &info->native_mesh_rmw;
++    if (!plan->atomic_word || info->bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS || pipe->stage != GFX_STAGE_MS ||
++        pipe->set != plan->storage_set || pipe->binding != plan->storage_binding || pipe->count > 1 ||
++        r->ptr || r->cbuf_slot || !c0_on()) return 0;
++    int uniform;
++    const int slot = ssbo_slot(r, stage, &uniform);
++    const int c0 = c0_ssbo_base(stage);
++    if (uniform || slot < 0 || c0 < 0 || (uint32_t)(c0 + 16 * slot) != plan->c0_byte ||
++        plan->c0_byte > VK_C0_BYTES - sizeof(uint32_t)) return 0;
++    uint64_t word;
++    return rc_native_rmw_word_address(plan, (uint32_t)binding.addr, address, size, &word) ? word : 0;
++}
++
++static int selected_storage_plan(VkExec *ex, const VkPipeInfo *info, const VkPipeBinding *pipe, SelectedStoragePlan *plan,
+                                  int ordered, int definite_mirror, int affine) {
+     const GfxShaderRes *r = pipe->res;
+     if (pipe->kind != GFX_RES_SSBO || pipe->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+@@ -4439,6 +4466,13 @@ static int selected_storage_plan(VkExec *ex, const VkPipeBinding *pipe, Selected
+         existing_mirror = 1;
+         selected = vk_mem_span_import_input_plan(&span, &plan->mapping, &plan->native);
+     }
++    if (selected == RC_REGISTRY_BLOCKED && import == VK_MEM_IMPORT_WRITER_ACTIVE) {
++        plan->rmw_word = selected_storage_rmw_word(info, pipe, binding, address, range, stage);
++        if (plan->rmw_word) {
++            existing_mirror = 1;
++            selected = vk_mem_span_import_input_plan(&span, &plan->mapping, &plan->native);
++        }
++    }
+     if (selected == RC_REGISTRY_OK && existing_mirror && !plan->native.mirror_incarnation)
+         return -2;
+     if (selected == RC_REGISTRY_STALE) return -2;
+@@ -4500,7 +4534,7 @@ static VkExecGraphicsResult selected_storage_writers_prepare(VkExec *ex, const V
+     }
+     SelectedStoragePlan plans[8 * 16]; // one fixed writable inventory across the eight stage tables
+     uint32_t count = 0;
+-    int mirrors = 0;
++    int mirrors = 0, rmw = 0;
+     size_t host_bytes = sizeof(SelectedStorageWriters);
+     const int definite_mirror = shader && info->compute_effect_shader == shader && dispatch &&
+         dispatch->x > 0 && dispatch->y > 0 && dispatch->z > 0 &&
+@@ -4515,7 +4549,7 @@ static VkExecGraphicsResult selected_storage_writers_prepare(VkExec *ex, const V
+     }
+     for (uint32_t i = 0; i < info->n_bindings; ++i) {
+         SelectedStoragePlan candidate = {0};
+-        int match = selected_storage_plan(ex, &info->bindings[i], &candidate, ordered, definite_mirror, affine);
++        int match = selected_storage_plan(ex, info, &info->bindings[i], &candidate, ordered, definite_mirror, affine);
+         if (!match) continue;
+         if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+         if (match == -2) return VK_EXEC_GRAPHICS_INVALIDATED;
+@@ -4529,12 +4563,14 @@ static VkExecGraphicsResult selected_storage_writers_prepare(VkExec *ex, const V
+             return VK_EXEC_GRAPHICS_UNAVAILABLE;
+         plans[count++] = candidate;
+         mirrors += candidate.native.mirror_incarnation != 0;
++        rmw += candidate.rmw_word != 0;
+         host_bytes += sizeof(SelectedStorageWriter) + candidate.native.bytes;
+     }
+     if (!count) return VK_EXEC_GRAPHICS_READY;
+     if (!rc_registry_position_valid(read) || read.scene != ex->fence) return VK_EXEC_GRAPHICS_INVALIDATED;
++    if (rmw && (count != 1 || mirrors != 1)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+     size_t workspace_bytes = 0;
+-    if (mirrors) {
++    if (mirrors && !rmw) {
+         const size_t store_bytes = SELECTED_STORAGE_MAX_STORES * sizeof(SelectedStorageStore);
+         // Addresses have to be proved without reading the shader's data. The actual descriptor and its
+         // canonical mapping below bound the output, including Vulkan's robust out-of-range discard.
+@@ -4594,7 +4630,29 @@ static VkExecGraphicsResult selected_storage_writers_prepare(VkExec *ex, const V
+         if (!n) goto cancel;
+         if (plan->native.cold_writer) cold[cold_count++] = hold;
+     }
+-    if (mirrors) {
++    if (rmw) {
++        const SelectedStoragePlan *plan = &plans[0];
++        EffectStorageCapture *storage = &writers->entries[0].storage;
++        RcVmaDependency dependency = {0};
++        VkResult marker = vk_mem_native_rmw_word_prepare(storage->native, &storage->span, storage->size,
++            plan->rmw_word, read, &dependency, &writers->rmw);
++        if (marker == VK_NOT_READY && dependency.selected) {
++            const VkSyncProgressResult progress = vk_sync_progress_prepare_pipeline(selected_storage_service, &dependency.peak);
++            if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT) {
++                result = VK_EXEC_GRAPHICS_STOPPED;
++                goto cancel;
++            }
++            RcBudgetReadiness now;
++            resource_core_budget_readiness(1, &now);
++            if (progress == VK_SYNC_PROGRESS_COMPLETE && resource_core_vma_dependency_ready(&dependency, &now))
++                marker = vk_mem_native_rmw_word_prepare(storage->native, &storage->span, storage->size,
++                    plan->rmw_word, read, &dependency, &writers->rmw);
++        }
++        if (marker != VK_SUCCESS) goto cancel;
++        writers->rmw_plan = info->native_mesh_rmw;
++        writers->rmw_word = plan->rmw_word;
++    }
++    if (mirrors && !rmw) {
+         writers->stores = calloc(SELECTED_STORAGE_MAX_STORES, sizeof *writers->stores);
+         store_inputs.workspace = workspace_bytes ? malloc(workspace_bytes) : NULL;
+         store_inputs.workspace_bytes = workspace_bytes;
+@@ -4618,7 +4676,9 @@ static VkExecGraphicsResult selected_storage_writers_prepare(VkExec *ex, const V
+             goto cancel;
+         }
+     }
+-    if (!selected_storage_writers_current(ex, writers, info, vk_exec_resource_position())) {
++    if ((!writers->rmw && !selected_storage_writers_current(ex, writers, info, vk_exec_resource_position())) ||
++        (writers->rmw && !vk_mem_native_rmw_word_current(writers->rmw, &writers->entries[0].storage.span,
++                                                         writers->rmw_word, read))) {
+         result = VK_EXEC_GRAPHICS_INVALIDATED;
+         goto cancel;
+     }
+@@ -4892,6 +4952,23 @@ static int effect_storage_descriptor(VkExec *ex,int st,const GfxShaderRes *r,int
+ }
+ 
+ // The physical import remains valid even when the shader's other effects need an opaque declaration.
++static int selected_storage_rmw_descriptor(VkExec *ex, const VkPipeInfo *info, int stage,
++                                            const GfxShaderRes *resource, VkDescriptorBufferInfo *out) {
++    SelectedStorageWriters *writers = effect_current ? effect_current->selected_writers : NULL;
++    if (!writers || !writers->rmw || writers->info != info ||
++        !selected_storage_writer(writers, stage, resource)) return 0;
++    EffectStorageCapture *storage = &writers->entries[0].storage;
++    if (!selected_storage_writers_current(ex, writers, info, vk_exec_resource_position()) ||
++        !vk_mem_span_record_input(storage->native, &storage->span)) {
++        vk_exec_required_graphics_unavailable(ex, 0, "selected mesh word descriptor changed");
++        *out = (VkDescriptorBufferInfo){0};
++        return 1;
++    }
++    writers->rmw_bound = 1;
++    *out = storage->descriptor;
++    return 1;
++}
++
+ static int selected_storage_cold_descriptor(VkExec *ex, const VkPipeInfo *info, int stage,
+                                             const GfxShaderRes *resource, VkDescriptorBufferInfo *out) {
+     EffectDeclaration *effects = effect_current;
+@@ -9514,6 +9591,11 @@ done:
+ static void selected_storage_writers_issued(VkExec *ex, EffectDeclaration *declaration) {
+     SelectedStorageWriters *writers = declaration ? declaration->selected_writers : NULL;
+     if (!writers) return;
++    if (writers->rmw) {
++        if (!writers->rmw_bound) rt_fatal("vk: issued mesh draw did not bind its selected RMW word");
++        vk_mem_native_rmw_word_issued(&writers->rmw, ex->cb);
++        vk_usnap_drop(writers->rmw_word, 4);
++    }
+     for (uint32_t i = 0; i < writers->count; ++i) {
+         EffectStorageCapture *storage = &writers->entries[i].storage;
+         if (storage->recorded != 1) continue;
+@@ -9642,7 +9724,8 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
+         const VkPipeBinding *b = &info->bindings[i];
+         if (b->kind != GFX_RES_SSBO || !(b->res->flags & 1)) continue;
+         const int stage = nvn_stage_of(b->stage);
+-        if (!selected_storage_cold_descriptor(ex, info, stage, b->res, &cx->storage_buffers[i]))
++        if (!selected_storage_rmw_descriptor(ex, info, stage, b->res, &cx->storage_buffers[i]) &&
++            !selected_storage_cold_descriptor(ex, info, stage, b->res, &cx->storage_buffers[i]))
+             cx->storage_buffers[i] = ssbo_info(ex, stage, b->res, 1);
+     }
+     if (vk_exec_recording_failed() || !prepare_storage_images(ex, info)) {
+@@ -9671,7 +9754,7 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
+         const EffectInputCapture *capture = effect_scope_capture(ex, st);
+         exact_inputs |= capture && (capture->narrowed || (capture->native_bindings && capture->native_storage));
+     }
+-    int prep_mode = ex->tonemap_extent.width || exact_inputs ? 0 : resource_prep_mode();
++    int prep_mode = ex->tonemap_extent.width || exact_inputs || info->native_mesh_rmw_binding ? 0 : resource_prep_mode();
+     if(exact_inputs) cx->B.res_valid=0;
+     if (ex->tonemap_extent.width) cx->B.res_valid = 0;
+     // Establish the completion owner before resolving or inspecting pointers retained from a previous submission.
+@@ -9731,6 +9814,17 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
+         int st = nvn_stage_of(b->stage), kind = 0;   // kind: 0 buffer, 1 image, 2 texel buffer view
+         if (b->kind == VK_PIPE_SUPPORT) {
+             o->buffer = support_descriptor(ex);
++        } else if (b->kind == VK_PIPE_NATIVE_MESH_RMW_MARKER) {
++            SelectedStorageWriters *writers = effect_current ? effect_current->selected_writers : NULL;
++            if (!writers || writers->info != info || !writers->rmw_bound || b->stage != GFX_STAGE_MS ||
++                b->binding != info->native_mesh_rmw_binding || cnt != 1 ||
++                !vk_mem_native_rmw_word_bind(writers->rmw, ex->cb) ||
++                !(o->buffer = vk_mem_native_rmw_word_marker(writers->rmw)).buffer) {
++                vk_exec_required_graphics_unavailable(ex, 0, "native mesh pipeline has no live marker grant");
++                binding_manifest_cancel(ex);
++                PC_END(cx, prep_bind_start);
++                return;
++            }
+         } else if (b->kind == GFX_RES_UBO) {
+             uint64_t bt = bt_now();
+             for (uint32_t k = 0; k < cnt; k++) {
+@@ -11936,6 +12030,7 @@ void vk_exec_graphics_draw_release_gpa_inputs(VkExecGraphicsDraw *draw) {
+     }
+     vk_texture_restore_cancel(draw->sample_restore);
+     draw->sample_restore = NULL;
++    draw->state.native_mesh_rmw_marker = 0;
+     vk_mem_span_capture_release(&draw->index_hold);
+     vk_mem_span_capture_release(&draw->indirect_hold);
+     vk_exec_graphics_vertices_release(&draw->vertices);
+@@ -13338,6 +13433,42 @@ static VkExecGraphicsResult graphics_load_peers_prepare(VkExec *ex, VkExecGraphi
+     return VK_EXEC_GRAPHICS_READY;
+ }
+ 
++static int graphics_rmw_attestation_matches(const RcNativeRmwWord *a, const RcNativeRmwWord *b) {
++    return a->atomic_word == b->atomic_word && a->execution_model == b->execution_model && a->entry == b->entry &&
++        a->storage_set == b->storage_set && a->storage_binding == b->storage_binding &&
++        a->c0_set == b->c0_set && a->c0_binding == b->c0_binding && a->c0_byte == b->c0_byte &&
++        a->add == b->add && a->align_mask == b->align_mask;
++}
++
++static VkExecGraphicsResult graphics_storage_pipeline_ready(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
++    VkExecGraphicsResult result = graphics_pipeline_ready(ex, draw, ordered);
++    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (!draw->state.native_mesh_rmw_marker) {
++        result = selected_storage_writers_prepare(ex, draw->use.info, ordered, NULL, NULL, NULL, &draw->selected_writers);
++        if (result != VK_EXEC_GRAPHICS_READY || !draw->selected_writers || !draw->selected_writers->rmw) return result;
++        draw->state.native_mesh_rmw_marker = 1;
++        vk_pipeline_graphics_release(&draw->use);
++        result = graphics_pipeline_ready(ex, draw, ordered);
++        if (result != VK_EXEC_GRAPHICS_READY) return result;
++    }
++    SelectedStorageWriters *writers = draw->selected_writers;
++    const VkPipeInfo *info = draw->use.info;
++    if (!writers || !writers->rmw || !info || !info->native_mesh_rmw_binding ||
++        !graphics_rmw_attestation_matches(&writers->rmw_plan, &info->native_mesh_rmw))
++        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    uint32_t storage = 0;
++    for (uint32_t i = 0; i < info->n_bindings; ++i) {
++        const VkPipeBinding *binding = &info->bindings[i];
++        if (binding->kind == GFX_RES_SSBO && binding->stage == GFX_STAGE_MS && binding->set == writers->rmw_plan.storage_set &&
++            binding->binding == writers->rmw_plan.storage_binding && binding->res == writers->entries[0].storage.resource)
++            storage++;
++    }
++    if (storage != 1) return VK_EXEC_GRAPHICS_INVALIDATED;
++    writers->info = info;
++    return selected_storage_writers_current(ex, writers, info, draw->read_position) ?
++        VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_INVALIDATED;
++}
++
+ static VkExecGraphicsResult graphics_draw_select(VkExec *ex, VkExecGraphicsDraw *draw, int ordered,
+                                                  RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+     VkExecGraphicsResult result = graphics_arguments(ex, draw);
+@@ -13425,9 +13556,7 @@ static VkExecGraphicsResult graphics_draw_select(VkExec *ex, VkExecGraphicsDraw
+         if (result != VK_EXEC_GRAPHICS_READY) return result;
+         draw->feedback_selected = 1;
+     }
+-    result = graphics_pipeline_ready(ex, draw, ordered);
+-    if (result != VK_EXEC_GRAPHICS_READY) return result;
+-    result = selected_storage_writers_prepare(ex, draw->use.info, ordered, NULL, NULL, NULL, &draw->selected_writers);
++    result = graphics_storage_pipeline_ready(ex, draw, ordered);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+     result = graphics_device_pointers_prepare(ex, draw, ordered);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+@@ -13669,11 +13798,43 @@ static int graphics_record_state(VkExec *ex, const VkPipeState *state, VkPipelin
+     return 1;
+ }
+ 
++static int graphics_native_rmw_order_for_draw(VkExec *ex, VkExecGraphicsDraw *draw) {
++    SelectedStorageWriters *writers = draw ? draw->selected_writers : NULL;
++    if (!writers || !writers->rmw || draw->opcode == OP_DRAW_MESH_IND) return 1; // The indirect ring orders earlier writes.
++    VkExecGraphicsPass *before = draw->pass;
++    int temporary = ex->in_pass && !before;
++    if (temporary &&
++        vk_exec_graphics_pass_capture_seeded(ex, 1, draw->attachment_seeds, &before, NULL) != VK_EXEC_GRAPHICS_PASS_READY) {
++        if (before) vk_exec_graphics_pass_cancel(&before);
++        return 0;
++    }
++    const int reopened = ex->in_pass;
++    int ready = !reopened || (before && vk_exec_graphics_pass_current(ex, before) && vk_exec_graphics_pass_reopen_allowed(before));
++    if (ready && reopened) vk_exec_pass_end(ex);
++    if (ready && !ex->in_pass && vk_mem_native_rmw_word_order(writers->rmw, ex->cb)) ex->recorded++;
++    else ready = 0;
++    if (ready && reopened) {
++        VkExecGraphicsPass *after = NULL;
++        ready = vk_exec_graphics_pass_capture_seeded(ex, 1, draw->attachment_seeds, &after, NULL) == VK_EXEC_GRAPHICS_PASS_READY &&
++            after && vk_exec_graphics_pass_current(ex, after) && vk_exec_graphics_pass_reopen_match(before, after);
++        if (ready && !temporary) {
++            vk_exec_graphics_pass_cancel(&draw->pass);
++            draw->pass = after;
++        } else vk_exec_graphics_pass_cancel(&after);
++    }
++    if (temporary) vk_exec_graphics_pass_cancel(&before);
++    return ready;
++}
++
+ static int graphics_draw_activate(VkExec *ex, VkExecGraphicsDraw *draw, VkExecPoolRequirement *requirement) {
+     if (draw->activated || !draw->use.revision) {
+         vk_exec_required_graphics_unavailable(ex, draw->opcode, "graphics draw activation has no Ready receipt");
+         return 0;
+     }
++    if (!graphics_native_rmw_order_for_draw(ex, draw)) {
++        vk_exec_required_graphics_unavailable(ex, draw->opcode, "selected mesh word could not be ordered before rendering");
++        return 0;
++    }
+     if (!graphics_ubo_merge_record_for_draw(ex, draw)) {
+         vk_exec_required_graphics_unavailable(ex, draw->opcode, "ordered uniform native fragments could not be copied before rendering");
+         return 0;
+@@ -13885,6 +14046,7 @@ static int prepare_draw_phase(VkExec *ex, int prim, int32_t count, int restart,
+     s.y_flip = 1;
+     s.prim_restart = (uint8_t)(restart != 0);
+     if (draw) {
++        s.native_mesh_rmw_marker = draw->state.native_mesh_rmw_marker;
+         if (draw->use.revision && memcmp(&draw->state, &s, sizeof s)) {
+             if (draw->selected_writers) {
+                 if (prepare) prepare->result = VK_EXEC_GRAPHICS_INVALIDATED;
+@@ -13895,9 +14057,8 @@ static int prepare_draw_phase(VkExec *ex, int prim, int32_t count, int restart,
+             vk_pipeline_graphics_release(&draw->use);
+         }
+         draw->state = s;
+-        VkExecGraphicsResult result = graphics_pipeline_ready(ex, draw, 1);
+-        if (result == VK_EXEC_GRAPHICS_READY && prepare)
+-            result = selected_storage_writers_prepare(ex, draw->use.info, 1, NULL, NULL, NULL, &draw->selected_writers);
++        VkExecGraphicsResult result = prepare ? graphics_storage_pipeline_ready(ex, draw, 1) :
++            graphics_pipeline_ready(ex, draw, 1);
+         if (result == VK_EXEC_GRAPHICS_READY && !flat_needed)
+             result = graphics_pool_prepare(ex, draw, 1, prepare != NULL,
+                                            prepare ? prepare->attempted : (RcRegistryPosition){0},
+@@ -13915,6 +14076,10 @@ static int prepare_draw_phase(VkExec *ex, int prim, int32_t count, int restart,
+                 vk_exec_required_graphics_unavailable(ex, draw->opcode, "required graphics pipeline or bindings unavailable");
+             return 0;
+         }
++        if (!graphics_native_rmw_order_for_draw(ex, draw)) {
++            vk_exec_required_graphics_unavailable(ex, draw->opcode, "selected mesh word could not be ordered before compatibility rendering");
++            return 0;
++        }
+         if (draw->compatibility && graphics_ubo_merge_has_native(draw->scratch)) {
+             if (ex->in_pass) vk_exec_pass_end(ex);
+             if (!graphics_ubo_merge_record_native(ex, draw->scratch)) {
+@@ -20423,6 +20588,11 @@ static void effect_stage_publish(EffectDeclaration *d,VkExec *ex,int st,uint32_t
+                 effect_storage_native(c, &rs[i]);
+     }
+     if (!writes) { effect_declare_cold_storage(d, st); return; }
++    if (d->selected_writers && d->selected_writers->rmw && d->selected_writers->entries[0].stage == st) {
++        if (writes != 1 || gpa || pointer_targets || write_class != RC_EFFECT_WRITES_BUFFER)
++            vk_exec_required_graphics_unavailable(ex, op, "attested mesh word no longer covers its stage effects");
++        return;
++    }
+     int direct=op==OP_DISPATCH;c->direct_dispatch=direct;
+     if(direct) {
+         const p_dispatch *p=payload;c->groups[0]=p->x;c->groups[1]=p->y;c->groups[2]=p->z;
+@@ -21230,6 +21400,9 @@ void *vk_exec_effects_declare(VkExec *ex,uint32_t opcode,const void *payload,RcR
+     d->native_bindings=graphics && graphics_current && !graphics_current->compatibility && !graphics_current->fallback;
+     if (graphics && graphics_current && !graphics_current->fallback)
+         d->selected_writers = graphics_current->selected_writers;
++    if (d->selected_writers && d->selected_writers->rmw &&
++        vk_mem_native_rmw_word_declare(d->selected_writers->rmw, position) != RC_REGISTRY_OK)
++        vk_exec_required_graphics_unavailable(ex, opcode, "selected mesh word output could not be reserved");
+     if (graphics && graphics_current && !graphics_current->compatibility && graphics_current->pointer_count) {
+         if (graphics_device_inputs_pending(graphics_current))
+             rt_fatal("vk: graphics device pointer was declared before its input preparation");
+diff --git a/runtime/vk_memory.c b/runtime/vk_memory.c
+index 150963d..a17a205 100644
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -30,6 +30,7 @@
+ #include "resource_host_write.h"
+ #include "wb_lazy_choice.h"
+ #include "wb_merge_spv.h"
++#include "native_rmw_word_spv.h"
+ #include "platform/platform.h"
+ 
+ // Timestamps for the tracking cost, in ns; qpc_ms converts.
+@@ -3021,6 +3022,20 @@ static void gpu_written_back(uint64_t addr, uint64_t size, PoolRec *recorded, Vk
+ 
+ void vk_gpu_written_back(uint64_t addr, uint64_t size) { gpu_written_back(addr, size, NULL, VK_NULL_HANDLE); }
+ 
++int vk_mem_span_mirror_access_location(const VkMemSpan *span, RcRegistryBufferLocation *location) {
++    if (!location) return 0;
++    *location = (RcRegistryBufferLocation){0};
++    if (!span || !span->pool || !span->buffer) return 0;
++    plat_mutex_lock_shared(&pool_lock);
++    const PoolRec *pool = span->pool;
++    if (pool->kind == POOL_IMPORT && pool->mstate == MS_ON && !pool->unpublished &&
++        pool->publication && pool->mirror_incarnation && span->buffer == pool->mbuf &&
++        pool->import_hi > pool->import_lo && span->offset < pool->import_hi - pool->import_lo)
++        *location = (RcRegistryBufferLocation){pool->publication, pool->mirror_incarnation, span->offset};
++    plat_mutex_unlock_shared(&pool_lock);
++    return location->allocation != 0;
++}
++
+ int vk_mem_recorded_write_mirrored(const VkMemSpan *span) {
+     const PoolRec *r = span ? span->pool : NULL;
+     return r && r->mbuf && span->buffer == r->mbuf;
+@@ -4442,6 +4457,63 @@ int vk_mem_span_gpa_donor(const VkMemSpanCapture *capture, const VkMemSpan *sele
+     return current;
+ }
+ 
++// The exact word is provenance for an unchanged descriptor. Its capture owner retains both native buffers.
++typedef struct {
++    VkBuffer mirror, import;
++    RcRegistryBufferSpan native;
++    uint64_t descriptor_size;
++    RcRegistryPosition read;
++} SelectedMirrorWord;
++
++static RcRegistryResult selected_mirror_word_locked(const VkMemSpanCapture *capture, const VkMemSpan *selected,
++    uint64_t word, uint64_t descriptor_size, RcRegistryPosition read, SelectedMirrorWord *out) {
++    if (!capture->host || !capture->native_input || !capture->mirror_incarnation || descriptor_size < 4 ||
++        descriptor_size > capture->size || descriptor_size > selected->avail || (word & 3) || word > UINT64_MAX - 4 ||
++        word < capture->address || word - capture->address > descriptor_size - 4 ||
++        nvn_gpu_only(word)) return RC_REGISTRY_UNSUPPORTED;
++    const PoolRec *pool = capture->provider;
++    if (!span_capture_match(capture, selected)) return RC_REGISTRY_STALE;
++    if (!pool || pool != capture->window || pool->kind != POOL_IMPORT || pool->smap ||
++        !pool->gpa_host_coherent || !pool->buf || pool->buf == selected->buffer || !pool->publication ||
++        pool->acc_sub != msub)
++        return RC_REGISTRY_UNSUPPORTED;
++    const uint64_t delta = word - capture->address;
++    if (delta > UINT64_MAX - selected->offset || selected->offset + delta > UINT64_MAX - 4 ||
++        ((selected->offset + delta) & 3))
++        return RC_REGISTRY_INVALID;
++
++    uint32_t count;
++    const RcInterval *mapping = mem_backing_intervals(capture->host, &count);
++    for (uint32_t i = 0; i < count; ++i) {
++        const RcInterval part = mapping[i];
++        if (word < part.address || word - part.address >= part.range.size) continue;
++        const uint64_t local = word - part.address;
++        if (!part.mapping || part.range.backing == RC_GUEST_COMPATIBILITY_BACKING ||
++            part.range.size - local < 4 || local > UINT64_MAX - part.range.offset ||
++            part.range.offset + local > UINT64_MAX - 4 || ((part.range.offset + local) & 3))
++            return RC_REGISTRY_UNSUPPORTED;
++        *out = (SelectedMirrorWord){.mirror = selected->buffer, .import = pool->buf,
++            .native = {{word, part.mapping, {part.range.backing, part.range.offset + local, 4}},
++                       {pool->publication, capture->mirror_incarnation, selected->offset + delta}},
++            .descriptor_size = descriptor_size, .read = read};
++        return RC_REGISTRY_OK;
++    }
++    return RC_REGISTRY_UNSUPPORTED;
++}
++
++static RcRegistryResult selected_mirror_word(const VkMemSpanCapture *capture, const VkMemSpan *selected,
++    uint64_t word, uint64_t descriptor_size, RcRegistryPosition read, SelectedMirrorWord *out) {
++    if (!out) return RC_REGISTRY_INVALID;
++    *out = (SelectedMirrorWord){0};
++    if (!capture || !selected || !rc_registry_position_valid(read)) return RC_REGISTRY_INVALID;
++    if (vk_exec_shared() || rc_registry_position_compare(read, vk_exec_resource_position()) ||
++        !rc_registry_provisional_read_current(rc_registry_runtime(), read)) return RC_REGISTRY_STALE;
++    plat_mutex_lock_shared(&pool_lock);
++    RcRegistryResult result = selected_mirror_word_locked(capture, selected, word, descriptor_size, read, out);
++    plat_mutex_unlock_shared(&pool_lock);
++    return result;
++}
++
+ RcRegistryResult vk_mem_span_buffer_fragments(const VkMemSpanCapture *capture, const VkMemSpan *selected,
+     uint64_t address, uint64_t size, RcRegistryGpuCapture token, RcRegistryPosition read,
+     const VkMemBufferInlineProof *inline_proofs, uint32_t inline_count,
+@@ -4661,6 +4733,51 @@ static uint64_t merge_max(void) {
+     return m;
+ }
+ typedef struct { PoolRec *r; uint64_t off, size, soff; int chunk; } SnapRange;
++// A marked word is omitted from the ordinary tail and retains every original snapshot predicate.
++typedef struct { PoolRec *r; uint64_t off; } SnapWord;
++typedef struct { size_t word; SnapRange pre; } SnapWordPreimage;
++
++static int snapshot_partition(const SnapRange *ranges, size_t count, const SnapWord *words, size_t nwords,
++                              SnapRange *ordinary, size_t capacity, size_t *ordinary_count,
++                              SnapWordPreimage *preimages, size_t pre_capacity, size_t *preimage_count) {
++    *ordinary_count = *preimage_count = 0;
++    for (size_t i = 0; i < nwords; ++i) {
++        const SnapWord w = words[i];
++        if (!w.r || (w.off & 3) || w.off > UINT64_MAX - 4) return 0;
++        if (i && ((uintptr_t)w.r < (uintptr_t)words[i - 1].r ||
++            (w.r == words[i - 1].r && w.off <= words[i - 1].off))) return 0;
++    }
++    for (int emit = 0; emit < 2; ++emit) {
++        size_t np = 0, no = 0;
++        for (size_t i = 0; i < count; ++i) {
++            const SnapRange r = ranges[i];
++            if (!r.r || !r.size || ((r.off | r.size | r.soff) & 3) ||
++                r.size > UINT64_MAX - r.off || r.size > UINT64_MAX - r.soff || r.chunk < 0) return 0;
++            uint64_t start = r.off, end = r.off + r.size;
++            for (size_t j = 0; j < nwords; ++j) {
++                const SnapWord w = words[j];
++                if (w.r != r.r || w.off < r.off || w.off >= end) continue;
++                if (no == SIZE_MAX || np == SIZE_MAX) return 0;
++                if (start < w.off) {
++                    if (emit) ordinary[no] = (SnapRange){r.r, start, w.off - start, r.soff + (start - r.off), r.chunk};
++                    ++no;
++                }
++                if (emit) preimages[np] = (SnapWordPreimage){j, {r.r, w.off, 4, r.soff + (w.off - r.off), r.chunk}};
++                ++np;
++                start = w.off + 4;
++            }
++            if (start < end) {
++                if (no == SIZE_MAX) return 0;
++                if (emit) ordinary[no] = (SnapRange){r.r, start, end - start, r.soff + (start - r.off), r.chunk};
++                ++no;
++            }
++        }
++        if (no > capacity || np > pre_capacity || (no && !ordinary) || (np && !preimages)) return 0;
++        *ordinary_count = no;
++        *preimage_count = np;
++    }
++    return 1;
++}
+ typedef struct { VkBuffer buf; VmaAllocation alloc; uint64_t size, used; int host; } SnapChunk;
+ typedef struct { int n; SnapChunk c[]; } SnapFree;   // a submission's chunks and range lists, pooled at its fence
+ static SnapRange *snl;              // replay: this submission's merged ranges; [0, snl_copied) have their snapshot copy
+@@ -4735,6 +4852,322 @@ fail:
+     return 0;
+ }
+ 
++struct VkMemNativeRmwWord {
++    struct VkMemNativeRmwWord *next;
++    SelectedMirrorWord source;
++    VkMemSpan descriptor;
++    VkMemSpanCapture *provider;
++    RcBudgetTicket host;
++    VkBuffer marker;
++    VmaAllocation allocation;
++    volatile uint32_t *mapped;
++    RcRegistryWrite tickets[2];
++    VkCommandBuffer body, bound;
++    struct NativeRmwTail *workspace;
++    uint32_t references;
++    RcRegistryPosition output;
++    uint64_t marker_generation;
++    int physical_recorded, tail_recorded;
++};
++
++enum { RMW_WORD_LIMIT = 16, RMW_SNAPSHOT_LIMIT = 4096, RMW_PREIMAGE_LIMIT = 256 };
++typedef struct NativeRmwTail {
++    size_t count, ordinary_count, preimage_count;
++    SnapWord words[RMW_WORD_LIMIT];
++    VkMemNativeRmwWord *owners[RMW_WORD_LIMIT];
++    SnapRange ordinary[RMW_SNAPSHOT_LIMIT + RMW_PREIMAGE_LIMIT];
++    SnapWordPreimage preimages[RMW_PREIMAGE_LIMIT];
++} NativeRmwTail;
++
++static int native_rmw_tail_supported(const PoolRec *, uint64_t);
++
++static struct {
++    PFN_vkCmdPushDescriptorSetKHR push;
++    VkDescriptorSetLayout set;
++    VkPipelineLayout layout;
++    VkPipeline pipeline;
++    VkMemNativeRmwWord *scene;
++    NativeRmwTail *workspace;
++    uint64_t generation;
++    unsigned word_count;
++} RW;
++
++static void native_rmw_pipeline_destroy(VkCtx *c) {
++    if (RW.pipeline) vkDestroyPipeline(c->device, RW.pipeline, NULL);
++    if (RW.layout) vkDestroyPipelineLayout(c->device, RW.layout, NULL);
++    if (RW.set) vkDestroyDescriptorSetLayout(c->device, RW.set, NULL);
++    RW.pipeline = VK_NULL_HANDLE;
++    RW.layout = VK_NULL_HANDLE;
++    RW.set = VK_NULL_HANDLE;
++}
++
++static int native_rmw_pipeline_ready(VkCtx *c) {
++    if (RW.pipeline) return 1;
++    RW.push = (PFN_vkCmdPushDescriptorSetKHR)vk_dpa(c->device, "vkCmdPushDescriptorSetKHR");
++    if (!RW.push) return 0;
++    VkDescriptorSetLayoutBinding bindings[4];
++    for (uint32_t i = 0; i < 4; ++i)
++        bindings[i] = (VkDescriptorSetLayoutBinding){.binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++            .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
++    const VkDescriptorSetLayoutCreateInfo set = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++        .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, .bindingCount = 4, .pBindings = bindings};
++    const VkPushConstantRange constants = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 4 * sizeof(uint32_t)};
++    const VkPipelineLayoutCreateInfo layout = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++        .setLayoutCount = 1, .pSetLayouts = &RW.set, .pushConstantRangeCount = 1, .pPushConstantRanges = &constants};
++    const VkShaderModuleCreateInfo module_info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++        .codeSize = sizeof native_rmw_word_spv, .pCode = native_rmw_word_spv};
++    VkShaderModule module = VK_NULL_HANDLE;
++    if (vkCreateDescriptorSetLayout(c->device, &set, NULL, &RW.set) != VK_SUCCESS ||
++        vkCreatePipelineLayout(c->device, &layout, NULL, &RW.layout) != VK_SUCCESS ||
++        vkCreateShaderModule(c->device, &module_info, NULL, &module) != VK_SUCCESS) {
++        native_rmw_pipeline_destroy(c);
++        return 0;
++    }
++    const VkComputePipelineCreateInfo pipeline = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
++            .module = module, .pName = "main"}, .layout = RW.layout};
++    VkResult result = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &pipeline, NULL, &RW.pipeline);
++    vkDestroyShaderModule(c->device, module, NULL);
++    if (result != VK_SUCCESS) native_rmw_pipeline_destroy(c);
++    return result == VK_SUCCESS;
++}
++
++static void native_rmw_word_destroy(VkMemNativeRmwWord *word) {
++    if (word->marker) resource_core_vma_destroy_buffer(vk_ctx()->vma, word->marker, word->allocation);
++    vk_mem_span_capture_release(&word->provider);
++    RcBudgetTicket host = word->host;
++    if (host.token.ledger && resource_core_budget_retire(&host) != RC_ADMISSION_OK)
++        rt_fatal("vk: selected mesh word receipt lost its capacity charge");
++    free(word);
++    if (host.token.ledger && resource_core_budget_destroyed(&host) != RC_ADMISSION_OK)
++        rt_fatal("vk: selected mesh word receipt lost its retired capacity charge");
++}
++
++static void native_rmw_word_release(void *opaque) {
++    VkMemNativeRmwWord *word = opaque;
++    if (__atomic_fetch_sub(&word->references, 1, __ATOMIC_ACQ_REL) == 1)
++        native_rmw_word_destroy(word);
++}
++
++static void native_rmw_word_binding_canceled(void *opaque, int may_have_executed) {
++    (void)may_have_executed;
++    native_rmw_word_release(opaque);
++}
++
++static void native_rmw_word_record_physical(VkMemNativeRmwWord *word) {
++    if (word->physical_recorded) return;
++    word->physical_recorded = 1;
++    __atomic_fetch_add(&word->references, 1, __ATOMIC_RELAXED);
++    // A barrier or descriptor can expose native memory before the draw. Keep that owner separately.
++    vk_completion_add_owned(word->source.read.scene, native_rmw_word_release, native_rmw_word_binding_canceled, word);
++}
++
++int vk_mem_native_rmw_word_bind(VkMemNativeRmwWord *word, VkCommandBuffer body) {
++    if (!word || !body || word->body || !word->tickets[0].id || !word->tickets[1].id) return 0;
++    if (word->bound) return word->bound == body;
++    word->bound = body;
++    native_rmw_word_record_physical(word);
++    return 1;
++}
++
++static RcSourceRange native_rmw_guest_range(const VkMemNativeRmwWord *word) {
++    return (RcSourceRange){RC_GUEST_COMPATIBILITY_BACKING, word->source.native.interval.address, 4};
++}
++
++static void native_rmw_word_cancel_tickets(VkMemNativeRmwWord *word, int possibly_executed) {
++    RcRegistry *registry = rc_registry_runtime();
++    for (unsigned i = 0; i < 2; ++i) {
++        if (!word->tickets[i].id) continue;
++        if (rc_registry_write_abandon(registry, word->tickets[i], possibly_executed) != RC_REGISTRY_OK)
++            rc_registry_fail_closed(registry);
++        word->tickets[i] = (RcRegistryWrite){0};
++    }
++}
++
++void vk_mem_native_rmw_word_cancel(VkMemNativeRmwWord **owned) {
++    if (!owned || !*owned) return;
++    VkMemNativeRmwWord *word = *owned;
++    *owned = NULL;
++    native_rmw_word_cancel_tickets(word, 0);
++    native_rmw_word_release(word);
++}
++
++static void native_rmw_word_cancel_submitted(void *opaque, int possibly_executed) {
++    VkMemNativeRmwWord *word = opaque;
++    // A native prefix may have been handed even when the enclosing scene tail was canceled.
++    possibly_executed |= rc_registry_position_handed(rc_registry_runtime(), word->output);
++    native_rmw_word_cancel_tickets(word, possibly_executed);
++    native_rmw_word_release(word);
++}
++
++static void native_rmw_word_completed(void *opaque) {
++    VkMemNativeRmwWord *word = opaque;
++    RcRegistry *registry = rc_registry_runtime();
++    if (!word->tail_recorded || vmaInvalidateAllocation(vk_ctx()->vma, word->allocation, 0, 2 * sizeof(uint32_t)) != VK_SUCCESS ||
++        word->mapped[0] > 1 || !rc_registry_position_handed(registry, word->output)) {
++        native_rmw_word_cancel_submitted(word, 1);
++        return;
++    }
++    const RcSourceRange written[2] = {word->source.native.interval.range, native_rmw_guest_range(word)};
++    const int executed = word->mapped[0] == 1;
++    const int visible = vk_mem_span_capture_current(word->provider, &word->descriptor);
++    RcRegistryWriteCompletion completion[2] = {0};
++    for (unsigned i = 0; i < 2; ++i) {
++        if (rc_registry_write_submit(registry, word->tickets[i], word->output.scene) != RC_REGISTRY_OK) {
++            rc_registry_fail_closed(registry);
++            native_rmw_word_cancel_submitted(word, 1);
++            return;
++        }
++        completion[i] = (RcRegistryWriteCompletion){.ticket = word->tickets[i], .written = &written[i],
++            .written_count = executed, .uncertain = &written[i], .uncertain_count = executed && !visible};
++    }
++    if (rc_registry_write_complete_extents(registry, completion, 2) != RC_REGISTRY_OK) {
++        rc_registry_fail_closed(registry);
++        native_rmw_word_cancel_submitted(word, 1);
++        return;
++    }
++    if (executed && visible)
++        vk_mem_buffer_write_completed(word->descriptor.pool, word->source.mirror,
++            word->source.native.interval.address, 4, 1);
++    if (cfg_bool("NX2NAVI_GRAPHICS_PREP_TRACE"))
++        rt_log("vk: native mesh word complete output %llu/%llu address %#llx generation %llu executed %d visible %d",
++            (unsigned long long)word->output.scene, (unsigned long long)word->output.ordinal,
++            (unsigned long long)word->source.native.interval.address, (unsigned long long)word->marker_generation,
++            executed, visible);
++    native_rmw_word_release(word);
++}
++
++VkResult vk_mem_native_rmw_word_prepare(VkMemSpanCapture *provider, const VkMemSpan *descriptor,
++    uint64_t descriptor_size, uint64_t word_address, RcRegistryPosition read,
++    RcVmaDependency *dependency, VkMemNativeRmwWord **out) {
++    if (!out || *out || vk_device_is_lost() || vk_sync_stopping()) return VK_ERROR_INITIALIZATION_FAILED;
++    SelectedMirrorWord source;
++    RcRegistryResult selected = selected_mirror_word(provider, descriptor, word_address, descriptor_size, read, &source);
++    if (selected == RC_REGISTRY_OK)
++        selected = rc_registry_buffer_access_check(rc_registry_runtime(), source.native, read);
++    if (selected != RC_REGISTRY_OK || RW.word_count == RMW_WORD_LIMIT ||
++        (RW.scene && RW.scene->output.scene != read.scene) ||
++        !native_rmw_tail_supported(descriptor->pool, source.native.native.offset) ||
++        !mem_lazy_range_unborrowed(word_address, 4, (uint64_t)(uintptr_t)source.mirror, source.native.native.offset)) {
++        if (cfg_bool("NX2NAVI_GRAPHICS_PREP_TRACE"))
++            rt_log("vk: native mesh word refused read %llu/%llu address %#llx authority %d",
++                (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                (unsigned long long)word_address, (int)selected);
++        return VK_ERROR_FEATURE_NOT_PRESENT;
++    }
++    VkCtx *c = vk_ctx();
++    if (!native_rmw_pipeline_ready(c)) return VK_ERROR_FEATURE_NOT_PRESENT;
++
++    const size_t workspace_bytes = RW.scene ? 0 : sizeof(NativeRmwTail);
++    const size_t host_bytes = sizeof(VkMemNativeRmwWord) + workspace_bytes;
++    RcBudgetTicket host = {0};
++    const VkBufferCreateInfo buffer = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 2 * sizeof(uint32_t),
++        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
++    const VmaAllocationCreateInfo placement = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
++        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
++    const RcVmaRequest request = {.producer = RC_BUDGET_BUFFER, .required = 1, .dependency = dependency,
++        .host_bytes = host_bytes, .host_ticket = &host};
++    VkBuffer marker = VK_NULL_HANDLE;
++    VmaAllocation allocation = NULL;
++    VmaAllocationInfo info;
++    RcAdmissionStatus admitted = RC_ADMISSION_OK;
++    VkResult result = resource_core_vma_create_buffer(&request, c->vma, &buffer, &placement,
++        &marker, &allocation, &info, &admitted);
++    if (result != VK_SUCCESS)
++        return (admitted == RC_ADMISSION_REFUSED || admitted == RC_ADMISSION_NO_RECORDS) && dependency &&
++            dependency->selected ? VK_NOT_READY : result;
++    VkMemNativeRmwWord *word = info.pMappedData ? calloc(1, host_bytes) : NULL;
++    uint32_t *mapped = info.pMappedData;
++    if (word) {
++        mapped[0] = mapped[1] = 0;
++        result = vmaFlushAllocation(c->vma, allocation, 0, 2 * sizeof *mapped);
++    } else result = VK_ERROR_OUT_OF_HOST_MEMORY;
++    const RcAdmissionVector retained = {.amount = {
++        [RC_BUDGET_RAM] = host_bytes, [RC_BUDGET_COMMIT] = host_bytes}};
++    if (result != VK_SUCCESS || !rc_admission_accounted(resource_core_budget_materialize(&host, &retained))) {
++        resource_core_vma_destroy_buffer(c->vma, marker, allocation);
++        resource_core_budget_cancel(&host);
++        free(word);
++        return result != VK_SUCCESS ? result : VK_ERROR_OUT_OF_HOST_MEMORY;
++    }
++    const uint64_t generation = ++RW.generation;
++    if (!generation) rt_fatal("vk: native mesh RMW marker generation exhausted");
++    *word = (VkMemNativeRmwWord){.source = source, .descriptor = *descriptor, .host = host, .marker = marker,
++        .allocation = allocation, .mapped = mapped, .provider = vk_mem_span_capture_retain(provider),
++        .marker_generation = generation, .references = 1, .workspace = workspace_bytes ? (NativeRmwTail *)(word + 1) : NULL};
++    *out = word;
++    return VK_SUCCESS;
++}
++
++int vk_mem_native_rmw_word_current(const VkMemNativeRmwWord *word, const VkMemSpan *descriptor,
++                                  uint64_t word_address, RcRegistryPosition read) {
++    if (!word || word->body || !word->marker || !word->marker_generation || !descriptor || vk_exec_shared() ||
++        rc_registry_position_compare(word->source.read, read) ||
++        rc_registry_position_compare(vk_exec_resource_position(), read)) return 0;
++    SelectedMirrorWord now = {0};
++    plat_mutex_lock_shared(&pool_lock);
++    RcRegistryResult result = selected_mirror_word_locked(word->provider, descriptor, word_address,
++        word->source.descriptor_size, read, &now);
++    plat_mutex_unlock_shared(&pool_lock);
++    const RcRegistryBufferSpan a = word->source.native, b = now.native;
++    return result == RC_REGISTRY_OK && word->source.mirror == now.mirror && word->source.import == now.import &&
++        a.interval.address == b.interval.address && a.interval.mapping == b.interval.mapping &&
++        rc_range_equal(a.interval.range, b.interval.range) && a.native.allocation == b.native.allocation &&
++        a.native.incarnation == b.native.incarnation && a.native.offset == b.native.offset &&
++        rc_registry_buffer_access_check(rc_registry_runtime(), now.native, read) == RC_REGISTRY_OK;
++}
++
++int vk_mem_native_rmw_word_order(VkMemNativeRmwWord *word, VkCommandBuffer body) {
++    if (!word || !body || !word->source.mirror || word->body) return 0;
++    native_rmw_word_record_physical(word);
++    const VkBufferMemoryBarrier2 barrier = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
++        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
++        .dstStageMask = VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT,
++        .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .buffer = word->source.mirror, .offset = word->source.native.native.offset, .size = 4};
++    const VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++        .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &barrier};
++    vkCmdPipelineBarrier2(body, &dependency);
++    return 1;
++}
++
++VkDescriptorBufferInfo vk_mem_native_rmw_word_marker(const VkMemNativeRmwWord *word) {
++    return word && !word->body ? (VkDescriptorBufferInfo){word->marker, 0, sizeof(uint32_t)} : (VkDescriptorBufferInfo){0};
++}
++
++RcRegistryResult vk_mem_native_rmw_word_declare(VkMemNativeRmwWord *word, RcRegistryPosition output) {
++    if (!word || word->body || word->tickets[0].id || word->tickets[1].id ||
++        output.scene != word->source.read.scene || !(output.ordinal & 1) ||
++        output.ordinal - 1 != word->source.read.ordinal) return RC_REGISTRY_INVALID;
++    RcRegistry *registry = rc_registry_runtime();
++    RcRegistryResult result = rc_registry_write_begin_at(registry, word->source.native.interval.range,
++        RC_REGISTRY_BUFFER, output, &word->tickets[0]);
++    if (result == RC_REGISTRY_OK)
++        result = rc_registry_write_begin_at(registry, native_rmw_guest_range(word), RC_REGISTRY_BUFFER, output, &word->tickets[1]);
++    if (result != RC_REGISTRY_OK) native_rmw_word_cancel_tickets(word, 0);
++    else word->output = output;
++    return result;
++}
++
++void vk_mem_native_rmw_word_issued(VkMemNativeRmwWord **owned, VkCommandBuffer body) {
++    VkMemNativeRmwWord *word = owned ? *owned : NULL;
++    if (!word || !body || (!RW.scene && !word->workspace) || RW.word_count == RMW_WORD_LIMIT ||
++        word->bound != body || word->body || !word->tickets[0].id || !word->tickets[1].id)
++        rt_fatal("vk: issued native mesh RMW lost its exact receipt");
++    *owned = NULL;
++    word->body = body;
++    if (!RW.scene) RW.workspace = word->workspace;
++    word->next = RW.scene;
++    RW.scene = word;
++    RW.word_count++;
++    RcRegistry *registry = rc_registry_runtime();
++    if (rc_registry_buffer_access_record(registry, word->tickets[0], word->source.native, word->output) != RC_REGISTRY_OK ||
++        rc_registry_buffer_access_record(registry, word->tickets[1], word->source.native, word->output) != RC_REGISTRY_OK)
++        rc_registry_fail_closed(registry);
++    vk_completion_add_owned(word->output.scene, native_rmw_word_completed, native_rmw_word_cancel_submitted, word);
++}
++
+ static int merging(void) {
+     if (merge_on < 0) {
+         merge_on = cfg_bool("NX2NAVI_WB_MERGE");
+@@ -4935,23 +5368,23 @@ static void swb_job(uint64_t fence) {
+ // vk_mem_mirror_end: the merge dispatches of this submission's ranges. Returns the commands recorded; 0 with nsnl
+ // left as it was when the range list cannot be allocated (the caller copies them plainly). With shadow storage each
+ // dispatch also marks the pages it changed, for swb_job.
+-static int wb_merge_record(VkCommandBuffer cb) {
++static int wb_merge_record(VkCommandBuffer cb, const SnapRange *selected, int count) {
+     VkCtx *c = vk_ctx();
+     uint64_t align = c->props.limits.minStorageBufferOffsetAlignment;
+     if (align < 16) align = 16;
+-    SnapRange *s = malloc(sizeof *s * (size_t)nsnl);
+-    struct MGroup { int i, j; uint64_t base, end; uint32_t total; } *gr = malloc(sizeof *gr * (size_t)nsnl);
++    SnapRange *s = malloc(sizeof *s * (size_t)count);
++    struct MGroup { int i, j; uint64_t base, end; uint32_t total; } *gr = malloc(sizeof *gr * (size_t)count);
+     if (!s || !gr) rt_fatal("vk: out of memory");
+-    memcpy(s, snl, sizeof *s * (size_t)nsnl);
+-    qsort(s, (size_t)nsnl, sizeof *s, snap_cmp);
++    memcpy(s, selected, sizeof *s * (size_t)count);
++    qsort(s, (size_t)count, sizeof *s, snap_cmp);
+     // the dispatches: ranges of one pool and snapshot chunk, within MERGE_SPAN bytes and MERGE_WORDS words
+     int ng = 0;
+     uint64_t nmarks = 0;   // bytes of page marks, each dispatch's at an aligned offset
+-    for (int i = 0; i < nsnl;) {
++    for (int i = 0; i < count;) {
+         uint64_t base = s[i].off & ~(align - 1), end = s[i].off + s[i].size;
+         uint32_t total = 0;
+         int j = i;
+-        for (; j < nsnl && s[j].r == s[i].r && s[j].chunk == s[i].chunk; j++) {
++        for (; j < count && s[j].r == s[i].r && s[j].chunk == s[i].chunk; j++) {
+             uint64_t e = s[j].off + s[j].size > end ? s[j].off + s[j].size : end;
+             if (j > i && (e - base > MERGE_SPAN || total + s[j].size / 4 > MERGE_WORDS)) break;
+             end = e;
+@@ -4962,7 +5395,7 @@ static int wb_merge_record(VkCommandBuffer cb) {
+         i = j;
+     }
+     // the range lists: at most one 16-byte entry per range, each dispatch's list at an aligned offset
+-    int list = chunk_new((uint64_t)nsnl * 16 + (uint64_t)nsnl * align, CHUNK_LIST);
++    int list = chunk_new((uint64_t)count * 16 + (uint64_t)count * align, CHUNK_LIST);
+     if (list < 0) {
+         free(s), free(gr);
+         return 0;
+@@ -5011,7 +5444,7 @@ static int wb_merge_record(VkCommandBuffer cb) {
+         rec += 3;
+     }
+     vmaFlushAllocation(c->vma, chunks[list].alloc, 0, VK_WHOLE_SIZE);
+-    for (int i = 0; i < nsnl; i++) snl[i].r->wb_sub = msub;
++    for (int i = 0; i < count; i++) selected[i].r->wb_sub = msub;
+     free(s), free(gr);
+     return rec;
+ }
+@@ -5755,12 +6188,136 @@ static int verify_record(VkCommandBuffer cb, uint64_t fence) {
+     return j->n + 2;
+ }
+ 
+-int vk_mem_mirror_wb_pending(void) { return vk_mirror_on && (nsnl || nwbl); }
++static int native_rmw_word_overlap(uint64_t offset, uint64_t size, uint64_t word) {
++    return size && (word < offset ? offset - word < 4 : word - offset < size);
++}
++
++static int native_rmw_tail_supported(const PoolRec *pool, uint64_t word) {
++    if (nsnl > RMW_SNAPSHOT_LIMIT) return 0;
++    for (int i = 0; i < nwbl; ++i)
++        if (wbl[i].r == pool && native_rmw_word_overlap(wbl[i].off, wbl[i].size, word)) return 0;
++    for (int i = 0; i < lz_nskip; ++i)
++        if (lz_skip[i].sp.pool == pool && native_rmw_word_overlap(lz_skip[i].sp.offset, lz_skip[i].size, word)) return 0;
++    return 1;
++}
++
++static int native_rmw_tail_plan(NativeRmwTail *tail, uint64_t scene) {
++    if (!tail || !RW.scene || RW.word_count > RMW_WORD_LIMIT || nsnl > RMW_SNAPSHOT_LIMIT) return 0;
++    for (VkMemNativeRmwWord *r = RW.scene; r; r = r->next) {
++        if (r->output.scene != scene || !r->body || !r->marker_generation || r->tail_recorded) return 0;
++        const SnapWord target = {r->descriptor.pool, r->source.native.native.offset};
++        if (!native_rmw_tail_supported(target.r, target.off)) return 0;
++        size_t slot = 0;
++        for (; slot < tail->count; ++slot) {
++            const SnapWord prior = tail->words[slot];
++            if (prior.r == target.r && prior.off >= target.off) break;
++            if ((uintptr_t)prior.r > (uintptr_t)target.r) break;
++        }
++        if (slot < tail->count && tail->words[slot].r == target.r && tail->words[slot].off == target.off) {
++            const VkMemNativeRmwWord *first = tail->owners[slot];
++            if (first->source.mirror != r->source.mirror || first->source.import != r->source.import ||
++                !rc_range_equal(first->source.native.interval.range, r->source.native.interval.range) ||
++                first->source.native.interval.mapping != r->source.native.interval.mapping ||
++                first->source.native.native.allocation != r->source.native.native.allocation ||
++                first->source.native.native.incarnation != r->source.native.native.incarnation)
++                return 0;
++            continue;
++        }
++        if (tail->count == RMW_WORD_LIMIT) return 0;
++        memmove(tail->words + slot + 1, tail->words + slot, (tail->count - slot) * sizeof *tail->words);
++        memmove(tail->owners + slot + 1, tail->owners + slot, (tail->count - slot) * sizeof *tail->owners);
++        tail->words[slot] = target;
++        tail->owners[slot] = r;
++        tail->count++;
++    }
++    return snapshot_partition(snl, (size_t)nsnl, tail->words, tail->count, tail->ordinary,
++        sizeof tail->ordinary / sizeof tail->ordinary[0], &tail->ordinary_count, tail->preimages,
++        sizeof tail->preimages / sizeof tail->preimages[0], &tail->preimage_count);
++}
++
++static VkDescriptorBufferInfo native_rmw_window(VkBuffer buffer, uint64_t offset, uint32_t *word) {
++    const uint64_t align = vk_ctx()->props.limits.minStorageBufferOffsetAlignment;
++    const uint64_t base = offset & ~(align - 1);
++    *word = (uint32_t)((offset - base) / 4);
++    return (VkDescriptorBufferInfo){buffer, base, offset - base + 4};
++}
++
++static void native_rmw_dispatch(VkCommandBuffer cb, const VkMemNativeRmwWord *owner, VkBuffer source,
++                                uint64_t source_offset, uint32_t mode) {
++    const uint64_t offset = owner->source.native.native.offset;
++    uint32_t pc[4] = {mode};
++    VkDescriptorBufferInfo buffers[4] = {
++        native_rmw_window(source, source_offset, &pc[1]),
++        native_rmw_window(owner->source.mirror, offset, &pc[2]),
++        {owner->marker, 0, 2 * sizeof(uint32_t)},
++        native_rmw_window(owner->source.import, offset, &pc[3]),
++    };
++    VkWriteDescriptorSet writes[4];
++    for (uint32_t i = 0; i < 4; ++i)
++        writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++            .dstBinding = i, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++            .pBufferInfo = &buffers[i]};
++    rec_push(RW.push, cb, VK_PIPELINE_BIND_POINT_COMPUTE, RW.layout, 0, 4, writes);
++    vkCmdPushConstants(cb, RW.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
++    vkCmdDispatch(cb, 1, 1, 1);
++}
++
++static int native_rmw_tail_record(VkCommandBuffer cb, const NativeRmwTail *tail, CpuVisibility *visibility) {
++    int recorded = 2;
++    mbarrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
++             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, RW.pipeline);
++    for (size_t i = 0; i < tail->count; ++i) {
++        const VkMemNativeRmwWord *owner = tail->owners[i];
++        for (VkMemNativeRmwWord *r = RW.scene; r; r = r->next) {
++            if (r->descriptor.pool != tail->words[i].r || r->source.native.native.offset != tail->words[i].off) continue;
++            native_rmw_dispatch(cb, owner, r->marker, 0, 0);
++            recorded += 3;
++        }
++        int had_snapshot = 0;
++        for (size_t j = 0; j < tail->preimage_count; ++j) {
++            const SnapWordPreimage *p = &tail->preimages[j];
++            if (p->word != i) continue;
++            native_rmw_dispatch(cb, owner, chunks[p->pre.chunk].buf, p->pre.soff, 1);
++            had_snapshot = 1;
++            recorded += 3;
++        }
++        mbarrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++        native_rmw_dispatch(cb, owner, owner->marker, 0, 2);
++        recorded += 4;
++        if (had_snapshot)
++            cpu_visibility_add(visibility, tail->words[i].r, tail->words[i].off, 4);
++        tail->words[i].r->wb_fence = owner->output.scene;
++    }
++    mbarrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
++             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++             VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
++    for (VkMemNativeRmwWord *r = RW.scene; r; r = r->next) r->tail_recorded = 1;
++    RW.scene = NULL;
++    RW.word_count = 0;
++    RW.workspace = NULL;
++    return recorded + 1;
++}
++
++int vk_mem_mirror_wb_pending(void) { return vk_mirror_on && !RW.scene && (nsnl || nwbl); }
+ 
+ int vk_mem_mirror_end(VkCommandBuffer cb, uint64_t fence) {
+     if (!vk_mirror_on) return 0;
+     int rec = 0;
+     lazy_part_check();   // before the merges are recorded: what the last part skipped and has to write back after all
++    NativeRmwTail *tail = RW.scene ? RW.workspace : NULL;
++    if (RW.scene && !native_rmw_tail_plan(tail, fence)) {
++        // The body may already be in a handed prefix. The exact declarations remain owned by
++        // their cancellation callbacks. An unsupported tail must not fall back to a whole copy.
++        RW.scene = NULL;
++        RW.workspace = NULL;
++        RW.word_count = 0;
++        return -1;
++    }
++    const SnapRange *selected_snl = tail ? tail->ordinary : snl;
++    const int selected_count = tail ? (int)tail->ordinary_count : nsnl;
+     CpuVisibility visibility = {0};
+     if (!shadow_on && (nsnl || nwbl)) {
+         rc_registry_visibility_begin(rc_registry_runtime(), RC_REGISTRY_VISIBILITY_ORDERED, &visibility.proof);
+@@ -5769,7 +6326,7 @@ int vk_mem_mirror_end(VkCommandBuffer cb, uint64_t fence) {
+         visibility.proof.submission = fence;
+     }
+     int timing = vk_gpu_passes_capturing();
+-    if (nsnl) {
++    if (selected_count) {
+         if (timing) {
+             vk_gpu_gap_boundary(cb);
+             vk_gpu_gap_note(VK_GAP_WB_BEFORE, 0);
+@@ -5779,25 +6336,26 @@ int vk_mem_mirror_end(VkCommandBuffer cb, uint64_t fence) {
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+         uint64_t before = mrep.merge_bytes;
+         if (timing) vk_gpu_gap_boundary(cb);
+-        int m = wb_merge_record(cb);
++        int m = wb_merge_record(cb, selected_snl, selected_count);
+         if (m)
+-            for (int i = 0; i < nsnl; i++)
+-                cpu_visibility_add(&visibility, snl[i].r, snl[i].off, snl[i].size);
++            for (int i = 0; i < selected_count; i++)
++                cpu_visibility_add(&visibility, selected_snl[i].r, selected_snl[i].off, selected_snl[i].size);
+         if (timing) {
+             vk_gpu_gap_note(VK_GAP_WB_MERGE, mrep.merge_bytes - before);
+             vk_gpu_gap_boundary(cb);
+             vk_gpu_gap_note(VK_GAP_WB_AFTER, 0);
+         }
+         if (!m) {   // no range list: copy them plainly
+-            for (int i = 0; i < nsnl; i++) range_add(&wbl, &nwbl, &cwbl, snl[i].r, snl[i].off, snl[i].size);
++            for (int i = 0; i < selected_count; i++) range_add(&wbl, &nwbl, &cwbl, selected_snl[i].r, selected_snl[i].off, selected_snl[i].size);
+         }
+-        for (int i = 0; i < nsnl; i++) snl[i].r->wb_fence = fence;
++        for (int i = 0; i < selected_count; i++) selected_snl[i].r->wb_fence = fence;
+         rec += m + 1;
+         mbarrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                  VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+         if (timing) vk_gpu_gap_boundary(cb);
+     }
++    if (tail) rec += native_rmw_tail_record(cb, tail, &visibility);
+     if (shadow_on && (nswl || nwbl)) swb_job(fence);   // before snap_free takes back the marks' chunk
+     if (nchunks) {   // the last part's prologue still records snapshot copies into them; back to the pool at the fence
+         SnapFree *f = malloc(sizeof *f + sizeof(SnapChunk) * (size_t)nchunks);
+@@ -7499,6 +8057,10 @@ void vk_mem_shutdown(void) {
+     vk_queue_lock();
+     vk_device_wait_idle();
+     vk_queue_unlock();
++    native_rmw_pipeline_destroy(c);
++    RW.scene = NULL;
++    RW.workspace = NULL;
++    RW.word_count = 0;
+     vk_gpa_report();
+     vk_gpa_shutdown();
+     vk_exec_texture_publications_clear();
+diff --git a/runtime/memory.c b/runtime/memory.c
+index d4d1a0d..76b9ae7 100644
+--- a/runtime/memory.c
++++ b/runtime/memory.c
+@@ -552,6 +552,31 @@ int mem_lazy_armed(uint64_t a, uint64_t n) {
+     return ok;
+ }
+ 
++int mem_lazy_range_unborrowed(uint64_t address, uint64_t size, uint64_t native_buffer, uint64_t native_offset) {
++    if (!size || !native_buffer || address >= RT_ADDRESS_LIMIT || size > RT_ADDRESS_LIMIT - address ||
++        size > UINT64_MAX - native_offset) return 0;
++    if (!__atomic_load_n(&lz_on, __ATOMIC_RELAXED)) return 1;
++    if (!mem_lazy_provider_transition_try()) return 0;
++    int unborrowed = 1;
++    for (int i = 0; i < lz_n; ++i) {
++        const LzSeg *s = &lzs[i];
++        if (address < s->hi && address + size > s->lo) {
++            unborrowed = 0;
++            break;
++        }
++        if (s->h0 == native_buffer) {
++            const uint64_t lo = s->lo + (uint64_t)s->delta;
++            const uint64_t bytes = s->hi - s->lo;
++            if (bytes > UINT64_MAX - lo || (native_offset < lo + bytes && native_offset + size > lo)) {
++                unborrowed = 0;
++                break;
++            }
++        }
++    }
++    mem_lazy_provider_transition_end();
++    return unborrowed;
++}
++
+ int mem_lazy_provider_transition_try(void) {
+     // The fault path can hold this lock while submitting a fetch. An ordered recorder must not wait for it.
+     return plat_mutex_trylock(&frz_lock);
+diff --git a/runtime/shaders/native_rmw_word.comp b/runtime/shaders/native_rmw_word.comp
+new file mode 100644
+index 0000000..7b314f8
+--- /dev/null
++++ b/runtime/shaders/native_rmw_word.comp
+@@ -0,0 +1,31 @@
++#version 450
++
++// Collect prior snapshot comparisons and actual mesh execution. The final mode owns the one target word.
++layout(local_size_x = 1) in;
++layout(std430, set = 0, binding = 0) readonly buffer Source { uint data[]; } source;
++layout(std430, set = 0, binding = 1) readonly buffer Mirror { uint data[]; } mirror_word;
++layout(std430, set = 0, binding = 2) buffer Status { uint executed; uint conditions; } status;
++layout(std430, set = 0, binding = 3) writeonly buffer Import { uint data[]; } import_word;
++layout(push_constant) uniform Selection {
++    uint mode;
++    uint source_index;
++    uint mirror_index;
++    uint import_index;
++} selection;
++
++void main() {
++    switch (selection.mode) {
++        case 0:
++            if (source.data[selection.source_index] != 0u)
++                atomicOr(status.conditions, 1u);
++            break;
++        case 1:
++            if (source.data[selection.source_index] != mirror_word.data[selection.mirror_index])
++                atomicOr(status.conditions, 2u);
++            break;
++        case 2:
++            if (status.conditions != 0u)
++                import_word.data[selection.import_index] = mirror_word.data[selection.mirror_index];
++            break;
++    }
++}

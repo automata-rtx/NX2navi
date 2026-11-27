@@ -1,0 +1,64 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -7460,6 +7460,53 @@
+     return key->authority && key->authority == rc_registry_ordered_epoch(rc_registry_runtime()) &&
+         key->mapping == mem_mapping_serial() && key->protection == mem_protection_serial();
+ }
++static RcRegistryResult source_binding_mapped_permission(Tex *e, RcRegistryPosition position) {
++    TextureSourceMapping *mapping = e->source_mapping;
++    if (!mapping || !mem_backing_read_hold(mapping->lease)) return RC_REGISTRY_STALE;
++    RcRegistryResult result = RC_REGISTRY_STALE;
++    if (mem_mapping_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.mapping)) {
++        result = rc_registry_source_access_read_extents(rc_registry_runtime(), mapping->access, mapping->count,
++                                                       submit_epoch, position, &e->source_vector_read);
++        if (result == RC_REGISTRY_OK &&
++            !mem_protection_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.protection))
++            result = RC_REGISTRY_STALE;
++    }
++    mem_read_release();
++    return result;
++}
++
++static int source_binding_mapped_current(Tex *e, RcRegistryPosition position, int needs_version,
++                                         const TextureBindingProof *before) {
++    int refresh = e->checked != submit_epoch;
++    uint64_t freshness_epoch = refresh ? rc_registry_authority_epoch(rc_registry_runtime()) : 0;
++    int fresh = !refresh || pool_deps_certificate(e);
++    if (fresh && needs_version) content_version(e, e->material);
++    RcRegistryResult result = source_binding_mapped_permission(e, position);
++    if (result != RC_REGISTRY_OK) {
++        ordinary_path.registry++;
++        source_note_refusal(e, SOURCE_REFUSAL_PERMISSION, result);
++        return 0;
++    }
++    if (!fresh || (needs_version && !e->material_version.id)) {
++        if (fresh) ordinary_path.material++;
++        else ordinary_path.unchecked++;
++        source_note_refusal(e, SOURCE_REFUSAL_PERMISSION, RC_REGISTRY_STALE);
++        return 0;
++    }
++    if (refresh) {
++        e->checked = submit_epoch;
++        e->checked_authority = freshness_epoch;
++    }
++    TextureBindingProof renewed = source_binding_proof(e, position, 1);
++    // An unrelated writer may advance the global epoch during the scoped read. Only reuse this memo
++    // under the epochs sampled before validation. A later consumer rechecks the actual ranges.
++    renewed.authority = before->authority;
++    renewed.mapping = before->mapping;
++    renewed.protection = before->protection;
++    e->binding_proof = renewed;
++    return 1;
++}
++
+ static int source_binding_current(Tex *e) {
+     RcRegistryPosition position = vk_exec_resource_position();
+     if (!source_binding_ordered(e)) { ordinary_path.unordered++; return 0; }
+@@ -7473,6 +7520,7 @@
+     TextureBindingProof key = source_binding_proof(e, position, 1);
+     if (!needs_version && e->checked == submit_epoch && key.scope == submit_epoch && source_binding_proof_same(&key, &e->binding_proof) &&
+         source_binding_proof_stable(&key)) return 1;
++    if (e->source_canonical) return source_binding_mapped_current(e, position, needs_version, &key);
+     if (!mem_mapping_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.mapping)) { ordinary_path.mapping++; return 0; }
+     if (!mem_protection_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.protection)) { ordinary_path.protection++; return 0; }
+     RcRegistryReadObservation prior = source_latest_read(e);

@@ -1,0 +1,143 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -82,6 +82,8 @@
+ 
+ void vk_texture_probe_direct_receiver_report(RcRegistryPosition);
+ void rc_registry_probe_direct_source_report(RcRegistryPosition);
++void vk_exec_probe_clear_prepared_args(const p_clear_tex *);
++void vk_exec_probe_clear_report(RcRegistryPosition);
+ 
+ static void image_producer_record(const VkExec *ex, const op_hdr *op) {
+     static _Thread_local int enabled = -1;
+@@ -4223,6 +4225,7 @@
+                     vk_texture_probe_direct_receiver_report(read);
+                     rc_registry_probe_direct_source_report(read);
+                     image_producer_report(coverage->blocking_output);
++                    vk_exec_probe_clear_report(coverage->blocking_output);
+                     resource_effects_lineage_report(coverage->blocker, coverage->blocking_output);
+                 }
+                 rt_log("vk: required graphics image selection stage=%s registration=%llu material=%llu image=%p "
+@@ -5747,7 +5750,10 @@
+                 vk_exec_frame.dispatches++;
+                 split_draws++;
+             } else if (exact_clear) {
+-                if (clear.target) vk_exec_clear_commit(ex, &clear);
++                if (clear.target) {
++                    vk_exec_probe_clear_prepared_args(a);
++                    vk_exec_clear_commit(ex, &clear);
++                }
+             } else if (exact_b2t) {
+                 RWT_CHAIN(work_operation, RWT_REGION_OP_TRANSFER);
+                 vk_exec_frame.copies++;
+--- a/runtime/vk_exec_xfer.c
++++ b/runtime/vk_exec_xfer.c
+@@ -2265,6 +2265,92 @@
+     return vk_texture_write_target_capture(p->tex, &shape, &clear->target);
+ }
+ 
++/* Private read-only evidence for the real selected Vulkan ClearTexture command. */
++typedef struct {
++    RcRegistryPosition output;
++    VkTexImage image;
++    VkImageSubresourceRange range;
++    nvn_texdesc descriptor;
++    NVNcopyRegion guest;
++    view_t view;
++    uint64_t serial, guest_address, guest_bytes, program;
++    uint32_t pool_flags, mask, has_view, is_uint, branch, projected_candidate;
++    uint32_t raw_value[4], native_value[4];
++} ImageClearReceipt;
++enum { IMAGE_CLEAR_HISTORY = 8192 };
++static ImageClearReceipt image_clear_history[IMAGE_CLEAR_HISTORY];
++static unsigned image_clear_next;
++static PlatMutex image_clear_lock = PLAT_MUTEX_INIT;
++static _Thread_local const p_clear_tex *image_clear_prepared_args;
++static _Thread_local int image_clear_enabled = -1;
++
++static int clear_probe_enabled(void) {
++    if (image_clear_enabled < 0) image_clear_enabled = cfg_bool("NX2NAVI_GRAPHICS_PREP_TRACE");
++    return image_clear_enabled;
++}
++
++void vk_exec_probe_clear_prepared_args(const p_clear_tex *p) {
++    if (clear_probe_enabled()) image_clear_prepared_args = p;
++}
++
++static void image_clear_observe(const VkExec *ex, const p_clear_tex *p, const VkTexImage *image,
++    const VkExecClearTexture *native, unsigned branch, unsigned candidate) {
++    if (!clear_probe_enabled() || !p || !p->tex || !ex->resource_op) return;
++    const tex_t *t = p->tex;
++    ImageClearReceipt tx = {.output = {ex->fence, ex->resource_op * 2 + 1}, .image = *image,
++        .range = native->range, .descriptor = t->d, .guest = p->r, .view = p->view, .serial = t->serial,
++        .guest_address = (uintptr_t)t->mem, .guest_bytes = t->L.size, .program = ex->prog ? ex->prog->serial : 0,
++        .pool_flags = t->pool_flags, .mask = p->mask, .has_view = p->has_view, .is_uint = p->is_uint,
++        .branch = branch, .projected_candidate = candidate};
++    memcpy(tx.raw_value, &p->c, sizeof tx.raw_value);
++    if (branch != 3) memcpy(tx.native_value, &native->color, sizeof tx.native_value);
++    else {
++        if (image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) tx.native_value[0] = tx.raw_value[0];
++        if (image->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)
++            tx.native_value[1] = tx.raw_value[(image->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0];
++    }
++    plat_mutex_lock(&image_clear_lock);
++    image_clear_history[image_clear_next++ % IMAGE_CLEAR_HISTORY] = tx;
++    plat_mutex_unlock(&image_clear_lock);
++}
++
++void vk_exec_probe_clear_report(RcRegistryPosition output) {
++    if (!clear_probe_enabled() || !rc_registry_position_valid(output)) return;
++    ImageClearReceipt tx = {0};
++    plat_mutex_lock(&image_clear_lock);
++    unsigned end = image_clear_next, count = end < IMAGE_CLEAR_HISTORY ? end : IMAGE_CLEAR_HISTORY;
++    while (count--) {
++        const ImageClearReceipt *entry = &image_clear_history[--end % IMAGE_CLEAR_HISTORY];
++        if (!rc_registry_position_compare(entry->output, output)) { tx = *entry; break; }
++    }
++    plat_mutex_unlock(&image_clear_lock);
++    if (!tx.output.scene) return;
++    const VkTexImage *n = &tx.image;
++    const VkImageSubresourceRange *s = &tx.range;
++    rt_log("vk: image producer clear output %llu/%llu branch %u (1 prepared color, 2 legacy color, 3 legacy depth/stencil) "
++        "projected-candidate %u program %llu raw serial %llu address %#llx storage %#llx guest-format %u target %u "
++        "extent %ux%ux%u levels %u samples %u flags %#x pool-flags %#x",
++        (unsigned long long)output.scene, (unsigned long long)output.ordinal, tx.branch, tx.projected_candidate,
++        (unsigned long long)tx.program, (unsigned long long)tx.serial, (unsigned long long)tx.guest_address,
++        (unsigned long long)tx.guest_bytes, tx.descriptor.format, tx.descriptor.target,
++        tx.descriptor.width, tx.descriptor.height, tx.descriptor.depth, tx.descriptor.levels,
++        tx.descriptor.samples, tx.descriptor.flags, tx.pool_flags);
++    rt_log("vk: image producer clear arguments mask %#x uint %u region %d,%d,%d %dx%dx%d "
++        "view %u level %u/%u/%u layer %u/%u/%u format %u/%u target %u/%u swizzle %u dsmode %u/%u "
++        "value %#x/%#x/%#x/%#x", tx.mask, tx.is_uint,
++        tx.guest.xoffset, tx.guest.yoffset, tx.guest.zoffset, tx.guest.width, tx.guest.height, tx.guest.depth,
++        tx.has_view, tx.view.set_levels, tx.view.base_level, tx.view.nlevels, tx.view.set_layers, tx.view.min_layer,
++        tx.view.nlayers, tx.view.set_format, tx.view.format, tx.view.set_target, tx.view.target, tx.view.set_swizzle,
++        tx.view.set_dsmode, tx.view.dsmode, tx.raw_value[0], tx.raw_value[1], tx.raw_value[2], tx.raw_value[3]);
++    rt_log("vk: image producer clear emitted image %p address %#llx vkformat %u type %u "
++        "extent %ux%ux%u lvls %u layers %u image-aspect %#x scale %u samples %u bound %u gpu-owned %u usage %#x "
++        "subresource aspect %#x mip %u/%u layer %u/%u clear words %#x/%#x/%#x/%#x",
++        (void *)n->image, (unsigned long long)n->addr, n->format, n->type, n->width, n->height, n->depth,
++        n->levels, n->layers, n->aspect, n->scale, n->samples, n->bound, n->gpu_owned, n->usage,
++        s->aspectMask, s->baseMipLevel, s->levelCount, s->baseArrayLayer, s->layerCount,
++        tx.native_value[0], tx.native_value[1], tx.native_value[2], tx.native_value[3]);
++}
++
+ void vk_exec_clear_commit(VkExec *ex, VkExecClearTexture *clear) {
+     RESOURCE_IMAGE_SCOPE(image_writes, ex->fence);
+     vk_gpu_gap_note(VK_GAP_CLEAR_TEX, clear->texels);
+@@ -2274,6 +2360,8 @@
+     const VkTexImage *image = vk_texture_write_target_begin(clear->target, ex->cb);
+     vk_dlaa_hud_write(image->image);
+     vkCmdClearColorImage(ex->cb, image->image, VK_IMAGE_LAYOUT_GENERAL, &clear->color, 1, &clear->range);
++    image_clear_observe(ex, image_clear_prepared_args, image, clear, 1, 0);
++    image_clear_prepared_args = NULL;
+     ex->recorded++;
+     vk_texture_write_target_written(clear->target);
+     clear->target = NULL;
+@@ -2304,6 +2392,7 @@
+         vk_exec_barrier(ex);
+         vkCmdClearDepthStencilImage(ex->cb, img->image, VK_IMAGE_LAYOUT_GENERAL, &dv, 1, &clear.range);
+     }
++    image_clear_observe(ex, p, img, &clear, img->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? 2 : 3, projected);
+     ex->recorded++;
+     resource_image_written((uint64_t)(uintptr_t)img->image, img->addr);
+     vk_texture_gpu_written(t);

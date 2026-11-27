@@ -1,0 +1,7 @@
+diagnostic-next7-graphics-manifest/draw-input.patch	files/f4/f4e9725815ba6ec57430da9ca02dcb4522d91301673a8ec6d0d8866c3e4ce323.patch
+diagnostic-next7-graphics-manifest/probe-only.patch	files/be/be4bf845cdece261ad1e34a5c946469c9f00bd186ba744c459934816c45263d5.patch
+diagnostic-next7-graphics-manifest/replay-input.patch	files/19/1928bd1a7b2f7262e79a96ca1ca6611b7c99c1b25f176c9651791694f8262406.patch
+diagnostic-next7-graphics-manifest/run_correctness.py	files/e1/e1288513403ae09da2d6beb425c1f4370c5621c14c62339546b26ff3fad41a02.py
+diagnostic-next7-graphics-manifest/source-checkpoint.zip/probe-only.patch	files/be/be4bf845cdece261ad1e34a5c946469c9f00bd186ba744c459934816c45263d5.patch
+diagnostic-next7-graphics-manifest/source-checkpoint.zip/runtime/vk_exec.c	files/1c/1ceafe4945b4ac246de4b0dad83382f745e22b5b956dc1fc632ddc93752f6146.c
+diagnostic-next7-graphics-manifest/source-checkpoint.zip/runtime/vk_exec_draw.c	files/4b/4bbe7dbb14c8b715bea3ea30f99466b649d719b3980bdd7a563cd42ec74e7333.c

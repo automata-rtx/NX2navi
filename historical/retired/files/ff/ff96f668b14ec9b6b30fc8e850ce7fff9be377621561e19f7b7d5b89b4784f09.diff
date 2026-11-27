@@ -1,0 +1,358 @@
+--- runtime\vk_texture.c
++++ build\history-flat3d-provider\runtime\vk_texture.c
+@@ -2536,8 +2536,7 @@
+     return copy->revision == source->content_revision;
+ }
+ 
+-static int flat3d_material_attach(Tex *source, TextureFlat3D *copy, const VkImageCreateInfo *ci) {
+-    if (copy->material) return 1;
++static int flat3d_material_attach(uint64_t source_instance, TextureFlat3D *copy, const VkImageCreateInfo *ci) {
+     TextureMaterial *material = malloc(sizeof *material);
+     if (!material) return 0;
+     ImgKey key;
+@@ -2552,19 +2551,65 @@
+     material->ready = 1;
+     copy->material = material;
+     copy->allocation = 0;
+-    copy->source_instance = source->material->resident.instance->value.id;
++    copy->source_instance = source_instance;
+     content_use_image_add(material->resident.instance);
+     return 1;
+ }
+ 
++static int flat3d_recipe(const VkTexImage *image, uint32_t layer, VkImageCreateInfo *info) {
++    static int on = -1;
++    if (on < 0) on = rt_knob("TEX_FLAT3D", "1") == 1;
++    if (!on || !image || image->gone || !image->image || image->type != VK_IMAGE_TYPE_2D || image->samples > 1 ||
++        image->aspect != VK_IMAGE_ASPECT_COLOR_BIT || image->block_views || format_compressed(image->format) ||
++        (uint64_t)image->width * image->height > FLAT3D_MAX || layer >= image->layers ||
++        !image->levels || image->levels > 16) return 0;
++    *info = (VkImageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_3D,
++        .format = image->format, .extent = {image->width, image->height, 1}, .mipLevels = image->levels,
++        .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
++        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
++    return 1;
++}
++
++static void flat3d_record(const VkTexImage *img, TextureFlat3D *copy, const VkImageCreateInfo *ci,
++                          uint32_t layer, VkCommandBuffer cb, RcRegistryPosition position) {
++    if (copy->material) {
++        const VkImage images[] = {img->image, copy->image.image};
++        vk_texture_use_images(images, 2); // The actual GPU copy owns both physical instances.
++    }
++    VkTexImage *f = &copy->image;
++    f->type = VK_IMAGE_TYPE_3D; f->view_type = VK_IMAGE_VIEW_TYPE_3D; f->depth = f->layers = 1;
++    f->usage = ci->usage; f->bound = f->block_views = f->fb_usage = f->fb_learned = f->gone = 0;
++    VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
++        .srcStageMask = VK_PIPELINE_STAGE_2_NONE, .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
++        .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
++        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .image = f->image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1}};
++    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
++                           .pImageMemoryBarriers = &ib};
++    vkCmdPipelineBarrier2(cb, &di);
++    VkImageCopy regions[16];
++    for (uint32_t level = 0; level < img->levels; level++) {
++        regions[level] = (VkImageCopy){.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1},
++            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1},
++            .extent = {mip(img->width, level), mip(img->height, level), 1}};
++    }
++    barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
++    vkCmdCopyImage(cb, img->image, VK_IMAGE_LAYOUT_GENERAL, f->image, VK_IMAGE_LAYOUT_GENERAL,
++                   img->levels, regions);
++    barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
++    copy->source = img->image;
++    copy->layer = layer;
++    copy->position = position;
++    log_limited(&n_flat3d, "texture %#llx layer %u: immutable 3D sampling copy recorded at scene %llu operation %llu",
++        (unsigned long long)img->addr, layer, (unsigned long long)position.scene, (unsigned long long)position.ordinal);
++}
++
+ static const VkTexImage *texture_flat3d_prepare(const VkTexImage *img, Tex *e, uint32_t layer,
+                                                VkCommandBuffer ordered_cb, int required) {
+-    static int on = -1;
+-    if (on < 0) on = rt_knob("TEX_FLAT3D", "1") == 1;
+-    if (!on || !img || img->gone || !img->image || img->type != VK_IMAGE_TYPE_2D || img->samples > 1 ||
+-        img->aspect != VK_IMAGE_ASPECT_COLOR_BIT || img->block_views || format_compressed(img->format) ||
+-        (uint64_t)img->width * img->height > FLAT3D_MAX || layer >= img->layers || !img->levels || img->levels > 16)
+-        return NULL;
++    VkImageCreateInfo ci;
++    if (!flat3d_recipe(img, layer, &ci)) return NULL;
+     // The argument may be an immutable value capture, not the first member of a live Tex.
+     int selected = e != NULL;
+     if (!e) {
+@@ -2577,11 +2622,6 @@
+     TextureFlat3D **link = &e->flat3d;
+     while (*link && (*link)->layer != layer) link = &(*link)->next;
+     TextureFlat3D *old = *link;
+-    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_3D,
+-        .format = img->format, .extent = {img->width, img->height, 1}, .mipLevels = img->levels,
+-        .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+-        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+-        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+     // An earlier compatibility image has no material captures. Create its exact successor at an ordered
+     // copy point rather than changing the ownership contract of descriptors which may already refer to it.
+     if (old && (!owned || old->material) && flat3d_current(e, old, position, ordered_cb || required != 1)) {
+@@ -2601,48 +2641,20 @@
+         if (required) tex_deferred = 1;
+         return NULL;
+     }
+-    if (owned && !flat3d_material_attach(e, copy, &ci)) {
++    if (owned && !flat3d_material_attach(e->material->resident.instance->value.id, copy, &ci)) {
+         resource_core_vma_destroy_image(vk_ctx()->vma, copy->image.image, copy->allocation);
+         free(copy);
+         if (required) tex_deferred = 1;
+         return NULL;
+     }
+-    if (owned) {
+-        const VkImage images[] = {img->image, copy->image.image};
+-        vk_texture_use_images(images, 2); // The actual GPU copy owns both physical instances.
+-    }
+-    VkTexImage *f = &copy->image;
+-    f->type = VK_IMAGE_TYPE_3D; f->view_type = VK_IMAGE_VIEW_TYPE_3D; f->depth = f->layers = 1;
+-    f->usage = ci.usage; f->bound = f->block_views = f->fb_usage = f->fb_learned = f->gone = 0;
+-    VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+-        .srcStageMask = VK_PIPELINE_STAGE_2_NONE, .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+-        .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-        .image = f->image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1}};
+-    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1,
+-                           .pImageMemoryBarriers = &ib};
+-    vkCmdPipelineBarrier2(ordered_cb, &di);
+-    VkImageCopy regions[16];
+-    for (uint32_t level = 0; level < img->levels; level++) {
+-        uint32_t w = img->width >> level, h = img->height >> level;
+-        regions[level] = (VkImageCopy){.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1},
+-            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1}, .extent = {w ? w : 1, h ? h : 1, 1}};
+-    }
+-    barrier(ordered_cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+-    vkCmdCopyImage(ordered_cb, img->image, VK_IMAGE_LAYOUT_GENERAL, f->image, VK_IMAGE_LAYOUT_GENERAL,
+-                   img->levels, regions);
+-    barrier(ordered_cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
+-    copy->source = img->image; copy->revision = e->content_revision; copy->upload = e->n_up; copy->layer = layer;
++    flat3d_record(img, copy, &ci, layer, ordered_cb, position);
++    copy->revision = e->content_revision; copy->upload = e->n_up;
+     copy->ordered = e->pub.gpu_owned || e->content_revision || e->material_writable || !from_storage(e);
+-    copy->position = position;
+     copy->next = old ? old->next : NULL;
+     *link = copy;
+     if (old) flat3d_retire(old);
+     tex_gen_bump(e->key.addr);
+-    log_limited(&n_flat3d, "texture %#llx layer %u: immutable 3D sampling copy recorded at scene %llu operation %llu",
+-        (unsigned long long)img->addr, layer, (unsigned long long)position.scene, (unsigned long long)position.ordinal);
+-    return f;
++    return &copy->image;
+ }
+ 
+ const VkTexImage *vk_texture_flat3d_locked(const VkTexImage *img, uint32_t layer,
+@@ -7588,54 +7600,6 @@
+     return key->authority && key->authority == rc_registry_ordered_epoch(rc_registry_runtime()) &&
+         key->mapping == mem_mapping_serial() && key->protection == mem_protection_serial();
+ }
+-
+-static RcRegistryResult source_binding_mapped_permission(Tex *e, RcRegistryPosition position) {
+-    TextureSourceMapping *mapping = e->source_mapping;
+-    if (!mapping || !mem_backing_read_hold(mapping->lease)) return RC_REGISTRY_STALE;
+-    RcRegistryResult result = RC_REGISTRY_STALE;
+-    if (mem_mapping_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.mapping)) {
+-        result = rc_registry_source_access_read_extents(rc_registry_runtime(), mapping->access, mapping->count,
+-                                                       submit_epoch, position, &e->source_vector_read);
+-        if (result == RC_REGISTRY_OK &&
+-            !mem_protection_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.protection))
+-            result = RC_REGISTRY_STALE;
+-    }
+-    mem_read_release();
+-    return result;
+-}
+-
+-static int source_binding_mapped_current(Tex *e, RcRegistryPosition position, int needs_version,
+-                                         const TextureBindingProof *before) {
+-    int refresh = e->checked != submit_epoch;
+-    uint64_t freshness_epoch = refresh ? rc_registry_authority_epoch(rc_registry_runtime()) : 0;
+-    int fresh = !refresh || pool_deps_certificate(e);
+-    if (fresh && needs_version) content_version(e, e->material);
+-    RcRegistryResult result = source_binding_mapped_permission(e, position);
+-    if (result != RC_REGISTRY_OK) {
+-        ordinary_path.registry++;
+-        source_note_refusal(e, SOURCE_REFUSAL_PERMISSION, result);
+-        return 0;
+-    }
+-    if (!fresh || (needs_version && !e->material_version.id)) {
+-        if (fresh) ordinary_path.material++;
+-        else ordinary_path.unchecked++;
+-        source_note_refusal(e, SOURCE_REFUSAL_PERMISSION, RC_REGISTRY_STALE);
+-        return 0;
+-    }
+-    if (refresh) {
+-        e->checked = submit_epoch;
+-        e->checked_authority = freshness_epoch;
+-    }
+-    TextureBindingProof renewed = source_binding_proof(e, position, 1);
+-    // An unrelated writer may advance the global epoch during the scoped read. Only reuse this memo
+-    // under the epochs sampled before validation. A later consumer rechecks the actual ranges.
+-    renewed.authority = before->authority;
+-    renewed.mapping = before->mapping;
+-    renewed.protection = before->protection;
+-    e->binding_proof = renewed;
+-    return 1;
+-}
+-
+ static int source_binding_current(Tex *e) {
+     RcRegistryPosition position = vk_exec_resource_position();
+     if (!source_binding_ordered(e)) { ordinary_path.unordered++; return 0; }
+@@ -7649,7 +7613,6 @@
+     TextureBindingProof key = source_binding_proof(e, position, 1);
+     if (!needs_version && e->checked == submit_epoch && key.scope == submit_epoch && source_binding_proof_same(&key, &e->binding_proof) &&
+         source_binding_proof_stable(&key)) return 1;
+-    if (e->source_canonical) return source_binding_mapped_current(e, position, needs_version, &key);
+     if (!mem_mapping_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.mapping)) { ordinary_path.mapping++; return 0; }
+     if (!mem_protection_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.protection)) { ordinary_path.protection++; return 0; }
+     RcRegistryReadObservation prior = source_latest_read(e);
+@@ -8245,6 +8208,144 @@
+     return VK_TEXTURE_SAMPLE_READY;
+ }
+ 
++
++struct VkTextureHistorical3D {
++    VkTextureRegistrationScope *scope;
++    RcRegistryHandle registration;
++    RcRegistryPosition read;
++    TextureUseNode source_use;
++    VkTexImage source;
++    VkImageCreateInfo recipe;
++    TextureFlat3D *output;
++    uint32_t layer;
++    int logical;
++};
++
++static int flat3d_history_ready(const TextureRegistration *record, const TextureMaterialInstance *source,
++                                RcRegistryPosition read) {
++    const TextureFlat3D *copy = record->flat3d;
++    if (!copy || !copy->material || copy->image.gone || copy->source_instance != source->value.id ||
++        copy->source != record->exact.image || copy->layer != texture_registration_exact_layer(record) ||
++        !rc_registry_position_valid(read) || rc_registry_position_compare(copy->position, read) > 0) return 0;
++    return copy->position.scene == read.scene || rc_registry_position_handed(rc_registry_runtime(), copy->position);
++}
++
++VkTextureSampleStatus vk_texture_history_flat3d_locked(int logical, const VkTexImage **image,
++                                                       VkTextureHistorical3D **plan) {
++    if (image) *image = NULL;
++    const TextureRegistration *record;
++    int history = texture_registration_resolve(logical, &record, NULL);
++    if (history == VK_TEXTURE_REGISTRATION_CURRENT) return VK_TEXTURE_SAMPLE_FALLBACK;
++    if (history == VK_TEXTURE_REGISTRATION_ABSENT) return VK_TEXTURE_SAMPLE_ABSENT;
++    if (history != VK_TEXTURE_REGISTRATION_EXACT) return VK_TEXTURE_SAMPLE_GONE;
++    uint32_t layer = texture_registration_exact_layer(record);
++    VkImageCreateInfo recipe;
++    if (!(record->exact.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !flat3d_recipe(&record->exact, layer, &recipe))
++        return VK_TEXTURE_SAMPLE_GONE;
++    TextureMaterialInstance *source = content_use_image_find(record->exact.image);
++    if (!source || source != texture_publication_image_locked(texture_registration_images, record->handle.index,
++                                                                record->exact.image)) return VK_TEXTURE_SAMPLE_GONE;
++    RcRegistryPosition read = vk_exec_resource_position();
++    if (flat3d_history_ready(record, source, read)) {
++        if (image) *image = &record->flat3d->image;
++        return VK_TEXTURE_SAMPLE_READY;
++    }
++    if (!plan || !rc_registry_position_valid(read)) return VK_TEXTURE_SAMPLE_PREPARE;
++    VkTextureHistorical3D *input = calloc(1, sizeof *input);
++    if (!input || !(input->output = calloc(1, sizeof *input->output))) {
++        free(input);
++        return VK_TEXTURE_SAMPLE_UNAVAILABLE;
++    }
++    input->scope = vk_texture_registration_scope_retain(vk_exec_texture_registration_scope());
++    input->registration = record->handle;
++    input->read = read;
++    input->source = record->exact;
++    input->recipe = recipe;
++    input->layer = layer;
++    input->logical = logical;
++    if (texture_use_retain_instance(&input->source_use, source, NULL) != RC_LIFETIME_OK) {
++        vk_texture_history_flat3d_cancel(input);
++        return VK_TEXTURE_SAMPLE_GONE;
++    }
++    *plan = input;
++    return VK_TEXTURE_SAMPLE_PREPARE;
++}
++
++int vk_texture_history_flat3d_installed_locked(int logical, const TextureImagePublication *set_images,
++                                              uint32_t descriptor, VkImage expected) {
++    const TextureRegistration *record;
++    if (texture_registration_resolve(logical, &record, NULL) != VK_TEXTURE_REGISTRATION_EXACT) return 0;
++    const TextureFlat3D *copy = record->flat3d;
++    const TextureMaterialInstance *installed = texture_publication_image_locked(set_images, descriptor, expected);
++    return copy && !copy->image.gone && copy->image.image == expected && copy->material &&
++        installed && installed == copy->material->resident.instance;
++}
++
++static TextureRegistration *flat3d_history_record(const VkTextureHistorical3D *plan) {
++    const TextureRegistration *record;
++    if (plan->scope != vk_exec_texture_registration_scope() ||
++        rc_registry_position_compare(plan->read, vk_exec_resource_position()) ||
++        texture_registration_resolve(plan->logical, &record, NULL) != VK_TEXTURE_REGISTRATION_EXACT ||
++        record->handle.id != plan->registration.id || record->handle.index != plan->registration.index ||
++        record->exact.image != plan->source.image ||
++        texture_publication_image_locked(texture_registration_images, record->handle.index, plan->source.image) !=
++            plan->source_use.use.instance) return NULL;
++    return (TextureRegistration *)record;
++}
++
++int vk_texture_history_flat3d_current(void *opaque) {
++    const VkTextureHistorical3D *plan = opaque;
++    lock();
++    int current = flat3d_history_record(plan) != NULL;
++    unlock();
++    return current;
++}
++
++VkResult vk_texture_history_flat3d_prepare(void *opaque, RcVmaDependency *dependency) {
++    VkTextureHistorical3D *plan = opaque;
++    TextureFlat3D *copy = plan->output;
++    if (copy->image.image) return VK_SUCCESS;
++    copy->image = plan->source;
++    copy->image.image = VK_NULL_HANDLE;
++    RcVmaRequest request = {.producer = RC_BUDGET_TEXTURE, .required = 1, .dependency = dependency};
++    VmaAllocationCreateInfo placement = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
++    return resource_core_vma_create_image(&request, vk_ctx()->vma, &plan->recipe, &placement, &copy->image.image,
++                                         &copy->allocation, NULL, NULL);
++}
++
++int vk_texture_history_flat3d_record_locked(VkTextureHistorical3D *plan, VkCommandBuffer cb) {
++    TextureRegistration *record = flat3d_history_record(plan);
++    TextureMaterialInstance *source = plan->source_use.use.instance;
++    if (!record || !cb) return 0;
++    if (flat3d_history_ready(record, source, plan->read)) return 1;
++    TextureFlat3D *copy = plan->output;
++    if (!copy || !copy->image.image || !flat3d_material_attach(source->value.id, copy, &plan->recipe)) return 0;
++    flat3d_record(&plan->source, copy, &plan->recipe, plan->layer, cb, plan->read);
++    if (record->flat3d) flat3d_retire(record->flat3d);
++    record->flat3d = copy;
++    plan->output = NULL;
++    return 1;
++}
++
++void vk_texture_history_flat3d_cancel(VkTextureHistorical3D *plan) {
++    if (!plan) return;
++    if (plan->output) {
++        if (plan->output->image.image)
++            resource_core_vma_destroy_image(vk_ctx()->vma, plan->output->image.image, plan->output->allocation);
++        free(plan->output);
++    }
++    lock();
++    TextureMaterialInstance *source = plan->source_use.use.instance;
++    if (source) {
++        texture_use_unlink(&plan->source_use);
++        texture_material_require(texture_material_use_cancel(&plan->source_use.use));
++        texture_uses.nodes--;
++        content_defer_instance(source);
++    }
++    vk_texture_registration_scope_end(plan->scope);
++    unlock();
++    free(plan);
++}
+ 
+ static const VkTexImage *texture_by_slot_locked(int id, view_t *view, int *has_view, VkTextureSampleStatus *status);
+ 

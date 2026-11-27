@@ -1,0 +1,12 @@
+--- a/tests/mapped_draw_scratch_check.py
++++ b/tests/mapped_draw_scratch_check.py
+@@ -24,6 +24,9 @@
+     vma = (ROOT / 'runtime/resource_core_vma.c').read_text()
+     chunk_size = next(line for line in draw.splitlines() if line.startswith('#define CHUNK_BYTES '))
+     owners = section(draw, '// ---- resources of one command buffer', 'typedef struct {\n    VkPipelineLayout layout;')
++    # These forward declarations belong to graphics payload planning, outside the extracted allocator.
++    graphics_only = section(owners, 'static GraphicsUboMerge *graphics_ubo_merge_find(', 'struct VkDrawScratchCredit {')
++    owners = owners.replace(graphics_only, '', 1)
+     provider = section(draw, 'static unsigned scratch_detach_spares(', 'static void cb_finish(')
+     provider = provider.replace('static void twin_use_release(struct TwinUse *use);',
+                                 'static void twin_use_release(struct TwinUse *use) { assert(!use); }')

@@ -1,0 +1,263 @@
+"""Exercise ordered clear pressure with the production allocator prerequisite query and replay edge."""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+EXEC = (ROOT / "runtime/vk_exec.c").read_text()
+MEMORY = (ROOT / "runtime/vk_memory.c").read_text()
+
+
+def definition(source, signature):
+    start = source.index(signature)
+    return source[start:source.index("\n}\n", start) + 3]
+
+
+PREFIX = r'''
+#include <assert.h>
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "resource_core_budget.h"
+typedef struct { uint32_t memory_type; int selected, owner_full, can_reuse; RcAdmissionVector peak;
+                 RcBudgetReadiness before; } RcVmaDependency;
+typedef struct { uint32_t type; int custom_pool; } Allocation;
+typedef struct { Allocation *alloc; uint64_t tl, seq; } Dead;
+static Dead dead[8];
+static int ndead, cmd_once, cmd_lock;
+static uint64_t done_seq = 16, handed = 8, done;
+static uint64_t vk_sync_handed_fence(void) { return handed; }
+static void cmd_init(void) {}
+static void plat_once(int *once, void (*fn)(void), void *ignored) { assert(once && !ignored); fn(); }
+static void plat_rmutex_lock(int *lock) { assert(!*lock); *lock = 1; }
+static void plat_rmutex_unlock(int *lock) { assert(*lock); *lock = 0; }
+static int resource_core_vma_dependency_retirement(const RcVmaDependency *dependency, const Allocation *allocation) {
+    assert(cmd_lock);
+    return dependency->can_reuse && !allocation->custom_pool && allocation->type == dependency->memory_type;
+}
+
+typedef struct { uint64_t fence, resource_next, resource_op; } VkExec;
+typedef struct { uint64_t scene, op; } RcRegistryPosition;
+typedef struct { uint64_t serial, mapping; } Tex;
+typedef struct { const Tex *tex; } p_clear_tex;
+typedef struct { uint64_t serial, mapping; } VkTextureClearTarget;
+typedef struct { VkTextureClearTarget *target; } VkExecClearTexture;
+typedef enum {VK_SUCCESS, VK_NOT_READY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY,
+              VK_ERROR_DEVICE_LOST, VK_ERROR_FEATURE_NOT_PRESENT, VK_ERROR_INITIALIZATION_FAILED} VkResult;
+typedef enum {VK_SYNC_PROGRESS_UNAVAILABLE,VK_SYNC_PROGRESS_COMPLETE,VK_SYNC_PROGRESS_STOPPED} VkSyncProgressResult;
+enum { RC_REGISTRY_OK };
+static VkExec *recording;
+static VkTextureClearTarget retained;
+static Tex texture;
+static VkResult refusal;
+static VkSyncProgressResult wait_result;
+static jmp_buf terminal;
+static int declared, captures, attempts, waits, collected, canceled, lost, stopped, relevant, handled, invalid, failures;
+static int stop_after_allocation, wait_changes_mapping, gained_externally;
+static int vk_sync_stopping(void) { return stopped; }
+static int vk_device_is_lost(void) { return lost; }
+static void vk_device_lost_check(VkResult result, const char *context_name) {
+    assert(result == VK_ERROR_DEVICE_LOST && context_name);
+    lost = 1;
+}
+static void rt_fatal(const char *message, ...) {
+    assert(message);
+    failures++;
+    longjmp(terminal, 1);
+}
+static RcRegistryPosition vk_exec_resource_position(void) {
+    assert(recording->resource_op == recording->resource_next + 1);
+    return (RcRegistryPosition){recording->fence, recording->resource_op * 2};
+}
+static void *rc_registry_runtime(void) { return recording; }
+static int rc_registry_declare_through(void *registry, RcRegistryPosition position) {
+    assert(registry == recording && position.scene == 9 && position.op == 16 && !attempts);
+    declared++;
+    return RC_REGISTRY_OK;
+}
+static int vk_exec_clear_capture(const p_clear_tex *op, VkExecClearTexture *clear) {
+    assert(declared && recording->resource_next == 7 && recording->resource_op == 8 && !clear->target);
+    captures++;
+    if (handled && !invalid) {
+        retained = (VkTextureClearTarget){op->tex->serial, op->tex->mapping};
+        clear->target = &retained;
+    }
+    return handled;
+}
+static VkResult vk_texture_clear_allocate(VkTextureClearTarget *target, RcVmaDependency *dep) {
+    assert(target == &retained && target->serial == 101 && target->mapping == 44);
+    assert(recording->resource_next == 7 && !recording->resource_op && !cmd_lock);
+    *dep = (RcVmaDependency){.selected=1,.memory_type=0,.can_reuse=1};
+    if (stop_after_allocation) stopped = 1;
+    return ++attempts == 1 ? refusal : VK_SUCCESS;
+}
+static uint64_t vk_sync_fence_done(void) { return done; }
+static VkSyncProgressResult vk_sync_progress_wait_prior(uint64_t supplier) {
+    assert(supplier == 5 && supplier < recording->fence && !cmd_lock);
+    waits++;
+    if (wait_result != VK_SYNC_PROGRESS_COMPLETE) return wait_result;
+    done = supplier;
+    if (wait_changes_mapping) texture.mapping = 55;
+    return VK_SYNC_PROGRESS_COMPLETE;
+}
+static void vk_mem_collect(void) {
+    assert(!cmd_lock);
+    collected++;
+    relevant = done == 5 || gained_externally;
+}
+void resource_core_budget_readiness(int required, RcBudgetReadiness *out) {
+    assert(required && out);
+    *out = (RcBudgetReadiness){0};
+}
+static int resource_core_vma_dependency_ready(const RcVmaDependency *d, const RcBudgetReadiness *budget) {
+    assert(d->selected && budget);
+    return relevant;
+}
+static void vk_texture_clear_cancel(VkTextureClearTarget *target) {
+    assert(target == &retained);
+    canceled++;
+}
+typedef p_clear_tex p_copy_b2t;
+typedef VkTextureClearTarget VkTextureRestore;
+typedef void VkTexImage;
+typedef struct {VkTextureRestore *texture;const VkTexImage *image;uint64_t destination;} VkExecRestoreCopy;
+enum {RECORDING_RESOURCE_UNAVAILABLE=1};
+static int recording_failed, upload_waits, budget_waits, published, lost_destination, losing_destination, ready_after_upload;
+static int already_affordable;
+static uint64_t ready_upload;
+static int vk_exec_recording_failed(void){return recording_failed;}
+static void rt_log(const char *text,...){assert(text);}
+static int vk_exec_restore_copy_capture(VkExec *ex,const p_copy_b2t *op,VkExecRestoreCopy *copy){
+ assert(ex==recording && declared && ex->resource_op==8 && !copy->texture);
+ captures++;if(!handled)return 0;
+ retained=(VkTextureRestore){op->tex->serial,op->tex->mapping};
+ *copy=(VkExecRestoreCopy){.texture=&retained,.destination=900};return 1;
+}
+static int vk_exec_restore_copy_current(const p_copy_b2t *op,const VkExecRestoreCopy *copy){
+ assert(op->tex==&texture && copy->destination==900);return !lost_destination;
+}
+static VkResult vk_texture_restore_prepare(VkTextureRestore *input,RcVmaDependency *dep){
+ assert(input==&retained && input->mapping==44 && !recording->resource_op && recording->resource_next==7);
+ *dep=(RcVmaDependency){.selected=1,.can_reuse=1,.peak.amount[RC_BUDGET_RAM]=64};
+ if(already_affordable)dep->before=(RcBudgetReadiness){.records_available=1,.usable_mask=1u<<RC_BUDGET_RAM,
+                                                       .available.amount[RC_BUDGET_RAM]=64};
+ return ++attempts==1?refusal:VK_SUCCESS;
+}
+static int vk_texture_restore_spare_ready(void *input){assert(input==&retained);return relevant;}
+static uint64_t vk_texture_restore_upload_supplier(const VkTextureRestore *input,uint64_t after){
+ assert(input==&retained);return ready_upload>after?ready_upload:0;
+}
+static int vk_staging_prepare_wait(uint64_t upload){
+ assert(upload==ready_upload && !cmd_lock && !recording->resource_op);upload_waits++;
+ texture.mapping=55;lost_destination=losing_destination;relevant=ready_after_upload;return 1;
+}
+static VkSyncProgressResult vk_sync_progress_wait_capacity(const RcVmaDependency *dep,int (*spare)(void *),void *input){
+ assert(dep->selected && !spare(input));budget_waits++;
+ if(losing_destination){lost_destination=1;assert(spare(input));}
+ return wait_result;
+}
+static const void *vk_texture_restore_publish(VkTextureRestore *input){
+ assert(input==&retained && !recording->resource_op && recording->resource_next==7);
+ published++;if(stop_after_allocation)stopped=1;return input;
+}
+static void vk_exec_restore_copy_cancel(VkExecRestoreCopy *copy){
+ assert(copy->texture==&retained);canceled++;*copy=(VkExecRestoreCopy){0};
+}
+'''
+
+MAIN = r'''
+static Allocation match = {.type=0}, other_type = {.type=1}, custom = {.type=0,.custom_pool=1};
+static void reset(VkExec *ex) {
+    *ex = (VkExec){.fence=9, .resource_next=7};
+    recording = ex;
+    texture = (Tex){101,44};
+    done = declared = captures = attempts = waits = collected = canceled = lost = stopped = relevant = failures = 0;
+    wait_changes_mapping = stop_after_allocation = gained_externally = invalid = 0;
+    handled = 1;
+    refusal = VK_NOT_READY;
+    wait_result = VK_SYNC_PROGRESS_COMPLETE;
+    ndead = 0;
+    upload_waits=budget_waits=published=lost_destination=losing_destination=ready_after_upload=already_affordable=recording_failed=0;
+    ready_upload=0;
+}
+int main(void) {
+    VkExec ex;
+    VkExecClearTexture clear = {0};
+    const p_clear_tex op = {&texture};
+    reset(&ex);
+    dead[0] = (Dead){&match,9,16};       // current final fence cannot supply progress
+    dead[1] = (Dead){&match,8,17};       // upload prerequisite has not completed
+    dead[2] = (Dead){&other_type,7,16};  // same heap but no actual compatible block slot
+    dead[3] = (Dead){&custom,6,16};      // same memory type in an unrelated fixed pool
+    dead[4] = (Dead){&match,5,16};       // actual compatible earlier final scene
+    ndead = 5;
+    wait_changes_mapping = 1;
+    assert(prepare_ordered_clear(&ex, &op, &clear) == 1);
+    assert(wait_changes_mapping && texture.mapping == 55 && retained.mapping == 44);
+    assert(captures == 1 && attempts == 2 && waits == 1 && declared == 1 && collected == 1 && !canceled);
+    assert(ex.resource_next == 7 && !ex.resource_op);
+
+    clear = (VkExecClearTexture){0}; reset(&ex); ndead = 4;
+    if (!setjmp(terminal)) { prepare_ordered_clear(&ex, &op, &clear); assert(0); }
+    assert(failures == 1 && attempts == 1 && !waits && collected == 1 && canceled == 1);
+
+    clear = (VkExecClearTexture){0}; reset(&ex); gained_externally = 1;
+    assert(prepare_ordered_clear(&ex, &op, &clear) == 1);
+    assert(captures == 1 && attempts == 2 && collected == 1 && !waits); // relevant release raced the query
+
+    clear = (VkExecClearTexture){0}; reset(&ex); ndead = 5; wait_result = VK_SYNC_PROGRESS_STOPPED;
+    assert(prepare_ordered_clear(&ex, &op, &clear) == -1 && !clear.target);
+    assert(captures == 1 && attempts == 1 && waits == 1 && canceled == 1 && !collected);
+    clear = (VkExecClearTexture){0}; reset(&ex); refusal = VK_SUCCESS; stop_after_allocation = 1;
+    assert(prepare_ordered_clear(&ex, &op, &clear) == -1 && !clear.target && canceled == 1);
+    clear = (VkExecClearTexture){0}; reset(&ex); refusal = VK_ERROR_DEVICE_LOST;
+    assert(prepare_ordered_clear(&ex, &op, &clear) == -1 && lost && canceled == 1 && !collected);
+
+    clear = (VkExecClearTexture){0}; reset(&ex); invalid = 1;
+    assert(prepare_ordered_clear(&ex, &op, &clear) == 1 && !clear.target && !attempts);
+    reset(&ex); handled = 0;
+    assert(!prepare_ordered_clear(&ex, &op, &clear) && !clear.target && !attempts);
+    VkExecRestoreCopy copy={0};
+    reset(&ex);ready_upload=31;ready_after_upload=1;
+    assert(prepare_ordered_texture_copy(&ex,&op,&copy)==1 && captures==1 && attempts==2 && published==1);
+    assert(upload_waits==1 && !budget_waits && texture.mapping==55 && retained.mapping==44 && !recording_failed);
+    vk_exec_restore_copy_cancel(&copy);
+    reset(&ex);ready_upload=31;ready_after_upload=1;losing_destination=1;
+    assert(prepare_ordered_texture_copy(&ex,&op,&copy)==-1 && recording_failed && canceled==1 && !published && attempts==1);
+    reset(&ex);ready_upload=31;already_affordable=1;
+    if(!setjmp(terminal)){prepare_ordered_texture_copy(&ex,&op,&copy);assert(0);}
+    assert(upload_waits==1 && !ready_after_upload && attempts==1 && !published && !budget_waits && canceled==1);
+    reset(&ex);wait_result=VK_SYNC_PROGRESS_STOPPED;
+    assert(prepare_ordered_texture_copy(&ex,&op,&copy)==-1 && budget_waits==1 && canceled==1 && !published);
+    reset(&ex);losing_destination=1;
+    assert(prepare_ordered_texture_copy(&ex,&op,&copy)==-1 && budget_waits==1 && canceled==1 &&
+           attempts==1 && !published && recording_failed);
+    reset(&ex);refusal=VK_SUCCESS;stop_after_allocation=1;
+    assert(prepare_ordered_texture_copy(&ex,&op,&copy)==-1 && published==1 && canceled==1 && !copy.texture);
+    puts("ordered texture restore: exact handed staging, retained input, remap and stop cancellation passed");
+    puts("ordered clear: retained input, actual prior supplier, no-progress, cancellation and no-effect boundaries passed");
+}
+'''
+
+memory = definition(MEMORY, "uint64_t vk_mem_progress_prior(")
+prepare = definition(EXEC, "static int prepare_ordered_clear(")
+header = (ROOT / "runtime/vk_exec.h").read_text()
+types = header[header.index("typedef enum {\n    VK_EXEC_RESTORE_READY"):header.index("VkExecRestoreResult vk_exec_prepare_texture_restore(")]
+restore = EXEC[EXEC.index("static int restore_progress_ready("):EXEC.index("static VkExecDispatchResult prepare_ordered_dispatch(")]
+walk = EXEC[EXEC.index('static const op_hdr *walk(VkExec *ex,', EXEC.index(prepare)):]
+assert walk.index('exact_clear = prepare_ordered_clear') < walk.index('resource_declare_clear(ex, clear.target)')
+assert walk.index('resource_declare_clear(ex, clear.target)') < walk.index('vk_exec_clear_commit(ex, &clear)')
+assert walk.index('prepare_ordered_texture_copy(ex, a, &restored)') < walk.index('resource_declare(ex, h, step ? step->ops : 1)')
+assert walk.index('resource_declare(ex, h, step ? step->ops : 1)') < walk.index('vk_exec_restore_copy_commit(ex, a, &restored)')
+with tempfile.TemporaryDirectory() as tmp:
+    d = Path(tmp)
+    source, binary = d / 'clear_check.c', d / 'clear_check.exe'
+    source.write_text(PREFIX + memory + prepare + types + restore + MAIN)
+    cc = Path(os.environ.get("CC", "clang"))
+    env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))
+    subprocess.run([str(cc), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=undefined', '-fsanitize-trap=all', '-I', str(ROOT / 'runtime'),
+                    str(source), '-o', str(binary)], env=env, check=True)
+    subprocess.run([str(binary)], env=env, check=True)

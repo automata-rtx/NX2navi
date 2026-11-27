@@ -1,0 +1,164 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -554,6 +554,7 @@
+     VK_EXEC_HOST_INPUT_STALE,
+     VK_EXEC_HOST_INPUT_STOPPED,
+     VK_EXEC_HOST_INPUT_CAPACITY,
++    VK_EXEC_HOST_INPUT_ABSENT,
+ } VkExecHostInputResult;
+ typedef struct {
+     const uint8_t *bytes;
+@@ -566,6 +567,9 @@
+                                               uint64_t size, RcRegistryPosition, VkExecHostInputRead *);
+ VkExecHostInputResult vk_exec_host_input_finish(VkExecHostInputRead *);
+ void vk_exec_host_input_cancel(VkExecHostInputRead *);
++// Translate an NVN storage pointer from its canonical logical bytes. Only a current host import with
++// ordered, visible contents qualifies. This never represents a live mirror's native byte view.
++VkExecHostInputResult vk_exec_host_pointer_read(uint64_t address, RcRegistryPosition, uint64_t *value);
+ // Texture lock held. Bind and retain the exact physical pool provider selected by the span.
+ int vk_mem_bind_image_alias(VkImage image, uint64_t addr, uint64_t size, const VkMemSpan *selected);
+ typedef struct VkMemoryImageHold VkMemoryImageHold;
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -3955,16 +3955,16 @@
+     free(read);
+ }
+ 
+-VkExecHostInputResult vk_exec_host_input_begin(const VkMemSpanCapture *span, const VkMemSpan *selected,
++static VkExecHostInputResult host_input_begin(const VkMemSpanCapture *span, const VkMemSpan *selected,
+                                               uint64_t address, uint64_t size, RcRegistryPosition position,
+-                                              VkExecHostInputRead *out) {
++                                              VkExecHostInputRead *out, int logical_pointer) {
+     if (!out || out->opaque || out->bytes || !span || !selected || !size || size > UINT64_MAX - address ||
+         address < span->address || address - span->address >= span->size ||
+         size > span->size - (address - span->address) || !rc_registry_position_valid(position))
+         return VK_EXEC_HOST_INPUT_UNSUPPORTED;
+     if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_HOST_INPUT_STOPPED;
+     const PoolRec *pool = span->window;
+-    if (pool->kind != POOL_IMPORT || pool->smap || span->mirror_incarnation ||
++    if (pool->kind != POOL_IMPORT || (!logical_pointer && (pool->smap || span->mirror_incarnation)) ||
+         selected->alloc || nvn_gpu_only(address) ||
+         (selected->cls != VK_MCLS_HOST_CACHED && selected->cls != VK_MCLS_HOST_UNC))
+         return VK_EXEC_HOST_INPUT_UNSUPPORTED;
+@@ -3997,6 +3997,12 @@
+     return VK_EXEC_HOST_INPUT_READY;
+ }
+ 
++VkExecHostInputResult vk_exec_host_input_begin(const VkMemSpanCapture *span, const VkMemSpan *selected,
++                                              uint64_t address, uint64_t size, RcRegistryPosition position,
++                                              VkExecHostInputRead *out) {
++    return host_input_begin(span, selected, address, size, position, out, 0);
++}
++
+ VkExecHostInputResult vk_exec_host_input_finish(VkExecHostInputRead *owned) {
+     if (!owned || !owned->opaque) return VK_EXEC_HOST_INPUT_UNSUPPORTED;
+     HostInputRead *read = owned->opaque;
+@@ -4014,6 +4020,30 @@
+     *owned = (VkExecHostInputRead){0};
+ }
+ 
++
++VkExecHostInputResult vk_exec_host_pointer_read(uint64_t address, RcRegistryPosition position, uint64_t *value) {
++    if (!value || !rc_registry_position_valid(position) || sizeof *value > UINT64_MAX - address)
++        return VK_EXEC_HOST_INPUT_UNSUPPORTED;
++    if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_HOST_INPUT_STOPPED;
++    VkMemSpan selected;
++    if (!vk_mem_lookup(address, sizeof *value, &selected)) return VK_EXEC_HOST_INPUT_ABSENT;
++    if (nvn_gpu_only(address) || selected.alloc) return VK_EXEC_HOST_INPUT_UNSUPPORTED;
++    RcRegistryResult captured;
++    VkMemSpanCapture *span = span_capture_create(address, sizeof *value, &selected, 0, &captured);
++    if (!span) return host_input_result(captured);
++    // Translation consumes the logical pointer, not the raw bytes of a selected mirror descriptor. The
++    // retained import still needs exact CPU visibility of every earlier overlapping GPU producer.
++    VkExecHostInputRead input = {0};
++    VkExecHostInputResult result = host_input_begin(span, &selected, address, sizeof *value, position, &input, 1);
++    if (result == VK_EXEC_HOST_INPUT_READY) {
++        uint64_t sampled;
++        memcpy(&sampled, input.bytes, sizeof sampled);
++        result = vk_exec_host_input_finish(&input);
++        if (result == VK_EXEC_HOST_INPUT_READY) *value = sampled;
++    }
++    vk_mem_span_capture_release(&span);
++    return result;
++}
+ 
+ uint32_t vk_mem_span_input_intervals(const VkMemSpanCapture *span, uint64_t address, uint64_t size,
+                                      RcInterval **out) {
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -3274,11 +3274,9 @@
+     VkExecUniformUpdateRead update = upd_read_uniform(ex, address, sizeof *out, out);
+     if (update == VK_EXEC_UNIFORM_UPDATE_STALE) return 0;
+     if (update == VK_EXEC_UNIFORM_UPDATE_READY) return 1;
+-    // Non-inline pointer tables are still the legacy storage provider. They never retry after a claimed
+-    // inline producer loses its exact mapping or write order.
+-    VkMemSpan sp;
+-    if (vk_mem_lookup(address, sizeof *out, &sp)) memcpy(out, (const void *)(uintptr_t)address, sizeof *out);
+-    return 1;
++    if (ubo) return uniform_pointer_value(ex, b, offset, out);
++    VkExecHostInputResult proof = vk_exec_host_pointer_read(address, vk_exec_resource_position(), out);
++    return proof == VK_EXEC_HOST_INPUT_READY || proof == VK_EXEC_HOST_INPUT_ABSENT;
+ }
+ 
+ static uint64_t ptr_addr(const VkExec *ex, int st, const GfxShaderRes *r) {
+--- a/tests/indirect_span_capture_check.py
++++ b/tests/indirect_span_capture_check.py
+@@ -158,6 +158,7 @@
+     VK_EXEC_HOST_INPUT_STALE,
+     VK_EXEC_HOST_INPUT_STOPPED,
+     VK_EXEC_HOST_INPUT_CAPACITY,
++    VK_EXEC_HOST_INPUT_ABSENT,
+ } VkExecHostInputResult;
+ typedef struct {
+     const uint8_t *bytes;
+@@ -375,6 +376,28 @@
+     assert(!input.bytes&&!input.opaque&&!read_held);
+     assert(rc_registry_write_cancel(registry,later)==RC_REGISTRY_OK);
+ 
++    // The translated storage pointer needs logical bytes. A coherent current import can supply them even
++    // when the native GPU span uses a shadow or mirror, provided actual earlier GPU writes settled.
++    const uint64_t pointer_address=read-1, pointer=UINT64_C(0x64321abcde50);
++    memcpy((void *)(uintptr_t)pointer_address,&pointer,sizeof pointer);
++    uint64_t observed=0;
++    imported.smap=storage;
++    assert(vk_exec_host_input_begin(span,&selected,read,bytes,position,&input)==VK_EXEC_HOST_INPUT_UNSUPPORTED);
++    assert(vk_exec_host_pointer_read(pointer_address,position,&observed)==VK_EXEC_HOST_INPUT_READY&&observed==pointer);
++    imported.smap=NULL;
++    RcRegistryWrite authored;
++    assert(rc_registry_write_begin(registry,target,RC_REGISTRY_BUFFER,&authored)==RC_REGISTRY_OK);
++    assert(rc_registry_write_submit(registry,authored,3)==RC_REGISTRY_OK);
++    observed=1;
++    assert(vk_exec_host_pointer_read(pointer_address,position,&observed)==VK_EXEC_HOST_INPUT_BLOCKED&&observed==1);
++    assert(rc_registry_write_complete(registry,authored,0)==RC_REGISTRY_OK);
++    assert(vk_exec_host_pointer_read(pointer_address,position,&observed)==VK_EXEC_HOST_INPUT_BLOCKED&&observed==1);
++    uint64_t changed=pointer^UINT64_C(0x0000010000000000);
++    memcpy((void *)(uintptr_t)pointer_address,&changed,sizeof changed);
++    assert(rc_registry_reconcile_cpu(registry,target)==RC_REGISTRY_OK);
++    assert(vk_exec_host_pointer_read(pointer_address,position,&observed)==VK_EXEC_HOST_INPUT_READY&&observed==changed);
++    assert(!read_held&&!registry->active_gpu_captures);
++
+     assert(vk_exec_host_input_begin(span,&selected,read,bytes,position,&input)==VK_EXEC_HOST_INPUT_READY);
+     RcRegistryWrite arriving;
+     assert(rc_registry_write_begin(registry,target,RC_REGISTRY_BUFFER,&arriving)==RC_REGISTRY_OK);
+@@ -397,6 +420,8 @@
+     assert(vk_exec_host_input_finish(&input)==VK_EXEC_HOST_INPUT_STALE);
+     assert(vk_exec_host_input_begin(span,&selected,read,bytes,position,&input)==VK_EXEC_HOST_INPUT_STALE);
+     assert(!input.bytes&&!input.opaque&&!read_held&&!registry->active_gpu_captures);
++    assert(vk_exec_host_pointer_read(pointer_address,position,&observed)==VK_EXEC_HOST_INPUT_STALE&&observed==changed);
++    assert(vk_exec_host_pointer_read(address-8,position,&observed)==VK_EXEC_HOST_INPUT_ABSENT&&observed==changed);
+     vk_mem_span_capture_release(&span);
+     mem_backing_release(&imported.host_backing);
+     assert(!host_captures&&imported.refs==1);
+@@ -543,8 +568,11 @@
+     assert(!vk_mem_span_take_input_provider(&inputs[0]).pool&&inputs[0]); // Cannot adopt before record validation.
+     for(int i=1;i<24;i++)vk_mem_span_capture_release(&inputs[i]);
+     assert(rc_backing_map_replace(pool_backings,window.map,address+2*page,page,physical.backing,page*3)==RC_BACKING_OK);
++    int before_record=lookups;
+     assert(vk_mem_span_record_input(inputs[0],&exact));
+-    assert(lookups==25); // Exact record path never resolves guest VA again.
++    assert(lookups==before_record); // Exact record path never resolves guest VA again.
++    uint64_t device_value=42;
++    assert(vk_exec_host_pointer_read(args,position,&device_value)==VK_EXEC_HOST_INPUT_UNSUPPORTED&&device_value==42);
+     VkMemInputProvider native=vk_mem_span_take_input_provider(&inputs[0]);
+     assert(!inputs[0]&&native.pool==&physical&&!native.mirror_incarnation&&physical.refs==2&&window.refs==1);
+     vk_mem_input_provider_release(native);

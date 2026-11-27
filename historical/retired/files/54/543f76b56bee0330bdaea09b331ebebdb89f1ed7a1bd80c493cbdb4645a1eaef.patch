@@ -1,0 +1,397 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -2054,8 +2054,16 @@
+     if (vk_exec_recording_failed()) return;
+     vkCmdClearAttachments(ex->cb, 1, a, 1, &cr);
+     ex->bc_written_mask |= ex->bc_target_mask & bit;
+-    if (target && !resource_attachment_written(ex, slot))
+-        clear_image_fragment(target, cr.rect, cr.layerCount, a->aspectMask);
++    int written = target && resource_attachment_written(ex, slot);
++    if (target && !written) clear_image_fragment(target, cr.rect, cr.layerCount, a->aspectMask);
++    if (slot == 8 && ex->depth.format == VK_FORMAT_D32_SFLOAT && ex->depth.width == 128 &&
++        ex->depth.height == 128 && cr.rect.extent.width <= 16 && cr.rect.extent.height <= 16 &&
++        cfg_bool("NX2NAVI_PARTIAL_ATTACHMENT_LOAD_TRACE"))
++        rt_log("vk: partial D32 real clear scene %llu op %llu rectangle %d,%d %ux%u selected %p target %p "
++               "mask %#x full projection %d",
++            (unsigned long long)ex->fence, (unsigned long long)ex->resource_op,
++            cr.rect.offset.x, cr.rect.offset.y, cr.rect.extent.width, cr.rect.extent.height,
++            (void *)ex->depth.image, (void *)target, ex->target_binding_mask, written);
+     ex->recorded++;
+     ex->fb_dirty |= bit;
+ }
+@@ -2102,6 +2110,32 @@
+              !clear_identity_view(other, j == 8 ? &rt->dview : &rt->cview[j])))) return NULL;
+     }
+     return t;
++}
++
++
++static int partial_depth_trace(const VkExec *ex, const op_hdr *op) {
++    const tex_t *t = ex->rt.depth;
++    return op->op == OP_CLEAR_DS && t && t->d.format == NVN_FORMAT_DEPTH32F &&
++        t->d.width == 128 && t->d.height == 128 && ex->has_scissor &&
++        ex->scissor.w > 0 && ex->scissor.h > 0 && ex->scissor.w <= 16 && ex->scissor.h <= 16 &&
++        cfg_bool("NX2NAVI_PARTIAL_ATTACHMENT_LOAD_TRACE");
++}
++
++static void partial_depth_route(const VkExec *ex, const op_hdr *op, const char *where, int slot) {
++    if (!partial_depth_trace(ex, op)) return;
++    const tex_t *t = ex->rt.depth;
++    const view_t *v = &ex->rt.dview;
++    rt_log("vk: partial D32 route %s scene %llu operation %llu selected %d cb %p worker %p pass %d resolved %d "
++           "disabled %d scissor %d,%d,%d,%d texture %llu %#llx+%#llx target %d levels %d depth %d samples %d "
++           "view %d target %d/%d levels %d/%d+%d layers %d/%d+%d format %d/%d dsmode %d/%d",
++        where, (unsigned long long)ex->fence,
++        (unsigned long long)(ex->resource_op ? ex->resource_op : ex->resource_next + 1), slot,
++        (void *)ex->cb, (void *)rw_chunk, ex->in_pass, ex->rt_resolved, ex->render_disabled,
++        ex->scissor.x, ex->scissor.y, ex->scissor.w, ex->scissor.h,
++        (unsigned long long)t->serial, (unsigned long long)(uintptr_t)t->mem, (unsigned long long)t->L.size,
++        t->d.target, t->d.levels, t->d.depth, t->d.samples, ex->rt.has_dview, v->set_target, v->target,
++        v->set_levels, v->base_level, v->nlevels, v->set_layers, v->min_layer, v->nlayers,
++        v->set_format, v->format, v->set_dsmode, v->dsmode);
+ }
+ 
+ static int partial_clear_slot(const VkExec *ex, const op_hdr *op) {
+@@ -4533,7 +4567,9 @@
+             o = (const op_hdr *)(uintptr_t)((const p_jump *)a)->target;
+             continue;
+         }
+-        if (partial_clear_slot(ex, o) >= 0 ||
++        const int clear_slot = partial_clear_slot(ex, o);
++        partial_depth_route(ex, o, "group-front", clear_slot);
++        if (clear_slot >= 0 ||
+             (o->op == OP_CLEAR_DS && o->size >= sizeof *o + sizeof(p_clear_ds) && depth_clear_alias_destination(ex, a))) {
+             end = o;
+             break;
+@@ -5020,6 +5056,10 @@
+     image_write_input_position(ex);
+     VkTextureAliasFailure failure = {0};
+     const int captured = vk_texture_alias_target_capture(target, view, &load->seed, 1, &failure);
++    if (partial_depth_trace(ex, op))
++        rt_log("vk: partial D32 original input scene %llu op %llu captured %d phase %d status %d seed %p",
++            (unsigned long long)ex->fence, (unsigned long long)ex->resource_op, captured,
++            failure.phase, failure.status, (void *)load->seed);
+     VkExecPreparationFailure refusal = {
+         .owner = VK_EXEC_PREPARATION_IMAGE, .reason = VK_EXEC_PREPARATION_ATTACHMENT,
+         .result = VK_EXEC_GRAPHICS_UNAVAILABLE, .role = slot == 8 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+@@ -5058,6 +5098,10 @@
+             graphics_preparation_unavailable(ex, op->op, VK_EXEC_GRAPHICS_UNAVAILABLE, &refusal,
+                                              "required partial attachment clear LOAD unavailable");
+     }
++    if (partial_depth_trace(ex, op))
++        rt_log("vk: partial D32 admission scene %llu op %llu ready %d pass %p seed %p",
++            (unsigned long long)ex->fence, (unsigned long long)ex->resource_op, ready,
++            (void *)load->pass, (void *)load->seed);
+     ex->resource_op = 0;
+     return ready;
+ }
+@@ -5690,6 +5734,7 @@
+         }
+         AttachmentClearLoad clear_load = {0};
+         const int clear_slot = partial_clear_slot(ex, h);
++        partial_depth_route(ex, h, "walk", clear_slot);
+         if (clear_slot >= 0) {
+             if (step && (step->ops != 1 || step->opcode != h->op))
+                 rt_fatal("vk: partial attachment clear requires one replay operation");
+@@ -5863,7 +5908,13 @@
+             } else if (h->op == OP_COPY_B2B) {
+                 if (!vk_exec_recording_failed()) op_one(ex, h);
+             } else if (clear_load.pass) {
+-                if (vk_exec_graphics_pass_activate(ex, clear_load.pass)) op_one(ex, h);
++                const int activated = vk_exec_graphics_pass_activate(ex, clear_load.pass);
++                if (partial_depth_trace(ex, h))
++                    rt_log("vk: partial D32 activation scene %llu op %llu activated %d depth %p mask %#x authored %d preserved %d",
++                        (unsigned long long)ex->fence, (unsigned long long)ex->resource_op, activated,
++                        (void *)ex->depth.image, ex->target_binding_mask, ex->depth.img ? ex->depth.img->gpu_owned : -1,
++                        ex->depth.img ? ex->depth.img->preserve_pool_bytes : -1);
++                if (activated) op_one(ex, h);
+                 else if (!vk_sync_stopping() && !vk_device_is_lost())
+                     vk_exec_required_graphics_unavailable(ex, h->op, "partial clear LOAD receipt changed before issue");
+                 attachment_clear_load_cancel(&clear_load);
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -4907,7 +4907,17 @@
+ 
+ static void texture_source_report_locked(int logical) {
+     const Tex *e = texture_source_entry_locked(vk_texture_pool_slot_locked(vk_exec_texture_pool(), logical));
+-    if (!e) return;
++    if (!e) {
++        rt_log("vk: refused canonical source logical %d no exact canonical material in current selection", logical);
++        return;
++    }
++    const RcRegistryPosition first = e->source_refusal_position;
++    rt_log("vk: refused canonical source logical %d first %llu/%llu authority-current %llu mapping-current %d "
++           "lease-current %d blocked %d failure-mask %x",
++        logical, (unsigned long long)first.scene, (unsigned long long)first.ordinal,
++        (unsigned long long)rc_registry_authority_epoch(rc_registry_runtime()),
++        source_mapping_domain_current(e), e->source_mapping && mem_backing_current(e->source_mapping->lease),
++        e->source_blocked, e->source_snapshot_mismatch);
+     static const char *const stages[] = {"unclassified", "mapping acquisition", "operation effects", "registry authority",
+         "host write tracking", "observation race", "snapshot capacity", "snapshot mapping", "snapshot changed",
+         "snapshot commit", "no snapshot", "required restoration", "binding permission", "upload unavailable"};
+@@ -9082,9 +9092,18 @@
+                                      VkTextureAliasFailure *failure) {
+     if (!t) return 0;
+     const int depth = vk_texture_alias_depth_clear_candidate(t);
+-    if (!image_alias_target_view_supported(t, view, depth)) return 0;
++    const int trace = t->d.format == NVN_FORMAT_DEPTH32F && t->d.width == 128 && t->d.height == 128 &&
++        cfg_bool("NX2NAVI_PARTIAL_ATTACHMENT_LOAD_TRACE");
++    if (!image_alias_target_view_supported(t, view, depth)) {
++        if (trace) rt_log("vk: partial D32 input has no supported attachment view, candidate %d", depth);
++        return 0;
++    }
+     NVNcopyRegion full = {0, 0, 0, t->d.width, t->d.height, 1};
+-    if (!depth && !vk_texture_alias_region_transfer(t, NULL, &full)) return 0;
++    if (!depth && !vk_texture_alias_region_transfer(t, NULL, &full)) {
++        if (trace) rt_log("vk: partial D32 input has no supported attachment recipe target %d levels %d samples %d",
++            t->d.target, t->d.levels, t->d.samples);
++        return 0;
++    }
+     RcRegistryPosition read = vk_exec_resource_position();
+     if (!rc_registry_position_valid(read)) return 0;
+     lock();
+@@ -9092,7 +9111,10 @@
+     make_key(t, &key);
+     Tex *e = nvn_hm_get(&by_key, &key);
+     if (e && e->t.serial == t->serial && !e->released && !e->superseded && !e->overwritten &&
+-        image_alias_whole_load_current(e, read)) { unlock(); return 0; }
++        image_alias_whole_load_current(e, read)) {
++        if (trace) rt_log("vk: partial D32 original LOAD already fully current, image %p", (void *)e->pub.image);
++        unlock(); return 0;
++    }
+     VkMemSpan span;
+     RcInterval *intervals = NULL;
+     uint32_t count = vk_mem_lookup((uintptr_t)t->mem, t->L.size, &span) ?
+@@ -9106,6 +9128,16 @@
+     RcRegistryResult raw = RC_REGISTRY_OK;
+     if (count && !projected && (!e || needs_seed))
+         raw = vk_mem_image_alias_baseline_capture((uintptr_t)t->mem, t->L.size, intervals, count, read, &baseline);
++    if (trace)
++        rt_log("vk: partial D32 source eligibility read %llu/%llu selected serial %llu entry %p entry serial %llu "
++               "native %p preserved %d GPU %d projected %d owner %d needs-seed %d raw status %d baseline %p "
++               "mapping count %u first %llu/%llu offset %#llx size %#llx",
++            (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++            (unsigned long long)t->serial, (void *)e, (unsigned long long)(e ? e->t.serial : 0),
++            (void *)(e ? e->pub.image : VK_NULL_HANDLE), e ? e->pub.preserve_pool_bytes : 0,
++            e ? e->pub.gpu_owned : 0, projected, e ? !!e->alias_fragment_owner : 0, needs_seed, raw,
++            (void *)baseline, count, (unsigned long long)mapped.mapping, (unsigned long long)mapped.range.backing,
++            (unsigned long long)mapped.range.offset, (unsigned long long)mapped.range.size);
+     free(intervals);
+     if (raw != RC_REGISTRY_OK || (needs_seed && !projected && !baseline)) {
+         vk_mem_image_alias_baseline_release(&baseline);
+@@ -10732,6 +10764,17 @@
+     image->image = expected;
+     slot_result_view(slot, entry, view, has_view);
+     return 1;
++}
++
++int vk_texture_alias_probe_exact_state(const tex_t *texture, VkTexImage *out) {
++    TexKey key;
++    make_key(texture, &key);
++    lock();
++    const Tex *entry = nvn_hm_get(&by_key, &key);
++    const int exact = entry && entry->t.serial == texture->serial && entry->pub.image;
++    if (exact) *out = entry->pub;
++    unlock();
++    return exact;
+ }
+ 
+ VkImage vk_texture_alias_probe_receiver_image(const tex_t *texture) {
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -12558,6 +12558,7 @@
+                 VkTextureAliasFailure alias_failure = {0};
+                 VkTextureSampleStatus status = restoring ? VK_TEXTURE_SAMPLE_PREPARE :
+                     graphics_select_sample_locked(logical, flags, &sample, &alias, &alias_shape, &alias_failure);
++                const VkTextureSampleStatus selected_status = status;
+                 const int historical = sample.historical;
+                 if (status == VK_TEXTURE_SAMPLE_UNAVAILABLE) {
+                     VkExecGraphicsResult result = ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+@@ -12608,8 +12609,23 @@
+                 }
+                 if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED || status == VK_TEXTURE_SAMPLE_GONE ||
+                     status == VK_TEXTURE_SAMPLE_UNAVAILABLE) {
+-                    if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED &&
+-                        graphics_sample_wait(ex, logical, attempted, pending)) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                    if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED) {
++                        const int parked = graphics_sample_wait(ex, logical, attempted, pending);
++                        if (ordered && cfg_bool("NX2NAVI_PARTIAL_ATTACHMENT_LOAD_TRACE")) {
++                            const RcRegistryPosition read = vk_exec_resource_position();
++                            rt_log("vk: ordinary sample order read %llu/%llu initial %d required %d parked %d last-attempt %llu/%llu "
++                                   "program %llu stage %d binding %u member %d logical %d handle %#llx "
++                                   "registration %llu native slot %d held image %p",
++                                (unsigned long long)read.scene, (unsigned long long)read.ordinal, selected_status, status,
++                                parked, (unsigned long long)attempted.scene, (unsigned long long)attempted.ordinal,
++                                (unsigned long long)(ex->prog ? ex->prog->serial : 0),
++                                nvn_stage, resource->binding, k, logical, (unsigned long long)handle,
++                                (unsigned long long)sample.registration, sample.native_slot,
++                                (void *)(sample.image ? sample.image->image : VK_NULL_HANDLE));
++                            vk_texture_registration_report_unavailable(logical);
++                        }
++                        if (parked) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                    }
+                     return graphics_sample_failure(draw, ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED,
+                         status == VK_TEXTURE_SAMPLE_GONE ? VK_EXEC_PREPARATION_MAPPING :
+                         status == VK_TEXTURE_SAMPLE_UNAVAILABLE ? VK_EXEC_PREPARATION_PLACEMENT : VK_EXEC_PREPARATION_ORDER,
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2580,7 +2580,150 @@
+     return 0;
+ }
+ 
++int vk_texture_alias_probe_exact_state(const tex_t *, VkTexImage *);
++
++static int test_partial_protected_depth_clear(const GfxBackend *b, uint8_t *guest) {
++    enum { PAGE = 0x10000, SIDE = 128, PIXELS = SIDE * SIDE, BYTES = PIXELS * 4,
++           CLEAR_SIDE = 16, GUARD = 16, RAW_BYTES = BYTES + 2 * GUARD };
++    const uint32_t color_bits = UINT32_C(0x801e0380);
++    const uint32_t depth_clear_bits = UINT32_C(0x3f800000);
++    pool_t physical = {.magic = NVN_POOL_MAGIC, .flags = 0x18c, .size = 4 * PAGE,
++        .mem = (uint8_t *)(uintptr_t)RT_GPU_VA_BASE, .game_mem = guest + 0xa00000};
++    pool_t mapped = {.magic = NVN_POOL_MAGIC, .flags = 0x2a1, .size = 4 * PAGE, .span = 4 * PAGE,
++        .mem = (uint8_t *)(uintptr_t)(RT_GPU_VA_BASE + 4 * PAGE)};
++    pool_t imported = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .size = 0x100000,
++        .mem = guest + 0xc00000, .game_mem = guest + 0xc00000};
++    CHECK(b->pool_init(&physical, &physical) && b->pool_init(&mapped, &mapped) && b->pool_init(&imported, &imported),
++        "independent real physical, virtual and host-visible depth probe pools");
++    const nvn_mapping_t map = {(const NVNmemoryPool *)(const void *)&physical, 0, 0, 4 * PAGE};
++    CHECK(b->pool_map_virtual(&mapped, 1, &map) && (!vk_mirror_on || vk_mem_mirror_probe((uintptr_t)imported.mem)),
++        "genuine exact normalized raw pool and independent retained transfer/readback staging");
++
++    tex_t depth, peer;
++    init_tex(&depth, &mapped, PAGE, NVN_FORMAT_DEPTH32F);
++    depth.serial = nvn_new_serial();
++    depth.d.width = depth.d.height = SIDE;
++    depth.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
++    nvn_tex_layout(&depth.d, &depth.L);
++    init_tex(&peer, &imported, 0x90000, NVN_FORMAT_R11G11B10F);
++    peer.serial = nvn_new_serial();
++    peer.d.width = peer.d.height = SIDE;
++    nvn_tex_layout(&peer.d, &peer.L);
++    CHECK(depth.L.size == BYTES && peer.L.size == BYTES && !vk_texture_alias_probe_receiver_image(&depth),
++        "depth bytes fully defined by exact stock-sized 128x128 D32 layout before any native placement");
++
++    uint8_t *upload = imported.mem + 0x10000;
++    uint32_t *read_depth = (uint32_t *)(void *)(imported.mem + 0x30000);
++    uint32_t *read_peer = (uint32_t *)(void *)(imported.mem + 0x50000);
++    uint8_t *guard_bytes = imported.mem + 0x70000;
++    uint32_t initial[PIXELS];
++    uint8_t raw_expected[RAW_BYTES];
++    for (unsigned y = 0; y < SIDE; ++y)
++        for (unsigned x = 0; x < SIDE; ++x) {
++            float depth_value = 0.125f + (float)((7 * x + 11 * y) & 31) / 64;
++            memcpy(&initial[y * SIDE + x], &depth_value, sizeof depth_value);
++        }
++    memset(upload - GUARD, 0x59, GUARD);
++    memset(upload + BYTES, 0x71, GUARD);
++    CHECK(!nvn_swizzle(&depth.d, 0, 0, initial, SIDE * 4, upload),
++        "authored varying nonzero depth enters the real block-linear format");
++    memcpy(raw_expected, upload - GUARD, RAW_BYTES);
++    b->guest_written((uintptr_t)upload - GUARD, RAW_BYTES);
++
++    const p_copy_b2b seed = {(uintptr_t)upload - GUARD, (uintptr_t)depth.mem - GUARD, RAW_BYTES};
++    _Alignas(8) uint8_t stream[4096];
++    uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_COPY_B2B, &seed, sizeof seed);
++    vk_exec_buffer_transfer_probe_arm(1);
++    CHECK(xf_submit(b, stream, next), "completed normal typed B2B writes actual depth layout and guards into GPU-only memory");
++    const VkBufferTransferProbeStats written = vk_exec_buffer_transfer_probe_stats();
++    vk_exec_buffer_transfer_probe_arm(0);
++    CHECK(written.copies == 1 && written.bytes == RAW_BYTES && !written.partial,
++        "actual raw producer interval has complete native handoff");
++    memset(upload - GUARD, 0x26, RAW_BYTES);
++    b->guest_written((uintptr_t)upload - GUARD, RAW_BYTES);
++
++    const NVNcopyRegion full = {0, 0, 0, SIDE, SIDE, 1};
++    const p_clear_tex color = {.tex = &peer, .r = full, .mask = 0xf, .c.f = {0.5f, 1.0f, 2.0f, 1.0f}};
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_CLEAR_TEX, &color, sizeof color);
++    CHECK(xf_submit(b, stream, next), "independent real peer color GPU contents before partial depth clear");
++    const VkImage color_image = vk_texture_alias_probe_receiver_image(&peer);
++    CHECK(color_image && !vk_texture_alias_probe_receiver_image(&depth), "peer initialized while protected raw depth is still cold");
++
++    const p_set_rt targets = {.n = 1, .color = {&peer}, .has_cview = {1}, .depth = &depth, .has_dview = 1,
++        .dview = {.set_levels = 1, .set_layers = 1}};
++    const p_scissor scissor = {0, 0, CLEAR_SIDE, CLEAR_SIDE};
++    const p_clear_ds clear = {.depth = 1.0f, .depth_mask = 1};
++    const p_set_rt none = {0};
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_SET_RT, &targets, sizeof targets);
++    next = put(next, OP_SCISSOR, &scissor, sizeof scissor);
++    next = put(next, OP_CLEAR_DS, &clear, sizeof clear);
++    next = put(next, OP_SET_RT, &none, sizeof none);
++    CHECK(xf_submit(b, stream, next), "actual guest partial depth-only ClearDepthStencil completes");
++    const VkImage depth_image = vk_texture_alias_probe_receiver_image(&depth);
++    VkTexImage depth_native = {0};
++    const int exact = vk_texture_alias_probe_exact_state(&depth, &depth_native);
++    const VkImage peer_after = vk_texture_alias_probe_receiver_image(&peer);
++    printf("probe-vkexec: protected D32 state exact %d selected %p actual %p peer-before %p peer-after %p "
++           "format %d aspect %#x bound %d authored %d raw-policy %d\n", exact, (void *)depth_image,
++           (void *)depth_native.image, (void *)color_image, (void *)peer_after, depth_native.format,
++           depth_native.aspect, depth_native.bound, depth_native.gpu_owned, depth_native.preserve_pool_bytes);
++    CHECK(exact && depth_image && depth_native.image == depth_image && depth_image != color_image,
++        "actual exact independently selected D32 identity");
++    CHECK(depth_native.format == VK_FORMAT_D32_SFLOAT && depth_native.aspect == VK_IMAGE_ASPECT_DEPTH_BIT &&
++          !depth_native.bound && depth_native.gpu_owned,
++        "the actual partially cleared depth owner has exact aspect, native format and independent backing");
++    CHECK(peer_after == color_image, "partial depth write preserved the originally selected independent color image");
++
++    memset(read_depth, 0xac, BYTES);
++    memset(read_peer, 0xac, BYTES);
++    b->guest_written((uintptr_t)read_depth, BYTES);
++    b->guest_written((uintptr_t)read_peer, BYTES);
++    const p_copy_b2t depth_read = {.src = (uintptr_t)read_depth, .tex = &depth, .r = full};
++    const p_copy_b2t color_read = {.src = (uintptr_t)read_peer, .tex = &peer, .r = full};
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_COPY_T2B, &depth_read, sizeof depth_read);
++    next = put(next, OP_COPY_T2B, &color_read, sizeof color_read);
++    CHECK(xf_submit(b, stream, next), "actual protected depth/native color copies complete");
++    b->guest_read((uintptr_t)read_depth, BYTES);
++    b->guest_read((uintptr_t)read_peer, BYTES);
++    unsigned changed = 0;
++    for (unsigned y = 0; y < SIDE; ++y) for (unsigned x = 0; x < SIDE; ++x) {
++        const unsigned i = y * SIDE + x;
++        const uint32_t expected = x < CLEAR_SIDE && y < CLEAR_SIDE ? depth_clear_bits : initial[i];
++        CHECK(read_depth[i] == expected && read_peer[i] == color_bits,
++            "actual depth/color pixel %u,%u got %08x/%08x expected %08x/%08x",
++            x,y,read_depth[i],read_peer[i],expected,color_bits);
++        changed += read_depth[i] != initial[i];
++    }
++    CHECK(changed == CLEAR_SIDE * CLEAR_SIDE, "exact partial depth footprint only");
++
++    const p_copy_b2b low = {seed.dst, (uintptr_t)guard_bytes, GUARD};
++    const p_copy_b2b high = {(uintptr_t)depth.mem + BYTES, (uintptr_t)(guard_bytes + GUARD), GUARD};
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_COPY_B2B, &low, sizeof low);
++    next = put(next, OP_COPY_B2B, &high, sizeof high);
++    CHECK(xf_submit(b, stream, next), "actual independent untouched device padding guards read back");
++    b->guest_read((uintptr_t)guard_bytes, 2 * GUARD);
++    CHECK(!memcmp(guard_bytes, raw_expected, GUARD) &&
++          !memcmp(guard_bytes + GUARD, raw_expected + BYTES + GUARD, GUARD),
++        "both exact physical prefix and suffix guards remain intact");
++    printf("probe-vkexec: protected partial D32 VkImage %p changed %u of %u exact depth pixels, "
++           "preserved %u peer color pixels VkImage %p and %u RAW guard bytes\n",
++           (void *)depth_image,changed,PIXELS,PIXELS,(void *)color_image,2*GUARD);
++    b->texture_release(&peer);
++    b->texture_release(&depth);
++    b->finish();
++    b->pool_fini(&imported);
++    b->pool_fini(&mapped);
++    b->pool_fini(&physical);
++    return 0;
++}
++
+ static int test_current_image_alias(const GfxBackend *b, uint8_t *guest, int mode) {
++    if (mode == 28) return test_partial_protected_depth_clear(b, guest);
+     int canceled_load = mode == 9 || mode == 13;
+     const int dormant_load = mode == 16;
+     const int mrt_load = mode == 15;
+@@ -3194,7 +3337,7 @@
+     const char *alias_setting = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS");
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+-    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 22);
++    const int current_alias_only = alias_end && !*alias_end && ((current_alias >= 1 && current_alias <= 22) || current_alias == 28);
+     if (current_alias_only && current_alias == 20) {
+         bad = test_current_bound_d32_alias(b, guest);
+     } else if (current_alias_only) {

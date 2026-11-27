@@ -1,0 +1,5 @@
+diagnostic-next7-ordered-uniform-producer/archive-overlay/runtime/resource_core_registry.c	files/77/77d24e12fa41e3fc9a9e3b9e3b80debd55689a928189245ce9b227c969501871.c
+diagnostic-next7-ordered-uniform-producer/archive-overlay/runtime/resource_core_registry.h	files/c1/c1e3842590d01f0bf4c74afa650b79bdd6379b808096e88c84392ff157c1be5a.h
+diagnostic-next7-ordered-uniform-producer/archive-overlay/runtime/vk.h	files/b4/b407a05cdbd4c2f6f3014f9cbdabf68986a477152ae8cb9c59dd8d59aae27b55.h
+diagnostic-next7-ordered-uniform-producer/archive-overlay/runtime/vk_usnap.c	files/c0/c0448e24c03013fc5b5db154a35df99f480838d69d4c8050ddc17444748bca97.c
+diagnostic-next7-ordered-uniform-producer/probe-only.patch	files/78/785f97b94fad400f869a167a005b733edee1def34cda16778af53dbb5ca8f6d3.patch

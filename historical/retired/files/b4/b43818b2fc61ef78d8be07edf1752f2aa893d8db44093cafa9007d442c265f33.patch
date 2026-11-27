@@ -1,0 +1,253 @@
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -638,6 +638,11 @@
+ typedef void (*VkExecEffectEmit)(void *, uint64_t, uint64_t, RcRegistryWriterKind);
+ int vk_exec_xfer_effects(VkExec *, uint32_t opcode, const void *payload, VkExecEffectEmit emit, void *context);
+ typedef struct VkExecBufferTransfer VkExecBufferTransfer;
++typedef struct {
++    uint64_t copies, clears, legs, bytes, partial, mirror_twin;
++} VkBufferTransferProbeStats;
++void vk_exec_buffer_transfer_probe_arm(int arm);
++VkBufferTransferProbeStats vk_exec_buffer_transfer_probe_stats(void);
+ struct ResourceCommandEffects;
+ RcRegistryResult vk_exec_buffer_transfer_prepare(uint32_t opcode, const void *payload, VkExecBufferTransfer **);
+ RcRegistryResult vk_exec_buffer_transfer_declare(const VkExecBufferTransfer *, struct ResourceCommandEffects *);
+--- a/runtime/vk_exec_xfer.c
++++ b/runtime/vk_exec_xfer.c
+@@ -1570,6 +1570,26 @@
+     int stop, missing, recorded;
+ };
+ 
++static int buffer_transfer_probe;
++static VkBufferTransferProbeStats buffer_transfer_stats;
++
++void vk_exec_buffer_transfer_probe_arm(int arm) {
++    // Only the native probe enables these counters, at a fence after all preceding probe copies.
++    if (arm) buffer_transfer_stats = (VkBufferTransferProbeStats){0};
++    __atomic_store_n(&buffer_transfer_probe, arm, __ATOMIC_RELEASE);
++}
++
++VkBufferTransferProbeStats vk_exec_buffer_transfer_probe_stats(void) {
++    return (VkBufferTransferProbeStats){
++        .copies=__atomic_load_n(&buffer_transfer_stats.copies,__ATOMIC_RELAXED),
++        .clears=__atomic_load_n(&buffer_transfer_stats.clears,__ATOMIC_RELAXED),
++        .legs=__atomic_load_n(&buffer_transfer_stats.legs,__ATOMIC_RELAXED),
++        .bytes=__atomic_load_n(&buffer_transfer_stats.bytes,__ATOMIC_RELAXED),
++        .partial=__atomic_load_n(&buffer_transfer_stats.partial,__ATOMIC_RELAXED),
++        .mirror_twin=__atomic_load_n(&buffer_transfer_stats.mirror_twin,__ATOMIC_RELAXED),
++    };
++}
++
+ static void buffer_transfer_leg_release(BufferTransferLeg *leg) {
+     vk_mem_span_capture_release(&leg->source_hold);
+     vk_mem_span_capture_release(&leg->destination_hold);
+@@ -1737,6 +1757,8 @@
+         }
+     }
+     transfer->recorded = 1;
++    int probe = __atomic_load_n(&buffer_transfer_probe, __ATOMIC_ACQUIRE);
++    uint64_t bytes = 0, twins = 0;
+     vk_gpu_gap_note(copy ? VK_GAP_COPY_B2B : VK_GAP_CLEAR_BUF, transfer->size);
+     if (transfer->count) {
+         vk_exec_pass_end(ex);
+@@ -1760,6 +1782,7 @@
+             VkBuffer twin = vk_mem_guest_twin(&leg->destination);
+             if (twin) {
+                 vkCmdFillBuffer(ex->cb, twin, leg->destination.offset, leg->size, transfer->value);
++                if (probe) twins++;
+                 ex->recorded++;
+             }
+         }
+@@ -1769,7 +1792,16 @@
+         vk_completion_add_owned(ex->fence, guest_written_cb, guest_written_cancel, write);
+         vk_mem_gpu_wrote(&leg->destination, leg->size);
+         vk_mem_count(leg->destination.cls, VK_MUSE_GPU_WRITE, leg->size);
++        if (probe) bytes += leg->size;
+         ex->recorded++;
++    }
++    if (probe) {
++        uint64_t *commands = copy ? &buffer_transfer_stats.copies : &buffer_transfer_stats.clears;
++        __atomic_fetch_add(commands, 1, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&buffer_transfer_stats.legs, transfer->count, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&buffer_transfer_stats.bytes, bytes, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&buffer_transfer_stats.partial, bytes < transfer->size, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&buffer_transfer_stats.mirror_twin, twins, __ATOMIC_RELAXED);
+     }
+     resource_effects_buffers_commit();
+     if (transfer->stop == BUFFER_TRANSFER_OVERLAP)
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -895,6 +895,97 @@
+     b->pool_fini(&cpu);
+     b->pool_fini(&phys);
+     *bytes = 64 + 64 + 32 * 32 * 4;
++    return 0;
++}
++
++// The source and destination cross different mapping boundaries. Stop at a real source hole without touching the tail.
++static int test_segmented_buffer_transfer(const GfxBackend *b, uint8_t *guest) {
++    enum { PAGE = 0x10000 };
++    const uint64_t a = RT_GPU_VA_BASE, c = a + 4*PAGE, sv = c + 4*PAGE, dv = sv + 3*PAGE;
++    pool_t physical[2] = {
++        {.magic=NVN_POOL_MAGIC, .flags=0x189, .mem=(uint8_t *)(uintptr_t)a, .size=4*PAGE, .game_mem=guest+0xA00000},
++        {.magic=NVN_POOL_MAGIC, .flags=0x189, .mem=(uint8_t *)(uintptr_t)c, .size=4*PAGE, .game_mem=guest+0xB00000},
++    };
++    pool_t windows[2] = {
++        {.magic=NVN_POOL_MAGIC, .flags=0x2a1, .mem=(uint8_t *)(uintptr_t)sv, .size=3*PAGE, .span=3*PAGE},
++        {.magic=NVN_POOL_MAGIC, .flags=0x2a1, .mem=(uint8_t *)(uintptr_t)dv, .size=3*PAGE, .span=3*PAGE},
++    };
++    pool_t cpu = {.magic=NVN_POOL_MAGIC, .flags=0x22, .mem=guest+0xC00000, .size=0x100000, .game_mem=guest+0xC00000};
++    CHECK(b->pool_init(&cpu,&cpu), "imported transfer result pool");
++    for (int i=0;i<2;i++) {
++        CHECK(b->pool_init(&physical[i],&physical[i]), "physical transfer pool %d", i);
++        CHECK(b->pool_init(&windows[i],&windows[i]), "virtual transfer window %d", i);
++    }
++    if (vk_mirror_on) CHECK(vk_mem_mirror_probe((uintptr_t)cpu.mem), "installed transfer result mirror");
++    const NVNmemoryPool *pa = (const NVNmemoryPool *)(const void *)&physical[0];
++    const NVNmemoryPool *pc = (const NVNmemoryPool *)(const void *)&physical[1];
++    const nvn_mapping_t source[] = {{pa,0,0,PAGE},{pc,0,PAGE,PAGE}};
++    const nvn_mapping_t destination[] = {{pa,2*PAGE,0,PAGE},{pc,2*PAGE,PAGE,PAGE},{pa,3*PAGE,2*PAGE,PAGE}};
++    CHECK(b->pool_map_virtual(&windows[0],2,source) && b->pool_map_virtual(&windows[1],3,destination),
++          "segmented source and destination virtual mappings");
++
++    _Alignas(8) uint8_t stream[4096];
++    uint8_t *p = put(stream,OP_BEGIN,NULL,0);
++    const p_clear_buf initial[] = {{a,PAGE,0x11111111,0},{c,PAGE,0x22222222,0},
++        {a+2*PAGE,2*PAGE,0xa5a5a5a5,0},{c+2*PAGE,2*PAGE,0xa5a5a5a5,0}};
++    for (unsigned i=0;i<sizeof initial/sizeof initial[0];i++) p=put(p,OP_CLEAR_BUF,&initial[i],sizeof initial[i]);
++    CHECK(xf_submit(b,stream,p), "seed exact physical transfer bytes");
++
++    vk_exec_buffer_transfer_probe_arm(1);
++    p = put(stream,OP_BEGIN,NULL,0);
++    const p_copy_b2b segmented = {sv+PAGE-32,dv+PAGE-16,PAGE+80};
++    p = put(p,OP_COPY_B2B,&segmented,sizeof segmented);
++    CHECK(xf_submit(b,stream,p), "segmented copy and bounded hole tail");
++    VkBufferTransferProbeStats stats=vk_exec_buffer_transfer_probe_stats();
++    CHECK(stats.copies==1 && stats.clears==0 && stats.legs==4 && stats.bytes==PAGE+32 && stats.partial==1,
++          "segmented copy recorded %llu copies and %llu legs across %llu bytes with %llu partial tails",
++          (unsigned long long)stats.copies,(unsigned long long)stats.legs,(unsigned long long)stats.bytes,
++          (unsigned long long)stats.partial);
++
++    uint8_t *out=cpu.mem;
++    uint64_t result=(uintptr_t)out;
++    const p_copy_b2b observe[] = {{a+3*PAGE-20,result,20},{c+2*PAGE,result+20,PAGE},
++        {a+3*PAGE,result+PAGE+20,64}};
++    p=put(stream,OP_BEGIN,NULL,0);
++    for (unsigned i=0;i<sizeof observe/sizeof observe[0];i++) p=put(p,OP_COPY_B2B,&observe[i],sizeof observe[i]);
++    CHECK(xf_submit(b,stream,p), "read segmented output by its physical aliases");
++    b->guest_read(result,PAGE+84);
++    for (unsigned i=0;i<PAGE+84;i++) {
++        uint8_t expected=i<4 || i>=PAGE+36 ? 0xa5 : i<36 ? 0x11 : 0x22;
++        CHECK(out[i]==expected,"segmented output byte %#x was %#x, expected %#x",i,out[i],expected);
++    }
++
++    // The next clear reaches the replacement physical page, while its former provider and neighbors remain intact.
++    const nvn_mapping_t remap = {pc,3*PAGE,PAGE,PAGE};
++    CHECK(b->pool_map_virtual(&windows[1],1,&remap), "replace one virtual destination mapping");
++    vk_exec_buffer_transfer_probe_arm(1);
++    p=put(stream,OP_BEGIN,NULL,0);
++    const p_clear_buf split={dv+PAGE-16,32,0x33333333,0};
++    const p_clear_buf mirror={result+2*PAGE,32,0x44444444,0};
++    p=put(p,OP_CLEAR_BUF,&split,sizeof split);
++    p=put(p,OP_CLEAR_BUF,&mirror,sizeof mirror);
++    CHECK(xf_submit(b,stream,p), "clear across remapped pages and into the CPU-visible destination");
++    stats=vk_exec_buffer_transfer_probe_stats();
++    CHECK(stats.clears==2 && stats.legs==3 && stats.bytes==64 && stats.partial==0 &&
++          stats.mirror_twin==(uint64_t)(vk_mirror_on!=0), "typed clear vectors and mirror twin emission");
++    p=put(stream,OP_BEGIN,NULL,0);
++    const p_copy_b2b replaced[]={{a+3*PAGE-20,result,20},{c+2*PAGE,result+20,32},
++        {c+3*PAGE,result+52,32}};
++    for (unsigned i=0;i<sizeof replaced/sizeof replaced[0];i++) p=put(p,OP_COPY_B2B,&replaced[i],sizeof replaced[i]);
++    CHECK(xf_submit(b,stream,p), "read previous and replacement physical destinations");
++    b->guest_read(result,84);
++    b->guest_read(result+2*PAGE,32);
++    for (unsigned i=0;i<84;i++) {
++        uint8_t expected=i<4 || i>=68 ? 0xa5 : i<20 || i>=52 ? 0x33 : i<36 ? 0x11 : 0x22;
++        CHECK(out[i]==expected,"remapped output byte %#x was %#x, expected %#x",i,out[i],expected);
++    }
++    for (unsigned i=0;i<32;i++) CHECK(out[2*PAGE+i]==0x44,"CPU-visible clear byte %u",i);
++    vk_exec_buffer_transfer_probe_arm(0);
++    for (int i=0;i<2;i++) b->pool_fini(&windows[i]);
++    for (int i=0;i<2;i++) b->pool_fini(&physical[i]);
++    b->pool_fini(&cpu);
++    printf("probe-vkexec: retained copy legs 4, exact bytes %u, untouched hole tail 48, remapped clear legs 2, mirror twin %llu\n",
++           (unsigned)(PAGE+32),(unsigned long long)stats.mirror_twin);
+     return 0;
+ }
+ 
+@@ -2247,11 +2338,15 @@
+     int storage_plan_only = storage_plan_probe && !strcmp(storage_plan_probe, "1");
+     const char *t2t_probe = cfg_get("NX2NAVI_PROBE_ORDERED_T2T");
+     int t2t_only = t2t_probe && !strcmp(t2t_probe, "1");
++    const char *segmented_probe = cfg_get("NX2NAVI_PROBE_SEGMENTED_BUFFER_TRANSFER");
++    int segmented_only = segmented_probe && !strcmp(segmented_probe,"1");
+     uint64_t first = 0, last = 0;
+     int w = 0, h = 0, inside = 0, xfer_bytes = 0;
+     int bad, sync_bad = 0, draw_bad = 0, drawn = 0, tries = 0, dispatched = 0;
+     int zero_bytes = 0, nvnx_bytes = 0, mirror_bytes = 0;
+-    if (fallback_only) {
++    if (segmented_only) {
++        bad = test_segmented_buffer_transfer(b, guest);
++    } else if (fallback_only) {
+         bad = test_required_fallbacks(b, guest);
+     } else if (storage_write_only || storage_plan_only) {
+         bad = test_storage_first_write(b, guest, storage_plan_only);
+@@ -2293,6 +2388,10 @@
+     vk_exec_xfer_shutdown();
+     vk_backend_shutdown();
+     long errors = vk_validation_errors_total();
++    if (segmented_only) {
++        printf("probe-vkexec: ordered segmented buffer transfer %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
++        return bad || errors;
++    }
+     if (fallback_only) {
+         printf("probe-vkexec: required typed fallbacks %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
+--- a/tests/ordered_buffer_transfer_check.py
++++ b/tests/ordered_buffer_transfer_check.py
+@@ -35,6 +35,9 @@
+     VkBuffer buffer;
+ } Range;
+ typedef struct VkExecBufferTransfer VkExecBufferTransfer;
++typedef struct {
++    uint64_t copies, clears, legs, bytes, partial, mirror_twin;
++} VkBufferTransferProbeStats;
+ enum { OP_COPY_B2B=1, OP_CLEAR_BUF, W_OVERLAP,W_BUFFER, VK_GAP_COPY_B2B,VK_GAP_CLEAR_BUF,
+        VK_MUSE_COPY_SRC,VK_MUSE_GPU_WRITE };
+ 
+@@ -179,6 +182,7 @@
+     const p_clear_buf clear={64,16,0x12345678};
+     VkExecBufferTransfer *plan=NULL;
+     VkExec ex={7,71,0};
++    vk_exec_buffer_transfer_probe_arm(1);
+     assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,&plan)==RC_REGISTRY_OK);
+     assert(plan->count==3&&plan->missing&&plan->missing_address==76&&native_lookups==1);
+     assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK&&effects.count==3&&effects.raw==3);
+@@ -188,6 +192,8 @@
+     for(unsigned i=0;i<completion_count;i++)
+         assert(callbacks[i].range->cpu_visible==(i==0)&&callbacks[i].range->back==(i!=0));
+     finish(1);assert(done==3);
++    VkBufferTransferProbeStats stats=vk_exec_buffer_transfer_probe_stats();
++    assert(stats.copies==1 && !stats.clears && stats.legs==3 && stats.bytes==12 && stats.partial==1 && !stats.mirror_twin);
+ 
+     reset();
+     assert(vk_exec_buffer_transfer_prepare(OP_CLEAR_BUF,&clear,&plan)==RC_REGISTRY_OK&&plan->count==2);
+@@ -195,6 +201,8 @@
+     buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+     assert(emitted==3&&emitted_size==12&&pending==2&&batches==2&&completion_count==2&&!failures);
+     finish(0);assert(!done);
++    stats=vk_exec_buffer_transfer_probe_stats();
++    assert(stats.copies==1 && stats.clears==1 && stats.legs==5 && stats.bytes==24 && stats.partial==2 && stats.mirror_twin==1);
+ 
+     reset();windows[3].supported=0;
+     assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,&plan)==RC_REGISTRY_UNSUPPORTED&&!plan);
+@@ -216,6 +224,9 @@
+     buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+     assert(failures==1&&!emitted&&!pending&&!effects.commits&&!batches);
+     finish(0);windows[3].mapping--;
++    stats=vk_exec_buffer_transfer_probe_stats();
++    assert(stats.legs==5 && stats.bytes==24); // Rejected pre-emission plans are absent from the witness.
++    vk_exec_buffer_transfer_probe_arm(0);
+ 
+     const p_copy_b2b overlap={16,18,4};
+     reset();

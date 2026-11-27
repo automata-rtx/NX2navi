@@ -1,0 +1,5 @@
+diagnostic-next7-manifest-deferral/build_variant.py	files/e4/e40044c171c076412eeb1e9e0d6c48c7385f573d642970d513b6704b87830e01.py
+diagnostic-next7-manifest-deferral/manifest-deferral.patch	files/f7/f743bb7fba71c00d7961ad7ee54ef2d4b24354f2222db1044d538822918fd1bd.patch
+diagnostic-next7-manifest-deferral/run_correctness.py	files/9c/9cf3d4407414c5a8936c2dcfe0544dd7f6716627944423c40e92c713f7fde3f0.py
+diagnostic-next7-manifest-deferral/source-checkpoint.zip/manifest-deferral.patch	files/f7/f743bb7fba71c00d7961ad7ee54ef2d4b24354f2222db1044d538822918fd1bd.patch
+diagnostic-next7-manifest-deferral/source-checkpoint.zip/runtime/vk_exec_draw.c	files/f1/f1a50278d8a19e9e5af159c156fb141ed4ac755a7a1d7ecdf411097af9e0bca1.c

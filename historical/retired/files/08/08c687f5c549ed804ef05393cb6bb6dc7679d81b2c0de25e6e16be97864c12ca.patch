@@ -1,0 +1,59 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -4733,6 +4733,20 @@
+         proofs,mapped->count,retained,&changed):rc_registry_source_access_commit(rc_registry_runtime(),&e->source_access,
+         &authority,retained,&changed);
+     if (trace) trace->commit = "registry commit", trace->commit_result = committed;
++    if (trace && trace->native == 741 && committed != RC_REGISTRY_OK && mapped && mapped->count) {
++        RcRegistryObservation attempted = rc_registry_source_proof_content(&proofs[0]);
++        RcRegistryObservation current = rc_registry_source_proof_content(&mapped->observed[0]);
++        RcRegistryHandle owner = rc_registry_source_access_handle(&mapped->access[0]);
++        rt_log("vk: slot 741 commit refusal copy %d borrowed %d proof %llu/%llu handle %llu/%u rev %llu guard %llu "
++               "watched %llu/%llu handle %llu/%u rev %llu guard %llu live owner %llu/%u",
++               !!e->source_copy, e->source_borrowed, (unsigned long long)proofs[0].ordered.position.scene,
++               (unsigned long long)proofs[0].ordered.position.ordinal, (unsigned long long)attempted.handle.id,
++               attempted.handle.index, (unsigned long long)attempted.content_revision, (unsigned long long)attempted.guard,
++               (unsigned long long)mapped->observed[0].ordered.position.scene,
++               (unsigned long long)mapped->observed[0].ordered.position.ordinal, (unsigned long long)current.handle.id,
++               current.handle.index, (unsigned long long)current.content_revision, (unsigned long long)current.guard,
++               (unsigned long long)owner.id, owner.index);
++    }
+     if (committed!=RC_REGISTRY_OK) return;
+     e->source_stamp = *stamp;
+     if (changed) e->material_version = (RcRegistryReadVersion){0};
+@@ -4745,7 +4759,35 @@
+ #include "vk_texture_pool_names.h"
+ #include "vk_texture_registrations.h"
+ 
++static int source_upload_retain_current(Tex *e) {
++    // Restoration borrowed the exact previously selected material. Its source is deliberately historical.
++    if (e->source_borrowed) return 1;
++    TextureSourceMapping *mapped = e->source_mapping;
++    RcRegistryPosition position = vk_exec_resource_position();
++    return mapped && !rc_registry_position_compare(e->source_copy_authority.ordered.position, position) &&
++        mem_backing_current(mapped->lease) && source_mapping_domain_current(e) &&
++        rc_registry_source_proofs_current(rc_registry_runtime(), mapped->copied, mapped->count, position);
++}
++
+ static int source_upload_prepare(Tex *e, const TextureSourceObservation *observed, TextureSourceObservation *observation) {
++    // Creation can stage a convenience capture before the consuming operation. A current upload needs a
++    // capture at its own authorized position; an older private payload cannot certify today's bytes.
++    if (e->source_canonical && e->source_copy && !source_upload_retain_current(e)) {
++        SampleRefusalTrace *trace = sample_refusal_of(e);
++        if (trace && trace->native == 741) {
++            RcRegistryPosition now = vk_exec_resource_position();
++            const RcRegistryReadObservation *old = &e->source_copy_authority.ordered;
++            RcRegistryObservation copied = rc_registry_source_proof_content(&e->source_copy_authority);
++            rt_log("vk: slot 741 discarded staged snapshot at %llu/%llu, capture %llu/%llu owner %llu/%u "
++                   "content %llu guard %llu scope %llu version %llu",
++                   (unsigned long long)now.scene, (unsigned long long)now.ordinal,
++                   (unsigned long long)old->position.scene, (unsigned long long)old->position.ordinal,
++                   (unsigned long long)copied.handle.id, copied.handle.index,
++                   (unsigned long long)copied.content_revision, (unsigned long long)copied.guard,
++                   (unsigned long long)old->scope, (unsigned long long)e->source_copy_version.id);
++        }
++        content_source_discard(e);
++    }
+     int retry_capture = 0;
+     if (observed && e->source_canonical && !e->source_copy && e->source_refusal) {
+         retry_capture = e->source_refusal_result == RC_REGISTRY_STALE &&

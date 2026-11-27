@@ -1,0 +1,98 @@
+--- a/runtime/gfx_present.c
++++ b/runtime/gfx_present.c
+@@ -2060,6 +2060,9 @@
+         goto out;
+     }
+     completed_source = g_slot_source[slot];
++    if (completed_source && rt_knob("PROBE_HELD_QUEUE_LIFETIME", "0"))
++        rt_log("probe-vkexec: present fence completed slot %u owner %p before frame %llu reuse",
++               slot,(void *)completed_source,(unsigned long long)frame);
+     g_slot_source[slot] = NULL;
+     completed_temporal = g_slot_temporal[slot];
+     g_slot_temporal[slot] = NULL;
+@@ -2401,6 +2404,9 @@
+     const int unsent = wsi_no_submission(r);
+     if (!unsent && owner) {
+         g_slot_source[slot] = *owner;
++        if (r == VK_SUCCESS && *owner && rt_knob("PROBE_HELD_QUEUE_LIFETIME", "0"))
++            rt_log("probe-vkexec: queued present capture handed to native slot %u owner %p source %p frame %llu",
++                   slot,(void *)*owner,(void *)src,(unsigned long long)frame);
+         *owner = NULL;
+     }
+     if (!unsent && temporal && *temporal && vk_dlaa_fg_compose_consumed(*temporal)) {
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -173,6 +173,11 @@
+     VkImage source = VK_NULL_HANDLE;
+     int w = 0, h = 0;
+     int bad = test_present_frame(b, &t, &source, (const float[]){0.2f, 0.4f, 0.6f, 1.0f}, &w, &h);
++    if (!bad && rt_knob("PROBE_HELD_QUEUE_LIFETIME", "0")) {
++        const float sequence[][4] = {{0.4f, 0.6f, 0.2f, 1.0f}, {0.6f, 0.2f, 0.4f, 1.0f}};
++        for (unsigned i=0;i<sizeof sequence/sizeof sequence[0] && !bad;i++)
++            bad = test_present_frame(b, &t, &source, sequence[i], &w, &h);
++    }
+     int resized_w = 0, resized_h = 0, client_w = 0, client_h = 0;
+     if (!bad) {
+         int target_w = w == 1000 && h == 680 ? 900 : 1000;
+@@ -2842,6 +2847,7 @@
+     int fallback_only = fallback_probe && !strcmp(fallback_probe, "1");
+     const char *present_probe = cfg_get("NX2NAVI_PROBE_PRESENT_ONLY");
+     int present_only = present_probe && !strcmp(present_probe, "1");
++    int held_queue = rt_knob("PROBE_HELD_QUEUE_LIFETIME", "0");
+     const char *bc_probe = cfg_get("NX2NAVI_PROBE_BC_PASS");
+     int bc_only = bc_probe && !strcmp(bc_probe, "1");
+     const char *sample_probe = cfg_get("NX2NAVI_PROBE_SAMPLE_RESTORE");
+@@ -2875,7 +2881,13 @@
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+     const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 14);
+-    if (current_alias_only) {
++    if (held_queue) {
++        bad = test_sync(b, guest, &first, &last);
++        if (!bad)
++            printf("probe-vkexec: supported queue fences %llu..%llu; %ld ordered completion callbacks and exact guest word\n",
++                   (unsigned long long)first,(unsigned long long)last,ran_now());
++        if (!bad) bad = test_present(b, guest, &w, &h);
++    } else if (current_alias_only) {
+         bad = test_current_image_alias(b, guest, (int)current_alias);
+     } else if (segmented_only) {
+         bad = test_segmented_buffer_transfer(b, guest);
+@@ -2923,6 +2935,11 @@
+     vk_exec_xfer_shutdown();
+     vk_backend_shutdown();
+     long errors = vk_validation_errors_total();
++    if (held_queue) {
++        printf("probe-vkexec: held queue lifetime %s (four exact native presents including resize and checked shutdown)\n",
++               bad || errors ? "FAILED" : "passed");
++        return !!(bad || errors);
++    }
+     if (segmented_only) {
+         printf("probe-vkexec: ordered segmented buffer transfer %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
+--- a/runtime/mesh_fb_probe.c
++++ b/runtime/mesh_fb_probe.c
+@@ -586,6 +586,24 @@
+     enum { CASES = sizeof cases / sizeof cases[0] };
+     static uint32_t px[2][CASES][TEX_W * TEX_H];
+     int native = c->has_mesh_shader, was = c->mesh_fallback;
++    if (rt_knob("PROBE_MFB_CANCEL_BEFORE_SUBMIT", "0")) {
++        c->mesh_fallback = 1;
++        int failed = draw_picture(b, &pool, &color, cases[0], 1, px[1][0], 0, NULL);
++        if (!failed) {
++            int drawn = drawn_texels(px[1][0]);
++            if (drawn <= TEX_W * TEX_H / 20) failed = 1;
++            else printf("probe-meshfb: cancellation control completed %d actual mesh pixels\n", drawn);
++        }
++        if (!failed) {
++            uint32_t slots = (uint32_t)(vk_meshfb_mesh_words() / 540);
++            const MeshDraw bounded = {plain, slots + 1000, 1, {6, 4}, {1, 1, 1, 1}};
++            failed = draw_picture(b, &pool, &color, &bounded, 1, NULL, 1, NULL);
++        }
++        c->mesh_fallback = was;
++        b->texture_release(&color);
++        b->pool_fini(&pool);
++        return failed;
++    }
+     // Submit the fallback picture before any other mesh draw can warm its conversion or pipelines.
+     static uint32_t cold_px[TEX_W * TEX_H];
+     vk_pipeline_async_enable();

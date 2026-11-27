@@ -1,0 +1,4 @@
+diagnostic-next7-required-snapshot/build_header_diagnostic.py	files/71/7144b22be9ca378aa9eb9ccfee74d668160dc2b5e0b047bea087697beb358097.py
+diagnostic-next7-required-snapshot/probe-only.patch	files/08/08d165f7627b5cff34bf2e6e947c2f774f5c4a5ab84c494ea9be3e73c7557d3f.patch
+diagnostic-next7-required-snapshot/run_correctness.py	files/fa/fa3e24e486c5ac63906c35811991c3afe420f747963b4a1b90c2469be0632bb9.py
+diagnostic-next7-required-snapshot/run_correctness_no_prebuild.py	files/5f/5ffcff74bade4199be9c3a9b101fecf65390dee5ed80f7b044593bb4a65e6f17.py

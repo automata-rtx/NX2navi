@@ -1,0 +1,152 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2580,7 +2580,140 @@
+     return 0;
+ }
+ 
++static int test_partial_protected_depth_clear(const GfxBackend *b, uint8_t *guest) {
++    enum { PAGE = 0x10000, SIDE = 128, PIXELS = SIDE * SIDE, BYTES = PIXELS * 4,
++           CLEAR_SIDE = 16, GUARD = 16, RAW_BYTES = BYTES + 2 * GUARD };
++    const uint32_t color_bits = UINT32_C(0x801e0380);
++    const uint32_t depth_clear_bits = UINT32_C(0x3f800000);
++    pool_t physical = {.magic = NVN_POOL_MAGIC, .flags = 0x18c, .size = 4 * PAGE,
++        .mem = (uint8_t *)(uintptr_t)RT_GPU_VA_BASE, .game_mem = guest + 0xa00000};
++    pool_t mapped = {.magic = NVN_POOL_MAGIC, .flags = 0x2a1, .size = 4 * PAGE, .span = 4 * PAGE,
++        .mem = (uint8_t *)(uintptr_t)(RT_GPU_VA_BASE + 4 * PAGE)};
++    pool_t imported = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .size = 0x100000,
++        .mem = guest + 0xc00000, .game_mem = guest + 0xc00000};
++    CHECK(b->pool_init(&physical, &physical) && b->pool_init(&mapped, &mapped) && b->pool_init(&imported, &imported),
++        "independent real physical, virtual and host-visible depth probe pools");
++    const nvn_mapping_t map = {(const NVNmemoryPool *)(const void *)&physical, 0, 0, 4 * PAGE};
++    CHECK(b->pool_map_virtual(&mapped, 1, &map) && (!vk_mirror_on || vk_mem_mirror_probe((uintptr_t)imported.mem)),
++        "genuine exact normalized raw pool and independent retained transfer/readback staging");
++
++    tex_t depth, peer;
++    init_tex(&depth, &mapped, PAGE, NVN_FORMAT_DEPTH32F);
++    depth.serial = nvn_new_serial();
++    depth.d.width = depth.d.height = SIDE;
++    depth.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
++    nvn_tex_layout(&depth.d, &depth.L);
++    init_tex(&peer, &imported, 0x90000, NVN_FORMAT_R11G11B10F);
++    peer.serial = nvn_new_serial();
++    peer.d.width = peer.d.height = SIDE;
++    nvn_tex_layout(&peer.d, &peer.L);
++    CHECK(depth.L.size == BYTES && peer.L.size == BYTES && !vk_texture_alias_probe_receiver_image(&depth),
++        "depth bytes fully defined by exact stock-sized 128x128 D32 layout before any native placement");
++
++    uint8_t *upload = imported.mem + 0x10000;
++    uint32_t *read_depth = (uint32_t *)(void *)(imported.mem + 0x30000);
++    uint32_t *read_peer = (uint32_t *)(void *)(imported.mem + 0x50000);
++    uint8_t *guard_bytes = imported.mem + 0x70000;
++    uint32_t initial[PIXELS];
++    uint8_t raw_expected[RAW_BYTES];
++    for (unsigned y = 0; y < SIDE; ++y)
++        for (unsigned x = 0; x < SIDE; ++x) {
++            float depth_value = 0.125f + (float)((7 * x + 11 * y) & 31) / 64;
++            memcpy(&initial[y * SIDE + x], &depth_value, sizeof depth_value);
++        }
++    memset(upload - GUARD, 0x59, GUARD);
++    memset(upload + BYTES, 0x71, GUARD);
++    CHECK(!nvn_swizzle(&depth.d, 0, 0, initial, SIDE * 4, upload),
++        "authored varying nonzero depth enters the real block-linear format");
++    memcpy(raw_expected, upload - GUARD, RAW_BYTES);
++    b->guest_written((uintptr_t)upload - GUARD, RAW_BYTES);
++
++    const p_copy_b2b seed = {(uintptr_t)upload - GUARD, (uintptr_t)depth.mem - GUARD, RAW_BYTES};
++    _Alignas(8) uint8_t stream[4096];
++    uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_COPY_B2B, &seed, sizeof seed);
++    vk_exec_buffer_transfer_probe_arm(1);
++    CHECK(xf_submit(b, stream, next), "completed normal typed B2B writes actual depth layout and guards into GPU-only memory");
++    const VkBufferTransferProbeStats written = vk_exec_buffer_transfer_probe_stats();
++    vk_exec_buffer_transfer_probe_arm(0);
++    CHECK(written.copies == 1 && written.bytes == RAW_BYTES && !written.partial,
++        "actual raw producer interval has complete native handoff");
++    memset(upload - GUARD, 0x26, RAW_BYTES);
++    b->guest_written((uintptr_t)upload - GUARD, RAW_BYTES);
++
++    const NVNcopyRegion full = {0, 0, 0, SIDE, SIDE, 1};
++    const p_clear_tex color = {.tex = &peer, .r = full, .mask = 0xf, .c.f = {0.5f, 1.0f, 2.0f, 1.0f}};
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_CLEAR_TEX, &color, sizeof color);
++    CHECK(xf_submit(b, stream, next), "independent real peer color GPU contents before partial depth clear");
++    const VkImage color_image = vk_texture_alias_probe_receiver_image(&peer);
++    CHECK(color_image && !vk_texture_alias_probe_receiver_image(&depth), "peer initialized while protected raw depth is still cold");
++
++    const p_set_rt targets = {.n = 1, .color = {&peer}, .has_cview = {1}, .depth = &depth, .has_dview = 1};
++    const p_scissor scissor = {0, 0, CLEAR_SIDE, CLEAR_SIDE};
++    const p_clear_ds clear = {.depth = 1.0f, .depth_mask = 1};
++    const p_set_rt none = {0};
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_SET_RT, &targets, sizeof targets);
++    next = put(next, OP_SCISSOR, &scissor, sizeof scissor);
++    next = put(next, OP_CLEAR_DS, &clear, sizeof clear);
++    next = put(next, OP_SET_RT, &none, sizeof none);
++    CHECK(xf_submit(b, stream, next), "actual guest partial depth-only ClearDepthStencil completes");
++    const VkImage depth_image = vk_texture_alias_probe_receiver_image(&depth);
++    const VkTexImage *depth_native = vk_texture_get_target(&depth);
++    CHECK(depth_native && depth_image && depth_native->image == depth_image && depth_image != color_image &&
++        depth_native->format == VK_FORMAT_D32_SFLOAT && depth_native->aspect == VK_IMAGE_ASPECT_DEPTH_BIT &&
++        !depth_native->bound && depth_native->gpu_owned && depth_native->preserve_pool_bytes &&
++        vk_texture_alias_probe_receiver_image(&peer) == color_image,
++        "actual new independent GPU-authored D32 with the unchanged color peer");
++
++    memset(read_depth, 0xac, BYTES);
++    memset(read_peer, 0xac, BYTES);
++    b->guest_written((uintptr_t)read_depth, BYTES);
++    b->guest_written((uintptr_t)read_peer, BYTES);
++    const p_copy_b2t depth_read = {.src = (uintptr_t)read_depth, .tex = &depth, .r = full};
++    const p_copy_b2t color_read = {.src = (uintptr_t)read_peer, .tex = &peer, .r = full};
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_COPY_T2B, &depth_read, sizeof depth_read);
++    next = put(next, OP_COPY_T2B, &color_read, sizeof color_read);
++    CHECK(xf_submit(b, stream, next), "actual protected depth/native color copies complete");
++    b->guest_read((uintptr_t)read_depth, BYTES);
++    b->guest_read((uintptr_t)read_peer, BYTES);
++    unsigned changed = 0;
++    for (unsigned y = 0; y < SIDE; ++y) for (unsigned x = 0; x < SIDE; ++x) {
++        const unsigned i = y * SIDE + x;
++        const uint32_t expected = x < CLEAR_SIDE && y < CLEAR_SIDE ? depth_clear_bits : initial[i];
++        CHECK(read_depth[i] == expected && read_peer[i] == color_bits,
++            "actual depth/color pixel %u,%u got %08x/%08x expected %08x/%08x",
++            x,y,read_depth[i],read_peer[i],expected,color_bits);
++        changed += read_depth[i] != initial[i];
++    }
++    CHECK(changed == CLEAR_SIDE * CLEAR_SIDE, "exact partial depth footprint only");
++
++    const p_copy_b2b low = {seed.dst, (uintptr_t)guard_bytes, GUARD};
++    const p_copy_b2b high = {(uintptr_t)depth.mem + BYTES, (uintptr_t)(guard_bytes + GUARD), GUARD};
++    next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_COPY_B2B, &low, sizeof low);
++    next = put(next, OP_COPY_B2B, &high, sizeof high);
++    CHECK(xf_submit(b, stream, next), "actual independent untouched device padding guards read back");
++    b->guest_read((uintptr_t)guard_bytes, 2 * GUARD);
++    CHECK(!memcmp(guard_bytes, raw_expected, GUARD) &&
++          !memcmp(guard_bytes + GUARD, raw_expected + BYTES + GUARD, GUARD),
++        "both exact physical prefix and suffix guards remain intact");
++    printf("probe-vkexec: protected partial D32 VkImage %p changed %u of %u exact depth pixels, "
++           "preserved %u peer color pixels VkImage %p and %u RAW guard bytes\n",
++           (void *)depth_image,changed,PIXELS,PIXELS,(void *)color_image,2*GUARD);
++    b->texture_release(&peer);
++    b->texture_release(&depth);
++    b->finish();
++    b->pool_fini(&imported);
++    b->pool_fini(&mapped);
++    b->pool_fini(&physical);
++    return 0;
++}
++
+ static int test_current_image_alias(const GfxBackend *b, uint8_t *guest, int mode) {
++    if (mode == 28) return test_partial_protected_depth_clear(b, guest);
+     int canceled_load = mode == 9 || mode == 13;
+     const int dormant_load = mode == 16;
+     const int mrt_load = mode == 15;
+@@ -3194,7 +3327,7 @@
+     const char *alias_setting = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS");
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+-    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 22);
++    const int current_alias_only = alias_end && !*alias_end && ((current_alias >= 1 && current_alias <= 22) || current_alias == 28);
+     if (current_alias_only && current_alias == 20) {
+         bad = test_current_bound_d32_alias(b, guest);
+     } else if (current_alias_only) {

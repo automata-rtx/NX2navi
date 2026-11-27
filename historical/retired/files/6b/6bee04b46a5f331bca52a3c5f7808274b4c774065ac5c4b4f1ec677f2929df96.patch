@@ -1,0 +1,43 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -1602,6 +1602,20 @@
+         memcpy(index_pool.mem, visible_strip, sizeof visible_strip);
+         memcpy(index_pool.mem + 16, degenerate_strip, sizeof degenerate_strip);
+         b->guest_written((uintptr_t)index_pool.mem, 16 + sizeof degenerate_strip);
++
++        // Import intentionally thaws the region. A freshly imported pool exercises ordered compatibility.
++        // Wait for the real protection proof before testing the prepared U8 path, without changing either route.
++        const uint64_t region = (uintptr_t)index_pool.mem & ~((UINT64_C(1) << 21) - 1);
++        const uint64_t started = plat_now_ms();
++        int frozen = 0;
++        do {
++            frozen = mem_freeze(region) && mem_frozen_stable(region);
++            if (frozen) break;
++            plat_sleep_ms(25);
++        } while (plat_now_ms() - started < 10000);
++        CHECK(frozen, "U8 source did not obtain stable freeze after its import hold");
++        printf("probe-vkexec: U8 source established stable mapped protection after %llu ms\n",
++               (unsigned long long)(plat_now_ms() - started));
+         vk_exec_probe_byte_index_counts(&prior_captures, &prior_binds);
+     }
+ 
+@@ -1644,7 +1658,8 @@
+     if (byte_index) {
+         vk_exec_probe_byte_index_counts(&captures, &binds);
+         CHECK(captures == prior_captures + 1 && binds == prior_binds + 1,
+-              "visible strip must pass one retained host capture and one prepared UINT16 bind");
++              "visible strip retained host captures %llu and prepared UINT16 binds %llu, expected one each",
++              (unsigned long long)(captures - prior_captures), (unsigned long long)(binds - prior_binds));
+ 
+         // With correct restart the first segment has two vertices and the second is degenerate.
+         // If 0xff instead reaches the shader as a vertex index, it maps to corner 3 and forms a visible triangle.
+@@ -1658,7 +1673,8 @@
+             CHECK(cold[p] == UINT32_C(0xff000000), "U8 restart control pixel %u was %08x instead of clear", p, cold[p]);
+         vk_exec_probe_byte_index_counts(&captures, &binds);
+         CHECK(captures == prior_captures + 2 && binds == prior_binds + 2,
+-              "restart control must pass a second retained host capture and prepared UINT16 bind");
++              "both strips retained host captures %llu and prepared UINT16 binds %llu, expected two each",
++              (unsigned long long)(captures - prior_captures), (unsigned long long)(binds - prior_binds));
+ 
+         b->texture_release(&source);
+         b->texture_release(&output);

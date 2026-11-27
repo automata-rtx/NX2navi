@@ -1,0 +1,96 @@
+--- a/tests/resource_core_native_image_check.c
++++ b/tests/resource_core_native_image_check.c
+@@ -741,7 +741,8 @@
+     const RcInterval place = interval(9, 0, 64, 0x1000, 17);
+     const RcInterval demand = interval(9, 32, 16, 0x2040, 18);
+     const RcSourceRange meaningful = {9, 0, 32};
+-    const RcRegistryBufferSpan baseline = {demand, {20, 2, 512}};
++    // A fixed physical pool publishes its allocation once and has no mirror generation.
++    const RcRegistryBufferSpan baseline = {demand, {20, 0, 512}};
+     const RcRegistryImageWriteExtent image = hold(r, 100, place);
+     RcRegistryWrite clear = declare_image(r, place, at(3)), typed;
+     OK(rc_registry_write_begin_at(r, demand.range, RC_REGISTRY_BUFFER, at(5), &typed));
+@@ -758,19 +759,82 @@
+         RC_REGISTRY_BLOCKED && !count && failure.blocker.id == image.hold.id);
+     OK(rc_registry_native_image_snapshot_mixed(r, &demand, 1, &baseline, 1, at(6), &fragment, 1, &count, &failure));
+     assert(count == 1 && !fragment.fragment.binding.image && fragment.baseline == 0 &&
+-           fragment.fragment.output.ordinal == 5 && fragment.native_buffer.offset == 512);
++           fragment.fragment.output.ordinal == 5 && fragment.native_buffer.allocation == 20 &&
++           fragment.native_buffer.incarnation == 0 && fragment.native_buffer.offset == 512);
+     OK(rc_registry_handoff_through(r, at(7)));
+     OK(rc_registry_write_submit(r, typed, 1));
+     OK(rc_registry_write_complete(r, typed, 0));
+     OK(rc_registry_write_cancel(r, clear));
+     OK(rc_registry_native_image_snapshot_mixed(r, &demand, 1, &baseline, 1, at(8), &fragment, 1, &count, &failure));
+     assert(count == 1 && fragment.fragment.output.ordinal == 5 && fragment.native_buffer.offset == 512);
++    // New native placement or mapping cannot see the old fixed-pool writer.
++    RcRegistryBufferSpan replaced = baseline;
++    replaced.native.allocation++;
++    assert(rc_registry_native_image_snapshot_mixed(r, &demand, 1, &replaced, 1, at(8), &fragment, 1, &count, &failure) ==
++        RC_REGISTRY_BLOCKED && !count && failure.blocker.id == typed.id);
++    replaced = baseline;
++    replaced.native.incarnation++;
++    assert(rc_registry_native_image_snapshot_mixed(r, &demand, 1, &replaced, 1, at(8), &fragment, 1, &count, &failure) ==
++        RC_REGISTRY_BLOCKED && !count && failure.blocker.id == typed.id);
++    replaced = baseline;
++    replaced.interval.mapping++;
++    assert(rc_registry_native_image_snapshot_mixed(r, &demand, 1, &replaced, 1, at(8), &fragment, 1, &count, &failure) ==
++        RC_REGISTRY_BLOCKED && !count);
++    replaced = baseline;
++    replaced.native.allocation = 0;
++    assert(rc_registry_native_image_snapshot_mixed(r, &demand, 1, &replaced, 1, at(8), &fragment, 1, &count, &failure) ==
++        RC_REGISTRY_INVALID && !count);
++    rc_registry_destroy(r);
++}
++
++
++static void mixed_snapshot_partitions_affine_baselines_per_demand(void) {
++    RcRegistry *r = rc_registry_create((RcRegistryConfig){16, 16, 4});
++    assert(r);
++    const RcInterval prior = interval(9, 0, 64, 0x1000, 17);
++    const RcInterval demands[] = {interval(9, 48, 8, 0x5030, 18), interval(9, 0, 64, 0x5000, 18)};
++    const RcSourceRange image_bytes = {9, 16, 16};
++    const RcRegistryImageWriteExtent image = hold(r, 100, prior);
++    RcRegistryWrite draw = declare_image(r, prior, at(3));
++    OK(rc_registry_declare_through(r, at(12)));
++    publish(r, 100, image, &image_bytes, 1, at(3));
++    record(r, draw, 100, image, at(3));
++
++    RcRegistryBufferSpan baselines[] = {
++        {interval(9, 32, 32, 0x5020, 18), {20, 2, 544}},
++        {interval(9, 0, 16, 0x5000, 18), {20, 2, 512}},
++        {interval(9, 12, 12, 0x500c, 18), {20, 2, 524}},
++    };
++    RcRegistryNativeImageFailure failure;
++    RcRegistryNativeImageSnapshotFragment fragments[5];
++    uint32_t count;
++    OK(rc_registry_native_image_snapshot_mixed(r, demands, 2, baselines, 2, at(4), fragments, 5, &count, &failure));
++    assert(count == 4 && fragments[0].fragment.demand == 0 && fragments[0].native_buffer.offset == 560);
++    assert(fragments[1].fragment.demand == 1 && fragments[1].baseline == 1 &&
++        fragments[1].native_buffer.offset == 512 && fragments[1].fragment.interval.range.size == 16);
++    expect_fragment(fragments[2].fragment, 1, 100, image.hold, interval(9, 16, 16, 0x1010, 17), at(3));
++    assert(fragments[3].fragment.demand == 1 && fragments[3].baseline == 0 &&
++        fragments[3].native_buffer.offset == 544 && fragments[3].fragment.interval.range.size == 32);
++
++    // Equivalent overlapping certificates are safe and a real image wins over the older baseline.
++    OK(rc_registry_native_image_snapshot_mixed(r, demands, 2, baselines, 3, at(4), fragments, 5, &count, &failure));
++    assert(count == 4 && fragments[1].fragment.interval.range.size == 16);
++    baselines[2].native.offset += 4;
++    assert(rc_registry_native_image_snapshot_mixed(r, demands, 2, baselines, 3, at(4), fragments, 5, &count, &failure) ==
++        RC_REGISTRY_BLOCKED && !count && failure.demand == 1 &&
++        failure.interval.range.offset == 12 && failure.interval.range.size == 4);
++
++    // A base shifted in VA is a different affine mapping, even over the same backing/mapping ids.
++    baselines[1].interval.address += 4;
++    assert(rc_registry_native_image_snapshot_mixed(r, demands, 2, baselines, 2, at(4), fragments, 5, &count, &failure) ==
++        RC_REGISTRY_BLOCKED && !count && failure.demand == 1 && failure.interval.range.offset == 0);
+     rc_registry_destroy(r);
+ }
+ 
+ int main(void) {
+     mixed_snapshot_uses_only_exact_current_providers();
+     mixed_snapshot_does_not_use_raw_padding_under_bound_image();
++    mixed_snapshot_partitions_affine_baselines_per_demand();
+     clear_and_copy_keep_their_exact_same_image_planes();
+     padded_bound_writer_leaves_older_independent_bytes_current();
+     ordered_bound_snapshot_keeps_registered_footprint();

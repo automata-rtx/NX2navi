@@ -1,0 +1,34 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -1125,6 +1125,22 @@
+     int w = 0, h = 0, inside = 0, xfer_bytes = 0;
+     int bad = test_sync(b, guest, &first, &last) || test_present(b, guest, &w, &h);
+     int sync_bad = bad;
++    int zero_bytes = 0;
++    if (!bad) bad = test_clear(b, guest, &inside);
++    if (!bad) printf("probe-vkexec: scoped public color/depth clears passed (%d scissored texels)\n", inside);
++    if (!bad) bad = test_c0() || test_zero(b, guest, &zero_bytes);
++    if (!bad) printf("probe-vkexec: scoped fixed c0/zero checks passed (%d bytes)\n", zero_bytes);
++    if (!bad) bad = test_pinned_clear(b, guest);
++    b->finish();
++    vk_pipeline_shutdown();
++    vk_exec_draw_shutdown();
++    vk_exec_xfer_shutdown();
++    vk_backend_shutdown();
++    const long errors = vk_validation_errors_total();
++    printf("probe-vkexec: scoped RT/pinned/fixed %s (%ld validation errors)\n",
++           bad || errors ? "FAILED" : "passed", errors);
++    return bad || errors ? 1 : 0;
++#if 0  // shader-census dependent remainder of this entry point
+     if (!bad) bad = test_clear(b, guest, &inside);
+     int draw_bad = 0, drawn = 0, tries = 0, dispatched = 0;
+     if (!bad) bad = draw_bad = vk_pipeline_selftest() || test_draw(b, guest, &drawn, &tries, &dispatched);
+@@ -1187,5 +1203,7 @@
+                "finished mark is the last pass, ring records exact); the report reads:\n%s\n", marks_text);
+     printf("probe-vkexec: empty pool part passed (a zero-byte pool at the start of another: no Vulkan objects, lookups "
+            "there find the other pool before and after its Finalize)\n");
+-    return 0;
+-}
++    return 0;+
++#endif
++}

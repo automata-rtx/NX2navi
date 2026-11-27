@@ -1,0 +1,149 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -11880,6 +11880,28 @@
+ static int graphics_argument_use(VkExec *ex, uint32_t opcode, uint64_t address, uint64_t size,
+                                  const VkMemSpan *span, VkMemSpanCapture **hold) {
+     if (!vk_mem_span_record_held_argument(*hold, address, size, span)) {
++        if (cfg_bool("NX2NAVI_HELD_ARGUMENT_TRACE")) {
++            static unsigned logged;
++            if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 4) {
++                const VkExecGraphicsDraw *draw = graphics_current;
++                const p_draw_idx *index = draw && opcode == OP_DRAW_IDX ? draw->payload : NULL;
++                RcRegistryPosition read = vk_exec_resource_position();
++                RcRegistryPosition original = draw ? draw->read_position : (RcRegistryPosition){0};
++                rt_log("vk: held-argument-draw read=%llu/%llu original=%llu/%llu op=%u operation=%llu program=%llu "
++                    "compat=%d activated=%d exact_index=%d exact_indirect=%d itype=%d count=%d byte_width=%u "
++                    "requested=%#llx+%#llx offset=%#llx available=%#llx cls=%d narrowed=%d "
++                    "pass=%llu open=%d mark=%d cb=%p",
++                    (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                    (unsigned long long)original.scene, (unsigned long long)original.ordinal, opcode,
++                    (unsigned long long)ex->resource_op, (unsigned long long)(ex->prog ? ex->prog->serial : 0),
++                    draw ? draw->compatibility : -1, draw ? draw->activated : -1, draw ? draw->exact_index : -1,
++                    draw ? draw->exact_indirect : -1, index ? index->itype : -1, index ? index->count : -1,
++                    index && (unsigned)index->itype <= NVN_INDEX_TYPE_UNSIGNED_INT ? 1u << index->itype : 0,
++                    (unsigned long long)address, (unsigned long long)size, (unsigned long long)span->offset,
++                    (unsigned long long)span->avail, span->cls, !!(effect_current && effect_current->index_captured),
++                    (unsigned long long)ex->pass_serial, ex->in_pass, !!ex->mark, (void *)ex->cb);
++            }
++        }
+         vk_exec_required_graphics_unavailable(ex, opcode, "retained graphics argument mapping changed");
+         return 0;
+     }
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -793,6 +793,9 @@
+     uint32_t references, device_count;
+     RcInterval *device_intervals;
+     RcInterval device_single;
++    RcRegistryPosition argument_diag_origin;
++    uint64_t argument_diag_mirror, argument_diag_import_scene;
++    unsigned argument_diag_mstate, argument_diag_msub;
+ };
+ 
+ static uint64_t mirror_import_scene(const PoolRec *pool);
+@@ -919,6 +922,13 @@
+         }
+     }
+     if (captured) {
++        if (cfg_bool("NX2NAVI_HELD_ARGUMENT_TRACE")) {
++            capture->argument_diag_origin = vk_exec_resource_position();
++            capture->argument_diag_mirror = window->mirror_incarnation;
++            capture->argument_diag_import_scene = mirror_import_scene(window);
++            capture->argument_diag_mstate = window->mstate;
++            capture->argument_diag_msub = (unsigned)mirror_scene();
++        }
+         if (native_input && capture->mirror_incarnation &&
+             __atomic_fetch_add(&window->mirror_input_refs, 1, __ATOMIC_RELAXED) == UINT32_MAX)
+             rt_fatal("vk: mirror input reference exhausted");
+@@ -1324,13 +1334,89 @@
+     return current;
+ }
+ 
++static void held_argument_diagnostic(const VkMemSpanCapture *capture, uint64_t address, uint64_t size,
++                                     const VkMemSpan *selected, const char *stage, int already_locked) {
++    if (!cfg_bool("NX2NAVI_HELD_ARGUMENT_TRACE")) return;
++    static unsigned logged;
++    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 4) return;
++    const RcRegistryPosition read = vk_exec_resource_position();
++    if (!capture || !selected) {
++        rt_log("vk: held-argument-memory read=%llu/%llu stage=%s capture=%d selected=%d request=%#llx+%#llx",
++            (unsigned long long)read.scene, (unsigned long long)read.ordinal, stage, !!capture, !!selected,
++            (unsigned long long)address, (unsigned long long)size);
++        return;
++    }
++    if (!already_locked) plat_mutex_lock_shared(&pool_lock);
++    const VkMemSpan *old = &capture->selected;
++    const pidx_ent *found = pidx_find(&pool_index, capture->address, capture->size);
++    PoolRec *window = found ? found->buf : NULL;
++    PoolRec *retained = capture->window;
++    int same = window && window == retained;
++    int generic = span_capture_match(capture, selected);
++    int layout = old->buffer == selected->buffer && old->offset == selected->offset &&
++        old->pool == selected->pool && old->alloc == selected->alloc &&
++        old->alloc_offset == selected->alloc_offset && selected->avail >= capture->size;
++    int host_proof = same && window->kind == POOL_IMPORT
++        ? import_mapping_current(window, capture->host, capture->address, capture->size) : -1;
++    int device_proof = same && window->kind != POOL_IMPORT && (capture->native_input ?
++        rc_backing_map_intervals_current(pool_backings, window->map, capture->device_intervals,
++            capture->device_count, capture->address, capture->size) :
++        rc_backing_capture_current(pool_backings, capture->mapping));
++    uint32_t n = 0;
++    RcInterval first = {0}, current = {0};
++    if (capture->device_count) first = capture->device_intervals[0];
++    else if (retained->kind == POOL_IMPORT) {
++        const RcInterval *intervals = mem_backing_intervals(capture->host ? capture->host : retained->host_backing, &n);
++        for (uint32_t i = 0; i < n; i++)
++            if (intervals[i].address <= capture->address && capture->address - intervals[i].address < intervals[i].range.size) {
++                first = intervals[i];
++                break;
++            }
++    } else if (capture->mapping) {
++        const RcBackingSegment *segments = rc_backing_capture_segments(capture->mapping, &n);
++        if (n) first = (RcInterval){segments[0].address, segments[0].mapping, segments[0].range};
++    }
++    if (window && window->kind != POOL_IMPORT)
++        rc_backing_map_intervals(pool_backings, window->map, capture->address, 1, &current, 1, &n);
++    rt_log("vk: held-argument-memory read=%llu/%llu stage=%s request=%#llx+%#llx captured=%#llx+%#llx "
++        "generic=%d layout=%d same_window=%d host=%d device=%d native=%d cold=%d published=%d "
++        "pool_kind=%d mirror_enabled=%d state=%d/%d stamp=%u/%u selected_inc=%llu pool_inc=%llu/%llu "
++        "import_only=%llu/%llu/%llu origin=%llu/%llu old_map=%llu/%llu/%#llx now_map=%llu/%llu/%#llx",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, stage,
++        (unsigned long long)address, (unsigned long long)size, (unsigned long long)capture->address,
++        (unsigned long long)capture->size, generic, layout, same, host_proof, device_proof, capture->native_input,
++        capture->cold_writer, capture->writer_published, retained->kind, vk_mirror_on,
++        capture->argument_diag_mstate, retained->mstate, capture->argument_diag_msub, (unsigned)mirror_scene(),
++        (unsigned long long)capture->mirror_incarnation, (unsigned long long)capture->argument_diag_mirror,
++        (unsigned long long)retained->mirror_incarnation, (unsigned long long)capture->import_mirror_scene,
++        (unsigned long long)capture->argument_diag_import_scene, (unsigned long long)mirror_import_scene(retained),
++        (unsigned long long)capture->argument_diag_origin.scene, (unsigned long long)capture->argument_diag_origin.ordinal,
++        (unsigned long long)first.mapping, (unsigned long long)first.range.backing, (unsigned long long)first.range.offset,
++        (unsigned long long)current.mapping, (unsigned long long)current.range.backing, (unsigned long long)current.range.offset);
++    rt_log("vk: held-argument-provider read=%llu/%llu old=%p/%#llx active=%p/%#llx pool=%p/%p backing_owner=%p "
++        "import=%p mirror=%p current_entry=%p class=%d/%d",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, (void *)old->buffer,
++        (unsigned long long)old->offset, (void *)selected->buffer, (unsigned long long)selected->offset,
++        (void *)old->pool, (void *)selected->pool, (void *)capture->provider, (void *)retained->buf,
++        (void *)retained->mbuf, (void *)window, old->cls, selected->cls);
++    if (!already_locked) plat_mutex_unlock_shared(&pool_lock);
++}
++
+ int vk_mem_span_record_held_argument(VkMemSpanCapture *capture,uint64_t address,uint64_t size,
+                                      const VkMemSpan *selected) {
+-    if (!held_argument_matches(capture, address, size, selected)) return 0;
+-    if (capture->native_input) return vk_mem_span_record_input(capture, selected);
++    if (!held_argument_matches(capture, address, size, selected)) {
++        held_argument_diagnostic(capture, address, size, selected, "identity", 0);
++        return 0;
++    }
++    if (capture->native_input) {
++        int current = vk_mem_span_record_input(capture, selected);
++        if (!current) held_argument_diagnostic(capture, address, size, selected, "native", 0);
++        return current;
++    }
+     plat_mutex_lock_shared(&pool_lock);
+     int current = held_plain_argument_current(capture, selected);
+     if (current && capture->window->smap && !capture->window->stouched) shadow_touch(capture->window);
++    if (!current) held_argument_diagnostic(capture, address, size, selected, "plain-while-locked", 1);
+     plat_mutex_unlock_shared(&pool_lock);
+     return current;
+ }

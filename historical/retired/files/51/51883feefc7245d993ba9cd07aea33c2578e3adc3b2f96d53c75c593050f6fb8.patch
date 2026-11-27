@@ -1,0 +1,98 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -3587,6 +3587,11 @@
+ static _Thread_local int twin_dispatch;
+ static void twin_capture_view(const VkTexImage *, const view_t *, int, uint64_t, const GfxShaderRes *,
+                               VkTextureReadKey, int, VkDescriptorImageInfo *);
++static int twin_compare_resource(const GfxShaderRes *resource) {
++    VkImageViewType type = res_view_type(resource->type);
++    return (resource->type & 0x400) && !resource->separate &&
++        (type == VK_IMAGE_VIEW_TYPE_2D || type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
++}
+ static const VkTextureSample *graphics_sample(const GfxShaderRes *resource, uint64_t handle, VkTextureSample *out);
+ static int graphics_samples_active(void);
+ 
+@@ -3617,7 +3622,8 @@
+             }
+         } else {
+             unsigned flags = demanded ? VK_TEXTURE_READ_REQUIRED : 0;
+-            if (r->exact || vk_dlaa_swap_img || twin_dispatch || ex->dc->mo_ovr_on) flags |= VK_TEXTURE_READ_FORCE_COMPAT;
++            if (r->exact || vk_dlaa_swap_img || (twin_dispatch && !twin_compare_resource(r)) || ex->dc->mo_ovr_on)
++                flags |= VK_TEXTURE_READ_FORCE_COMPAT;
+             VkTextureSample sample;
+             VkTextureSampleStatus status;
+             // Pure views of this same slot under the texture lock share one qualified source selection.
+@@ -5972,6 +5978,7 @@
+     VkDeviceSize bytes;
+     int created_transfer, logical;
+     uint64_t registration;
++    const char *phase;
+     VkResult result;
+     RcVmaDependency dependency;
+ } TwinPlan;
+@@ -6226,6 +6233,7 @@
+         *twin_capture = calloc(1, sizeof **twin_capture);
+         if (!*twin_capture) rt_fatal("vk: compare source receipt allocation failed");
+         (*twin_capture)->registration = vk_texture_registration_publication();
++        (*twin_capture)->phase = "source capture";
+     }
+     TwinPlan *plan = *twin_capture;
+     if (plan->result != VK_SUCCESS) return;
+@@ -6321,7 +6329,12 @@
+     twin_copy_barrier(ex->cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+     ex->recorded += 2;
+-    if (twin_probe_force) twin_probe_copies++;
++    if (twin_probe_force) {
++        twin_probe_copies++;
++        rt_log("probe-vkexec: copied retained source VkImage %#llx format %d to depth VkImage %#llx format %d",
++               (unsigned long long)(uintptr_t)key->source, item->source.format,
++               (unsigned long long)(uintptr_t)twin, key->format);
++    }
+     vk_gpu_gap_note(VK_GAP_TWIN, (uint64_t)key->width * key->height);
+ }
+ 
+@@ -6333,11 +6346,13 @@
+     int missing = !plan->transfer;
+     for (TwinPlanItem *item = plan->items; item; item = item->next) missing |= !item->use->image;
+     if (missing) {
++        plan->phase = "native placement";
+         plan->result = twin_plan_prepare(ex, plan);
+         if (plan->result != VK_SUCCESS) goto unavailable;
+     }
+     if (twin_indirect && (!twin_indirect->capture ||
+         !vk_mem_span_capture_current(twin_indirect->capture, &twin_indirect->selected))) {
++        plan->phase = "retained indirect span";
+         plan->result = VK_ERROR_INITIALIZATION_FAILED;
+         goto unavailable;
+     }
+@@ -6345,6 +6360,7 @@
+     int current = twin_sources_current_locked(plan);
+     vk_texture_unlock();
+     if (!current) {
++        plan->phase = "same-position source receipt";
+         plan->result = VK_ERROR_INITIALIZATION_FAILED;
+         goto unavailable;
+     }
+@@ -6379,7 +6395,8 @@
+         vk_exec_cancel_temporal_preparation();
+     else {
+         int logical = plan->items ? plan->items->logical : plan->logical;
+-        rt_log("vk: required depth compare prerequisite unavailable at texture slot %d (VkResult %d)", logical, plan->result);
++        rt_log("vk: required depth compare prerequisite unavailable at texture slot %d during %s (VkResult %d)",
++               logical, plan->phase, plan->result);
+         vk_texture_lock();
+         vk_exec_sample_source_refused(ex, logical);
+         vk_texture_unlock();
+@@ -6391,10 +6408,7 @@
+     for (uint32_t i = 0; i < info->n_bindings; i++) {
+         const VkPipeBinding *binding = &info->bindings[i];
+         if (binding->kind != GFX_RES_TEX || binding->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
+-        const GfxShaderRes *resource = binding->res;
+-        VkImageViewType type = res_view_type(resource->type);
+-        if ((resource->type & 0x400) && !resource->separate &&
+-            (type == VK_IMAGE_VIEW_TYPE_2D || type == VK_IMAGE_VIEW_TYPE_2D_ARRAY)) return 1;
++        if (twin_compare_resource(binding->res)) return 1;
+     }
+     return 0;
+ }

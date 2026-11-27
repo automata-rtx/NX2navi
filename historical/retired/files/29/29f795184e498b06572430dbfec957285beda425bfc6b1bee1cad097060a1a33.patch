@@ -1,0 +1,144 @@
+--- a/runtime/resource_core_effects.h
++++ b/runtime/resource_core_effects.h
+@@ -16,7 +16,7 @@
+ } RcEffectResult;
+ // WHOLE names an ordinary descriptor root with unknown offset; begin and size are zero. Accepting its physical
+ // extent requires the consumer's actual robustness and descriptor/backing proof. It never denotes a GPA table.
+-typedef enum { RC_EFFECT_GPA, RC_EFFECT_SSBO, RC_EFFECT_SSBO_WHOLE } RcEffectKind;
++typedef enum { RC_EFFECT_GPA, RC_EFFECT_SSBO, RC_EFFECT_SSBO_WHOLE, RC_EFFECT_GPA_TWIN } RcEffectKind;
+ enum {
+   RC_EFFECT_WRITES_BUFFER = 1u,
+   RC_EFFECT_WRITES_GPA = 2u,
+@@ -63,10 +63,15 @@
+ // Report bytes definitely stored by the actual direct compute dispatch. The first supported class is a
+ // single invocation of a one-block entry that executes every ordinary store without an exit or conditional
+ // route. All address values must be exact in the same immutable binding inputs as the actual native shader.
+-// These guest offsets still need checked descriptor bounds or a real GPA projection before use as produced bytes.
++// RC_EFFECT_GPA names the primary route and RC_EFFECT_GPA_TWIN the conditional twin route in
++// these results. The caller must prove the applicable route on the actual table. Both remain
++// RC_EFFECT_GPA in the may-write query. All guest offsets still need checked descriptor bounds
++// or a real GPA projection before use as produced bytes.
+ RcEffectResult rc_effect_evaluate_definite_stores(const RcEffectProgram *program, const RcEffectInputs *inputs,
+     RcEffectRange *ranges, size_t capacity, size_t *count);
+ int rc_effect_has_definite_store_plan(const RcEffectProgram *program);
++// Every guest-visible store is an ordered primary/twin GPA pair with the same address and value SSA inputs.
++int rc_effect_has_mirrored_gpa_store_plan(const RcEffectProgram *program);
+ // A bounded caller-owned memo shares the caller's interpreter workspace.
+ // Initialize malloc-aligned storage once. Reads must be pure for an evaluation
+ // and return only bytes matching the actual immutable GPU binding. Hits re-read
+--- a/runtime/resource_core_effects.c
++++ b/runtime/resource_core_effects.c
+@@ -146,7 +146,8 @@
+ } Pred;
+ typedef struct {
+   uint32_t kind, set, binding, low, high, bytes, block;
+-  uint32_t original;
++  uint32_t original, store_value;
++  int gpa_twin;
+ } Effect;
+ typedef struct {
+   uint32_t variable, block, node;
+@@ -180,7 +181,7 @@
+   uint32_t nlocal, clocal;
+   uint32_t *intern;
+   uint32_t cintern;
+-  int supported, building, definite_stores;
++  int supported, building, definite_stores, mirrored_gpa_stores;
+   uint32_t original_effects;
+   int recipes;
+ };
+@@ -613,7 +614,7 @@
+   return 1;
+ }
+ static int gpa_pointer(RcEffectProgram *p, uint32_t id, uint32_t *low,
+-                       uint32_t *high, uint32_t *table) {
++                       uint32_t *high, uint32_t *table, int *uses_twin) {
+   uint32_t address = unary(p, id, 120);
+   const uint32_t *s = def(p, address);
+   if (opcode(s) != 169 || length(s) != 6)
+@@ -697,6 +698,7 @@
+   uint32_t mr;
+   if (!binary_const(p, mapped, 171, 0, &mr) || mr != record)
+     return 0;
++  *uses_twin = (int)twin;
+   return 1;
+ }
+ 
+@@ -1226,7 +1228,7 @@
+               goto bad;
+             p->read[p->nread++] =
+                 (Effect){RC_EFFECT_SSBO,   pi.set, pi.binding, pi.offset, 0, nb,
+-                         p->id_block[d[2]], 0};
++                         p->id_block[d[2]], 0, 0, 0};
+           }
+         }
+       }
+@@ -1247,7 +1249,7 @@
+     if (pt[2] == 7 || pt[2] == 4 || pt[2] == 3 || pt[2] == 6)
+       continue;
+     p->definite_stores &= op == 62;
+-    Effect e = {.bytes = bytes, .original = p->neffect};
++    Effect e = {.bytes = bytes, .original = p->neffect, .store_value = op == 62 ? d[2] : 0};
+     e.block = pd ? p->id_block[ptr] : 0;
+     // The effect's block is the store, not necessarily the pointer's definition
+     // block.
+@@ -1260,7 +1262,7 @@
+       uint32_t low, high, table;
+       if (scalar_size(p, pt[3]) != 4)
+         goto unsupported;
+-      if (!gpa_pointer(p, ptr, &low, &high, &table))
++      if (!gpa_pointer(p, ptr, &low, &high, &table, &e.gpa_twin))
+         goto unsupported;
+       e.kind = RC_EFFECT_GPA;
+       e.set = p->set[table];
+@@ -1301,6 +1303,18 @@
+             expr(p, p->blocks[b].condition), p->blocks[b].yes, p->blocks[b].no,
+             p->blocks[b].loop);
+ #endif
++  if (p->definite_stores && p->neffect && !(p->neffect & 1)) {
++    p->mirrored_gpa_stores = 1;
++    for (uint32_t j = 0; j < p->neffect; j += 2) {
++      const Effect *a = &p->effect[j], *b = a + 1;
++      if (a->kind != RC_EFFECT_GPA || b->kind != RC_EFFECT_GPA || a->gpa_twin || !b->gpa_twin ||
++          a->low != b->low || a->high != b->high || a->set != b->set || a->binding != b->binding ||
++          a->bytes != b->bytes || a->store_value != b->store_value) {
++        p->mirrored_gpa_stores = 0;
++        break;
++      }
++    }
++  }
+   if (!compact(p))
+     goto bad;
+   if (RC_EFFECT_RECIPES) {
+@@ -2055,9 +2069,10 @@
+               f.kind, f.binding, f.low, f.high, e.ticks);
+         return RC_EFFECT_UNKNOWN;
+       }
++      RcEffectKind kind = definite && f.gpa_twin ? RC_EFFECT_GPA_TWIN : (RcEffectKind)f.kind;
+       size_t k = 0;
+       for (; k < nout; k++)
+-        if (ranges[k].kind == f.kind && ranges[k].set == f.set &&
++        if (ranges[k].kind == kind && ranges[k].set == f.set &&
+             ranges[k].binding == f.binding &&
+             first <= ranges[k].begin + ranges[k].size &&
+             ranges[k].begin <= end) {
+@@ -2072,8 +2087,7 @@
+       if (k == nout) {
+         if (nout == cap)
+           return RC_EFFECT_OVERFLOW;
+-        ranges[nout++] = (RcEffectRange){(RcEffectKind)f.kind, f.set, f.binding,
+-                                         first, end - first};
++        ranges[nout++] = (RcEffectRange){kind, f.set, f.binding, first, end - first};
+       }
+   }
+   if (definite && (uint32_t)__builtin_popcount(seen) != (p->recipes ? p->original_effects : p->neffect))
+@@ -2087,6 +2101,9 @@
+       (!p->recipes || p->original_effects <= 32);
+ }
+ 
++int rc_effect_has_mirrored_gpa_store_plan(const RcEffectProgram *p) {
++  return rc_effect_has_definite_store_plan(p) && p->mirrored_gpa_stores;
++}
+ RcEffectResult rc_effect_evaluate_definite_stores(const RcEffectProgram *p, const RcEffectInputs *in,
+     RcEffectRange *ranges, size_t capacity, size_t *count) {
+   if (count) *count = 0;

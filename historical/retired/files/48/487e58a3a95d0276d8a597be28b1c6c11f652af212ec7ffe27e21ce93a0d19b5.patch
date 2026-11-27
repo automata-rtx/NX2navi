@@ -1,0 +1,599 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -272,6 +272,32 @@
+     uint8_t data[PACKET_BLOCK_BYTES];
+ } PacketBlock;
+ _Static_assert(offsetof(PacketBlock, data) % _Alignof(DescriptorPacket) == 0, "packet arena alignment");
++typedef struct DrawDescriptorCell {
++    VkDescriptorSetLayout layout;
++    VkDescriptorSet set;
++    struct DrawDescriptorCell *unused_next;
++} DrawDescriptorCell;
++
++enum { DRAW_DESCRIPTOR_SETS_PER_POOL = 256 };
++typedef struct DrawDescriptorPool {
++    VkDescriptorPool pool;
++    RcBudgetTicket budget;
++    struct DrawDescriptorPool *next, *active_next;
++    uint64_t scene;
++    uint32_t allocated;
++    DrawDescriptorCell cells[DRAW_DESCRIPTOR_SETS_PER_POOL];
++} DrawDescriptorPool;
++
++typedef struct {
++    CbRes *owner;
++    const VkPipeInfo *info;
++    uint64_t ordinal;
++    DrawDescriptorCell *set[2];
++} DrawDescriptorGrant;
++
++static _Thread_local DrawDescriptorGrant *descriptor_binding_grant;
++static void draw_descriptor_pools_complete(CbRes *);
++
+ struct CbRes {
+     Chunk *chunks;
+     int nchunks, cchunks;
+@@ -281,8 +307,8 @@
+     VkDrawScratchCredit *update_credit;
+     UpdateSlab *graphics_slabs;    // published references can survive an inline scratch prefix cut
+     CbRes *graphics_prev, *graphics_next;
+-    VkDescriptorPool *pools;
+-    int npools, cpools;
++    DrawDescriptorPool *pools;
++    DrawDescriptorCell *unused_descriptors;
+     VkMemInputProvider *input_providers; // native allocations referenced by recorded vertex/index bindings
+     int ninput_providers, cinput_providers;
+     Range *written;
+@@ -302,7 +328,11 @@
+ #define SPARE_POOLS 64
+ #define SPARE_CHUNKS 16
+ static PlatMutex spare_lock = PLAT_MUTEX_INIT;
+-static VkDescriptorPool spare_pool[SPARE_POOLS];
++static DrawDescriptorPool *spare_pool[SPARE_POOLS];
++static PlatOnce descriptor_reclaimer_once = PLAT_ONCE_INIT;
++static int descriptor_stopped;
++static unsigned descriptor_destroying;
++static DrawDescriptorPool *active_descriptor_pools;
+ static Chunk spare_chunk[SPARE_CHUNKS];
+ static int nspare_pool, nspare_chunk;
+ static PlatCond scratch_idle = PLAT_COND_INIT;
+@@ -1044,7 +1074,6 @@
+ static void cb_finish(CbRes *r, int completed, int may_have_executed) {
+     RWT_COMPLETION(work_completion,r->fence);
+     RWT_CHAIN(work_cleanup,RWT_REGION_COMPLETION);
+-    VkCtx *c = vk_ctx();
+     if (r->gpa_writes) {
+         if (!completed) vk_gpa_write_abandon(r->gpa_writes, may_have_executed && r->committed_gpa);
+         else if (r->committed_gpa) vk_gpa_write_complete(r->gpa_writes, r->fence);
+@@ -1076,14 +1105,7 @@
+         vk_mem_buffer_write_completed(w->provider, w->buffer, w->addr, w->size, w->back);
+         vk_mem_recorded_provider_release(w->provider);
+     }
+-    for (int i = 0; i < r->npools; i++) {
+-        vkResetDescriptorPool(c->device, r->pools[i], 0);
+-        plat_mutex_lock(&spare_lock);
+-        int kept = nspare_pool < SPARE_POOLS;
+-        if (kept) spare_pool[nspare_pool++] = r->pools[i];
+-        plat_mutex_unlock(&spare_lock);
+-        if (!kept) vkDestroyDescriptorPool(c->device, r->pools[i], NULL);
+-    }
++    draw_descriptor_pools_complete(r);
+     update_cancel_pending(r);
+     update_release(update_detach(r));
+     update_credit_drop(r->update_credit, r);
+@@ -1103,7 +1125,7 @@
+     vk_texture_publication_release(r->images);
+     for (int i = 0; i < r->ninput_providers; i++) vk_mem_input_provider_release(r->input_providers[i]);
+     free(r->input_providers);
+-    free(r->written), free(r->pools), free(r->chunks), free(r);
++    free(r->written), free(r->chunks), free(r);
+ }
+ 
+ static void cb_done(void *arg) { cb_finish(arg, 1, 1); }
+@@ -1911,8 +1933,7 @@
+         binding_families[i] = NULL;
+     }
+     pool_requirement_reset();
+-    for (int i = 0; i < nspare_pool; i++) vkDestroyDescriptorPool(c->device, spare_pool[i], NULL);
+-    nspare_pool = 0;
++    vk_exec_draw_descriptor_shutdown();
+     while (spare_packets) {
+         PacketBlock *next = spare_packets->next;
+         free(spare_packets), spare_packets = next;
+@@ -8028,46 +8049,260 @@
+     return 1;
+ }
+ 
++static const VkDescriptorPoolSize draw_descriptor_sizes[] = {
++    {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048},
++    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024},
++    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 256},
++    {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 256}};
++
++static RcAdmissionVector draw_descriptor_pool_peak(void) {
++    // Vulkan exposes no byte query for descriptor pools. Charge opaque driver memory from the
++    // actual pool geometry, separate from physical GPU heap allocations with a known placement.
++    uint64_t count = 0;
++    for (size_t i = 0; i < sizeof draw_descriptor_sizes / sizeof *draw_descriptor_sizes; ++i)
++        count += draw_descriptor_sizes[i].descriptorCount;
++    uint64_t bytes = sizeof(DrawDescriptorPool) + 128 * count + (64u << 10);
++    RcAdmissionVector peak = {{0}};
++    peak.amount[RC_BUDGET_RAM] = peak.amount[RC_BUDGET_COMMIT] = bytes;
++    return peak;
++}
++
++static void draw_descriptor_pool_destroy(DrawDescriptorPool *block) {
++    if (resource_core_budget_retire(&block->budget) != RC_ADMISSION_OK)
++        rt_fatal("vk: descriptor pool retirement lost its charge");
++    vkDestroyDescriptorPool(vk_ctx()->device, block->pool, NULL);
++    if (resource_core_budget_destroyed(&block->budget) != RC_ADMISSION_OK)
++        rt_fatal("vk: descriptor pool destruction lost its charge");
++    free(block);
++}
++
++static unsigned draw_descriptor_reclaim(void *unused, const RcAdmissionVector *deficit) {
++    (void)unused;
++    uint64_t needed = deficit->amount[RC_BUDGET_RAM] > deficit->amount[RC_BUDGET_COMMIT] ?
++        deficit->amount[RC_BUDGET_RAM] : deficit->amount[RC_BUDGET_COMMIT];
++    const uint64_t bytes = draw_descriptor_pool_peak().amount[RC_BUDGET_COMMIT];
++    DrawDescriptorPool *detached[SPARE_POOLS];
++    unsigned count = 0;
++    plat_mutex_lock(&spare_lock);
++    while (needed && !descriptor_stopped && nspare_pool) {
++        detached[count++] = spare_pool[--nspare_pool];
++        needed = needed > bytes ? needed - bytes : 0;
++    }
++    if (count) descriptor_destroying++;
++    plat_mutex_unlock(&spare_lock);
++    for (unsigned i = 0; i < count; ++i) draw_descriptor_pool_destroy(detached[i]);
++    if (!count) return RC_BUDGET_RECLAIM_NONE;
++    plat_mutex_lock(&spare_lock);
++    if (!--descriptor_destroying) plat_cond_broadcast(&scratch_idle);
++    plat_mutex_unlock(&spare_lock);
++    return RC_BUDGET_RECLAIM_DESTROYED;
++}
++
++static void draw_descriptor_register(void *unused) {
++    (void)unused;
++    uint32_t domains = (1u << RC_BUDGET_RAM) | (1u << RC_BUDGET_COMMIT);
++    if (resource_core_budget_register_reclaimer(RC_BUDGET_BUFFER, domains, draw_descriptor_reclaim, NULL) !=
++        RC_ADMISSION_OK) rt_fatal("vk: could not register descriptor pool reclaim");
++}
++
++static int draw_descriptor_spare_ready(void *unused) {
++    (void)unused;
++    plat_mutex_lock(&spare_lock);
++    int ready = !descriptor_stopped && nspare_pool;
++    plat_mutex_unlock(&spare_lock);
++    return ready;
++}
++
++static VkResult draw_descriptor_pool_get(int growth, DrawDescriptorPool **out, RcVmaDependency *dependency) {
++    plat_once(&descriptor_reclaimer_once, draw_descriptor_register, NULL);
++    plat_mutex_lock(&spare_lock);
++    int stopped = descriptor_stopped;
++    DrawDescriptorPool *block = !stopped && nspare_pool ? spare_pool[--nspare_pool] : NULL;
++    plat_mutex_unlock(&spare_lock);
++    if (stopped) return VK_ERROR_DEVICE_LOST;
++    if (block) {
++        *out = block;
++        return VK_SUCCESS;
++    }
++    if (!growth) return VK_NOT_READY;
++
++    RcAdmissionVector peak = draw_descriptor_pool_peak();
++    if (dependency) {
++        resource_core_budget_readiness(1, &dependency->before);
++        dependency->peak = peak;
++        dependency->selected = 1;
++    }
++    RcBudgetTicket budget = {0};
++    RcAdmissionStatus status = resource_core_budget_reserve(RC_BUDGET_BUFFER, 1, &peak, &budget);
++    if (status == RC_ADMISSION_REFUSED || status == RC_ADMISSION_NO_RECORDS) {
++        if (dependency && status == RC_ADMISSION_NO_RECORDS) dependency->before.records_available = 0;
++        return VK_NOT_READY;
++    }
++    if (status != RC_ADMISSION_OK) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    block = calloc(1, sizeof *block);
++    VkDescriptorPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++        .maxSets = DRAW_DESCRIPTOR_SETS_PER_POOL, .poolSizeCount = sizeof draw_descriptor_sizes / sizeof *draw_descriptor_sizes,
++        .pPoolSizes = draw_descriptor_sizes};
++    VkResult result = block ? vkCreateDescriptorPool(vk_ctx()->device, &info, NULL, &block->pool) :
++        VK_ERROR_OUT_OF_HOST_MEMORY;
++    if (result != VK_SUCCESS) {
++        resource_core_budget_cancel(&budget);
++        free(block);
++        return result;
++    }
++    if (!rc_admission_accounted(resource_core_budget_materialize(&budget, &peak)))
++        rt_fatal("vk: descriptor pool creation lost its charge");
++    block->budget = budget;
++    *out = block;
++    return VK_SUCCESS;
++}
++
++static void draw_descriptor_pools_complete(CbRes *owner) {
++    DrawDescriptorPool *block = owner->pools;
++    int had_pools = block != NULL;
++    owner->pools = NULL;
++    owner->unused_descriptors = NULL;
++    while (block) {
++        DrawDescriptorPool *next = block->next;
++        VkResult reset = vkResetDescriptorPool(vk_ctx()->device, block->pool, 0);
++        block->allocated = 0;
++        block->next = NULL;
++        plat_mutex_lock(&spare_lock);
++        DrawDescriptorPool **active = &active_descriptor_pools;
++        while (*active && *active != block) active = &(*active)->active_next;
++        if (!*active || block->scene != owner->fence) rt_fatal("vk: descriptor pool lost its recording owner");
++        *active = block->active_next;
++        block->active_next = NULL;
++        block->scene = 0;
++        int keep = reset == VK_SUCCESS && !descriptor_stopped && nspare_pool < SPARE_POOLS;
++        if (keep) spare_pool[nspare_pool++] = block;
++        plat_mutex_unlock(&spare_lock);
++        if (!keep) draw_descriptor_pool_destroy(block);
++        block = next;
++    }
++    if (had_pools) resource_core_budget_progress();
++}
++
++void vk_exec_draw_descriptor_shutdown(void) {
++    DrawDescriptorPool *detached[SPARE_POOLS];
++    plat_mutex_lock(&spare_lock);
++    descriptor_stopped = 1;
++    while (descriptor_destroying) plat_cond_wait(&scratch_idle, &spare_lock);
++    int count = nspare_pool;
++    memcpy(detached, spare_pool, (size_t)count * sizeof *detached);
++    nspare_pool = 0;
++    plat_mutex_unlock(&spare_lock);
++    for (int i = 0; i < count; ++i) draw_descriptor_pool_destroy(detached[i]);
++}
++
++static VkResult draw_descriptor_from_pool(DrawDescriptorPool *block, VkDescriptorSetLayout layout,
++                                         DrawDescriptorCell **out) {
++    if (block->allocated == DRAW_DESCRIPTOR_SETS_PER_POOL) return VK_ERROR_OUT_OF_POOL_MEMORY;
++    VkDescriptorSetAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++        .descriptorPool = block->pool, .descriptorSetCount = 1, .pSetLayouts = &layout};
++    VkDescriptorSet set;
++    VkResult result = RWD_CALL(RWT_STAGE_DESC_ALLOC, vkAllocateDescriptorSets(vk_ctx()->device, &info, &set));
++    if (result == VK_SUCCESS) {
++        DrawDescriptorCell *cell = &block->cells[block->allocated++];
++        *cell = (DrawDescriptorCell){.layout = layout, .set = set};
++        *out = cell;
++    }
++    return result;
++}
++
++static VkResult draw_descriptor_set_claim(CbRes *owner, VkDescriptorSetLayout layout, int growth,
++                                         DrawDescriptorCell **out, RcVmaDependency *dependency) {
++    RWD_STAGE(work_descriptor_refill, RWT_STAGE_DESC_REFILL);
++    plat_mutex_lock(&spare_lock);
++    DrawDescriptorCell **at = &owner->unused_descriptors;
++    while (*at && (*at)->layout != layout) at = &(*at)->unused_next;
++    if (*at) {
++        *out = *at;
++        *at = (*at)->unused_next;
++        (*out)->unused_next = NULL;
++    }
++    plat_mutex_unlock(&spare_lock);
++    if (*out) return VK_SUCCESS;
++    if (owner->pools) {
++        VkResult result = draw_descriptor_from_pool(owner->pools, layout, out);
++        if (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL) return result;
++    }
++    DrawDescriptorPool *block;
++    VkResult result = draw_descriptor_pool_get(growth, &block, dependency);
++    if (result != VK_SUCCESS) return result;
++    block->next = owner->pools;
++    owner->pools = block;
++    plat_mutex_lock(&spare_lock);
++    block->scene = owner->fence;
++    block->active_next = active_descriptor_pools;
++    active_descriptor_pools = block;
++    plat_mutex_unlock(&spare_lock);
++    return draw_descriptor_from_pool(block, layout, out);
++}
++
++static void draw_descriptor_grant_release(DrawDescriptorGrant *grant) {
++    if (grant->owner && (grant->set[0] || grant->set[1])) {
++        plat_mutex_lock(&spare_lock);
++        for (unsigned i = 0; i < 2; ++i) if (grant->set[i]) {
++            grant->set[i]->unused_next = grant->owner->unused_descriptors;
++            grant->owner->unused_descriptors = grant->set[i];
++        }
++        plat_mutex_unlock(&spare_lock);
++    }
++    *grant = (DrawDescriptorGrant){0};
++}
++
++// Compatibility and motion still discover demand at their old binding point. They share the same pool,
++// admission and lifetime, but can only use immediately provable relief once recording has started.
+ static VkDescriptorSet alloc_set(VkExec *ex, VkDescriptorSetLayout layout) {
+-    RWD_STAGE(work_descriptor_refill, RWT_STAGE_DESC_REFILL);
+-    CbRes *r = cb_res(ex);
+-    VkCtx *c = vk_ctx();
+-    for (int attempt = 0; attempt < 2; attempt++) {
+-        if (r->npools) {
+-            VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+-                                              .descriptorPool = r->pools[r->npools - 1], .descriptorSetCount = 1,
+-                                              .pSetLayouts = &layout};
+-            VkDescriptorSet set;
+-            VkResult res = RWD_CALL(RWT_STAGE_DESC_ALLOC, vkAllocateDescriptorSets(c->device, &ai, &set));
+-            if (res == VK_SUCCESS) return set;
+-            if (res != VK_ERROR_OUT_OF_POOL_MEMORY && res != VK_ERROR_FRAGMENTED_POOL) rt_fatal("vk: descriptor set allocation failed (%d)", (int)res);
+-        }
+-        static const VkDescriptorPoolSize sizes[] = {
+-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048},
+-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024},
+-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 256},
+-            {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 256}};
+-        VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 256,
+-                                         .poolSizeCount = sizeof sizes / sizeof sizes[0], .pPoolSizes = sizes};
+-        if (r->npools == r->cpools) r->pools = grow(r->pools, &r->cpools, sizeof *r->pools);
+-        VkDescriptorPool pool = VK_NULL_HANDLE;
+-        plat_mutex_lock(&spare_lock);
+-        if (nspare_pool) pool = spare_pool[--nspare_pool];
+-        plat_mutex_unlock(&spare_lock);
+-        if (!pool) {
+-            VkResult res = vkCreateDescriptorPool(c->device, &pi, NULL, &pool);
+-            if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY || res == VK_ERROR_OUT_OF_HOST_MEMORY) {   // once more, as scratch
+-                uint64_t freed = vk_mem_give_back();
+-                res = vkCreateDescriptorPool(c->device, &pi, NULL, &pool);
+-                rt_log("vk: descriptor pool refused: %.1f MiB given back, %s", freed / 1048576.0,
+-                       res == VK_SUCCESS ? "made at the second try" : "refused again");
+-            }
+-            if (res != VK_SUCCESS) rt_fatal("vk: descriptor pool failed (%d)", (int)res);
+-        }
+-        r->pools[r->npools++] = pool;
+-    }
+-    rt_fatal("vk: descriptor set allocation failed twice");
+-    return VK_NULL_HANDLE;
++    CbRes *owner = cb_res(ex);
++    DrawDescriptorCell *cell = NULL;
++    VkResult result = draw_descriptor_set_claim(owner, layout, 1, &cell, NULL);
++    if (result == VK_NOT_READY || result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
++        RcAdmissionVector peak = draw_descriptor_pool_peak();
++        RcBudgetProgress progress;
++        resource_core_budget_service(1, &peak, &progress);
++        if (draw_descriptor_spare_ready(NULL) || (progress.reclaim & RC_BUDGET_RECLAIM_DESTROYED))
++            result = draw_descriptor_set_claim(owner, layout, 1, &cell, NULL);
++    }
++    if (result != VK_SUCCESS) rt_fatal("vk: compatibility descriptor set allocation failed (%d)", (int)result);
++    return cell->set;
++}
++
++static VkDescriptorSet draw_descriptor_bind_set(VkExec *ex, const VkPipeInfo *info, uint32_t index) {
++    VkDescriptorSetLayout layout = index ? info->set_layout1 : info->set_layout;
++    DrawDescriptorGrant *grant = descriptor_binding_grant;
++    if (grant) {
++        DrawDescriptorCell *cell = grant->set[index];
++        if (grant->info != info || grant->ordinal != ex->resource_op || !grant->owner ||
++            grant->owner->fence != ex->fence || !cell || cell->layout != layout)
++            return VK_NULL_HANDLE;
++        grant->set[index] = NULL;
++        return cell->set;
++    }
++    return alloc_set(ex, layout);
++}
++
++static uint32_t draw_descriptor_set_mask(const VkPipeInfo *info) {
++    uint32_t mask = !info->push;
++    if (info->n_sets < 2 || info->push1) return mask;
++    // Validation's layout transition can bind an empty set 1 before the push of set 0.
++    if (vk_ctx()->validation) return mask | 2;
++    for (uint32_t i = 0; i < info->n_bindings; ++i)
++        if (info->bindings[i].set == 1) return mask | 2;
++    return mask;
++}
++
++static int draw_descriptor_grant_current(const VkExec *ex, const VkPipeInfo *info, const DrawDescriptorGrant *grant) {
++    if (grant->info != info || grant->ordinal != ex->resource_op) return 0;
++    uint32_t mask = draw_descriptor_set_mask(info);
++    if (!mask) return 1;
++    if (!grant->owner || grant->owner->fence != ex->fence) return 0;
++    for (uint32_t i = 0; i < 2; ++i) if (mask & (1u << i)) {
++        VkDescriptorSetLayout layout = i ? info->set_layout1 : info->set_layout;
++        if (!grant->set[i] || grant->set[i]->layout != layout) return 0;
++    }
++    return 1;
+ }
+ 
+ static void support_in(const VkExec *ex, float in[3]) {   // what support_fill reads: viewport size, point size
+@@ -8520,6 +8755,10 @@
+ // template reads directly (VkPipeInfo.tpl); write structs are filled only when a set has no template.
+ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
+     if (vk_exec_recording_failed()) return;
++    if (descriptor_binding_grant && descriptor_binding_grant->info != info) {
++        vk_exec_required_graphics_unavailable(ex, 0, "prepared graphics descriptor layout changed");
++        return;
++    }
+     VkExecBufferScratchReceipt *buffer_scratch = buffer_scratch_recording(ex);
+     if (buffer_scratch && buffer_scratch->info != info) {
+         vk_exec_required_graphics_unavailable(ex, buffer_scratch->opcode, "prepared compute buffer layout changed");
+@@ -8757,8 +8996,12 @@
+         const VkDescSlot *ds = &d[d0[s]];
+         uint32_t dbytes = (uint32_t)(((s + 1 < n_sets ? d0[s + 1] : nd) - d0[s]) * sizeof *d);
+         if (s && i1 == i0) {
+-            if (set1_first) {
+-                VkDescriptorSet set = alloc_set(ex, info->set_layout1);
++            if (set1_first && !info->push1) {
++                VkDescriptorSet set = draw_descriptor_bind_set(ex, info, 1);
++                if (!set) {
++                    vk_exec_required_graphics_unavailable(ex, 0, "prepared empty descriptor set is unavailable");
++                    return;
++                }
+                 vkCmdBindDescriptorSets(ex->cb, info->bind_point, info->layout, 1, 1, &set, 0, NULL);
+                 state->bound[1] = set, state->pushed[1] = 0;
+             }
+@@ -8813,7 +9056,11 @@
+                 if (equal) set = state->last[s];
+             }
+             if (!set) {
+-                set = alloc_set(ex, sl);
++                set = draw_descriptor_bind_set(ex, info, s);
++                if (!set) {
++                    vk_exec_required_graphics_unavailable(ex, 0, "prepared descriptor set is unavailable");
++                    return;
++                }
+                 write_set(info, s, set, ds, w, i0, i1);
+                 BS.set_new++;
+             } else BS.set_reuse++;
+@@ -9593,6 +9840,7 @@
+     uint64_t restore_handle;
+     int restore_stage, restore_member;
+     VkGraphicsPipelineUse use;
++    DrawDescriptorGrant descriptors;
+     VkExecPoolGrant *pool_grant;
+     VkExecPoolIndices pool_indices;
+     const GfxShader *pool_index_shaders[3];
+@@ -10711,6 +10959,7 @@
+         graphics_log_pass(ex, draw, "Ready pass revalidation");
+         return 0;
+     }
++    if (!draw_descriptor_grant_current(ex, draw->use.info, &draw->descriptors)) return 0;
+     if (draw->use.info->pool && !vk_exec_pool_grant_current(ex, draw->pool_grant)) return 0;
+     int index_current = !draw->index_hold || vk_mem_span_capture_current(draw->index_hold, &draw->index);
+     int indirect_current = !draw->indirect_hold || vk_mem_span_capture_current(draw->indirect_hold, &draw->indirect);
+@@ -10731,6 +10980,7 @@
+     if (!draw) return;
+     graphics_device_pointers_release(draw);
+     vk_exec_pool_index_inputs_commit(draw, 0);
++    draw_descriptor_grant_release(&draw->descriptors);
+     vk_exec_storage_phase_cancel(&draw->storage);
+     vk_exec_pool_grant_release(&draw->pool_grant);
+     vk_exec_draw_graphics_scratch_finish(&draw->scratch);
+@@ -10797,6 +11047,7 @@
+         free(draw->fallback);
+         draw->fallback = NULL;
+     }
++    draw_descriptor_grant_release(&draw->descriptors);
+     vk_pipeline_graphics_cancel(&draw->wait);
+     vk_pipeline_graphics_release(&draw->use);
+     draw->feedback_selected = 0;
+@@ -11822,6 +12073,77 @@
+     return VK_EXEC_GRAPHICS_UNAVAILABLE;
+ }
+ 
++static int draw_descriptor_service(void *context) {
++    RcVmaDependency *wait = context;
++    if (!draw_descriptor_spare_ready(NULL)) {
++        RcBudgetProgress progress;
++        resource_core_budget_service(1, &wait->peak, &progress);
++    }
++    return 1;
++}
++
++static int draw_descriptor_ready_after_service(const RcVmaDependency *wait) {
++    if (draw_descriptor_spare_ready(NULL)) return 1;
++    RcBudgetReadiness now;
++    resource_core_budget_readiness(1, &now);
++    return resource_core_budget_peak_progress(&wait->peak, &wait->before, &now);
++}
++
++static VkSyncProgressResult draw_descriptor_progress(uint64_t scene, RcVmaDependency *wait) {
++    // Park outside the budget/pool locks and release only earlier sealed submissions.
++    VkSyncProgressResult progress = vk_sync_progress_prepare_pipeline(draw_descriptor_service, wait);
++    if (progress != VK_SYNC_PROGRESS_COMPLETE || draw_descriptor_ready_after_service(wait)) return progress;
++    uint64_t prior = 0;
++    uint64_t done = vk_sync_fence_done();
++    plat_mutex_lock(&spare_lock);
++    for (const DrawDescriptorPool *block = active_descriptor_pools; block; block = block->active_next)
++        if (block->scene > done && block->scene < scene && (!prior || block->scene < prior)) prior = block->scene;
++    plat_mutex_unlock(&spare_lock);
++    if (draw_descriptor_ready_after_service(wait)) return VK_SYNC_PROGRESS_COMPLETE;
++    // The current scene's own published sets cannot release capacity while their reader is parked.
++    if (!prior) return VK_SYNC_PROGRESS_UNAVAILABLE;
++    progress = vk_sync_progress_wait_prior(prior);
++    if (progress == VK_SYNC_PROGRESS_COMPLETE && !draw_descriptor_ready_after_service(wait))
++        return VK_SYNC_PROGRESS_UNAVAILABLE;
++    return progress;
++}
++
++static VkExecGraphicsResult graphics_descriptors_ready(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
++    DrawDescriptorGrant *grant = &draw->descriptors;
++    const VkPipeInfo *info = draw->use.info;
++    if (grant->info && (grant->info != info || grant->ordinal != ex->resource_op))
++        draw_descriptor_grant_release(grant);
++    grant->info = info;
++    grant->ordinal = ex->resource_op;
++    uint32_t mask = draw_descriptor_set_mask(info);
++    if (!mask) return VK_EXEC_GRAPHICS_READY;
++    if (!grant->owner) grant->owner = cb_res(ex);
++    if (grant->owner->fence != ex->fence) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    int retry = 0;
++    for (uint32_t i = 0; i < 2; ++i) if (mask & (1u << i)) {
++        VkDescriptorSetLayout layout = i ? info->set_layout1 : info->set_layout;
++        while (!grant->set[i]) {
++            RcVmaDependency wait = {0};
++            VkResult result = draw_descriptor_set_claim(grant->owner, layout, ordered, &grant->set[i], &wait);
++            if (result == VK_SUCCESS) break;
++            if (result == VK_ERROR_DEVICE_LOST) vk_device_lost_check(result, "preparing selected descriptor set");
++            if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_GRAPHICS_STOPPED;
++            if (result == VK_NOT_READY && !ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++            if (result == VK_NOT_READY && !retry && wait.selected) {
++                retry = 1;
++                VkSyncProgressResult progress = draw_descriptor_progress(ex->fence, &wait);
++                if (progress == VK_SYNC_PROGRESS_COMPLETE) continue;
++                if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
++                    return VK_EXEC_GRAPHICS_STOPPED;
++            }
++            rt_log("vk: selected graphics descriptor set %u unavailable (submission %llu operation %llu, result %d)",
++                   i, (unsigned long long)ex->fence, (unsigned long long)ex->resource_op, (int)result);
++            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        }
++    }
++    return VK_EXEC_GRAPHICS_READY;
++}
++
+ static VkExecGraphicsResult graphics_draw_select(VkExec *ex, VkExecGraphicsDraw *draw, int ordered,
+                                                  RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+     VkExecGraphicsResult result = graphics_arguments(ex, draw);
+@@ -11933,9 +12255,13 @@
+     result = graphics_prepare_index_mirror(draw, mirror_policy);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+     result = graphics_vertices_select(ex, draw, mirror_policy);
+-    if (result != VK_EXEC_GRAPHICS_READY || draw->storage) return result;
+-    VkExecStoragePhaseInput storage = {.info = draw->use.info};
+-    return vk_exec_storage_phase_prepare(ex, draw->opcode, &storage, 1, ordered, &draw->storage);
++    if (result != VK_EXEC_GRAPHICS_READY) return result;
++    if (!draw->storage) {
++        VkExecStoragePhaseInput storage = {.info = draw->use.info};
++        result = vk_exec_storage_phase_prepare(ex, draw->opcode, &storage, 1, ordered, &draw->storage);
++        if (result != VK_EXEC_GRAPHICS_READY) return result;
++    }
++    return graphics_descriptors_ready(ex, draw, ordered);
+ }
+ 
+ typedef struct {
+@@ -12115,7 +12441,10 @@
+         int scoped_pool = draw && info->pool && (!draw->compatibility || draw->pool_grant);
+         VkExecPoolBindScope old_pool = {0};
+         if (scoped_pool) old_pool = vk_exec_pool_bind_enter((VkExecPoolBindScope){info, draw->pool_grant, draw->opcode});
++        DrawDescriptorGrant *previous = descriptor_binding_grant;
++        descriptor_binding_grant = draw && !draw->fallback && !draw->compatibility ? &draw->descriptors : NULL;
+         bind_resources(ex, info);
++        descriptor_binding_grant = previous;
+         if (scoped_pool) vk_exec_pool_bind_enter(old_pool);
+         if (draw) vk_exec_draw_graphics_scratch_enter(old);
+         if (storage) vk_exec_storage_phase_leave(&storage_scope);
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -223,6 +223,7 @@
+ void vk_exec_draw_native_mesh_shutdown(void); // After ordered recording and count results drain.
+ // Release reusable mapped draw scratch after replay and completion drain, before VMA teardown.
+ void vk_exec_draw_scratch_shutdown(void);
++void vk_exec_draw_descriptor_shutdown(void);
+ 
+ typedef struct VkExecDispatchImages VkExecDispatchImages;
+ typedef struct VkExecBufferScratchReceipt VkExecBufferScratchReceipt;
+--- a/runtime/vk_backend.c
++++ b/runtime/vk_backend.c
+@@ -1148,6 +1148,7 @@
+     vk_dlaa_hud_shutdown();
+     vk_usnap_shutdown();
+     vk_exec_draw_scratch_shutdown();
++    vk_exec_draw_descriptor_shutdown();
+     vk_exec_draw_fallback_shutdown();
+     vk_exec_draw_fixed_shutdown();
+     vk_mem_shutdown();

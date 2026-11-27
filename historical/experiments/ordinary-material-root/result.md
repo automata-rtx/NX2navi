@@ -1,0 +1,3 @@
+# WIP30 dirty texture rows
+
+Keep ordinary-material reuse disabled. The protected routes loaded and completed movement, but zero of 44,787 sampled dirty-row checks in Field and zero of 6,666 in Kokiri reached a comparison. Field lacked a prior ordinary-material receipt on 44,119 rows, Kokiri on 6,565. The remaining rows failed cut, prefix, or descriptor-type eligibility. There is no observed case to use for a speed or correctness claim. [Field receipt](../runs/diagnostic-replay-prebuild-ordinary-material-2825a436e1-probe-01/nx-field/ordinary-material-receipt.json) · [Kokiri receipt](../runs/diagnostic-replay-prebuild-ordinary-material-2825a436e1-probe-01/nx-kokiri/ordinary-material-receipt.json)

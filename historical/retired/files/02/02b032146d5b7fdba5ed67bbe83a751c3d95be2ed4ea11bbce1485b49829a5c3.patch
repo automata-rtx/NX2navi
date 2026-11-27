@@ -1,0 +1,139 @@
+--- a/tests/graphics_device_pointer_check.py
++++ b/tests/graphics_device_pointer_check.py
+@@ -16,8 +16,8 @@
+ mode = between(draw, "typedef enum {\n    DEVICE_POINTER_COMPUTE", "static VkExecGraphicsResult device_shader_pointers_prepare(")
+ selection = between(draw, "static VkExecGraphicsResult device_shader_pointers_prepare(",
+                     "static VkExecGraphicsResult dispatch_device_pointers_prepare(", final=True)
+-phase = between(draw, "static VkExecGraphicsResult mfb_device_pointers_prepare(",
+-                "static VkExecGraphicsResult mfb_dependencies_ready(")
++phase = between(draw, "static int mfb_pointer_input_disjoint(", "static const GfxShaderRes *mfb_task_table_binding(") + between(
++    draw, "static VkExecGraphicsResult mfb_device_pointers_prepare(", "static VkExecGraphicsResult mfb_dependencies_ready(")
+ copy_api = between(header, "typedef void (*VkExecNativeInputCopyRecord)", "// A copied queue/chunk state becomes")
+ copy_impl = between(replay, "VkSyncProgressResult vk_exec_copy_native_inputs(", "VkMemMirrorInputPolicy vk_exec_mirror_input_policy(")
+ copy_impl = copy_impl.replace("device_pointer_current(", "pool_native_read_current(")
+@@ -44,6 +44,8 @@
+ typedef struct {
+     VkMemSpan span;
+     VkMemSpanCapture *native;
++    RcInterval *mapped;
++    uint32_t mapped_count;
+ } EffectStorageCapture;
+ typedef struct {
+     const GfxShaderRes *resource;
+@@ -55,7 +57,7 @@
+     uint32_t count;
+     int stage;
+     p_bind_buf binding;
+-    int prepared;
++    int prepared,task_input;
+     EffectStorageCapture output;
+ } DeviceStoragePointer;
+ static unsigned sources,targets,copies,releases;
+@@ -110,10 +112,26 @@
+ }
+ 
+ __DEVICE_POINTER_SELECT__
+-typedef struct {const GfxShader *shader;} MfbPhaseUse;
++typedef int VkPipeInfo;
++typedef struct {const GfxShader *shader;const VkPipeInfo *info;} MfbPhaseUse;
+ typedef struct { MfbPhaseUse task,mesh; const GfxShader *ts,*ms; unsigned selected_cb; } MfbDraw;
++typedef struct {uint64_t identity;int current;} VkTextureWriteTarget;
++typedef struct {unsigned pin;} VkPinnedTextureWrite;
++typedef struct {int written;VkTextureWriteTarget *write_target;VkPinnedTextureWrite pinned;} EffectImageCapture;
++typedef struct {unsigned first,end;} StoragePhaseUse;
++typedef struct {
++    uint32_t count;StoragePhaseUse phases[2];
++    struct {EffectImageCapture *images;} bindings;
++} VkExecStoragePhase;
++static int vk_texture_write_disjoint_input(const VkTextureWriteTarget *target,const VkPinnedTextureWrite *pin,
++    const RcInterval *input,uint32_t count) {
++    if (!target||pin||!target->current||!input||!count) return 0;
++    for (uint32_t i=0;i<count;i++) if (input[i].mapping==target->identity) return 0;
++    return 1;
++}
+ typedef struct {
+     MfbDraw *fallback;
++    VkExecStoragePhase *storage;
+     const GfxShader *pointer_shaders[8];
+     DeviceStoragePointer *pointer_sources;
+     uint32_t pointer_count;
+@@ -135,10 +153,31 @@
+     assert(ex&&draw->pointer_count==2&&draw->pointer_sources[0].stage==NVN_STAGE_TASK&&
+            draw->pointer_sources[1].stage==NVN_STAGE_MESH&&!draw->pointer_sources[0].prepared&&
+            !draw->pointer_sources[1].prepared);
++    static RcInterval selected_target[2]={{0x4400},{0x4800}};
++    for (unsigned i=0;i<2;i++) {
++        draw->pointer_sources[i].value=selected_target[i].mapping;
++        draw->pointer_sources[i].output.mapped=&selected_target[i];
++        draw->pointer_sources[i].output.mapped_count=1;
++        draw->pointer_sources[i].prepared=1;
++    }
+     ex->cb=48;return VK_EXEC_GRAPHICS_READY;
+ }
+ static int gfx_shader_guest_writes(const GfxShader *s){return s->writes;}
+-static int gfx_shader_write_inventory_complete(const GfxShader *s){return s->complete;}
++static int mfb_selected_compute_writes_known(const MfbPhaseUse *phase,const EffectStorageCapture *external){
++    return !external&&phase->shader->complete;
++}
++static int mfb_phase_guest_writes_known(const GfxShader *shader,const VkPipeInfo *info,
++    const VkExecStoragePhase *storage,uint32_t phase){
++    (void)info;return shader->complete&&(!shader->writes||(storage&&phase<storage->count));
++}
++static unsigned phase_refusals;
++static VkExecGraphicsResult mfb_storage_phase_ready(VkExec *ex,VkExecGraphicsDraw *draw,int early_final){
++    assert(ex&&draw&&!early_final);return VK_EXEC_GRAPHICS_READY;
++}
++static VkExecGraphicsResult mfb_task_pointer_prepare(VkExec *ex,VkExecGraphicsDraw *draw,int early_final){
++    assert(ex&&draw&&draw->pointer_count==2&&!early_final);
++    phase_refusals++;return VK_EXEC_GRAPHICS_UNAVAILABLE;
++}
+ __MFB_POINTER_PHASE__
+ int main(void) {
+     VkExec ex={0};
+@@ -160,17 +199,33 @@
+     assert(device_shader_pointers_prepare(&ex,&task,NVN_STAGE_VS,read,&inputs,&count,1,DEVICE_POINTER_GRAPHICS)==VK_EXEC_GRAPHICS_INVALIDATED);
+     assert(!copies);release(&inputs,&count);
+ 
+-    MfbDraw phases={.task={&task},.mesh={&mesh},.ts=&task,.ms=&mesh};
++    MfbDraw phases={.task={.shader=&task},.mesh={.shader=&mesh},.ts=&task,.ms=&mesh};
+     VkExecGraphicsDraw draw={.fallback=&phases,.read_position=read};
+     assert(mfb_device_pointers_prepare(&ex,&draw,0)==VK_EXEC_GRAPHICS_READY&&phases.selected_cb==48);
+     release(&draw.pointer_sources,&draw.pointer_count);
+     task.writes=1;phases.selected_cb=10;
+     assert(mfb_device_pointers_prepare(&ex,&draw,0)==VK_EXEC_GRAPHICS_UNAVAILABLE);
+-    assert(draw.pointer_count==1 && phases.selected_cb==10 && !copies);
+-    release(&draw.pointer_sources,&draw.pointer_count);
++    assert(draw.pointer_count==2 && phases.selected_cb==10 && !copies && phase_refusals==1);
++    release(&draw.pointer_sources,&draw.pointer_count);
++    VkTextureWriteTarget produced={.identity=0x9999,.current=1};
++    EffectImageCapture captured={.written=1,.write_target=&produced};
++    VkExecStoragePhase proof={.count=1,.phases={{0,1}},.bindings={&captured}};
++    draw.storage=&proof;
++    assert(mfb_device_pointers_prepare(&ex,&draw,0)==VK_EXEC_GRAPHICS_READY&&phases.selected_cb==48);
++    release(&draw.pointer_sources,&draw.pointer_count);
++    produced.identity=ex.ssbo[NVN_STAGE_MESH][3].addr;
++    assert(mfb_device_pointers_prepare(&ex,&draw,0)==VK_EXEC_GRAPHICS_UNAVAILABLE&&phase_refusals==2);
++    release(&draw.pointer_sources,&draw.pointer_count);
++    produced.identity=0x4800;
++    assert(mfb_device_pointers_prepare(&ex,&draw,0)==VK_EXEC_GRAPHICS_UNAVAILABLE&&phase_refusals==2);
++    release(&draw.pointer_sources,&draw.pointer_count);
++    produced.identity=0x9999;produced.current=0;
++    assert(mfb_device_pointers_prepare(&ex,&draw,0)==VK_EXEC_GRAPHICS_UNAVAILABLE&&phase_refusals==3);
++    release(&draw.pointer_sources,&draw.pointer_count);
++    draw.storage=NULL;
+     task.writes=0;task.complete=0;
+     assert(mfb_device_pointers_prepare(&ex,&draw,0)==VK_EXEC_GRAPHICS_UNAVAILABLE);
+-    assert(draw.pointer_count==1&& !copies);
++    assert(draw.pointer_count==2&&!copies&&phase_refusals==4);
+     release(&draw.pointer_sources,&draw.pointer_count);
+     task.complete=1;phases.task.shader=&output;
+     assert(mfb_device_pointers_prepare(&ex,&draw,0)==VK_EXEC_GRAPHICS_UNAVAILABLE);
+@@ -184,7 +239,7 @@
+     assert(count==1&&inputs[0].prepared&&inputs[0].output.native&&targets==1&&copies==2);
+     release(&inputs,&count);
+     assert(releases==sources+targets);
+-    puts("graphics/MFB pointer preparation: selected stages, before-effects batch, unknown/producing predecessor refusal, native stop and ordinary compute passed");
++    puts("graphics/MFB pointer preparation: selected stages, before-effects batch, disjoint exact outputs, overlap and unknown refusal, native stop and ordinary compute passed");
+ }
+ '''
+ 

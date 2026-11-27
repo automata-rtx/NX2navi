@@ -1,0 +1,232 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -5645,6 +5645,16 @@
+ static VkImageView alias_sample_view_locked(VkTextureAliasRead *, const VkTexImage *, const view_t *, int, uint16_t);
+ static int graphics_samples_active(void);
+ 
++static int direct_source_refusal(VkTextureSampleStatus status, int demanded, int deferred) {
++    return demanded && (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED || (!deferred &&
++        (status == VK_TEXTURE_SAMPLE_UNAVAILABLE || status == VK_TEXTURE_SAMPLE_PREPARE ||
++         status == VK_TEXTURE_SAMPLE_DEFERRED)));
++}
++
++static void field_source_trace_bind(VkExec *, const GfxShaderRes *, uint64_t, unsigned, int, int,
++                                   VkTextureSampleStatus, const VkTextureSample *);
++
++
+ // Returns whether the image bound was made without its top mip levels (texture detail, VkTexImage.skip).
+ static int tex_info_full_sample(VkExec *ex, const GfxShaderRes *r, uint64_t h, int storage, int separate,
+                                 VkDescriptorImageInfo *out, VkImage *image, int demanded,
+@@ -5711,19 +5721,19 @@
+             if (!pool_sample && !demanded && selected &&
+                 (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED || status == VK_TEXTURE_SAMPLE_UNAVAILABLE ||
+                  status == VK_TEXTURE_SAMPLE_DEFERRED || status == VK_TEXTURE_SAMPLE_PREPARE)) selected->refused = 1;
+-            if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED) {
+-                if (demanded && vk_texture_sample_wait_gpa_locked(ex, logical)) return 0;
++            if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED && demanded &&
++                vk_texture_sample_wait_gpa_locked(ex, logical)) return 0;
++            if (direct_source_refusal(status, demanded, vk_texture_deferred())) {
+                 if (selected) selected->refused = 1;
+-                if (demanded) {
+-                    vk_exec_sample_source_refused(ex, logical);
+-                    return 0;
+-                }
++                field_source_trace_bind(ex, r, h, flags, separate, prepared, status, &sample);
++                vk_exec_sample_source_refused(ex, logical);
++                return 0;
+             }
+-            if (demanded && (status == VK_TEXTURE_SAMPLE_UNAVAILABLE || status == VK_TEXTURE_SAMPLE_PREPARE ||
+-                             status == VK_TEXTURE_SAMPLE_DEFERRED)) {
++            if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED ||
++                (demanded && (status == VK_TEXTURE_SAMPLE_UNAVAILABLE || status == VK_TEXTURE_SAMPLE_PREPARE ||
++                              status == VK_TEXTURE_SAMPLE_DEFERRED))) {
+                 if (selected) selected->refused = 1;
+-                if (!vk_texture_deferred()) vk_exec_sample_source_refused(ex, logical);
+-                return 0;
++                if (demanded) return 0;
+             }
+             if (status == VK_TEXTURE_SAMPLE_UNBACKED && selected)
+                 *selected = (VkTextureReadKey){.registration = sample.registration,
+@@ -11027,6 +11037,12 @@
+     int exact_index, exact_indirect;
+     VkDeviceSize mesh_ring_offset;
+     int mesh, direct_mesh, prim, restart, feedback_selected, hud_incomplete, compatibility, activated;
++    struct {
++        RcRegistryPosition read;
++        VkExecPreparationFailure failure;
++        uint32_t samples, projected, aliases;
++        uint8_t had_pass, selected, restart, swap, tonemap, valid, signed_scope;
++    } source_trace;
+ };
+ 
+ void vk_exec_graphics_failure_set(VkExecGraphicsDraw *draw, const VkExecPreparationFailure *failure) {
+@@ -13993,6 +14009,54 @@
+     return prepare.result;
+ }
+ 
++void vk_texture_source_observer_locked(int logical, int native, RcRegistryPosition);
++
++static void field_source_trace_bind(VkExec *ex, const GfxShaderRes *resource, uint64_t handle, unsigned flags,
++                                   int separate, int prepared, VkTextureSampleStatus status, const VkTextureSample *sample) {
++    if (!cfg_bool("NX2NAVI_FIELD_TEXTURE_SOURCE_TRACE")) return;
++    static uint32_t flushed;
++    if (__atomic_exchange_n(&flushed, 1, __ATOMIC_RELAXED)) return;
++    const RcRegistryPosition read = vk_exec_resource_position();
++    const int logical = NVN_HANDLE_TEX(handle);
++    const VkExecGraphicsDraw *draw = graphics_current;
++    rt_log("vk: field-source-bind read %llu/%llu op %llu program %llu logical/native %d/%d "
++           "handle %#llx flags %#x type %#x exact %d separate %d pool %d shader-slot %d "
++           "prepared %d retained-samples %u status %d defer %d canonical %d projected %d historical %d "
++           "registration %llu swap %d tonemap %ux%u open %d compatibility %d",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++           (unsigned long long)ex->resource_op, (unsigned long long)(ex->prog ? ex->prog->serial : 0),
++           logical, sample->native_slot, (unsigned long long)handle, flags, resource->type, resource->exact,
++           separate, resource->pool, resource->slot, prepared, draw ? draw->sample_count : 0,
++           status, vk_texture_deferred(), sample->canonical, sample->projected, sample->historical,
++           (unsigned long long)sample->registration, !!vk_dlaa_swap_img, ex->tonemap_extent.width,
++           ex->tonemap_extent.height, ex->in_pass, draw && draw->compatibility);
++    if (draw && draw->source_trace.valid && !rc_registry_position_compare(draw->source_trace.read, read)) {
++        const VkExecPreparationFailure *f = &draw->source_trace.failure;
++        rt_log("vk: field-source-compat exact-pass %d samples/projected/aliased %u/%u/%u "
++               "selected %d feedback-restart %d owner/reason/detail %d/%d/%d slot %u stage %s swap %d tonemap %d scope %d",
++               draw->source_trace.had_pass, draw->source_trace.samples, draw->source_trace.projected,
++               draw->source_trace.aliases, draw->source_trace.selected, draw->source_trace.restart,
++               f->owner, f->reason, f->detail, f->slot, f->stage ? f->stage : "(none)",
++               draw->source_trace.swap, draw->source_trace.tonemap, draw->source_trace.signed_scope);
++    }
++    vk_texture_source_observer_locked(logical, sample->native_slot, read);
++}
++
++static void field_source_trace_fallback(VkExecGraphicsDraw *draw) {
++    if (!cfg_bool("NX2NAVI_FIELD_TEXTURE_SOURCE_TRACE")) return;
++    const VkExecGraphicsPassShape *shape = draw->pass ? vk_exec_graphics_pass_shape(draw->pass) : NULL;
++    draw->source_trace = (__typeof__(draw->source_trace)){
++        .read = draw->read_position, .failure = draw->failure, .samples = draw->sample_count,
++        .had_pass = shape != NULL, .selected = draw->feedback_selected, .restart = draw->feedback.restart,
++        .swap = !!vk_dlaa_swap_img, .tonemap = shape && shape->tonemap_extent.width,
++        .valid = 1, .signed_scope = vk_texture_registration_scope_token() != 0
++    };
++    for (uint32_t i = 0; i < draw->sample_count; ++i) {
++        draw->source_trace.projected += draw->samples[i].sample.projected;
++        draw->source_trace.aliases += draw->samples[i].alias != NULL;
++    }
++}
++
+ static int graphics_compatibility_begin(VkExecGraphicsDraw *draw) {
+     for (unsigned i = 0; i < 9; ++i)
+         if (draw->attachment_seeds[i]) return 0;
+@@ -14046,6 +14110,7 @@
+     VkExecGraphicsResult result = graphics_draw_select(ex, draw, ordered, attempted, pending);
+     if (result == VK_EXEC_GRAPHICS_COMPAT) {
+         if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        field_source_trace_fallback(draw);
+         if (!graphics_compatibility_begin(draw)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+         result = graphics_compat_pool_prepare(ex, draw, attempted, pending);
+     }
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -11523,7 +11523,15 @@
+ 
+ static const VkTexImage *texture_by_slot_locked(int id, view_t *view, int *has_view, VkTextureSampleStatus *status);
+ 
++// Borrowed only under the same texture lock across source resolution and its terminal caller.
++static _Thread_local struct {
++    const Tex *entry;
++    RcRegistryPosition read;
++    int native;
++} field_source_miss;
++
+ VkTextureSampleStatus vk_texture_resolve_sample_locked(int logical, unsigned flags, VkTextureSample *out) {
++    field_source_miss.entry = NULL;
+     *out = (VkTextureSample){.native_slot = -1};
+     int native;
+     int historical = texture_registration_image(logical, &out->image, &out->view, &out->has_view, NULL, &native);
+@@ -11905,6 +11913,72 @@
+     return image;
+ }
+ 
++void vk_texture_source_observer_locked(int logical, int id, RcRegistryPosition read) {
++    if (id < 0 || id >= ntslots || tslots[id].logical_id != logical || tslots[id].pool_owner != vk_exec_texture_pool()) {
++        rt_log("vk: field-source-placement read %llu/%llu has no current native slot receipt for logical/native %d/%d",
++               (unsigned long long)read.scene, (unsigned long long)read.ordinal, logical, id);
++        return;
++    }
++    const TexSlot *s = &tslots[id];
++    const Tex *e = field_source_miss.native == id && !rc_registry_position_compare(field_source_miss.read, read) ?
++        field_source_miss.entry : NULL;
++    field_source_miss.entry = NULL;
++    if (!e) {
++        rt_log("vk: field-source-placement read %llu/%llu had no exact protected-placement refusal for logical/native %d/%d, "
++               "registration %llu object %llu guest %#llx fmt %#x",
++               (unsigned long long)read.scene, (unsigned long long)read.ordinal, logical, id,
++               (unsigned long long)(s->registration ? s->registration->handle.id : 0),
++               (unsigned long long)s->t.serial, (unsigned long long)(uintptr_t)s->t.mem, s->t.d.format);
++        return;
++    }
++    const VkTexImage *image = &e->pub;
++    const TextureRegistration *reg = s->registration;
++    const view_t *view = reg ? &reg->view : &s->v;
++    const int have_view = reg ? reg->has_view : s->has_view;
++    const tex_t *d = reg ? &reg->descriptor : &s->t;
++    const int retained = reg && reg->exact.image;
++    const RcInterval mapping = e->image_private_mapping_count ? e->image_private_mapping[0] : (RcInterval){0};
++    VkTextureAliasFailure failure = {0};
++    int inspected = vk_texture_alias_sample_inspect_locked(s->logical_id, read, 0, &failure);
++    rt_log("vk: field-source-placement read %llu/%llu logical/native %d/%d reg %llu pub %llu "
++           "object/current %llu/%llu cached-retained %d finalized %u descriptor %#llx+%#llx fmt %#x type %d "
++           "actual-image %p addr %#llx fmt %u aspect %#x %ux%u levels/layers/sample %u/%u/%u "
++           "released %u retiring %u superseded %u overwritten %u gone %u owned %u preserve %u "
++           "alias-owner %u whole-demand %u map-count %u hold-count %u mapping-current %d position %llu/%llu "
++           "source-canonical/refusal/result %u/%u/%u",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal, s->logical_id, id,
++           (unsigned long long)(reg ? reg->handle.id : 0), (unsigned long long)(reg ? reg->publication : 0),
++           (unsigned long long)d->serial, (unsigned long long)e->t.serial, retained, s->finalized,
++           (unsigned long long)(uintptr_t)d->mem, (unsigned long long)d->L.size, d->d.format, d->d.target,
++           (void *)image->image, (unsigned long long)image->addr, image->format, image->aspect,
++           image->width, image->height, image->levels, image->layers, image->samples,
++           e->released, e->retiring, e->superseded, e->overwritten, image->gone, image->gpu_owned,
++           image->preserve_pool_bytes, e->alias_fragment_owner, e->alias_full_count,
++           e->image_private_mapping_count, e->image_mapped_hold_count, image_alias_placement_current(e),
++           (unsigned long long)e->native_write.scene, (unsigned long long)e->native_write.ordinal,
++           e->source_canonical, e->source_refusal, e->source_refusal_result);
++    rt_log("vk: field-source-proof read %llu/%llu slot %d view %d type %u/%d fmt %u/%d level %u/%u+%u "
++           "layer %u/%u+%u depthmode %u/%u mapping %llu backing %llu:%#llx+%#llx "
++           "inspection %d phase/status %d/%d coverage gate/cause %d/%d demand %u "
++           "winner %llu/%llu VkImage %#llx blocker %llu/%llu range %llu:%#llx+%#llx owner %llu/%u",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal, s->logical_id,
++           have_view, view->set_target, view->target, view->set_format, view->format,
++           view->set_levels, view->base_level, view->nlevels, view->set_layers, view->min_layer, view->nlayers,
++           view->set_dsmode, view->dsmode, (unsigned long long)mapping.mapping,
++           (unsigned long long)mapping.range.backing, (unsigned long long)mapping.range.offset,
++           (unsigned long long)mapping.range.size, inspected, failure.phase, failure.status,
++           failure.coverage.gate, failure.coverage.cause, failure.coverage.demand,
++           (unsigned long long)failure.coverage.selected_output.scene,
++           (unsigned long long)failure.coverage.selected_output.ordinal,
++           (unsigned long long)failure.coverage.selected.image,
++           (unsigned long long)failure.coverage.blocking_output.scene,
++           (unsigned long long)failure.coverage.blocking_output.ordinal,
++           (unsigned long long)failure.coverage.interval.range.backing,
++           (unsigned long long)failure.coverage.interval.range.offset,
++           (unsigned long long)failure.coverage.interval.range.size,
++           (unsigned long long)failure.coverage.blocker.id, failure.coverage.blocker.index);
++}
++
+ static const VkTexImage *texture_by_slot_locked(int id, view_t *view, int *has_view, VkTextureSampleStatus *status) {
+     if (id < 0 || id >= ntslots || !tslots[id].used) return NULL;
+     TexSlot *s = &tslots[id];
+@@ -11929,7 +12003,14 @@
+     }
+     Tex *e = owned ? owned : s->ce;
+     if (e && !preserve_pool_contents_current(e)) {
+-        if (status) *status = VK_TEXTURE_SAMPLE_UNAVAILABLE;
++        if (status) {
++            *status = VK_TEXTURE_SAMPLE_UNAVAILABLE;
++            if (cfg_bool("NX2NAVI_FIELD_TEXTURE_SOURCE_TRACE")) {
++                field_source_miss.entry = e;
++                field_source_miss.native = id;
++                field_source_miss.read = vk_exec_resource_position();
++            }
++        }
+         return NULL;
+     }
+     if (e) content_use(e);

@@ -1,0 +1,70 @@
+--- a/runtime/texture_resource.h
++++ b/runtime/texture_resource.h
+@@ -131,6 +131,8 @@
+     VkTextureReadKey receiver, VkImage expected, const VkTexImage **source, view_t *, int *has_view,
+     RcRegistryPosition *next_read);
+ // Live GPU-native producer. Its actual writer must precede the read, and its published pool view must still match.
++int vk_texture_pool_current_view_locked(int logical, VkImage expected, const VkTexImage **image,
++                                        view_t *view, int *has_view);
+ int vk_texture_pool_gpu_sample_locked(int logical, VkImage expected, VkTextureSample *);
+ int vk_texture_pool_gpu_hold_locked(TextureImagePublication *, uint32_t descriptor, const VkTextureSample *);
+ int vk_texture_pool_gpu_layout_current(const TextureImagePublication *, const VkImage *feedback, uint32_t count);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -10365,8 +10365,11 @@
+     int history=vk_texture_registration_expected_locked((int)id,&historical_image);
+     // An unregistered slot in the retained horizon has no live token. Another thread can register
+     // against a newer horizon while this immutable descriptor set still legitimately names absence.
+-    if (history==VK_TEXTURE_REGISTRATION_ABSENT ? PL.tok[id]!=0 : pool_slot_token(id)!=PL.tok[id])
+-        return POOL_EXACT_TOKEN;
++    uint64_t installed = PL.tok[id];
++    uint64_t current = history == VK_TEXTURE_REGISTRATION_ABSENT ? 0 : pool_slot_token(id);
++    int address_advanced = current != installed;
++    if (address_advanced && (!current || !installed || current >> 32 != installed >> 32 ||
++                             history != VK_TEXTURE_REGISTRATION_CURRENT)) return POOL_EXACT_TOKEN;
+     const PoolSlot *slot=&PL.ps[id];
+     for (uint32_t k=0;k<VK_POOL_KINDS;++k) if (kinds>>k&1) {
+         uint32_t at=k*VK_POOL_TEX+id;
+@@ -10386,6 +10389,18 @@
+             if (image!=historical_image) return POOL_EXACT_HISTORY;
+             if (!vk_texture_publication_contains_image_locked(images,at,image)) return POOL_EXACT_OWNER;
+             continue;
++        }
++        if (address_advanced) {
++            // Image materialization can advance the address bucket after the table selected its token.
++            // Recheck the receiver's real registered interpretation; never update the old table's token
++            // or authorize another kind through this operation-scoped proof.
++            const VkTexImage *source;
++            view_t view;
++            int has_view;
++            ViewKey key;
++            if (!vk_texture_pool_current_view_locked((int)id, image, &source, &view, &has_view) ||
++                !texture_view_key(source, &view, has_view, pool_kind_type(k), 0, &key) ||
++                (VkImageView)nvn_hm_get(&view_of, &key) != PL.view[at]) return POOL_EXACT_TOKEN;
+         }
+         RcRegistryPosition edge={0};
+         int native=pool_gpu_binding(id,k,image,&edge);
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8478,6 +8478,21 @@
+     slot_result_view(slot, entry, view, has_view);
+     *source = &entry->pub;
+     *next_read = until;
++    return 1;
++}
++
++int vk_texture_pool_current_view_locked(int logical, VkImage expected, const VkTexImage **image,
++                                        view_t *view, int *has_view) {
++    const TextureRegistration *history;
++    int native;
++    if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT || native < 0)
++        return 0;
++    const TexSlot *slot = &tslots[native];
++    const Tex *entry = texture_binding_entry(slot, native);
++    if (!slot->registration || slot->finalized || !entry || entry->pub.image != expected || entry->pub.gone ||
++        entry->retiring || entry->overwritten || entry->pub.skip) return 0;
++    *image = &entry->pub;
++    slot_result_view(slot, entry, view, has_view);
+     return 1;
+ }
+ 

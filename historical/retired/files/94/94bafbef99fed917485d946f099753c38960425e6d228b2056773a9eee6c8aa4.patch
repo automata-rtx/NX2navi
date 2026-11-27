@@ -1,0 +1,313 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -8139,7 +8139,7 @@
+     VkMemSpan index, indirect;
+     VkMemSpanCapture *index_hold, *indirect_hold;
+     GraphicsVertices vertices;
+-    int exact_index;
++    int exact_index, exact_indirect;
+     VkDeviceSize mesh_ring_offset;
+     int mesh, direct_mesh, prim, restart, feedback_selected, hud_incomplete, compatibility, activated;
+     int byte_index_compat, byte_index_qualified;
+@@ -8242,6 +8242,25 @@
+     if (!vk_mem_lookup(address, size, span) || span->offset % alignment) return 0;
+     *hold = vk_mem_span_capture(address, size, span);
+     return *hold != NULL;
++}
++
++static VkExecGraphicsResult graphics_indirect_select(VkExecGraphicsDraw *draw, uint64_t address, uint64_t size) {
++    if (draw->indirect_hold)
++        return vk_mem_span_capture_current(draw->indirect_hold, &draw->indirect) ?
++               VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_INVALIDATED;
++    if (!address) return VK_EXEC_GRAPHICS_COMPAT;
++    RcRegistryResult retained = vk_mem_span_native_input(address, size, 0, &draw->indirect, &draw->indirect_hold);
++    if (retained == RC_REGISTRY_UNSUPPORTED)
++        return graphics_argument_span(address, size, 4, &draw->indirect, &draw->indirect_hold) ?
++               VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_COMPAT;
++    if (retained != RC_REGISTRY_OK)
++        return retained == RC_REGISTRY_STALE ? VK_EXEC_GRAPHICS_INVALIDATED : VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (draw->indirect.offset % 4) {
++        vk_mem_span_capture_release(&draw->indirect_hold);
++        return VK_EXEC_GRAPHICS_COMPAT;
++    }
++    draw->exact_indirect = 1;
++    return VK_EXEC_GRAPHICS_READY;
+ }
+ 
+ static void graphics_argument_release(void *opaque) {
+@@ -8340,9 +8359,10 @@
+         const p_draw_idx_ind *d = payload;
+         if (d->itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && d->itype != NVN_INDEX_TYPE_UNSIGNED_INT)
+             return VK_EXEC_GRAPHICS_COMPAT;
+-        if (!graphics_argument_span(d->ibuf, 1, 1u << d->itype, &draw->index, &draw->index_hold) ||
+-            !graphics_argument_span(d->ind, sizeof(VkDrawIndexedIndirectCommand), 4, &draw->indirect, &draw->indirect_hold))
++        if (!graphics_argument_span(d->ibuf, 1, 1u << d->itype, &draw->index, &draw->index_hold))
+             return VK_EXEC_GRAPHICS_COMPAT;
++        VkExecGraphicsResult args = graphics_indirect_select(draw, d->ind, sizeof(VkDrawIndexedIndirectCommand));
++        if (args != VK_EXEC_GRAPHICS_READY) return args;
+         draw->prim = d->prim;
+         draw->restart = restart_for(ex, d->prim, d->itype);
+         return VK_EXEC_GRAPHICS_READY;
+@@ -8359,9 +8379,8 @@
+         if (draw->direct_mesh)
+             return draw_mesh_fn() ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_COMPAT;
+         const p_draw_mesh_ind *d = payload;
+-        if (!draw_mesh_ind_fn() || !graphics_argument_span(d->ind, 12, 4, &draw->indirect, &draw->indirect_hold))
+-            return VK_EXEC_GRAPHICS_COMPAT;
+-        return VK_EXEC_GRAPHICS_READY;
++        return draw_mesh_ind_fn() ? graphics_indirect_select(draw, d->ind, sizeof(VkDrawMeshTasksIndirectCommandEXT)) :
++               VK_EXEC_GRAPHICS_COMPAT;
+     }
+     default:
+         rt_fatal("vk: unexpected graphics opcode %u", draw->opcode);
+@@ -9504,12 +9523,22 @@
+         }
+         vk_exec_record_native_input_provider(ex, &draw->index_hold);
+     }
++    if (draw->exact_indirect) {
++        if (!vk_mem_span_record_input(draw->indirect_hold, &draw->indirect)) {
++            vk_exec_required_graphics_unavailable(ex, draw->opcode, "retained draw argument mapping changed");
++            return 0;
++        }
++        vk_exec_record_native_input_provider(ex, &draw->indirect_hold);
++    }
+     draw->activated = 1;
+     if (draw->opcode == OP_DRAW_MESH_IND) {
+-        const p_draw_mesh_ind *indirect = draw->payload;
+-        if (!graphics_argument_use(ex, draw->opcode, indirect->ind, 12, &draw->indirect, &draw->indirect_hold))
+-            return 0;
+-        VK_MEM_USE(draw->indirect);
++        if (!draw->exact_indirect) {
++            const p_draw_mesh_ind *indirect = draw->payload;
++            if (!graphics_argument_use(ex, draw->opcode, indirect->ind, sizeof(VkDrawMeshTasksIndirectCommandEXT),
++                                        &draw->indirect, &draw->indirect_hold))
++                return 0;
++            VK_MEM_USE(draw->indirect);
++        }
+         if (!mesh_ring_entry(ex, draw->payload, &draw->indirect, &draw->mesh_ring_offset)) {
+             vk_exec_required_graphics_unavailable(ex, draw->opcode, "indirect mesh arguments could not be prepared");
+             return 0;
+@@ -12280,10 +12309,13 @@
+     if (d->itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && d->itype != NVN_INDEX_TYPE_UNSIGNED_INT)
+         return warn_once(W_INDEX, "indirect draw with index type %d: skipped", d->itype);
+     VkMemSpan ib, ip;
+-    if (graphics_current && !graphics_current->compatibility) {
+-        if (!graphics_argument_use(ex, OP_DRAW_IDX_IND, d->ibuf, 1, &ib, &graphics_current->index_hold) ||
+-            !graphics_argument_use(ex, OP_DRAW_IDX_IND, d->ind, sizeof(VkDrawIndexedIndirectCommand),
+-                                   &ip, &graphics_current->indirect_hold)) return;
++    VkExecGraphicsDraw *draw = graphics_current;
++    int exact = draw && !draw->compatibility && draw->exact_indirect;
++    if (draw && !draw->compatibility) {
++        if (!graphics_argument_use(ex, OP_DRAW_IDX_IND, d->ibuf, 1, &ib, &draw->index_hold)) return;
++        if (exact) ip = draw->indirect;
++        else if (!graphics_argument_use(ex, OP_DRAW_IDX_IND, d->ind, sizeof(VkDrawIndexedIndirectCommand),
++                                         &ip, &draw->indirect_hold)) return;
+     } else {
+         if (!vk_mem_resolve(d->ind, sizeof(VkDrawIndexedIndirectCommand), &ip) || ip.offset % 4)
+             return warn_once(W_INDIRECT, "indirect draw arguments at %#llx are not backed or not aligned: draws skipped", (unsigned long long)d->ind);
+@@ -12292,7 +12324,7 @@
+     }
+     if (!prepare_draw(ex, d->prim, 0x7fffffff, restart_for(ex, d->prim, d->itype))) return;
+     vk_exec_frame.draws++;
+-    VK_MEM_USE(ip);
++    if (!exact) VK_MEM_USE(ip);
+     VK_MEM_USE(ib);
+     vkCmdBindIndexBuffer(ex->cb, ib.buffer, ib.offset, d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+     vkCmdDrawIndexedIndirect(ex->cb, ip.buffer, ip.offset, 1, sizeof(VkDrawIndexedIndirectCommand));
+--- a/tests/ordered_graphics_feedback_check.py
++++ b/tests/ordered_graphics_feedback_check.py
+@@ -72,6 +72,17 @@
+ } D;
+ static unsigned incomplete, begin_count, end_count;
+ static int tonemap_shape;
++#if REAL_HUD_SOURCE
++typedef struct {
++    VkImage target;
++    uint64_t turn;
++    struct { uint32_t w,h; VkImageView view; } coverage;
++    int alpha_seen;
++} VkDlaaHudSource;
++static VkDlaaHudSource hud_use;
++static struct { VkDlaaHudSource *open; } hud_sources;
++static void hud_group_record(const VkExec *ex, VkDlaaHudSource *use) { assert(ex&&use==&hud_use); }
++#endif
+ 
+ static void vk_dlaa_hud_incomplete(void) { incomplete++; }
+ static int has_image(const VkImage *images, int n, VkImage image) {
+@@ -139,7 +150,7 @@
+ #endif
+ } VkExecGraphicsScratch;
+ typedef struct { int placeholder; } VkExecPoolRequirement;
+-typedef struct { int placeholder; } VkMemSpan;
++typedef struct { int buffer; uint64_t offset; } VkMemSpan;
+ typedef struct { int placeholder; } VkMemSpanCapture;
+ typedef struct { uint64_t ind; } p_draw_mesh_ind;
+ typedef struct { int selected; } RcVmaDependency;
+@@ -159,7 +170,7 @@
+     VkMemSpan indirect;
+     VkMemSpanCapture *indirect_hold;
+ #if REAL_VERTEX_INPUT
+-    int exact_index;
++    int exact_index, exact_indirect;
+ #endif
+ #if REAL_VERTEX_INPUT || REAL_BYTE_INDEX
+     VkMemSpan index;
+@@ -170,7 +181,9 @@
+ #endif
+     VkDeviceSize mesh_ring_offset;
+ } VkExecGraphicsDraw;
+-enum { OP_DRAW_MESH_IND = 17, OP_DRAW_IDX };
++enum { OP_DRAW_MESH_IND = 17, OP_DRAW_IDX, OP_DRAW_IDX_IND };
++static int argument_probe, argument_current, input_records, mesh_records;
++static VkMemSpanCapture argument_capture;
+ #define VK_MEM_USE(span) ((void)(span))
+ #define rt_log(...) ((void)0)
+ 
+@@ -250,7 +263,7 @@
+ static VkSyncProgressResult vk_sync_progress_wait_capacity(const RcVmaDependency *dep,
+     int (*ready)(void *), void *context) { (void)dep; (void)ready; (void)context; assert(0); return VK_SYNC_PROGRESS_UNAVAILABLE; }
+ static void vk_exec_required_graphics_unavailable(VkExec *ex, uint32_t opcode, const char *why) {
+-    assert(ex && !opcode && why);
++    assert(ex && (!opcode || argument_probe) && why);
+     failed++;
+ }
+ static int vk_exec_graphics_pass_activate(VkExec *ex, VkExecGraphicsPass *pass) {
+@@ -263,9 +276,13 @@
+ #if REAL_VERTEX_INPUT
+ static int graphics_vertices_record(VkExec *ex,VkExecGraphicsDraw *draw) { assert(ex&&draw);return 1; }
+ static int vk_mem_span_record_input(const VkMemSpanCapture *hold,const VkMemSpan *span) {
+-    (void)hold;(void)span;assert(0);return 0;
+-}
+-static void vk_exec_record_native_input_provider(VkExec *ex,VkMemSpanCapture **hold) { (void)ex;(void)hold;assert(0); }
++    assert(argument_probe&&hold==&argument_capture&&span->buffer==80&&!input_records);
++    return argument_current;
++}
++static void vk_exec_record_native_input_provider(VkExec *ex,VkMemSpanCapture **hold) {
++    assert(ex->fence&&argument_probe&&*hold==&argument_capture&&argument_current);
++    *hold=NULL;input_records++;
++}
+ #endif
+ static int graphics_argument_use(VkExec *ex, uint32_t opcode, uint64_t addr, uint64_t bytes,
+                                  VkMemSpan *span, VkMemSpanCapture **hold) {
+@@ -274,19 +291,80 @@
+     return 0;
+ }
+ static int mesh_ring_entry(VkExec *ex, const p_draw_mesh_ind *d, const VkMemSpan *span, VkDeviceSize *offset) {
+-    (void)ex; (void)d; (void)span; (void)offset; assert(0); return 0;
++    assert(ex->fence&&argument_probe&&d&&span->buffer==80&&input_records==1);
++    *offset=48;mesh_records++;return 1;
+ }
+ static int graphics_record_state(VkExec *ex, const VkPipeState *state, VkPipeline pipeline, const VkPipeInfo *info,
+     uint32_t feedback, int mesh, int fb, int direct_mesh, VkExecPoolRequirement *req, VkExecGraphicsDraw *draw) {
+     assert(ex->in_pass && state == needed_state && info == &fast_info && pipeline == (VkPipeline)(uintptr_t)13);
+-    assert(!feedback && !mesh && !fb && !direct_mesh && !req && draw->scratch == &granted_scratch);
++    assert(!feedback && (!mesh || argument_probe) && !fb && !direct_mesh && !req && draw->scratch == &granted_scratch);
+     assert(draw->activated && !writes);
+     writes++;
+     return 1;
+ }
+ '''
+ 
++FIXED_ARGUMENT_STUBS = r'''
++typedef enum { RC_REGISTRY_OK, RC_REGISTRY_STALE, RC_REGISTRY_UNSUPPORTED } RcRegistryResult;
++static int native_attempts, legacy_attempts, native_supported=1;
++static int vk_mem_span_capture_current(const VkMemSpanCapture *hold,const VkMemSpan *span) {
++    return hold==&argument_capture && span->buffer==80 && argument_current;
++}
++static void vk_mem_span_capture_release(VkMemSpanCapture **hold) {
++    assert(*hold==&argument_capture);
++    *hold=NULL;
++}
++static RcRegistryResult vk_mem_span_native_input(uint64_t address,uint64_t size,int clamp,VkMemSpan *span,
++                                                 VkMemSpanCapture **hold) {
++    assert(address==0x4000&&(size==20||size==12)&&!clamp&&!*hold);
++    native_attempts++;
++    if (!native_supported) return RC_REGISTRY_UNSUPPORTED;
++    *span=(VkMemSpan){.buffer=80,.offset=8};*hold=&argument_capture;
++    return RC_REGISTRY_OK;
++}
++static int graphics_argument_span(uint64_t address,uint64_t size,uint32_t alignment,VkMemSpan *span,
++                                  VkMemSpanCapture **hold) {
++    assert(!native_supported&&address==0x4000&&size==20&&alignment==4&&!*hold);
++    legacy_attempts++;
++    *span=(VkMemSpan){.buffer=91,.offset=4};*hold=&argument_capture;return 1;
++}
++'''
++
+ READY_TESTS = r'''
++#if REAL_FIXED_INDIRECT
++static void test_fixed_indirect_activation(void) {
++    VkExec ex={.fence=7};
++    VkExecGraphicsPass pass={0};
++    const p_draw_mesh_ind payload={0x4000};
++    argument_probe=argument_current=1;
++    failed=0;
++    for (int mesh=0;mesh<=1;mesh++) {
++        writes=activations=input_records=mesh_records=0;
++        VkExecGraphicsDraw draw={.opcode=mesh?OP_DRAW_MESH_IND:OP_DRAW_IDX_IND,.mesh=mesh,
++            .payload=&payload,.pass=&pass,.scratch=&granted_scratch,
++            .use={&fast_info,(VkPipeline)(uintptr_t)13,&pending_pipeline}};
++        assert(graphics_indirect_select(&draw,payload.ind,mesh?12:20)==VK_EXEC_GRAPHICS_READY && draw.exact_indirect);
++        needed_state=&draw.state;
++        assert(graphics_draw_activate(&ex,&draw,NULL) && writes==1 && activations==1 &&
++               input_records==1 && mesh_records==mesh && !draw.indirect_hold);
++    }
++    writes=activations=input_records=0;
++    VkExecGraphicsDraw rejected={.payload=&payload,.pass=&pass,.use={&fast_info,(VkPipeline)(uintptr_t)13,&pending_pipeline}};
++    assert(graphics_indirect_select(&rejected,payload.ind,20)==VK_EXEC_GRAPHICS_READY);
++    argument_current=0;
++    assert(graphics_indirect_select(&rejected,payload.ind,20)==VK_EXEC_GRAPHICS_INVALIDATED);
++    assert(!graphics_draw_activate(&ex,&rejected,NULL) && failed==1 && !input_records && !writes && !activations);
++    assert(native_attempts==3&&!legacy_attempts);
++    vk_mem_span_capture_release(&rejected.indirect_hold);
++    native_supported=0;
++    VkExecGraphicsDraw cold={0};
++    assert(graphics_indirect_select(&cold,payload.ind,20)==VK_EXEC_GRAPHICS_READY && !cold.exact_indirect);
++    assert(native_attempts==4&&legacy_attempts==1&&cold.indirect.buffer==91);
++    vk_mem_span_capture_release(&cold.indirect_hold);
++    argument_probe=0;
++}
++#endif
++
+ static void test_required_one_shot(void) {
+     VkExec ex = {.fence = 7};
+     VkExecGraphicsPass pass = {0};
+@@ -513,6 +591,10 @@
+     D.alpha.w = 80;
+     D.alpha.h = 40;
+     D.alpha.view = (VkImageView)(uintptr_t)6;
++#if REAL_HUD_SOURCE
++    hud_use=(VkDlaaHudSource){.target=D.hud_target,.turn=D.hl_at,.coverage={D.alpha.w,D.alpha.h,D.alpha.view}};
++    hud_sources.open=&hud_use;
++#endif
+     assert(vk_dlaa_hud_attachment(&ex, &extra) && extra.imageView == D.alpha.view);
+     assert(incomplete == 0);
+ 
+@@ -536,6 +618,9 @@
+     test_feedback();
+     test_hud_shape();
+     test_required_one_shot();
++#if REAL_FIXED_INDIRECT
++    test_fixed_indirect_activation();
++#endif
+     test_warm_sample_selection();
+     test_noncanonical_sample_admission();
+     return 0;
+@@ -571,6 +656,8 @@
+             re.search(r"typedef enum \{[^{}]*\} VkExecHostInputResult;", vk).group(),
+         )
+     return "\n".join((
++        f"#define REAL_FIXED_INDIRECT {int('static VkExecGraphicsResult graphics_indirect_select(' in draw)}",
++        f"#define REAL_HUD_SOURCE {int('VkDlaaHudSource *use = hud_sources.open' in function(dlaa,'vk_dlaa_hud_attachment'))}",
+         f"#define REAL_BYTE_INDEX {int(byte_index)}",
+         f"#define REAL_VERTEX_INPUT {int('static int graphics_vertices_record(' in draw)}",
+         STUBS, function(draw, "feedback_overlap"), function(draw, "attached_as"), SEAM, pass_mask,
+@@ -579,6 +666,8 @@
+         function(hud, "vk_hud_alpha_pipeline"), *index_types, READY_STUBS, compiler,
+         function(draw, "graphics_widen_route") if byte_index else "",
+         function(draw, "graphics_scratch_ready"),
++        FIXED_ARGUMENT_STUBS if "graphics_indirect_select(" in draw else "",
++        function(draw, "graphics_indirect_select") if "graphics_indirect_select(" in draw else "",
+         function(draw, "graphics_draw_activate"),
+         READY_TESTS, sample_identity(draw, texture), TESTS,
+     ))

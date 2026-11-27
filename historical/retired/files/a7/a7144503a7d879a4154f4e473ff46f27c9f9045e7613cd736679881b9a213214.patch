@@ -1,0 +1,124 @@
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -429,6 +429,19 @@
+ // backing and provider at this read position. The caller keeps the exact span through native binding.
+ VkExecUniformUpdateRead vk_exec_uniform_update_native(const VkExec *, uint64_t address, uint64_t size,
+                                                       const VkMemSpan *, const VkMemSpanCapture *);
++
++typedef struct {
++    uint64_t offset, bytes;
++    const void *data;
++    RcRegistryPosition output;
++} VkExecUniformUpdateFragment;
++// Return ordered, nonoverlapping inline bytes from the actual retained native binding.
++// Callers must independently prove the gaps from the original snapshot. Copy borrowed bytes before
++// transferring to another owner or advancing the active read/history. Count is zero on failure.
++RcRegistryResult vk_exec_uniform_update_fragments(const VkExec *, uint64_t address, uint64_t bytes,
++    const VkMemSpan *, const VkMemSpanCapture *, RcRegistryPosition read,
++    VkExecUniformUpdateFragment *, uint32_t capacity, uint32_t *count);
++
+ // Retain completed continuation storage only while the scene's inline-update journal references it.
+ int vk_exec_draw_update_history_defer(const void *commands, uint64_t bytes);
+ void vk_exec_draw_update_history_end(uint64_t scene);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -3413,6 +3413,99 @@
+ VkExecUniformUpdateRead vk_exec_uniform_update_native(const VkExec *ex, uint64_t address, uint64_t bytes,
+                                                       const VkMemSpan *span, const VkMemSpanCapture *hold) {
+     return upd_resolve(ex, address, bytes, span, hold, NULL);
++}
++
++static RcRegistryResult upd_fragment(const VkMemSpan *span, uint64_t address, const RcInterval *demand,
++    RcRegistryPosition read, uint32_t top, VkExecUniformUpdateFragment *fragment, uint64_t *length) {
++    const RcSourceRange range = demand->range;
++    uint64_t end = range.offset + range.size;
++    const InlineUpdate *latest = NULL;
++    uint64_t source_offset = 0;
++    for (uint32_t i = top, first = top > UPD_N ? top - UPD_N : 0; i-- > first && !latest;) {
++        const InlineUpdate *entry = &UPD.u[i % UPD_N];
++        if (rc_registry_position_compare(entry->written, read) >= 0) continue;
++        if (!entry->count && demand->address < entry->hi && entry->lo < demand->address + (end - range.offset))
++            return RC_REGISTRY_STALE;
++        for (uint32_t j = 0; j < entry->count; j++) {
++            const RcInterval *written = &entry->writes[j];
++            if (written->range.backing != range.backing || written->range.offset >= end) continue;
++            if (written->range.offset > range.offset) {
++                end = written->range.offset;
++                continue;
++            }
++            const uint64_t written_end = written->range.offset + written->range.size;
++            if (written_end <= range.offset) continue;
++            if (latest) return RC_REGISTRY_STALE; // Repeated writes through indistinguishable aliases at one output.
++            latest = entry;
++            source_offset = written->address - entry->lo + range.offset - written->range.offset;
++            if (written_end < end) end = written_end;
++        }
++    }
++    *length = end - range.offset;
++    if (!latest) return RC_REGISTRY_OK;
++    const uint64_t offset = demand->address - address;
++    if (!latest->data || latest->span.buffer != span->buffer || latest->span.offset > span->offset + offset ||
++        source_offset != span->offset + offset - latest->span.offset ||
++        source_offset >= latest->hi - latest->lo || *length > latest->hi - latest->lo - source_offset)
++        return RC_REGISTRY_STALE;
++
++    RcInterval part = *demand;
++    part.range.size = *length;
++    RcRegistryResult result = rc_registry_read_produced_at(rc_registry_runtime(), &part, 1, latest->written, read);
++    if (result != RC_REGISTRY_OK) return result;
++    *fragment = (VkExecUniformUpdateFragment){offset, *length, latest->data + source_offset, latest->written};
++    return RC_REGISTRY_OK;
++}
++
++RcRegistryResult vk_exec_uniform_update_fragments(const VkExec *ex, uint64_t address, uint64_t bytes,
++    const VkMemSpan *span, const VkMemSpanCapture *hold, RcRegistryPosition read,
++    VkExecUniformUpdateFragment *out, uint32_t capacity, uint32_t *count) {
++    if (count) *count = 0;
++    if (!ex || !count || (capacity && !out) || !bytes || bytes > UINT64_MAX - address ||
++        read.scene != ex->fence || rc_registry_position_compare(read, vk_exec_resource_position()))
++        return RC_REGISTRY_INVALID;
++    if (UPD.fence != read.scene || !UPD.n) return RC_REGISTRY_OK;
++    if (!UPD.watched || !hold || !span || !span->buffer || span->avail < bytes ||
++        bytes > UINT64_MAX - span->offset || !vk_mem_span_capture_current(hold, span))
++        return RC_REGISTRY_STALE;
++
++    RcInterval *ranges = NULL;
++    const uint32_t intervals = vk_mem_span_input_intervals(hold, address, bytes, &ranges);
++    uint64_t end = address + bytes, covered = address;
++    uint32_t used = 0, top = vk_exec_upd_top(UPD.n);
++    RcRegistryResult result = RC_REGISTRY_OK;
++    for (uint32_t i = 0; i < intervals && result == RC_REGISTRY_OK; ++i) {
++        RcInterval demand = ranges[i];
++        if (demand.address != covered || demand.range.size > end - covered || !rc_range_valid(demand.range)) {
++            result = RC_REGISTRY_STALE;
++            break;
++        }
++        covered += demand.range.size;
++        while (demand.range.size) {
++            VkExecUniformUpdateFragment fragment = {0};
++            uint64_t length;
++            result = upd_fragment(span, address, &demand, read, top, &fragment, &length);
++            if (result != RC_REGISTRY_OK) break;
++            if (fragment.data) {
++                // A slice crossing consecutive backing extents may still use one immutable inline payload.
++                VkExecUniformUpdateFragment *before = used ? &out[used - 1] : NULL;
++                if (before && !rc_registry_position_compare(before->output, fragment.output) &&
++                    before->offset + before->bytes == fragment.offset &&
++                    (const uint8_t *)before->data + before->bytes == fragment.data)
++                    before->bytes += fragment.bytes;
++                else if (used == capacity) { result = RC_REGISTRY_CAPACITY; break; }
++                else out[used++] = fragment;
++            }
++            demand.address += length;
++            demand.range.offset += length;
++            demand.range.size -= length;
++        }
++    }
++    free(ranges);
++    if (result == RC_REGISTRY_OK && (covered != end || !vk_mem_span_capture_current(hold, span)))
++        result = RC_REGISTRY_STALE;
++    if (result == RC_REGISTRY_OK) *count = used;
++    return result;
+ }
+ 
+ static int uniform_pointer_value(const VkExec *ex, const p_bind_buf *binding, uint64_t offset, uint64_t *out) {

@@ -1,0 +1,127 @@
+--- a/tests/device_pointer_readback_check.py
++++ b/tests/device_pointer_readback_check.py
+@@ -12,6 +12,8 @@
+ text = args.source.read_text()
+ start = text.index('struct VkExecPointerReadback {\n    VkPreparedStaging stage;\n    uint32_t owners;')
+ end = text.index('VkMemMirrorInputPolicy vk_exec_mirror_input_policy(', start)
++phase_start = text.index('VkResult vk_exec_pointer_phase_prepare(')
++phase_end = text.index('void vk_exec_resource_handoff(', phase_start)
+ 
+ FIXTURE = r'''
+ #include <assert.h>
+@@ -23,6 +25,7 @@
+ static VkExec execution, *x_cur=&execution;
+ static unsigned rw_chunk;
+ static int recording, coherent, proof_open, stopped, restore_stage, mutate_after_cut;
++void rt_fatal(const char *format, ...) { fputs(format, stderr); abort(); }
+ static unsigned groups, staging_plans, staging_allocs, staging_releases, waits, reads, native_uses, copies, barriers, invalidates;
+ static VkSyncProgressResult completion;
+ struct VkMemSpanCapture { unsigned refs; };
+@@ -35,10 +38,14 @@
+ static const VmaAllocation device_allocation=(VmaAllocation)(uintptr_t)11, staging_allocation=(VmaAllocation)(uintptr_t)12;
+ static struct {void(*done)(void*);void(*cancel)(void*,int);void *arg;} pending;
+ static const RcInterval range={UINT64_C(0x8000004000),2,{91,16,8}};
+-enum {PW_OP};
++enum {PW_OP, PW_SPLIT};
++static int part_start;
++static unsigned phase_notes, phase_queries, adopted;
++static RcRegistryBufferPhaseOutcome phase_outcome;
++static const RcRegistryBufferPhaseExtent task={.writer={9,1},.interval={UINT64_C(0x8000004000),2,{91,16,8}}};
+ VkCtx *vk_ctx(void){return &context;}
+ RcRegistry *rc_registry_runtime(void){return (RcRegistry *)(uintptr_t)1;}
+-static void group_drain(VkExec *ex,int why){assert(ex==x_cur&&why==PW_OP);groups++;}
++static void group_drain(VkExec *ex,int why){assert(ex==x_cur&&(why==PW_OP||why==PW_SPLIT));groups++;}
+ int vk_sync_stopping(void){return stopped;}
+ volatile int32_t vk_lost;
+ int vk_exec_recording_failed(void){return !recording;}
+@@ -94,6 +101,28 @@
+     if(mutate_after_cut)coherent=0;
+     return completion;
+ }
++VkSyncProgressResult vk_sync_progress_split_before(VkExec *ex,VkCommandBuffer *tail,uint64_t ordinal){
++    assert(ex==x_cur&&ordinal==position.ordinal&&copies==1&&barriers==2&&ex->recorded==2&&pending.arg);
++    if(completion==VK_SYNC_PROGRESS_COMPLETE)mapped_value=sample;
++    if(mutate_after_cut)coherent=0;
++    if(completion==VK_SYNC_PROGRESS_COMPLETE||completion==VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
++        *tail=(VkCommandBuffer)(uintptr_t)81;
++    return completion;
++}
++static void progress_adopt_tail(VkExec *ex,VkCommandBuffer cb){
++    assert(ex==x_cur&&cb==(VkCommandBuffer)(uintptr_t)81&&!adopted);ex->cb=cb;adopted++;
++}
++RcRegistryResult rc_registry_buffer_phase_note(RcRegistry *r,const RcRegistryBufferPhaseExtent *receipt,
++    uint32_t count,RcRegistryPosition read,RcRegistryBufferPhaseOutcome outcome){
++    assert(r==rc_registry_runtime()&&receipt==&task&&count==1&&read.ordinal==position.ordinal&&adopted==1&&!phase_notes);
++    phase_notes++;phase_outcome=outcome;return RC_REGISTRY_OK;
++}
++RcRegistryResult rc_registry_read_device_buffer_phase(RcRegistry *r,const RcInterval *input,uint32_t input_count,
++    const RcRegistryBufferPhaseExtent *receipt,uint32_t count,RcRegistryPosition read){
++    assert(r==rc_registry_runtime()&&input==&range&&input_count==1&&receipt==&task&&count==1&&
++           read.ordinal==position.ordinal&&phase_notes==1&&phase_outcome==RC_REGISTRY_BUFFER_PHASE_COMPLETED);
++    phase_queries++;return RC_REGISTRY_OK;
++}
+ VkResult vmaInvalidateAllocation(VmaAllocator allocator,VmaAllocation allocation,VkDeviceSize start,VkDeviceSize size){
+     assert(allocator==context.vma&&allocation==staging_allocation&&!start&&size==8&&mapped_value==sample);invalidates++;return VK_SUCCESS;
+ }
+@@ -106,13 +135,43 @@
+     position=(RcRegistryPosition){5,24};
+     recording=coherent=proof_open=1; stopped=vk_lost=restore_stage=mutate_after_cut=0;
+     groups=staging_plans=staging_allocs=staging_releases=waits=reads=native_uses=copies=barriers=invalidates=0;
++    phase_notes=phase_queries=adopted=part_start=0;
+     mapped_value=0;completion=VK_SYNC_PROGRESS_COMPLETE;
+ }
+ static VkSyncProgressResult read_pointer(uint64_t *value){
+     VkMemSpan span={.buffer=source_buffer,.alloc=device_allocation,.offset=16,.avail=8,.cls=VK_MCLS_DEVICE};
+     return vk_exec_read_device_pointer(x_cur,gpu_va,&span,&capture,&range,1,position,value);
+ }
++static void actual_task_read(void){
++    const VkMemSpan span={.buffer=source_buffer,.alloc=device_allocation,.offset=16,.avail=8,.cls=VK_MCLS_DEVICE};
++    for(unsigned test=0;test<4;test++){
++        reset();execution.in_pass=0;execution.resource_next=execution.resource_op;
++        VkExecPointerReadback *staging=NULL;
++        assert(vk_exec_pointer_phase_prepare(&staging)==VK_SUCCESS&&staging&&staging_allocs==1);
++        uint64_t value=7;
++        assert(vk_exec_read_device_pointer_phase(x_cur,&staging,&span,&capture,&range,1,&task,1,position,&value)==
++               VK_SYNC_PROGRESS_UNAVAILABLE&&staging&&value==7&&!copies&&!phase_notes);
++        execution.recorded=1;
++        const VkSyncProgressResult expected[]={VK_SYNC_PROGRESS_COMPLETE,VK_SYNC_PROGRESS_STOPPED_AFTER_CUT,
++                                               VK_SYNC_PROGRESS_UNAVAILABLE,VK_SYNC_PROGRESS_UNAVAILABLE};
++        completion=test==1?VK_SYNC_PROGRESS_STOPPED_AFTER_CUT:test==2?VK_SYNC_PROGRESS_UNAVAILABLE:VK_SYNC_PROGRESS_COMPLETE;
++        mutate_after_cut=test==3;
++        assert(vk_exec_read_device_pointer_phase(x_cur,&staging,&span,&capture,&range,1,&task,1,position,&value)==expected[test]);
++        assert(!staging&&copies==1&&barriers==2&&pending.arg&&adopted==(test!=2)&&phase_notes==(test!=2));
++        assert(value==(test==0?sample:7)&&phase_queries==(test==0));
++        if(test==0||test==3){
++            assert(phase_outcome==RC_REGISTRY_BUFFER_PHASE_COMPLETED&&staging_releases==1&&invalidates==1);
++            pending.done(pending.arg);
++        }else{
++            assert(!staging_releases&&!invalidates);
++            if(test==1) assert(phase_outcome==RC_REGISTRY_BUFFER_PHASE_POSSIBLY_ISSUED);
++            pending.cancel(pending.arg,test==1);
++        }
++        pending.arg=NULL;assert(staging_releases==1&&capture.refs==1);
++    }
++}
+ int main(void){
++    actual_task_read();
+     uint64_t value=7;
+     reset();proof_open=0;
+     assert(read_pointer(&value)==VK_SYNC_PROGRESS_UNAVAILABLE&&value==7&&!staging_allocs&&!copies);
+@@ -128,7 +187,7 @@
+     reset();mutate_after_cut=1;
+     assert(read_pointer(&value)==VK_SYNC_PROGRESS_UNAVAILABLE&&value==3&&invalidates==1&&staging_releases==1);
+     pending.done(pending.arg);pending.arg=NULL;
+-    puts("device storage pointer: required stage admission, exact native copy/fence, remap and safe cancellation passed");
++    puts("device storage pointer: exact local task completion and tail, ordinary native copy, remap and cancellation passed");
+ }
+ '''
+ 
+@@ -136,7 +195,7 @@
+ env=dict(os.environ,PATH=str(cc.parent)+os.pathsep+os.environ.get('PATH',''))
+ with tempfile.TemporaryDirectory(prefix='device-pointer-readback-') as directory:
+     source=Path(directory)/'check.c';exe=source.with_suffix('.exe')
+-    source.write_text(FIXTURE+text[start:end]+CASES)
++    source.write_text(FIXTURE+text[start:end]+text[phase_start:phase_end]+CASES)
+     include=ROOT/'runtime'
+     subprocess.run([str(cc),'-std=c11','-O1','-Wall','-Wextra','-Werror','-fsanitize=undefined','-fsanitize-trap=all',
+                    '-I'+str(include),'-I'+str(cc.parent.parent/'include/vma'),str(source),'-o',str(exe)],env=env,check=True)

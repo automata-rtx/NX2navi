@@ -1,0 +1,48 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2038,6 +2038,8 @@
+         .ws = NVN_WRAP_MODE_REPEAT, .wt = NVN_WRAP_MODE_REPEAT, .wr = NVN_WRAP_MODE_REPEAT, .lod_max = 1};
+     vk_sampler_register(SAMP_SLOT, &sampler);
+     const NVNcopyRegion full = {0, 0, 0, SIDE, SIDE, 1};
++    const op_hdr empty[2] = {{OP_BEGIN, sizeof(op_hdr)}, {OP_END, sizeof(op_hdr)}};
++    uint64_t advance = (uint64_t)(uintptr_t)empty;
+     uint64_t uniform_addr = 0;
+     uint64_t prior_bindings = vk_exec_pool_probe_finite_bindings();
+     if (finite) {
+@@ -2056,6 +2058,8 @@
+         b->read_texels(&textures[2], NULL, &full, (uint8_t *)pixels, SIDE * 4, sizeof pixels);
+         for (unsigned i = 0; i < SIDE * SIDE; ++i)
+             CHECK(pixels[i] == 0xff32cdef, "unrelated GPU material pixel %u", i);
++        CHECK(b->fence_wait(b->submit(&advance, 1), UINT64_C(5000000000)), "unrelated native sample completed");
++        CHECK(vk_texture_restore_probe_evict(&textures[3]), "detach unrelated material before its first indexed publication");
+     }
+     CHECK(probe_sample_draw(b, &pool_program.program, &textures[2], 0, uniform_addr, NULL, NULL),
+           "first actual bindless draw completed");
+@@ -2068,6 +2072,7 @@
+     }
+     VkImage old_left = vk_exec_pool_probe_member(KIND_2D, LEFT_SLOT, 1);
+     VkImage old_right = vk_exec_pool_probe_member(KIND_2D, RIGHT_SLOT, 1);
++    if (finite) CHECK(!vk_exec_pool_probe_member(KIND_2D, COLD_SLOT, 0), "the first narrow set did not need unrelated residency");
+     CHECK(old_left && old_right && old_left != old_right, "outgoing set holds both exact native images");
+ 
+     // Overwrite only RIGHT_SLOT's backing and materialize its current immutable source outside the bindless set.
+@@ -2080,18 +2085,16 @@
+     for (unsigned i = 0; i < SIDE * SIDE; i++)
+         CHECK(pixels[i] == replacement, "updated right source pixel %u was %08x, expected %08x", i, pixels[i], replacement);
+ 
+-    const op_hdr empty[2] = {{OP_BEGIN, sizeof(op_hdr)}, {OP_END, sizeof(op_hdr)}};
+-    uint64_t advance = (uint64_t)(uintptr_t)empty;
+     CHECK(b->fence_wait(b->submit(&advance, 1), UINT64_C(5000000000)), "advance past both actual uses before detaching residency");
+     CHECK(vk_texture_restore_probe_evict(&textures[0]), "detach left residency while outgoing set owns the old native image");
+     CHECK(vk_texture_restore_probe_evict(&textures[1]), "evict unpublished replacement right residency");
+-    if (finite) CHECK(vk_texture_restore_probe_evict(&textures[3]), "evict unrelated current pool member");
+     uint64_t before = vk_texture_restore_probe_count();
+     CHECK(probe_sample_draw(b, &pool_program.program, &textures[2], 0, uniform_addr, NULL, NULL),
+           "required bindless draw completed after detaching selected sources");
+     CHECK(vk_exec_pool_probe_finite_bindings() == prior_bindings + 2 * (unsigned)finite,
+           "draw after restoration only used a finite native grant in the uniform-index case");
+     CHECK(vk_texture_restore_probe_count() == before + 1, "exactly one staged restoration for the newly required right member");
++    if (finite) CHECK(!vk_exec_pool_probe_member(KIND_2D, COLD_SLOT, 0), "the restored narrow set left unrelated material cold");
+     CHECK(vk_exec_pool_probe_member(KIND_2D, LEFT_SLOT, 0) == old_left &&
+           vk_exec_pool_probe_member(KIND_2D, RIGHT_SLOT, 0) != old_right, "incoming set carries the old left image and new right version");
+     b->read_texels(&textures[2], NULL, &full, (uint8_t *)pixels, SIDE * 4, sizeof pixels);

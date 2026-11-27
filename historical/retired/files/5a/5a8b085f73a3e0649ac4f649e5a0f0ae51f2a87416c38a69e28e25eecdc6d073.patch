@@ -1,0 +1,89 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -9105,7 +9105,11 @@
+     for (;;) {
+         if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
+         RcRegistryPosition read = vk_exec_resource_position();
+-        if (!rc_registry_position_valid(read)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (!rc_registry_position_valid(read)) {
++            rt_log("vk: late graphics pool refusal missing read position, kinds %#x ordered %d prefix %d",
++                   kinds, ordered, allow_prefix);
++            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        }
+         plat_mutex_lock(&pool_mt);
+         int current = PL.cur_fence == ex->fence && pool_current();
+         if (!current && PL.cur_fence == ex->fence && (PL.registration_bound || PL.set_prepare_refs[PL.cur])) PL.sealed = 1;
+@@ -9117,6 +9121,19 @@
+                 for (int i = 0; i < PL.nsets; i++)
+                     if (!PL.set_prepare_refs[i] && PL.set_fence[i] == ex->fence) useful = 1;
+             }
++            if (!useful) {
++                rt_log("vk: late graphics pool refusal no usable set %llu/%llu kinds %#x candidate %d "
++                       "pool %llu current set %d current %d sealed %d refs %u prefix %d "
++                       "prior %llu waited %llu done %llu",
++                       (unsigned long long)read.scene, (unsigned long long)read.ordinal, kinds, next,
++                       (unsigned long long)ex->tex_pool, PL.cur, current, PL.sealed,
++                       PL.set_prepare_refs[PL.cur], allow_prefix, (unsigned long long)prior,
++                       (unsigned long long)waited_scene, (unsigned long long)vk_sync_fence_done());
++                for (int i = 0; i < PL.nsets && i < 8; ++i)
++                    rt_log("vk: late graphics pool set %d fence %llu prepared %u generation %llu", i,
++                           (unsigned long long)PL.set_fence[i], PL.set_prepare_refs[i],
++                           (unsigned long long)PL.set_generation[i]);
++            }
+             plat_mutex_unlock(&pool_mt);
+             if (!useful) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+             VkSyncProgressResult progress = vk_exec_graphics_pool_progress(ex, prior);
+@@ -9155,6 +9172,19 @@
+             grant->held = 1;
+             PL.set_prepare_refs[PL.cur]++;
+             *out = grant;
++        }
++        if (!*out && (!request.restore || !eligible)) {
++            rt_log("vk: late graphics pool refusal at selection %llu/%llu kinds %#x eligible %d missing member %u "
++                   "reason %u restore member %u deferred %d order current %d grant generation %llu",
++                   (unsigned long long)read.scene, (unsigned long long)read.ordinal, kinds, eligible,
++                   missing ? missing - 1 : UINT32_MAX, reason, request.restore ? request.logical : UINT32_MAX,
++                   vk_texture_deferred(), pool_order_current(), (unsigned long long)request.base.generation);
++            if (missing && missing <= VK_POOL_TEX) for (uint32_t k = 0; k < VK_POOL_KINDS; ++k) {
++                if (!(kinds >> k & 1)) continue;
++                VkImage image = PL.image[(size_t)k * VK_POOL_TEX + (missing - 1)];
++                rt_log("vk: late graphics pool member %u role sampled kind %u descriptor image %p",
++                       missing - 1, k, (void *)image);
++            }
+         }
+         plat_mutex_unlock(&pool_mt);
+         if (*out) return VK_EXEC_GRAPHICS_READY;
+@@ -9656,14 +9686,30 @@
+     s.prim_restart = (uint8_t)(restart != 0);
+     if (draw) {
+         draw->state = s;
++        const char *diagnostic_phase = "pipeline";
+         VkExecGraphicsResult result = graphics_pipeline_ready(ex, draw, 1);
+-        if (result == VK_EXEC_GRAPHICS_READY && !flat_needed)
++        if (result == VK_EXEC_GRAPHICS_READY && !flat_needed) {
++            diagnostic_phase = "bindless grant";
+             result = graphics_pool_prepare(ex, draw, 1, 0, (RcRegistryPosition){0}, NULL);
+-        if (result == VK_EXEC_GRAPHICS_READY) result = graphics_scratch_ready(ex, draw, 1);
++        }
++        if (result == VK_EXEC_GRAPHICS_READY) {
++            diagnostic_phase = "graphics scratch";
++            result = graphics_scratch_ready(ex, draw, 1);
++        }
+         if (result != VK_EXEC_GRAPHICS_READY) {
+             int ordered_gpa = result == VK_EXEC_GRAPHICS_NEEDS_ORDERED && vk_texture_deferred();
+-            if (result != VK_EXEC_GRAPHICS_STOPPED && result != VK_EXEC_GRAPHICS_NOOP && !ordered_gpa)
++            if (result != VK_EXEC_GRAPHICS_STOPPED && result != VK_EXEC_GRAPHICS_NOOP && !ordered_gpa) {
++                RcRegistryPosition position = vk_exec_resource_position();
++                const VkPipeInfo *info = draw->use.info;
++                rt_log("vk: late graphics refusal %llu/%llu opcode %u program %llu phase %s result %d "
++                       "comp %d program shaders %p/%p/%p pipeline %p info %p revision %llu pool %d "
++                       "flat %d mesh %d feedback %#x",
++                       (unsigned long long)position.scene, (unsigned long long)position.ordinal, draw->opcode,
++                       (unsigned long long)draw->program_serial, diagnostic_phase, (int)result, draw->compatibility,
++                       (void *)s.vs, (void *)s.fs, (void *)s.ts, (void *)draw->use.pipeline, (const void *)info,
++                       (unsigned long long)draw->use.revision, info ? info->pool : 0, flat_needed, mesh, fbl);
+                 vk_exec_required_graphics_unavailable(ex, draw->opcode, "required graphics pipeline or bindings unavailable");
++            }
+             return 0;
+         }
+         draw->activated = 1;

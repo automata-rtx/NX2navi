@@ -1,0 +1,113 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -5711,6 +5711,22 @@
+             if (!pool_sample && !demanded && selected &&
+                 (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED || status == VK_TEXTURE_SAMPLE_UNAVAILABLE ||
+                  status == VK_TEXTURE_SAMPLE_DEFERRED || status == VK_TEXTURE_SAMPLE_PREPARE)) selected->refused = 1;
++            if (demanded && (logical == 11974 || logical == 10308) &&
++                (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED || status == VK_TEXTURE_SAMPLE_UNAVAILABLE ||
++                 status == VK_TEXTURE_SAMPLE_PREPARE || status == VK_TEXTURE_SAMPLE_DEFERRED) &&
++                cfg_bool("NX2NAVI_FIELD_TEXTURE_SOURCE_TRACE")) {
++                const RcRegistryPosition read = vk_exec_resource_position();
++                rt_log("vk: field-source-bind read %llu/%llu op %llu program %llu logical/native %d/%d "
++                       "handle %#llx flags %#x type %#x exact %d separate %d pool %d shader-slot %d "
++                       "prepared %d retained-samples %d status %d defer %d canonical %d projected %d historical %d "
++                       "registration %llu swap %d tonemap %ux%u open %d",
++                       (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                       (unsigned long long)ex->resource_op, (unsigned long long)(ex->prog ? ex->prog->serial : 0),
++                       logical, native, (unsigned long long)h, flags, r->type, r->exact, separate, r->pool, r->slot,
++                       prepared, graphics_samples_active(), status, vk_texture_deferred(), canonical, projected,
++                       historical, (unsigned long long)registration, !!vk_dlaa_swap_img,
++                       ex->tonemap_extent.width, ex->tonemap_extent.height, ex->in_pass);
++            }
+             if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED) {
+                 if (demanded && vk_texture_sample_wait_gpa_locked(ex, logical)) return 0;
+                 if (selected) selected->refused = 1;
+@@ -14046,6 +14062,29 @@
+     VkExecGraphicsResult result = graphics_draw_select(ex, draw, ordered, attempted, pending);
+     if (result == VK_EXEC_GRAPHICS_COMPAT) {
+         if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        if ((ex->resource_op == 17956 || ex->resource_op == 18047) && cfg_bool("NX2NAVI_FIELD_TEXTURE_SOURCE_TRACE")) {
++            const VkExecGraphicsPassShape *shape = draw->pass ? vk_exec_graphics_pass_shape(draw->pass) : NULL;
++            rt_log("vk: field-source-compat read %llu/%llu op %llu program %llu exact-pass %d samples %u "
++                   "selected %d feedback-restart %d owner/reason/detail %d/%d/%d slot %u stage %s "
++                   "swap %d deferred %d actual-tonemap %ux%u selected-tonemap %ux%u",
++                   (unsigned long long)draw->read_position.scene, (unsigned long long)draw->read_position.ordinal,
++                   (unsigned long long)ex->resource_op, (unsigned long long)draw->program_serial,
++                   shape != NULL, draw->sample_count, draw->feedback_selected, draw->feedback.restart,
++                   draw->failure.owner, draw->failure.reason, draw->failure.detail, draw->failure.slot,
++                   draw->failure.stage ? draw->failure.stage : "(none)", !!vk_dlaa_swap_img, vk_texture_deferred(),
++                   ex->tonemap_extent.width, ex->tonemap_extent.height,
++                   shape ? shape->tonemap_extent.width : 0, shape ? shape->tonemap_extent.height : 0);
++            for (uint32_t i = 0; i < draw->sample_count; ++i) {
++                const GraphicsSample *sample = &draw->samples[i];
++                const int logical = NVN_HANDLE_TEX(sample->handle);
++                if (logical != 11974 && logical != 10308) continue;
++                rt_log("vk: field-source-admitted logical %d native %d role %d registration %llu VkImage %p "
++                       "alias %d selected %d projected %d canonical %d",
++                       logical, sample->sample.native_slot, sample->stage, (unsigned long long)sample->sample.registration,
++                       (void *)sample->image.image, sample->alias != NULL, sample->seen,
++                       sample->sample.projected, sample->sample.canonical);
++            }
++        }
+         if (!graphics_compatibility_begin(draw)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+         result = graphics_compat_pool_prepare(ex, draw, attempted, pending);
+     }
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -11929,6 +11929,55 @@
+     }
+     Tex *e = owned ? owned : s->ce;
+     if (e && !preserve_pool_contents_current(e)) {
++        if (status && (s->logical_id == 11974 || s->logical_id == 10308) && cfg_bool("NX2NAVI_FIELD_TEXTURE_SOURCE_TRACE")) {
++            const RcRegistryPosition read = vk_exec_resource_position();
++            const VkTexImage *image = &e->pub;
++            const TextureRegistration *reg = s->registration;
++            const view_t *view = reg ? &reg->view : &s->v;
++            const int have_view = reg ? reg->has_view : s->has_view;
++            const tex_t *d = reg ? &reg->descriptor : &s->t;
++            const int retained = reg && reg->exact.image;
++            const RcInterval mapping = e->image_private_mapping_count ? e->image_private_mapping[0] : (RcInterval){0};
++            VkTextureAliasFailure failure = {0};
++            int inspected = vk_texture_alias_sample_inspect_locked(s->logical_id, read, 0, &failure);
++            rt_log("vk: field-source-placement read %llu/%llu logical/native %d/%d reg %llu pub %llu "
++                   "object/current %llu/%llu cached-retained %d finalized %u descriptor %#llx+%#llx fmt %#x type %d "
++                   "actual-image %p addr %#llx fmt %u aspect %#x %ux%u levels/layers/sample %u/%u/%u "
++                   "released %u retiring %u superseded %u overwritten %u gone %u owned %u preserve %u "
++                   "alias-owner %u whole-demand %u map-count %u hold-count %u mapping-current %d position %llu/%llu "
++                   "source-canonical/refusal/result %u/%u/%u",
++                   (unsigned long long)read.scene, (unsigned long long)read.ordinal, s->logical_id, id,
++                   (unsigned long long)(reg ? reg->handle.id : 0), (unsigned long long)(reg ? reg->publication : 0),
++                   (unsigned long long)d->serial, (unsigned long long)e->t.serial, retained, s->finalized,
++                   (unsigned long long)(uintptr_t)d->mem, (unsigned long long)d->L.size, d->d.format, d->d.target,
++                   (void *)image->image, (unsigned long long)image->addr, image->format, image->aspect,
++                   image->width, image->height, image->levels, image->layers, image->samples,
++                   e->released, e->retiring, e->superseded, e->overwritten, image->gone, image->gpu_owned,
++                   image->preserve_pool_bytes, e->alias_fragment_owner, e->alias_full_count,
++                   e->image_private_mapping_count, e->image_mapped_hold_count, image_alias_placement_current(e),
++                   (unsigned long long)e->native_write.scene, (unsigned long long)e->native_write.ordinal,
++                   e->source_canonical, e->source_refusal, e->source_refusal_result);
++            rt_log("vk: field-source-proof read %llu/%llu slot %d view %d type %u/%d fmt %u/%d level %u/%u+%u "
++                   "layer %u/%u+%u depthmode %u/%u mapping %llu backing %llu:%#llx+%#llx "
++                   "inspection %d phase/status %d/%d coverage gate/cause %d/%d demand %u "
++                   "winner %llu/%llu VkImage %#llx blocker %llu/%llu range %llu:%#llx+%#llx owner %llu/%u",
++                   (unsigned long long)read.scene, (unsigned long long)read.ordinal, s->logical_id,
++                   have_view, view->set_target, view->target, view->set_format, view->format,
++                   view->set_levels, view->base_level, view->nlevels, view->set_layers, view->min_layer, view->nlayers,
++                   view->set_dsmode, view->dsmode, (unsigned long long)mapping.mapping,
++                   (unsigned long long)mapping.range.backing, (unsigned long long)mapping.range.offset,
++                   (unsigned long long)mapping.range.size, inspected, failure.phase, failure.status,
++                   failure.coverage.gate, failure.coverage.cause, failure.coverage.demand,
++                   (unsigned long long)failure.coverage.selected_output.scene,
++                   (unsigned long long)failure.coverage.selected_output.ordinal,
++                   (unsigned long long)failure.coverage.selected.image,
++                   (unsigned long long)failure.coverage.blocking_output.scene,
++                   (unsigned long long)failure.coverage.blocking_output.ordinal,
++                   (unsigned long long)failure.coverage.interval.range.backing,
++                   (unsigned long long)failure.coverage.interval.range.offset,
++                   (unsigned long long)failure.coverage.interval.range.size,
++                   (unsigned long long)failure.coverage.blocker.id, failure.coverage.blocker.index);
++        }
+         if (status) *status = VK_TEXTURE_SAMPLE_UNAVAILABLE;
+         return NULL;
+     }

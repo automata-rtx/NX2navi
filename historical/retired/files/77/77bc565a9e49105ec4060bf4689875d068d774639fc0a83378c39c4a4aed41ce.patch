@@ -1,0 +1,169 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -3799,8 +3799,29 @@
+     vk_gpa_write_note_recorded(d->gpa, &origin);
+ }
+ 
++static int mfb_device_pointer_descriptor(VkExec *ex, int stage, const GfxShaderRes *resource,
++                                         VkDescriptorBufferInfo *out) {
++    const EffectDeclaration *effect = effect_current;
++    if (!effect || effect->native_bindings || !effect->pointer_sources_borrowed) return 0;
++    const DeviceStoragePointer *pointer = device_storage_pointer(effect->pointer_sources, effect->pointer_count, stage, resource);
++    if (!pointer || !pointer->output.native) return 0;
++    const EffectStorageCapture *output = &pointer->output;
++    VkMemSpanCapture *hold = NULL;
++    if (device_storage_pointer_current(pointer)) hold = vk_mem_span_capture_retain(output->native);
++    if (!hold || !vk_mem_span_record_input(hold, &output->span)) {
++        vk_mem_span_capture_release(&hold);
++        vk_exec_required_graphics_unavailable(ex, effect->opcode, "transformed pointer input changed");
++        *out = (VkDescriptorBufferInfo){0};
++        return 1;
++    }
++    vk_exec_record_native_input_provider(ex, &hold);
++    *out = output->descriptor;
++    return 1;
++}
++
+ static VkDescriptorBufferInfo ssbo_info(VkExec *ex, int st, const GfxShaderRes *r, int written) {
+     VkDescriptorBufferInfo captured;
++    if (!written && mfb_device_pointer_descriptor(ex, st, r, &captured)) return captured;
+     if (!written && pool_index_bind_input(ex, st, -1, r, &captured)) return captured;
+     if (effect_storage_descriptor(ex,st,r,written,&captured)) return captured;
+     // The device address table (vk_gpa.c, translator patch 0030). Mirrored pools are not synced for its readers: a sync
+@@ -8770,7 +8791,7 @@
+     MfbDraw *fallback;
+     VkExecStoragePhase *storage;
+     DeviceStoragePointer *pointer_sources;
+-    const GfxShader *pointer_shaders[3];
++    const GfxShader *pointer_shaders[8];
+     uint32_t pointer_count;
+     int pointer_target_refused;
+     VkPipeState state;
+@@ -8801,8 +8822,15 @@
+ static _Thread_local VkExecGraphicsDraw *graphics_current;
+ static _Thread_local VkExecPoolBindScope pool_binding;
+ 
++typedef enum {
++    DEVICE_POINTER_COMPUTE,
++    DEVICE_POINTER_GRAPHICS,
++    DEVICE_POINTER_TRANSFORM_READONLY,
++    DEVICE_POINTER_PHASE_DEPENDENT,
++} DevicePointerMode;
++
+ static VkExecGraphicsResult device_shader_pointers_prepare(VkExec *, const GfxShader *, int stage,
+-    RcRegistryPosition, DeviceStoragePointer **, uint32_t *, int ordered, int required_target);
++    RcRegistryPosition, DeviceStoragePointer **, uint32_t *, int ordered, DevicePointerMode);
+ 
+ static void graphics_device_pointers_release(VkExecGraphicsDraw *draw) {
+     device_storage_pointers_free(draw->pointer_sources, draw->pointer_count);
+@@ -8812,16 +8840,21 @@
+     memset(draw->pointer_shaders, 0, sizeof draw->pointer_shaders);
+ }
+ 
++static void graphics_select_pointer_shaders(VkExecGraphicsDraw *draw, const GfxShader *const selected[8]) {
++    if (memcmp(selected, draw->pointer_shaders, sizeof draw->pointer_shaders)) {
++        graphics_device_pointers_release(draw);
++        memcpy(draw->pointer_shaders, selected, sizeof draw->pointer_shaders);
++    }
++}
++
+ static VkExecGraphicsResult graphics_device_pointers_prepare(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
+-    const GfxShader *selected[] = {draw->state.vs, draw->state.fs, draw->state.ts};
+-    const int stages[] = {draw->mesh ? NVN_STAGE_MESH : NVN_STAGE_VS, NVN_STAGE_FS, NVN_STAGE_TASK};
+-    if (memcmp(selected, draw->pointer_shaders, sizeof selected)) {
+-        graphics_device_pointers_release(draw);
+-        memcpy(draw->pointer_shaders, selected, sizeof selected);
+-    }
+-    for (uint32_t i = 0; i < sizeof selected / sizeof selected[0]; i++) {
+-        VkExecGraphicsResult result = device_shader_pointers_prepare(ex, selected[i], stages[i], draw->read_position,
+-            &draw->pointer_sources, &draw->pointer_count, ordered, 1);
++    int vertex = draw->mesh ? NVN_STAGE_MESH : NVN_STAGE_VS;
++    const GfxShader *selected[8] = {[NVN_STAGE_FS]=draw->state.fs, [NVN_STAGE_TASK]=draw->state.ts};
++    selected[vertex] = draw->state.vs;
++    graphics_select_pointer_shaders(draw, selected);
++    for (uint32_t stage = 0; stage < sizeof selected / sizeof selected[0]; stage++) {
++        VkExecGraphicsResult result = device_shader_pointers_prepare(ex, selected[stage], (int)stage, draw->read_position,
++            &draw->pointer_sources, &draw->pointer_count, ordered, DEVICE_POINTER_GRAPHICS);
+         if (result != VK_EXEC_GRAPHICS_READY) return result;
+     }
+     return VK_EXEC_GRAPHICS_READY;
+@@ -12949,12 +12982,39 @@
+ }
+ 
+ 
++static VkExecGraphicsResult mfb_device_pointers_prepare(VkExec *ex, VkExecGraphicsDraw *draw, int early_final) {
++    MfbDraw *mfb = draw->fallback;
++    const GfxShader *selected[8] = {
++        [NVN_STAGE_TASK]=mfb->task.shader, [NVN_STAGE_MESH]=mfb->mesh.shader,
++        [NVN_STAGE_FS]=early_final ? draw->state.fs : NULL,
++    };
++    graphics_select_pointer_shaders(draw, selected);
++    const int stages[] = {NVN_STAGE_TASK, NVN_STAGE_MESH, NVN_STAGE_FS};
++    const GfxShader *authored[] = {mfb->ts, mfb->ms, selected[NVN_STAGE_FS]};
++    int earlier_writer = 0;
++    for (uint32_t i = 0; i < sizeof stages / sizeof stages[0]; i++) {
++        int stage = stages[i];
++        const GfxShader *shader = selected[stage];
++        DevicePointerMode mode = earlier_writer ? DEVICE_POINTER_PHASE_DEPENDENT : DEVICE_POINTER_TRANSFORM_READONLY;
++        VkExecGraphicsResult result = device_shader_pointers_prepare(ex, shader, stage, draw->read_position,
++            &draw->pointer_sources, &draw->pointer_count, 1, mode);
++        if (result != VK_EXEC_GRAPHICS_READY) return result;
++        if (authored[i] && (gfx_shader_guest_writes(authored[i]) ||
++            !gfx_shader_write_inventory_complete(authored[i]))) earlier_writer = 1;
++    }
++    VkExecGraphicsResult ready = graphics_required_device_inputs(ex, draw);
++    if (ready == VK_EXEC_GRAPHICS_READY) mfb->selected_cb = ex->cb;
++    return ready;
++}
++
+ static VkExecGraphicsResult mfb_dependencies_ready(VkExec *ex, VkExecGraphicsDraw *draw,
+                                                     RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+     MfbDraw *mfb = draw->fallback;
+     const int early_final = !mfb->final_mode && !mfb->final_disabled;
+     const VkPipeInfo *infos[] = {mfb->task.info, mfb->mesh.info, early_final ? draw->use.info : NULL};
+     if (!infos[1] || (mfb->ts && !infos[0]) || (early_final && !infos[2])) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    VkExecGraphicsResult input = mfb_device_pointers_prepare(ex, draw, early_final);
++    if (input != VK_EXEC_GRAPHICS_READY) return input;
+     const GfxShader *shaders[] = {mfb->task.shader, mfb->mesh.shader, draw->state.fs};
+     uint32_t kinds = 0;
+     int needs_pool = 0;
+@@ -14849,8 +14909,9 @@
+ }
+ 
+ static VkExecGraphicsResult device_shader_pointers_prepare(VkExec *ex, const GfxShader *shader, int stage,
+-    RcRegistryPosition read, DeviceStoragePointer **sources, uint32_t *used, int ordered, int required_target) {
++    RcRegistryPosition read, DeviceStoragePointer **sources, uint32_t *used, int ordered, DevicePointerMode mode) {
+     if (!shader) return VK_EXEC_GRAPHICS_READY;
++    int required_target = mode != DEVICE_POINTER_COMPUTE;
+     const GfxShaderRes *resources;
+     int count = gfx_shader_resources(shader, GFX_RES_SSBO, &resources);
+     for (int i = 0; i < count; i++) {
+@@ -14864,7 +14925,9 @@
+         if (!bound->addr || (bound->size && (offset > bound->size || size > bound->size - offset)) ||
+             offset + size > UINT64_MAX - bound->addr || !nvn_gpu_only(bound->addr + offset)) continue;
+         if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-        if (required_target && r->count > 1) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (mode == DEVICE_POINTER_PHASE_DEPENDENT ||
++            (mode == DEVICE_POINTER_TRANSFORM_READONLY && (r->flags & 1)) || (required_target && r->count > 1))
++            return VK_EXEC_GRAPHICS_UNAVAILABLE;
+         const DeviceStoragePointer *already = device_storage_pointer(*sources, *used, stage, r);
+         if (already) {
+             if (already->binding.addr != bound->addr || already->binding.size != bound->size ||
+@@ -14909,7 +14972,7 @@
+ static VkExecGraphicsResult dispatch_device_pointers_prepare(VkExec *ex, VkExecDispatch *dispatch) {
+     VkExecDispatchImages *receipt = dispatch->selection;
+     return device_shader_pointers_prepare(ex, dispatch->shader, NVN_STAGE_CS, dispatch->read_position,
+-        &receipt->pointer_sources, &receipt->pointer_count, 1, 0);
++        &receipt->pointer_sources, &receipt->pointer_count, 1, DEVICE_POINTER_COMPUTE);
+ }
+ 
+ VkExecGraphicsResult vk_exec_dispatch_prepare_native_inputs(VkExec *ex, VkExecDispatch *dispatch,
+@@ -17589,7 +17652,7 @@
+     EffectDeclaration *d = effect_declaration_new(ex, position);
+     d->opcode=opcode;
+     d->native_bindings=graphics && graphics_current && !graphics_current->compatibility && !graphics_current->fallback;
+-    if (d->native_bindings && graphics_current->pointer_count) {
++    if (graphics && graphics_current && !graphics_current->compatibility && graphics_current->pointer_count) {
+         if (graphics_device_inputs_pending(graphics_current))
+             rt_fatal("vk: graphics device pointer was declared before its input preparation");
+         d->pointer_sources = graphics_current->pointer_sources;

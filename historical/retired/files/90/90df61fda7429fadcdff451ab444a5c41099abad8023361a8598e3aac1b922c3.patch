@@ -1,0 +1,179 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -841,6 +841,8 @@
+     VkTextureWriteTarget **, VkTexturePresentSource **);
+ int vk_texture_write_plan_independent(const VkTextureWritePlan *);
+ int vk_texture_write_plan_disjoint_pin(const VkTextureWritePlan *, const VkPinnedTextureWrite *);
++// Compare one selected private writer's full canonical coverage with an exact retained native buffer input.
++int vk_texture_write_disjoint_input(const VkTextureWriteTarget *, const VkPinnedTextureWrite *, const RcInterval *, uint32_t);
+ VkResult vk_texture_write_plan_allocate(const VkTextureWritePlan *, struct RcVmaDependency *);
+ VkImage vk_texture_write_target_prepared_image(const VkTextureWriteTarget *);
+ void vk_texture_write_target_viewed(VkTextureWriteTarget *);
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -7232,6 +7232,26 @@
+         valid = write_targets_disjoint(plan->targets[i]->entry, peer);
+     unlock();
+     return valid;
++}
++
++int vk_texture_write_disjoint_input(const VkTextureWriteTarget *target, const VkPinnedTextureWrite *pin,
++                                    const RcInterval *input, uint32_t input_count) {
++    if ((target != NULL) == (pin != NULL) || !input || !input_count) return 0;
++    lock();
++    const Tex *entry = NULL;
++    if (target && write_target_current_locked(target)) entry = target->entry;
++    if (pin && pin->pin && vk_texture_pinned_write_matches_locked(pin, pin->image))
++        entry = nvn_texture_pin_attachment(pin->pin);
++    uint32_t count = 0;
++    const RcInterval *written = NULL;
++    if (entry && !entry->bound_to && !entry->image_device_count && entry->image_host_backing &&
++        mem_backing_current(entry->image_host_backing)) written = image_backing_intervals(entry, &count);
++    int disjoint = written && count;
++    for (uint32_t i = 0; disjoint && i < count; ++i)
++        for (uint32_t j = 0; disjoint && j < input_count; ++j)
++            disjoint = !rc_range_overlap(written[i].range, input[j].range);
++    unlock();
++    return disjoint;
+ }
+ 
+ VkResult vk_texture_write_plan_allocate(const VkTextureWritePlan *plan, RcVmaDependency *dependency) {
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -8996,7 +8996,6 @@
+     DEVICE_POINTER_COMPUTE,
+     DEVICE_POINTER_GRAPHICS,
+     DEVICE_POINTER_TRANSFORM_READONLY,
+-    DEVICE_POINTER_PHASE_DEPENDENT,
+ } DevicePointerMode;
+ 
+ static VkExecGraphicsResult device_shader_pointers_prepare(VkExec *, const GfxShader *, int stage,
+@@ -13173,6 +13172,54 @@
+ }
+ 
+ 
++static int mfb_phase_guest_writes_known(const GfxShader *, const VkPipeInfo *, const VkExecStoragePhase *, uint32_t);
++static int mfb_selected_compute_writes_known(const MfbPhaseUse *phase);
++
++static VkExecGraphicsResult mfb_storage_phase_ready(VkExec *ex, VkExecGraphicsDraw *draw, int early_final) {
++    const MfbDraw *mfb = draw->fallback;
++    VkExecStoragePhaseInput storage[] = {
++        {.info = mfb->task.info, .stage_override = NVN_STAGE_TASK},
++        {.info = mfb->mesh.info, .stage_override = NVN_STAGE_MESH},
++        {.info = early_final ? draw->use.info : NULL},
++    };
++    VkExecGraphicsResult result = vk_exec_storage_phase_prepare(ex, draw->opcode, storage,
++        mfb->final_mode != MFB_FINAL_EXACT && !mfb->final_disabled ? 2 : 3, 1, &draw->storage);
++    return result == VK_EXEC_GRAPHICS_COMPAT ? VK_EXEC_GRAPHICS_UNAVAILABLE : result;
++}
++
++static int mfb_pointer_input_disjoint(const VkExecStoragePhase *storage, uint32_t preceding,
++                                      const RcInterval *input, uint32_t input_count) {
++    if (!storage || preceding >= storage->count) return 0;
++    const StoragePhaseUse *phase = &storage->phases[preceding];
++    for (uint32_t i = phase->first; i < phase->end; ++i) {
++        const EffectImageCapture *image = &storage->bindings.images[i];
++        if (!image->written) continue;
++        const VkPinnedTextureWrite *pin = image->pinned.pin ? &image->pinned : NULL;
++        if (!vk_texture_write_disjoint_input(image->write_target, pin, input, input_count)) return 0;
++    }
++    return 1;
++}
++
++static int mfb_pointer_predecessors_disjoint(const VkExecGraphicsDraw *draw, int targets) {
++    const MfbDraw *mfb = draw->fallback;
++    const GfxShader *authored[] = {mfb->ts, mfb->ms};
++    const MfbPhaseUse *selected[] = {&mfb->task, &mfb->mesh};
++    for (uint32_t i = 0; i < draw->pointer_count; ++i) {
++        const DeviceStoragePointer *pointer = &draw->pointer_sources[i];
++        const uint32_t prior_count = pointer->stage == NVN_STAGE_MESH ? 1 : pointer->stage == NVN_STAGE_FS ? 2 : 0;
++        for (uint32_t p = 0; p < prior_count; ++p) {
++            if (!authored[p]) continue;
++            if (!mfb_selected_compute_writes_known(selected[p]) ||
++                !mfb_phase_guest_writes_known(authored[p], selected[p]->info, draw->storage, p)) return 0;
++            if (!gfx_shader_guest_writes(authored[p])) continue;
++            if (!mfb_pointer_input_disjoint(draw->storage, p, pointer->ranges, pointer->count)) return 0;
++            if (targets && pointer->value && !mfb_pointer_input_disjoint(draw->storage, p,
++                    pointer->output.mapped, pointer->output.mapped_count)) return 0;
++        }
++    }
++    return 1;
++}
++
+ static VkExecGraphicsResult mfb_device_pointers_prepare(VkExec *ex, VkExecGraphicsDraw *draw, int early_final) {
+     MfbDraw *mfb = draw->fallback;
+     const GfxShader *selected[8] = {
+@@ -13181,20 +13228,25 @@
+     };
+     graphics_select_pointer_shaders(draw, selected);
+     const int stages[] = {NVN_STAGE_TASK, NVN_STAGE_MESH, NVN_STAGE_FS};
+-    const GfxShader *authored[] = {mfb->ts, mfb->ms, selected[NVN_STAGE_FS]};
+-    int earlier_writer = 0;
+     for (uint32_t i = 0; i < sizeof stages / sizeof stages[0]; i++) {
+         int stage = stages[i];
+-        const GfxShader *shader = selected[stage];
+-        DevicePointerMode mode = earlier_writer ? DEVICE_POINTER_PHASE_DEPENDENT : DEVICE_POINTER_TRANSFORM_READONLY;
+-        VkExecGraphicsResult result = device_shader_pointers_prepare(ex, shader, stage, draw->read_position,
+-            &draw->pointer_sources, &draw->pointer_count, 1, mode);
++        VkExecGraphicsResult result = device_shader_pointers_prepare(ex, selected[stage], stage, draw->read_position,
++            &draw->pointer_sources, &draw->pointer_count, 1, DEVICE_POINTER_TRANSFORM_READONLY);
+         if (result != VK_EXEC_GRAPHICS_READY) return result;
+-        if (authored[i] && (gfx_shader_guest_writes(authored[i]) ||
+-            !gfx_shader_write_inventory_complete(authored[i]))) earlier_writer = 1;
+-    }
++    }
++    if (draw->pointer_count) {
++        VkExecGraphicsResult storage = mfb_storage_phase_ready(ex, draw, early_final);
++        if (storage != VK_EXEC_GRAPHICS_READY) return storage;
++    }
++    // A real predecessor may write other guest resources. Prove this table remains unchanged before staging it.
++    if (!mfb_pointer_predecessors_disjoint(draw, 0)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+     VkExecGraphicsResult ready = graphics_required_device_inputs(ex, draw);
+-    if (ready == VK_EXEC_GRAPHICS_READY) mfb->selected_cb = ex->cb;
++    if (ready == VK_EXEC_GRAPHICS_READY) {
++        // The decode identifies the actual buffer descriptor. Private image bytes are not visible through a
++        // logical backing alias, so the descriptor too must be disjoint from the earlier phase's output.
++        if (!mfb_pointer_predecessors_disjoint(draw, 1)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        mfb->selected_cb = ex->cb;
++    }
+     return ready;
+ }
+ 
+@@ -13226,17 +13278,7 @@
+         if (ready != VK_EXEC_GRAPHICS_READY) return ready;
+     }
+     VkExecGraphicsResult result = mfb_scratch_cohort_ready(ex, draw);
+-    if (result != VK_EXEC_GRAPHICS_READY || draw->storage) return result;
+-    // A missing task or disabled final is absent. A final layout chosen only after the
+-    // transform dispatches stays on the explicit compatibility path.
+-    VkExecStoragePhaseInput storage[] = {
+-        {.info = infos[0], .stage_override = NVN_STAGE_TASK},
+-        {.info = infos[1], .stage_override = NVN_STAGE_MESH},
+-        {.info = infos[2]},
+-    };
+-    result = vk_exec_storage_phase_prepare(ex, draw->opcode, storage,
+-        mfb->final_mode != MFB_FINAL_EXACT && !mfb->final_disabled ? 2 : 3, 1, &draw->storage);
+-    return result == VK_EXEC_GRAPHICS_COMPAT ? VK_EXEC_GRAPHICS_UNAVAILABLE : result;
++    return result != VK_EXEC_GRAPHICS_READY || draw->storage ? result : mfb_storage_phase_ready(ex, draw, early_final);
+ }
+ 
+ static int mfb_draw_current(const VkExec *ex, const VkExecGraphicsDraw *draw, int check_pool_order) {
+@@ -13246,6 +13288,8 @@
+         return 0;
+     if (check_pool_order && draw->pool_grant && !vk_exec_pool_grant_current(ex, draw->pool_grant)) return 0;
+     if (draw->indirect_hold && !vk_mem_span_capture_current(draw->indirect_hold, &draw->indirect)) return 0;
++    if (draw->pointer_count && (!device_shader_pointers_current(draw->pointer_sources, draw->pointer_count) ||
++        !mfb_pointer_predecessors_disjoint(draw, 1))) return 0;
+     if (mfb->final_mode) return 1;
+     if (!draw->pass || (!mfb->final_disabled && !draw->use.revision) || !vk_exec_graphics_pass_current(ex, draw->pass))
+         return 0;
+@@ -15131,8 +15175,7 @@
+         if (!bound->addr || (bound->size && (offset > bound->size || size > bound->size - offset)) ||
+             offset + size > UINT64_MAX - bound->addr || !nvn_gpu_only(bound->addr + offset)) continue;
+         if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-        if (mode == DEVICE_POINTER_PHASE_DEPENDENT ||
+-            (mode == DEVICE_POINTER_TRANSFORM_READONLY && (r->flags & 1)) || (required_target && r->count > 1))
++        if ((mode == DEVICE_POINTER_TRANSFORM_READONLY && (r->flags & 1)) || (required_target && r->count > 1))
+             return VK_EXEC_GRAPHICS_UNAVAILABLE;
+         const DeviceStoragePointer *already = device_storage_pointer(*sources, *used, stage, r);
+         if (already) {

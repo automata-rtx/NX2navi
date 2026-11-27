@@ -1,0 +1,8 @@
+diagnostic-next7-native-sample-2d/build_variant.py	files/62/62936c9709e13bfd83108d7107a4649bedf0e0fbe0c3e46cec28c8cc9f99707e.py
+diagnostic-next7-native-sample-2d/patch_inputs.py	files/2a/2a65773eb51644a335905ab336d11b2eedb741c5e9587c86277a03da4ed14788.py
+diagnostic-next7-native-sample-2d/probe-only.patch	files/54/54eccdfdb322c9e7cb594a5e37b3b729971575354f7b7369f538262c1407c77c.patch
+diagnostic-next7-native-sample-2d/source-checkpoint.zip/probe-only.patch	files/54/54eccdfdb322c9e7cb594a5e37b3b729971575354f7b7369f538262c1407c77c.patch
+diagnostic-next7-native-sample-2d/source-checkpoint.zip/runtime/vk_exec_probe.c	files/8f/8fb6e14dd403149fe480b7a6e7bb44e8da94e265ed70216cd7e7dd7c0f8cddfc.c
+diagnostic-next7-native-sample-2d/source-checkpoint.zip/tools/make_sample_restore_probe.py	files/c8/c8f7464b6541c3604ce167e6d6abc714ce0464f80703f75fffbbe489e6634c99.py
+diagnostic-next7-native-sample-2d/source-checkpoint.zip/type3-reviewed.patch	files/b0/b0e0dd7e013d3a41cb96834a7d11401dee6414bfbeb71c9211af4f1d79998780.patch
+diagnostic-next7-native-sample-2d/type3-reviewed.patch	files/b0/b0e0dd7e013d3a41cb96834a7d11401dee6414bfbeb71c9211af4f1d79998780.patch

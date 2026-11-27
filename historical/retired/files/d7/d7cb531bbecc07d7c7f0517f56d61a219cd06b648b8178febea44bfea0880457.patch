@@ -1,0 +1,73 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -5867,9 +5867,21 @@
+     *readback = NULL;
+ }
+ 
++// Only the in-order phase split below can move this unopened, post-barrier receipt to a new recorder.
++static int graphics_pass_adopt_task_tail(VkExec *ex, VkExecGraphicsPass *pass, VkCommandBuffer prefix,
++                                         VkCommandBuffer tail) {
++    if (!tail || tail == prefix || ex->cb != tail || pass->barrier_cb != prefix ||
++        pass->hook_cb || pass->shape.in_pass || ex->in_pass) return 0;
++    pass->barrier_cb = tail;
++    if (vk_exec_graphics_pass_current(ex, pass)) return 1;
++    pass->barrier_cb = prefix;
++    return 0;
++}
++
+ VkSyncProgressResult vk_exec_read_device_pointer_phase(VkExec *ex, VkExecPointerReadback **staging,
+     const VkMemSpan *span, VkMemSpanCapture *capture, const RcInterval *input, uint32_t input_count,
+-    const RcRegistryBufferPhaseExtent *task, uint32_t count, RcRegistryPosition read, uint64_t *value) {
++    const RcRegistryBufferPhaseExtent *task, uint32_t count, RcRegistryPosition read, uint64_t *value,
++    VkExecGraphicsPass *pass) {
+     if (vk_sync_stopping() || vk_device_is_lost()) return VK_SYNC_PROGRESS_STOPPED;
+     if (!ex || x_cur != ex || rw_chunk || !staging || !*staging || !span || !capture || !span->alloc ||
+         !input || !input_count || !task || !count || !value || span->cls != VK_MCLS_DEVICE || (span->offset & 3) ||
+@@ -5877,8 +5889,10 @@
+         return VK_SYNC_PROGRESS_UNAVAILABLE;
+     group_drain(ex, PW_SPLIT);
+     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
+-    if (!device_pointer_current(span, capture, input, input_count, read) || !vk_mem_span_record_input(capture, span))
+-        return VK_SYNC_PROGRESS_UNAVAILABLE;
++    const VkCommandBuffer prefix = ex->cb;
++    if (!pass || !prefix || pass->barrier_cb != prefix || pass->hook_cb || pass->shape.in_pass ||
++        !vk_exec_graphics_pass_current(ex, pass) || !device_pointer_current(span, capture, input, input_count, read) ||
++        !vk_mem_span_record_input(capture, span)) return VK_SYNC_PROGRESS_UNAVAILABLE;
+     VkExecPointerReadback *readback = *staging;
+     *staging = NULL;
+     device_pointer_record_copy(ex, span, capture, readback);
+@@ -5894,8 +5908,11 @@
+     if (result == VK_SYNC_PROGRESS_COMPLETE) {
+         VkResult visible = vmaInvalidateAllocation(vk_ctx()->vma, readback->stage.allocation, 0, sizeof *value);
+         if (visible != VK_SUCCESS) vk_device_lost_check(visible, "invalidating completed task pointer readback");
++        // Keep the exact target loans/feedback shape. Activation records fresh attachment barriers and LOAD
++        // on this tail; no pass was started there as part of this pointer copy.
+         if (visible == VK_SUCCESS && device_pointer_current(span, capture, input, input_count, read) &&
+-            rc_registry_read_device_buffer_phase(rc_registry_runtime(), input, input_count, task, count, read) == RC_REGISTRY_OK)
++            rc_registry_read_device_buffer_phase(rc_registry_runtime(), input, input_count, task, count, read) == RC_REGISTRY_OK &&
++            graphics_pass_adopt_task_tail(ex, pass, prefix, tail))
+             memcpy(value, readback->stage.map, sizeof *value);
+         else result = VK_SYNC_PROGRESS_UNAVAILABLE;
+         // The private semaphore is the staging lifetime proof even if the operation's tail cannot issue.
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -531,7 +531,7 @@
+ void vk_exec_pointer_phase_cancel(VkExecPointerReadback **);
+ VkSyncProgressResult vk_exec_read_device_pointer_phase(VkExec *, VkExecPointerReadback **,
+     const VkMemSpan *, VkMemSpanCapture *, const RcInterval *, uint32_t,
+-    const RcRegistryBufferPhaseExtent *, uint32_t, RcRegistryPosition, uint64_t *);
++    const RcRegistryBufferPhaseExtent *, uint32_t, RcRegistryPosition, uint64_t *, VkExecGraphicsPass *);
+ typedef void (*VkExecNativeInputCopyRecord)(uint64_t fence, void *context);
+ enum { VK_EXEC_NATIVE_INPUT_COPY_LIMIT = 16, VK_EXEC_NATIVE_INPUT_WORD_LIMIT = 16 };
+ typedef struct {
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -13945,7 +13945,7 @@
+         !mfb_task_table_covers(&mfb->task_buffer, pointer)) return 0;
+     VkSyncProgressResult result = vk_exec_read_device_pointer_phase(ex, &mfb->task_readback, &pointer->span,
+         pointer->capture, pointer->ranges, pointer->count, mfb->task_effects, mfb->task_buffer.mapped_count,
+-        pointer->read, &pointer->value);
++        pointer->read, &pointer->value, draw->pass);
+     if (result != VK_SYNC_PROGRESS_COMPLETE || !pointer->value ||
+         (pointer->value & (LIM.sbo_align - 1)) || !effect_storage_capture_span(pointer->resource,
+         pointer->value, 0, VK_MEM_MIRROR_EXISTING, &pointer->output)) return 0;

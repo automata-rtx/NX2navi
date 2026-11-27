@@ -1,0 +1,81 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -8388,16 +8388,30 @@
+     *out = VK_NULL_HANDLE;
+     VkExecPoolGrant *grant = pool_binding.grant;
+     plat_mutex_lock(&pool_mt);
+-    if (pool_binding.info == info && grant && grant->held && graphics_pool_identity_locked(ex, grant) &&
+-        !PL.set_registration_gone[grant->index] &&
+-        vk_texture_pool_gpu_layout_current(PL.publication[grant->index], ex->fbl_img, (uint32_t)ex->nfbl)) {
++    int same_info = pool_binding.info == info;
++    int held = grant && grant->held;
++    int identity = same_info && held && graphics_pool_identity_locked(ex, grant);
++    unsigned missing = identity ? PL.set_registration_gone[grant->index] : 0;
++    int layout = identity && !missing &&
++        vk_texture_pool_gpu_layout_current(PL.publication[grant->index], ex->fbl_img, (uint32_t)ex->nfbl);
++    if (layout) {
+         vk_texture_publication_use(PL.publication[grant->index]);
+         PL.sealed = PL.registration_bound = 1;
+         PL.set_prefix_complete[grant->index] = 0;
+         *out = grant->set;
+     }
+     plat_mutex_unlock(&pool_mt);
+-    if (!*out) vk_exec_required_graphics_unavailable(ex, pool_binding.opcode, "prepared bindless descriptor publication changed");
++    if (!*out) {
++        RcRegistryPosition read = vk_exec_resource_position();
++        rt_log("vk: bound feedback refusal %llu/%llu opcode %u same info %d held %d identity %d missing %u "
++               "layout %d feedback %d mask %#x pool kinds %#x set cur %d selected %u generation %llu/%llu",
++               (unsigned long long)read.scene, (unsigned long long)read.ordinal, pool_binding.opcode,
++               same_info, held, identity, missing, layout, ex->nfbl, ex->fbl_mask,
++               held ? grant->kinds : 0, PL.cur, held ? grant->index : UINT32_MAX,
++               (unsigned long long)(held ? grant->generation : 0),
++               (unsigned long long)PL.set_generation[PL.cur]);
++        vk_exec_required_graphics_unavailable(ex, pool_binding.opcode, "prepared bindless descriptor publication changed");
++    }
+     return 1;
+ }
+ 
+@@ -10046,6 +10060,22 @@
+             vk_pipeline_graphics_release(&draw->use);
+         }
+         draw->state = s;
++        RcRegistryPosition actual_read = vk_exec_resource_position();
++        if (actual_read.ordinal == 1376 || actual_read.ordinal == 2082) {
++            static unsigned logs;
++            const GfxShader *selected[] = {s.vs, s.fs, s.ts};
++            for (unsigned i = 0; i < sizeof selected / sizeof *selected; ++i) {
++                unsigned kinds = selected[i] ? vk_exec_pool_shader_kinds(selected[i]) : 0;
++                if (!kinds || !(kinds & 0xcu) || logs >= 112) continue;
++                ++logs;
++                const uint8_t *key = gfx_shader_key(selected[i]);
++                char hex[65];
++                for (unsigned j = 0; j < 32; ++j) snprintf(hex + j * 2, 3, "%02x", key[j]);
++                rt_log("vk: bound conflict shader %llu/%llu program %llu stage %d kinds %#x key %s",
++                       (unsigned long long)actual_read.scene, (unsigned long long)actual_read.ordinal,
++                       (unsigned long long)draw->program_serial, gfx_shader_stage(selected[i]), kinds, hex);
++            }
++        }
+         VkExecGraphicsResult result = graphics_pipeline_ready(ex, draw, 1);
+         if (result == VK_EXEC_GRAPHICS_READY && !flat_needed)
+             result = graphics_pool_prepare(ex, draw, 1, prepare != NULL,
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8566,7 +8566,17 @@
+     lock();
+     int current = 1;
+     for (const TextureNativeUse *p = images ? images->native : NULL; current && p; p = p->next)
+-        for (uint32_t i = 0; i < count; ++i) if (feedback[i] == p->image) { current = 0; break; }
++        for (uint32_t i = 0; i < count; ++i) if (feedback[i] == p->image) {
++            static unsigned logs;
++            if (logs++ < 20) {
++                RcRegistryPosition read = vk_exec_resource_position();
++                rt_log("vk: bound feedback descriptor %llu/%llu index %u image %p attachment %u",
++                       (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                       p->descriptor, (void *)p->image, i);
++            }
++            current = 0;
++            break;
++        }
+     unlock();
+     return current;
+ }

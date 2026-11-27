@@ -1,0 +1,115 @@
+static int native_dispatch_binding(const VkPipeBinding *binding, uint32_t opcode) {
+    const GfxShaderRes *resource = binding->res;
+    if (!resource || binding->stage != GFX_STAGE_CS || resource->type != 3 ||
+        resource->pool || (binding->count && binding->count != 1)) return 0;
+    if (opcode == OP_DISPATCH_IND)
+        return binding->kind == GFX_RES_IMG && binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+            (resource->flags & 4) && resource->slot >= 0 && resource->slot < 32;
+    return binding->kind == GFX_RES_TEX && resource->exact &&
+        (binding->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+         binding->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) && resource->slot >= 0 && resource->slot < 128;
+}
+
+static void native_dispatch_capture(VkExec *ex, const VkPipeInfo *info, const VkDescSlot *slots, uint32_t opcode) {
+    RcRegistryPosition position = vk_exec_resource_position();
+    if (!rc_registry_position_valid(position) || info->bind_point != VK_PIPELINE_BIND_POINT_COMPUTE) return;
+    DrawCtx *cx = ex->dc;
+    int write = opcode == OP_DISPATCH_IND;
+    VkFormat format = write ? VK_FORMAT_R32_UINT : VK_FORMAT_R8G8B8A8_UNORM;
+    int locked = 0;
+    for (uint32_t i = 0, at = 0; i < info->n_bindings; ++i) {
+        const VkPipeBinding *binding = &info->bindings[i];
+        uint32_t descriptor = at;
+        at += binding->count ? binding->count : 1;
+        if (!native_dispatch_binding(binding, opcode)) continue;
+        VkImage image = cx->bind_images[descriptor];
+        const VkDescriptorImageInfo *actual = &slots[descriptor].image;
+        if (!image || !actual->imageView || actual->imageLayout != VK_IMAGE_LAYOUT_GENERAL) continue;
+        if (write) {
+            unsigned j = 0;
+            while (j < cx->n_storage_writes && cx->storage_writes[j].image != image) ++j;
+            if (j == cx->n_storage_writes) continue;
+        }
+        if (!locked) {
+            vk_texture_lock();
+            locked = 1;
+        }
+        // Match the actual packet's view and image. This observes no source state and does not resolve the slot again.
+        const ViewNode *view = views_by_image.klen ? nvn_hm_get(&views_by_image, &image) : NULL;
+        while (view && view->view != actual->imageView) view = view->next;
+        if (!view || view->k.format != format || view->k.type != VK_IMAGE_VIEW_TYPE_2D ||
+            view->k.aspect != VK_IMAGE_ASPECT_COLOR_BIT || view->k.level0 || view->k.levels != 1 ||
+            view->k.layer0 || view->k.layers != 1) continue;
+        uint32_t slot = binding->res->slot;
+        uint64_t handle = write ? ex->img[NVN_STAGE_CS][slot] : ex->tex[NVN_STAGE_CS][slot];
+        if (!handle) continue;
+        NativeDispatchImage use = {.image = image, .view = view->view, .slot = slot,
+                                   .binding = binding->binding, .set = binding->set, .format = format};
+        use.owner = vk_texture_native_use_locked(NVN_HANDLE_TEX(handle), image, &use.registration,
+                                                  &use.serial, &use.batch);
+        if (!use.owner) continue;
+        // The recording hold survives even when diagnostic capacity cannot retain every issue receipt.
+        if (cx->n_custody < sizeof cx->custody / sizeof cx->custody[0]) cx->custody[cx->n_custody++] = use;
+    }
+    if (locked) vk_texture_unlock();
+}
+
+static const char *native_init_name(VkNativeImageInit init) {
+    switch (init) {
+    case VK_NATIVE_INIT_ZERO_CLEAR: return "zero-clear";
+    case VK_NATIVE_INIT_BUFFER_COPY: return "buffer-copy-recorded";
+    case VK_NATIVE_INIT_IMAGE_COPY: return "image-copy-destination-only";
+    default: return "unknown";
+    }
+}
+
+static int native_dispatch_report(unsigned role, uint64_t frame) {
+    static uint64_t reported[2];
+    uint64_t window = frame / 120 + 1;
+    uint64_t count = __atomic_load_n(&reported[role], __ATOMIC_RELAXED);
+    for (;;) {
+        if ((count >> 8) > window || ((count >> 8) == window && (count & 255) >= 16)) return 0;
+        uint64_t next = (count >> 8) == window ? count + 1 : (window << 8) | 1;
+        if (__atomic_compare_exchange_n(&reported[role], &count, next, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 1;
+    }
+}
+
+static void native_dispatch_issued(VkExec *ex, uint32_t opcode) {
+    DrawCtx *cx = ex->dc;
+    int write = opcode == OP_DISPATCH_IND;
+    RcRegistryPosition at = vk_exec_resource_position();
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < cx->n_custody; ++i) {
+        const NativeDispatchImage *use = &cx->custody[i];
+        VkNativeImageIssue issue = {.position = at, .fence = ex->fence, .batch = use->batch,
+                                    .program = ex->prog->serial, .view = use->view, .binding = use->binding};
+        VkNativeImageFact fact;
+        if (!vk_native_image_fact(use->owner, &fact, write ? &issue : NULL))
+            rt_fatal("vk: recording lost its native descriptor owner");
+        // A recording can be abandoned and its timeline value reused. Only this exact active batch permits
+        // an intra-recording producer deduction. Generic intervening effects remain compatibility decisions.
+        VkNativeImageIssue producer = fact.producer;
+        if (producer.batch != use->batch || rc_registry_position_compare(producer.position, at) >= 0 ||
+            rc_registry_position_compare(producer.position, fact.last_effect) != 0)
+            producer = (VkNativeImageIssue){0};
+        if (!rt_knob("NATIVE_CUSTODY_LOG", "0") || !native_dispatch_report(write, frame)) continue;
+        rt_log("resource-core native-custody issued role=%s frame=%llu program=%llu opcode=%u scene=%llu ordinal=%llu "
+               "fence=%llu batch=%llu set=%u binding=%u slot=%u registration=%llu serial=%llu native_owner=%llu "
+               "image=%#llx view=%#llx format=%u init=%s init_scene=%llu init_ordinal=%llu init_fence=%llu init_upload=%llu "
+               "prior_effect_scene=%llu prior_effect_ordinal=%llu producer_program=%llu producer_scene=%llu "
+               "producer_ordinal=%llu producer_fence=%llu producer_view=%#llx",
+               write ? "storage-write" : "sample-read", (unsigned long long)frame,
+               (unsigned long long)issue.program, opcode, (unsigned long long)at.scene, (unsigned long long)at.ordinal,
+               (unsigned long long)ex->fence, (unsigned long long)use->batch, use->set, use->binding, use->slot,
+               (unsigned long long)use->registration, (unsigned long long)use->serial,
+               (unsigned long long)fact.generation, (unsigned long long)(uintptr_t)use->image,
+               (unsigned long long)(uintptr_t)use->view, use->format, native_init_name(fact.init),
+               (unsigned long long)fact.init_position.scene, (unsigned long long)fact.init_position.ordinal,
+               (unsigned long long)fact.init_fence, (unsigned long long)fact.init_upload,
+               (unsigned long long)fact.last_effect.scene, (unsigned long long)fact.last_effect.ordinal,
+               (unsigned long long)producer.program, (unsigned long long)producer.position.scene,
+               (unsigned long long)producer.position.ordinal, (unsigned long long)producer.fence,
+               (unsigned long long)(uintptr_t)producer.view);
+    }
+    cx->n_custody = 0;
+}

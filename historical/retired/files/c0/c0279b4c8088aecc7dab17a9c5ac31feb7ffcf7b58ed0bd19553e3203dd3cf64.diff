@@ -1,0 +1,47 @@
+--- tests\resource_pool_receipts_check.py
++++ build\history-flat3d-provider\tests\resource_pool_receipts_check.py
+@@ -46,6 +46,24 @@
+ static int history_slot=-1,history_status;
+ static unsigned history_queries,token_queries;
+ static VkImage history_image;
++typedef struct {VkImage image;} VkTexImage;
++typedef int VkTextureSampleStatus;
++enum {VK_TEXTURE_SAMPLE_READY,VK_TEXTURE_SAMPLE_PREPARE};
++#define VK_NULL_HANDLE 0
++static int flat3d_pool_consuming;
++static VkTexImage history_child;
++static unsigned history_child_queries;
++static uint16_t pool_kind_type(int k){return k==1?4:3;}
++static VkTextureSampleStatus vk_texture_history_flat3d_locked(int logical,const VkTexImage **image,void *plan){
++ assert(logical==history_slot&&!plan);history_child_queries++;
++ *image=history_child.image?&history_child:NULL;
++ return *image?VK_TEXTURE_SAMPLE_READY:VK_TEXTURE_SAMPLE_PREPARE;
++}
++static int vk_texture_history_flat3d_installed_locked(int logical,const TextureImagePublication *set,
++                                                       uint32_t descriptor,VkImage image){
++ assert(logical==history_slot&&descriptor==VK_POOL_TEX+(unsigned)logical);
++ return set->images[descriptor]==image;
++}
+ static uint64_t vk_texture_registration_scope_token(void){return PL.registration_scope;}
+ static uint64_t vk_exec_texture_pool(void){return PL.registration_pool;}
+ static int vk_texture_registration_expected_locked(int id,VkImage *image){
+@@ -437,6 +455,19 @@
+  unsigned checked=validations[3];
+  assert(pool_slot_binding_current(3,3)&&validations[3]==checked);
+  assert(!pool_frontier.at[3]);
++ history_child.image=84;flat3d_pool_consuming=1;
++ assert(!pool_slot_binding_current(3,3)); // Exact child not installed in selected set.
++ PL.image[VK_POOL_TEX+3]=history_image;
++ assert(!pool_slot_binding_current(3,3)); // The same old base is an incompatible 3D descriptor.
++ PL.image[VK_POOL_TEX+3]=history_child.image;
++ assert(pool_slot_binding_current(3,3)&&history_child_queries==4&&validations[3]==checked);
++ TextureImagePublication archived_set={.images={[VK_POOL_TEX+3]=54}};
++ PL.publication[0]=&archived_set;
++ assert(!pool_slot_binding_current(3,3));
++ archived_set.images[VK_POOL_TEX+3]=history_child.image;
++ assert(pool_slot_binding_current(3,3));
++ PL.publication[0]=NULL;
++ PL.image[VK_POOL_TEX+3]=0;flat3d_pool_consuming=0;
+  PL.image[3]=56;assert(!pool_slot_binding_current(3,3)); // Current or unrelated native set cannot satisfy old proof.
+  history_status=VK_TEXTURE_REGISTRATION_GONE;history_image=0;PL.image[3]=0;
+  assert(pool_slot_binding_current(3,3)&&validations[3]==checked); // Descriptor maintenance alone can finish.

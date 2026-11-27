@@ -1,0 +1,111 @@
+"""Run the verified Vulkan execution probe with private writable state."""
+import argparse
+import ctypes
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from run_correctness import digest, tracked_saves, write, OUT, INSTALL, PROJECT
+import run_game
+from benchmark_processes import competing
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--disable-ngx", action="store_true")
+parser.add_argument("--present-only", action="store_true")
+parser.add_argument("--bc-only", action="store_true")
+parser.add_argument("--input-stage-root", type=Path)
+options = parser.parse_args()
+disable_ngx = options.disable_ngx
+if options.present_only and options.bc_only:
+    raise SystemExit("Choose one probe mode")
+suffix = ("-present-only" if options.present_only else "-bc" if options.bc_only else "") + ("-without-ngx" if disable_ngx else "")
+source_root = options.input_stage_root or OUT
+
+if ctypes.windll.shell32.IsUserAnAdmin():
+    raise RuntimeError("The probe uses the standard-user desktop")
+verified = json.loads((OUT / "verified-build.json").read_text())
+archive = json.loads((OUT / "checkpoint-verification.json").read_text())
+CENSUS = json.loads((OUT / "probe-census.json").read_text())
+census_dir = Path(CENSUS["compatibility_lookup_directory"])
+assert all(digest(census_dir / name) == sha for name, sha in CENSUS["data_files"].items())
+exe = OUT / "candidate/ocarina.exe"
+assert digest(exe) == verified["sha256"] == archive["exe_sha256"]
+stage = OUT / ("probe-stage" + suffix)
+stage.mkdir()
+baseline = json.loads((source_root / "diagnostic-stage.json").read_text())
+files = {}
+for name, sha in baseline["file_sha256"].items():
+    if name.lower().endswith(".dll") or name in {"nx2navi.ini", "nx2navi_xlate.exe", "nx2navi_xlate.id",
+                                                "romfs-index.bin", "romfs-check.json"}:
+        path = source_root / "diagnostic-stage" / name
+        assert digest(path) == sha
+        shutil.copy2(path, stage / name)
+        assert digest(stage / name) == sha
+        files[name] = sha
+assert "romfs-index.bin" in files
+for name in ("romfs", "exefs"):
+    target = baseline["asset_links"][name]
+    link_env = dict(os.environ, PROBE_ASSET_TARGET=target, PROBE_ASSET_LINK=str(stage / name))
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path "
+                    "$env:PROBE_ASSET_LINK -Target $env:PROBE_ASSET_TARGET | Out-Null"], env=link_env, check=True)
+binary = stage / "ocarina.exe"
+shutil.copy2(exe, binary)
+assert digest(binary) == verified["sha256"]
+profile = stage / "profile"
+profile.mkdir()
+player = INSTALL / "profile/save"
+save_before = tracked_saves(player)
+ini_before = digest(INSTALL / "nx2navi.ini")
+settings = {"VK_VALIDATION": "1", "REPLAY_ASYNC": "0", "REPLAY_PIPE": "0", "REPLAY_WORKERS": "3",
+            "UBO_SNAPSHOT": "1", "TRACE": "perf", "FRAMEGEN": "off", "FULLSCREEN": "0",
+            "SHADER_CACHE": str(stage / "shader-cache"), "INPUT": "none"}
+if options.present_only:
+    settings["PROBE_PRESENT_ONLY"] = "1"
+if options.bc_only:
+    settings["PROBE_BC_PASS"] = "1"
+    settings["BLOCK_VIEWS_3D"] = "0"
+if disable_ngx:
+    settings["DLAA"] = "0"
+env = {k: v for k, v in os.environ.items() if not k.startswith("NX2NAVI_")}
+env.update({"NX2NAVI_" + k: v for k, v in settings.items()})
+args = [str(binary), "--profile", str(profile), "--probe-vkexec"]
+meta = dict(executable_sha256=verified["sha256"], checkpoint_sha256=archive["archive_sha256"],
+            census_sha256=digest(OUT / "probe-census.json"), version=verified["version"],
+            settings=settings, arguments=args, private_companions=files, started=datetime.now(timezone.utc).isoformat())
+log = OUT / ("probe-vkexec" + suffix + ".log")
+run_game.GPU_LOCK = PROJECT / "build/.gpu-run.lock"
+lock = run_game.take_gpu_lock(stage)
+try:
+    others = competing()
+    if others:
+        raise RuntimeError(f"Game or build already running: {others}")
+    with log.open("xb") as output:
+        process = subprocess.Popen(args, cwd=stage, env=env, stdout=output, stderr=subprocess.STDOUT)
+        try:
+            meta["exit_code"] = process.wait(timeout=180)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            process.wait(timeout=20)
+            meta["exit_code"] = 124
+    meta["other_processes_after"] = competing()
+finally:
+    run_game.release_gpu_lock(lock)
+    meta["player_save_unchanged"] = tracked_saves(player) == save_before
+    meta["player_ini_unchanged"] = digest(INSTALL / "nx2navi.ini") == ini_before
+    meta["ended"] = datetime.now(timezone.utc).isoformat()
+    if log.is_file():
+        text = log.read_text(errors="replace")
+        meta["log_sha256"] = digest(log)
+        meta["validation_layer_unavailable"] = "VK_LAYER_KHRONOS_validation is not installed" in text
+        meta["pinned_clear_exercised"] = "pinned clear and inherited render target preserved old native pixels through same-address replacement" in text
+        meta["present_only_passed"] = "probe-vkexec: present-only passed" in text
+        meta["bc_passed"] = "probe-vkexec: ordered BC pass passed" in text
+        meta["native_checks_passed"] = meta["bc_passed"] or meta["present_only_passed"] or "probe-vkexec: passed" in text or "probe-vkexec: scoped RT/pinned/fixed passed" in text
+    write(OUT / ("probe-run" + suffix + ".json"), meta)
+print("probe exit", meta["exit_code"], "pinned clear exercised", meta["pinned_clear_exercised"])
+raise SystemExit(meta["exit_code"])

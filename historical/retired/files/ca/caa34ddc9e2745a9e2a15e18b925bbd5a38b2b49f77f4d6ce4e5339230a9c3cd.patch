@@ -1,0 +1,67 @@
+--- a/tests/resource_core_effects_check.c
++++ b/tests/resource_core_effects_check.c
+@@ -513,7 +513,64 @@
+   free(in.workspace);
+   free(memo);
+ }
++static void definite_single_invocation_stores(void) {
++  RcEffectInputs in = {.direct_dispatch = 1, .groups = {1, 1, 1}, .local = {1, 1, 1}};
++  RcEffectRange spans[4];
++  size_t count;
++  for (int mode = 0; mode < 3; ++mode) {
++    Module m = base();
++    OP(&m, 15, 5, 12, 0x6e69616d, 0); // Compute entry 'main'.
++    uint32_t zero = lit(&m, 0), first = lit(&m, 9), second = lit(&m, 17), entry = id(&m);
++    uint32_t conditional = id(&m), end = id(&m);
++    start(&m, entry);
++    if (mode == 1) {
++      uint32_t input = id(&m), condition = id(&m);
++      OP(&m, 61, 1, input, 11);
++      OP(&m, 170, 3, condition, input, zero);
++      OP(&m, 247, end, 0);
++      OP(&m, 250, condition, conditional, end);
++      OP(&m, 248, conditional);
++    }
++    if (mode == 2) {
++      uint32_t ptr = id(&m);
++      OP(&m, 65, 8, ptr, 10, zero, first);
++      OP(&m, 228, ptr, zero, zero, zero); // Unqualified atomics keep the may-write proof only.
++    } else {
++      store_index(&m, zero, first);
++      store_index(&m, zero, second); // The stored value may equal old storage. Both writes still happened.
++    }
++    if (mode == 1) {
++      OP(&m, 253);
++      OP(&m, 248, end);
++    }
++    finish(&m);
++    RcEffectProgram *p = rc_effect_compile(m.w, m.n);
++    assert(p && rc_effect_supported(p));
++    in.workspace_bytes = rc_effect_workspace_size(p);
++    in.workspace = malloc(in.workspace_bytes);
++    assert(in.workspace);
++    assert(rc_effect_evaluate(p, &in, spans, 4, &count) == RC_EFFECT_COMPLETE && count == (mode == 2 ? 1 : 2));
++    RcEffectResult actual = rc_effect_evaluate_definite_stores(p, &in, spans, 4, &count);
++    if (mode) assert(actual == RC_EFFECT_UNKNOWN && !count);
++    else {
++      assert(actual == RC_EFFECT_COMPLETE && count == 2 && spans[0].kind == RC_EFFECT_SSBO && spans[0].binding == 7);
++      assert(spans[0].begin == 36 && spans[0].size == 4 && spans[1].begin == 68 && spans[1].size == 4);
++      in.groups[0] = 0;
++      assert(rc_effect_evaluate_definite_stores(p, &in, spans, 4, &count) == RC_EFFECT_UNKNOWN && !count);
++      in.groups[0] = 2;
++      assert(rc_effect_evaluate_definite_stores(p, &in, spans, 4, &count) == RC_EFFECT_UNKNOWN && !count);
++      in.groups[0] = 1;
++      in.direct_dispatch = 0;
++      assert(rc_effect_evaluate_definite_stores(p, &in, spans, 4, &count) == RC_EFFECT_UNKNOWN && !count);
++      in.direct_dispatch = 1;
++    }
++    free(in.workspace);
++    rc_effect_free(p);
++  }
++}
++
+ int main(void) {
++  definite_single_invocation_stores();
+   constant_and_builtin();
+   guards_and_merge();
+   signed_and_bit_widths();

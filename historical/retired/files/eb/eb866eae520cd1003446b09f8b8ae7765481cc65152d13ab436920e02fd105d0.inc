@@ -1,0 +1,40 @@
+static void regular_device_bound(VkRegularDeviceRead *read, VkRegularDeviceRole role, unsigned slot) {
+    if (!read->owner) return;
+    uint64_t part = vk_regular_buffer_execute_use(read->owner, read->storage_kind, read->descriptor.buffer);
+    static int observation;
+    int mode = __atomic_load_n(&observation, __ATOMIC_RELAXED);
+    if (!mode) {
+        mode = rt_knob("REGULAR_DEVICE_WORLD_TRACE", "0") ? 2 : 1;
+        __atomic_store_n(&observation, mode, __ATOMIC_RELAXED);
+    }
+    const int trace = vk_regular_buffer_trace();
+    const int world = mode == 2 && frame_step_world_us() >= 0;
+    if (trace || world) {
+        static unsigned traced, world_traced[REGULAR_DEVICE_SHADER_STORAGE + 1];
+        const int keep_world = world && __atomic_fetch_add(&world_traced[role], 1, __ATOMIC_RELAXED) < 24;
+        if (keep_world || (trace && __atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 512)) {
+            static const char *const names[] = {"vertex", "dispatch-indirect", "draw-indirect", "readonly-storage",
+                                               "copy-source", "copy-destination", "fill", "shader-storage"};
+            const char *name = names[role];
+            const int output = role == REGULAR_DEVICE_COPY_DESTINATION || role == REGULAR_DEVICE_FILL ||
+                               role == REGULAR_DEVICE_SHADER_STORAGE;
+            const char *authority = output ? "recorded-writer" : read->ordered_result ? "ordered-result" : "physical";
+            static const char *const origins[] = {"none", "unmapped", "nonaffine", "copy-pending", "history-gap", "ready"};
+            rt_log("resource-core regular-device bound role=%s scene=%llu ordinal=%llu part=%llu "
+                   "slot=%u authority=%s carrier=%s world=%d address=%#llx mapping=%llu backing=%llu backing_offset=%llu allocation=%llu incarnation=%llu "
+                   "buffer=%p offset=%llu range=%llu origin_queue=%llu source_generation=%llu origin_status=%s",
+                   name, (unsigned long long)read->at.scene, (unsigned long long)read->at.ordinal,
+                   (unsigned long long)part, slot, authority,
+                   read->storage_kind == REGULAR_STORAGE_NATIVE_MIRROR ? "mirror" : "pool", world,
+                   (unsigned long long)read->address, (unsigned long long)read->interval.mapping,
+                   (unsigned long long)read->interval.range.backing, (unsigned long long)read->interval.range.offset,
+                   (unsigned long long)read->allocation, (unsigned long long)read->incarnation,
+                   (void *)read->descriptor.buffer, (unsigned long long)read->descriptor.offset,
+                   (unsigned long long)read->descriptor.range, (unsigned long long)read->origin_queue,
+                   (unsigned long long)read->source_generation, origins[read->mirror_origin]);
+        }
+    }
+    vk_regular_device_owner_release(read->owner, read->storage_kind);
+    read->owner = NULL;
+}
+

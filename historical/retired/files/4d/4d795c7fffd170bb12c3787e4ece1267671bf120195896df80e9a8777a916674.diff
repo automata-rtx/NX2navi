@@ -1,0 +1,19 @@
+--- runtime\texture_resource.h
++++ build\history-flat3d-provider\runtime\texture_resource.h
+@@ -58,6 +58,16 @@
+                                                     VkCommandBuffer, int required);
+ int vk_texture_flat3d_selected_current_locked(VkTextureReadKey, VkImage child);
+ const VkTexImage *vk_texture_current_registration_read_locked(int logical, view_t *, int *, VkTextureReadKey *);
++typedef struct VkTextureHistorical3D VkTextureHistorical3D;
++typedef struct RcVmaDependency RcVmaDependency;
++typedef struct TextureImagePublication TextureImagePublication;
++VkTextureSampleStatus vk_texture_history_flat3d_locked(int logical, const VkTexImage **image, VkTextureHistorical3D **plan);
++int vk_texture_history_flat3d_installed_locked(int logical, const TextureImagePublication *set_images,
++                                              uint32_t descriptor, VkImage expected);
++int vk_texture_history_flat3d_current(void *plan);
++VkResult vk_texture_history_flat3d_prepare(void *plan, RcVmaDependency *dependency);
++int vk_texture_history_flat3d_record_locked(VkTextureHistorical3D *plan, VkCommandBuffer cb);
++void vk_texture_history_flat3d_cancel(VkTextureHistorical3D *plan);
+ 
+ typedef struct {
+     const VkTexImage *image;

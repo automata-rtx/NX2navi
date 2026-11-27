@@ -1,0 +1,295 @@
+"""Exercise the graphics input frontier in the actual replay owner."""
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from ordered_dispatch_preparation_check import REPLAY, between, function
+
+
+STUBS = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+
+typedef struct { uint32_t op, payload; } op_hdr;
+typedef struct { uint64_t fence, resource_op, resource_next; } VkExec;
+typedef struct { uint64_t scene, ordinal; } RcRegistryPosition;
+typedef struct { unsigned selected; } VkExecGraphicsDraw;
+typedef struct { RcRegistryPosition read; } VkExecGpaSampleScope;
+typedef enum {
+    VK_EXEC_GRAPHICS_COMPAT, VK_EXEC_GRAPHICS_NOOP, VK_EXEC_GRAPHICS_READY,
+    VK_EXEC_GRAPHICS_NEEDS_ORDERED, VK_EXEC_GRAPHICS_STOPPED, VK_EXEC_GRAPHICS_UNAVAILABLE,
+    VK_EXEC_GRAPHICS_INVALIDATED,
+} VkExecGraphicsResult;
+typedef enum {
+    VK_SYNC_PROGRESS_UNAVAILABLE, VK_SYNC_PROGRESS_COMPLETE, VK_SYNC_PROGRESS_STOPPED,
+    VK_SYNC_PROGRESS_STOPPED_AFTER_CUT,
+} VkSyncProgressResult;
+enum { OP_DRAW = 1, OP_DRAW_IDX, OP_DRAW_IDX_IND, OP_DRAW_MESH, OP_DRAW_MESH_IND };
+enum { RC_REGISTRY_OK = 0, PW_OP = 3 };
+static VkExec *active;
+static VkExecGraphicsDraw earlier = {11}, blocked = {12};
+static unsigned seals, probes, ordered_calls, drains, declarations, cancellations;
+static unsigned physical_drops, prefix_settlements, replans, pending_cancellations;
+static int stopping, lost, failed, prior_writer, unsafe, stale_after_cut, stop_replan, repend;
+static VkSyncProgressResult settle_result;
+static VkExecGpaSampleScope sample_scope;
+static enum { COLD, WARM_STALE, PROVIDER_STALE, STALE_AGAIN, MISSING_MANIFEST, PRESSURE } mode;
+
+static int vk_sync_stopping(void) { return stopping; }
+static int vk_device_is_lost(void) { return lost; }
+static int vk_exec_recording_failed(void) { return failed; }
+static int *rc_registry_runtime(void) { return &failed; }
+static RcRegistryPosition vk_exec_resource_position(void) {
+    return (RcRegistryPosition){active->fence, active->resource_op * 2};
+}
+static int rc_registry_position_compare(RcRegistryPosition a, RcRegistryPosition b) {
+    return a.scene != b.scene || a.ordinal != b.ordinal;
+}
+static int rc_registry_declare_through(int *registry, RcRegistryPosition position) {
+    assert(registry == &failed);
+    assert(position.scene == active->fence && position.ordinal == (active->resource_next + 1) * 2);
+    ++seals;
+    return RC_REGISTRY_OK;
+}
+static const void *nvn_op_payload(const op_hdr *op) { return &op->payload; }
+static void rt_fatal(const char *message) { (void)message; abort(); }
+
+static VkExecGraphicsResult vk_exec_graphics_draw_prepare(VkExec *ex, uint32_t opcode,
+        const void *payload, int ordered, RcRegistryPosition attempted,
+        VkExecGpaSampleScope **sample_pending, VkExecGraphicsDraw **draw) {
+    assert(ex == active && opcode == OP_DRAW && ex->resource_op == ex->resource_next + 1);
+    uint32_t token = *(const uint32_t *)payload;
+    if (!ordered) {
+        ++probes;
+        assert(!*draw && !sample_pending);
+        if (mode == MISSING_MANIFEST) return VK_EXEC_GRAPHICS_INVALIDATED;
+        *draw = token == earlier.selected ? &earlier : &blocked;
+        if (*draw == &earlier) return VK_EXEC_GRAPHICS_READY;
+        if (mode == PROVIDER_STALE) return VK_EXEC_GRAPHICS_INVALIDATED;
+        return mode == WARM_STALE ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+    }
+    ++ordered_calls;
+    assert(drains && *draw == &blocked && blocked.selected == token && sample_pending && !*sample_pending);
+    if (mode == PRESSURE) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+    if (mode == STALE_AGAIN) return VK_EXEC_GRAPHICS_INVALIDATED;
+    RcRegistryPosition read = vk_exec_resource_position();
+    if (prior_writer && (rc_registry_position_compare(attempted, read) || repend)) {
+        sample_scope.read = read;
+        *sample_pending = &sample_scope;
+        return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+    }
+    if (prior_writer) assert(!rc_registry_position_compare(attempted, read));
+    return VK_EXEC_GRAPHICS_READY;
+}
+static int vk_exec_graphics_draw_current(const VkExec *ex, uint32_t op, const void *payload,
+                                         const VkExecGraphicsDraw *draw) {
+    assert(ex == active && op == OP_DRAW && ex->resource_op == ex->resource_next + 1);
+    assert(draw->selected == *(const uint32_t *)payload);
+    return draw != &blocked || replans || (mode != WARM_STALE && !(stale_after_cut && prefix_settlements));
+}
+static int vk_exec_graphics_draw_replan(VkExec *ex, uint32_t op, const void *payload, VkExecGraphicsDraw *draw) {
+    assert(ex == active && op == OP_DRAW && draw == &blocked && draw->selected == *(const uint32_t *)payload);
+    assert(ex->resource_op == ex->resource_next + 1 && !failed && drains && !replans);
+    ++replans;
+    if (stop_replan) stopping = 1;
+    return !unsafe && !stop_replan;
+}
+static void vk_exec_graphics_draw_cancel(VkExecGraphicsDraw **draw) {
+    assert(*draw);
+    *draw = NULL;
+    ++cancellations;
+}
+static void group_drain(VkExec *ex, int why) {
+    assert(ex == active && !ex->resource_op && why == PW_OP);
+    ++drains;
+}
+static void cancel_recording(void) { ++cancellations; }
+static void vk_exec_gpa_sample_cancel(VkExecGpaSampleScope *scope) {
+    assert(scope == &sample_scope);
+    ++pending_cancellations;
+}
+static void vk_exec_graphics_draw_release_gpa_inputs(VkExecGraphicsDraw *draw) {
+    assert(draw == &blocked && !active->resource_op);
+    ++physical_drops;
+}
+static VkSyncProgressResult vk_exec_gpa_sample_settle(VkExecGpaSampleScope *scope, RcRegistryPosition *attempted) {
+    assert(scope == &sample_scope && !active->resource_op && scope->read.ordinal == 2 * (active->resource_next + 1));
+    assert(physical_drops == 1 && !prefix_settlements);
+    ++prefix_settlements;
+    if (settle_result == VK_SYNC_PROGRESS_COMPLETE) *attempted = scope->read;
+    return settle_result;
+}
+static void vk_exec_required_graphics_unavailable(VkExec *ex, uint32_t op, const char *why) {
+    assert(ex == active && op == OP_DRAW && why);
+    failed = 1;
+}
+'''
+
+
+CHECKS = r'''
+static VkExec ex;
+static const op_hdr ops[2] = {{OP_DRAW, 11}, {OP_DRAW, 12}};
+static VkExecGraphicsDraw *pending;
+static RcRegistryPosition attempted, replanned;
+
+static void reset(void) {
+    ex = (VkExec){.fence = 20, .resource_next = 6};
+    active = &ex;
+    pending = NULL;
+    attempted = replanned = (RcRegistryPosition){0};
+    seals = probes = ordered_calls = drains = declarations = cancellations = 0;
+    physical_drops = prefix_settlements = replans = pending_cancellations = 0;
+    stopping = lost = failed = prior_writer = unsafe = stale_after_cut = stop_replan = repend = 0;
+    settle_result = VK_SYNC_PROGRESS_COMPLETE;
+    mode = COLD;
+}
+
+static void group_cut(int expect) {
+    int boundary = GRAPHICS_BOUNDARY_NONE;
+    assert(probe_group(&ex, ops, ops + 2, &pending, &boundary) == &ops[1]);
+    assert(pending == &blocked && boundary == expect);
+    assert(probes == 2 && declarations == 1 && seals == 2 && !drains);
+    assert(ex.resource_next == 7 && !ex.resource_op && !failed);
+}
+
+static VkExecGraphicsResult ordered(int boundary) {
+    uint64_t before = ex.resource_next;
+    unsigned declared = declarations;
+    VkExecGraphicsResult result = prepare_ordered_graphics(&ex, &ops[1], boundary, &attempted, &replanned, &pending);
+    assert(ex.resource_next == before && !ex.resource_op && declarations == declared);
+    return result;
+}
+
+int main(void) {
+    reset();
+    group_cut(GRAPHICS_BOUNDARY_ORDERED);
+    assert(ordered(GRAPHICS_BOUNDARY_ORDERED) == VK_EXEC_GRAPHICS_READY);
+    assert(probes == 2 && ordered_calls == 1 && seals == 3 && drains == 1 && !replans);
+    vk_exec_graphics_draw_cancel(&pending);
+
+    reset();
+    mode = WARM_STALE;
+    group_cut(GRAPHICS_BOUNDARY_REPLAN);
+    assert(ordered(GRAPHICS_BOUNDARY_REPLAN) == VK_EXEC_GRAPHICS_READY);
+    assert(replans == 1 && ordered_calls == 1 && !prefix_settlements && !attempted.scene);
+    assert(replanned.scene == 20 && replanned.ordinal == 16 && declarations == 1);
+    assert(ordered(GRAPHICS_BOUNDARY_REPLAN) == VK_EXEC_GRAPHICS_INVALIDATED);
+    assert(replans == 1 && ordered_calls == 1); // Still the same read, even in a second helper invocation.
+    vk_exec_graphics_draw_cancel(&pending);
+
+    reset();
+    mode = PROVIDER_STALE;
+    prior_writer = 1;
+    group_cut(GRAPHICS_BOUNDARY_REPLAN);
+    assert(ordered(GRAPHICS_BOUNDARY_REPLAN) == VK_EXEC_GRAPHICS_READY);
+    assert(replans == 1 && ordered_calls == 2 && physical_drops == 1 && prefix_settlements == 1);
+    assert(attempted.scene == 20 && attempted.ordinal == 16 && replanned.ordinal == 16);
+    vk_exec_graphics_draw_cancel(&pending);
+
+    reset();
+    prior_writer = stale_after_cut = 1;
+    group_cut(GRAPHICS_BOUNDARY_ORDERED);
+    assert(ordered(GRAPHICS_BOUNDARY_ORDERED) == VK_EXEC_GRAPHICS_READY);
+    assert(replans == 1 && ordered_calls == 3 && physical_drops == 1 && prefix_settlements == 1);
+    assert(attempted.scene == 20 && attempted.ordinal == 16 && replanned.ordinal == 16);
+    vk_exec_graphics_draw_cancel(&pending);
+
+    reset();
+    mode = PROVIDER_STALE;
+    prior_writer = repend = 1;
+    group_cut(GRAPHICS_BOUNDARY_REPLAN);
+    assert(ordered(GRAPHICS_BOUNDARY_REPLAN) == VK_EXEC_GRAPHICS_UNAVAILABLE && failed);
+    assert(replans == 1 && prefix_settlements == 1 && pending_cancellations == 1 && attempted.ordinal == 16);
+    vk_exec_graphics_draw_cancel(&pending);
+
+    reset();
+    mode = PROVIDER_STALE;
+    unsafe = 1;
+    group_cut(GRAPHICS_BOUNDARY_REPLAN);
+    assert(ordered(GRAPHICS_BOUNDARY_REPLAN) == VK_EXEC_GRAPHICS_INVALIDATED && !failed);
+    assert(replans == 1 && !ordered_calls && !prefix_settlements);
+    assert(!graphics_input_finished(&ex, &ops[1], VK_EXEC_GRAPHICS_INVALIDATED) && failed);
+    vk_exec_graphics_draw_cancel(&pending);
+
+    reset();
+    mode = STALE_AGAIN;
+    group_cut(GRAPHICS_BOUNDARY_ORDERED);
+    assert(ordered(GRAPHICS_BOUNDARY_ORDERED) == VK_EXEC_GRAPHICS_INVALIDATED);
+    assert(replans == 1 && ordered_calls == 2 && !prefix_settlements);
+    vk_exec_graphics_draw_cancel(&pending);
+
+    reset();
+    mode = PRESSURE;
+    group_cut(GRAPHICS_BOUNDARY_ORDERED);
+    assert(ordered(GRAPHICS_BOUNDARY_ORDERED) == VK_EXEC_GRAPHICS_NEEDS_ORDERED);
+    assert(!replans && !prefix_settlements && ordered_calls == 1);
+    vk_exec_graphics_draw_cancel(&pending);
+
+    reset();
+    mode = MISSING_MANIFEST;
+    assert(ordered(GRAPHICS_BOUNDARY_NONE) == VK_EXEC_GRAPHICS_UNAVAILABLE && failed);
+    assert(!pending && !drains && !replans && !ordered_calls);
+
+    reset();
+    mode = PROVIDER_STALE;
+    stop_replan = 1;
+    group_cut(GRAPHICS_BOUNDARY_REPLAN);
+    assert(ordered(GRAPHICS_BOUNDARY_REPLAN) == VK_EXEC_GRAPHICS_STOPPED && !failed);
+    assert(replans == 1 && !ordered_calls && !prefix_settlements);
+    assert(!graphics_input_finished(&ex, &ops[1], VK_EXEC_GRAPHICS_STOPPED) && cancellations == 1);
+    vk_exec_graphics_draw_cancel(&pending);
+
+    reset();
+    mode = PROVIDER_STALE;
+    prior_writer = 1;
+    settle_result = VK_SYNC_PROGRESS_STOPPED_AFTER_CUT;
+    group_cut(GRAPHICS_BOUNDARY_REPLAN);
+    assert(ordered(GRAPHICS_BOUNDARY_REPLAN) == VK_EXEC_GRAPHICS_STOPPED && !failed);
+    assert(replans == 1 && physical_drops == 1 && prefix_settlements == 1 && !attempted.scene);
+    vk_exec_graphics_draw_cancel(&pending);
+
+    reset();
+    stopping = 1;
+    assert(ordered(GRAPHICS_BOUNDARY_NONE) == VK_EXEC_GRAPHICS_STOPPED);
+    assert(!failed && !pending && !seals && !replans);
+}
+'''
+
+
+def main():
+    source = REPLAY.read_text(encoding="utf-8")
+    boundary = between(source, "enum { GRAPHICS_BOUNDARY_NONE", "static VkExecGraphicsResult graphics_input(")
+    frontier = "\n".join(function(source, n) for n in
+                         ("graphics_input", "graphics_input_finished", "prepare_ordered_graphics"))
+    group = function(source, "group_start")
+    probe = between(group, "        VkExecGraphicsDraw *draw = NULL;", "        if (cut)")
+    wrapper = """
+static const op_hdr *probe_group(VkExec *ex, const op_hdr *start, const op_hdr *end,
+                                 VkExecGraphicsDraw **boundary, int *ordered_boundary) {
+    for (const op_hdr *o = start; o != end; ++o) {
+""" + probe + """
+        ++ex->resource_next;
+        declarations += !graphics_noop;
+        assert(draw == &earlier);
+    }
+    return end;
+}
+"""
+    cc = Path(os.environ["CC"])
+    env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))
+    with tempfile.TemporaryDirectory(prefix="ordered-graphics-frontier-") as tmp:
+        c = Path(tmp) / "check.c"
+        exe = c.with_suffix(".exe")
+        c.write_text("\n".join((STUBS, function(source, "graphics_opcode"), boundary, frontier, wrapper, CHECKS)), encoding="utf-8")
+        subprocess.run([str(cc), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=undefined", "-fsanitize-trap=all", str(c), "-o", str(exe)], env=env, check=True)
+        subprocess.run([str(exe)], env=env, check=True, timeout=20)
+    print("Ordered graphics: owned cut, bounded same-read replan, GPA prefix and stop passed")
+
+
+if __name__ == "__main__":
+    main()

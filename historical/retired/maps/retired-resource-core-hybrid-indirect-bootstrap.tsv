@@ -1,0 +1,5 @@
+resource-core-hybrid-indirect-bootstrap/check.c	files/70/70cb1a69c7dbea097eb916ed307321b01a2aee81111cf98b347631920a6d2fc7.c
+resource-core-hybrid-indirect-bootstrap/lane/runtime/texture_indirect_arena.inc	files/0c/0cfb822b287a12d1ba1e03963e76fb220df502e0df50f3feb712e6b29595cb5f.inc
+resource-core-hybrid-indirect-bootstrap/production_journal.inc	files/7b/7bc516ae749522e5001c3ee5e8e2fb2b794eaed0369f4acf5028966c1451bfdd.inc
+resource-core-hybrid-indirect-bootstrap/production_prepare.inc	files/e5/e5f0ed22eda21e263f574ea4bc81f991cfe49f1e3f554b8581c95976b1221081.inc
+resource-core-hybrid-indirect-bootstrap/production_types.inc	files/68/68f740f871e918d79309e8f971f67d8d817325c6dc97904cca350159e4dd69f6.inc

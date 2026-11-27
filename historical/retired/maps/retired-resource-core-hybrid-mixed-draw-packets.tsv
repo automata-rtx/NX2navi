@@ -1,0 +1,6 @@
+resource-core-hybrid-mixed-draw-packets/check.c	files/12/1206a38206e62d80e4810b9bd8b71eff4374cb881b716d95c9bb51996939affa.c
+resource-core-hybrid-mixed-draw-packets/check.ps1	files/a2/a2793500318a5b3601603dc5762438a754276d6a200fea68cf365d1b1187553e.ps1
+resource-core-hybrid-mixed-draw-packets/compose.py	files/a3/a386744d177759ca2c6e08ed4e327667ca195e72c227c6d57ab9874d2dfe0d2c.py
+resource-core-hybrid-mixed-draw-packets/lane/runtime/vk_cpu_sample_source.inc	files/d7/d75ce1a1f8a546de7bf940d959d4933c82678a0c14ca3020e9daab3d97d4d5f1.inc
+resource-core-hybrid-mixed-draw-packets/lane/runtime/vk_exec_draw.c	files/89/896e6bc30af1b718ba505787b1f837fa0f8c053a10171a966cf4286c9ef03162.c
+resource-core-hybrid-mixed-draw-packets/under-test.inc	files/8a/8a23ba590df3dd280f7fc4a9559c71da3a161902bb771392c5337d1f6e5f54d9.inc

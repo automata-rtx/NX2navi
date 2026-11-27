@@ -1,0 +1,67 @@
+--- a/tests/resource_core_scene_check.c
++++ b/tests/resource_core_scene_check.c
+@@ -38,6 +38,16 @@
+ static void vk_mem_image_release(VkMemoryImageHold *hold) {
+     assert(locked && hold == &native_owner && hold->refs);
+     hold->refs--;
++}
++// The fixture supplies the alias's own refcount; the real publication and scene code choose its lifetime.
++typedef struct { unsigned refs; } VkTextureAliasRead;
++static VkTextureAliasRead *vk_texture_alias_read_retain(VkTextureAliasRead *alias) {
++    if (alias) { assert(locked && alias->refs); alias->refs++; }
++    return alias;
++}
++static void vk_texture_alias_read_cancel(VkTextureAliasRead *alias) {
++    assert(locked && alias && alias->refs);
++    alias->refs--;
+ }
+ static uint64_t vk_exec_recording_fence(void) { return recording_fence; }
+ static void content_collect(uint64_t limit) { (void)limit; assert(locked); }
+@@ -515,6 +525,39 @@
+     assert(!native_owner.refs && texture_uses.completed == 99);
+ }
+ 
++static void indexed_alias_descriptor_handoff(void) {
++    TextureImagePublication *publication = vk_texture_publication_create_indexed(2);
++    VkTextureAliasRead alias = {1};
++    const VkImage image = 8002;
++    recording_fence = 101;
++    lock();
++    assert(vk_texture_publication_retain_alias_locked(publication, 0, image, &alias));
++    assert(vk_texture_publication_retain_alias_locked(publication, 1, image, &alias));
++    assert(vk_texture_publication_alias_locked(publication, 0, image) == &alias);
++    assert(!vk_texture_publication_alias_locked(publication, 0, image + 1));
++    vk_texture_alias_read_cancel(&alias); // The descriptor edges now own the original alias.
++    unlock();
++    assert(alias.refs == 2);
++    vk_texture_publication_use(publication);
++    vk_texture_publication_use(publication);
++    TextureUseBatch *handed = vk_texture_uses_seal(101, 0);
++    assert(handed && handed->native && handed->native->alias == &alias && !handed->native->next && alias.refs == 3);
++    vk_texture_publication_use(publication);
++    TextureUseBatch *unissued = vk_texture_uses_seal(101, 0);
++    assert(unissued && unissued != handed && alias.refs == 4);
++    vk_texture_publication_update(publication, 0, VK_NULL_HANDLE);
++    assert(alias.refs == 4 && publication->pending_native);
++    vk_texture_publication_commit_updates(publication);
++    assert(alias.refs == 3);
++    vk_texture_publication_release(publication);
++    vk_texture_uses_handed(handed);
++    vk_texture_uses_abandon(unissued);
++    vk_texture_uses_complete(100, 0);
++    assert(alias.refs == 1 && !native_owner.refs);
++    vk_texture_uses_complete(101, 0);
++    assert(!alias.refs && !native_owner.refs);
++}
++
+ int main(void) {
+     submitted_split_and_cached_publication();
+     current_images_cancel_and_shutdown();
+@@ -529,6 +572,7 @@
+     prepared_manifest_exact_handoff();
+     pinned_target_native_handoff();
+     indexed_native_descriptor_handoff();
++    indexed_alias_descriptor_handoff();
+     assert(!texture_uses.nodes && !texture_uses.batches && !texture_uses.publications && !locked);
+     for (unsigned i = 0; i < TEXTURE_IMAGE_BUCKETS; ++i) assert(!texture_uses.images[i]);
+     puts("resource core scene captures: passed");

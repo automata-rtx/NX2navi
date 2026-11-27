@@ -1,0 +1,245 @@
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -419,6 +419,8 @@
+ // when the persistent image hold already owns the bytes and ordinary effect completion has no work left.
+ int rc_registry_image_producer_projection_pending(RcRegistry *, RcRegistryWrite writer,
+     RcRegistryPosition output, RcRegistryImageBinding);
++void rc_registry_image_producer_native_completed(RcRegistry *, RcRegistryWrite writer,
++    RcRegistryPosition output, RcRegistryImageBinding);
+ int rc_registry_image_producer_projection_abandon(RcRegistry *, RcRegistryWrite writer,
+     RcRegistryPosition output, RcRegistryImageBinding, int may_have_executed);
+ // A recording adapter discovered that its previously resolved claim was incomplete. This never consumes another
+@@ -517,6 +519,16 @@
+ // one of the captured backing ranges. Ordinary source/visibility checks still apply to every selected read.
+ int rc_registry_native_image_has_prior_projection(RcRegistry *, const RcInterval *, uint32_t count,
+                                                    RcRegistryPosition read);
++// Mark only an actually emitted whole native-bound output whose meaningful writes cover every holder byte.
++// This must run before command-effect release, while the original normalized output can settle its true fate.
++int rc_registry_native_image_whole_written(RcRegistry *, uint64_t image,
++    const RcRegistryImageWriteExtent *holders, uint32_t count, RcRegistryPosition output);
++// After copying the proven full contents of a physically bound image into an independent image and
++// completing that native prefix, transfer the same logical holds to the new provider at the original output.
++// Each holder's entire interval must be known written by that output (no untouched texels or padding).
++// The adapter validates actual guest mapping, copy and provider lifetime, and transfers hold cleanup atomically.
++RcRegistryResult rc_registry_native_image_relocate(RcRegistry *, uint64_t image, uint64_t clone,
++    const RcRegistryImageWriteExtent *holders, uint32_t count, RcRegistryPosition output, RcRegistryPosition read);
+ // Retire only the matching image hold set after a readback. Visible spans are sorted nonoverlapping guest byte
+ // ranges actually transferred to the captured destinations. Uncovered parts retain foreign authority.
+ RcRegistryResult rc_registry_image_hold_readback(RcRegistry *, uint64_t image, const RcRegistryImageWriteExtent *,
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -45,6 +45,7 @@
+     uint8_t confirmed;
+     NativeImageSpan spans[];
+ } NativeImageProjection;
++enum { NATIVE_BOUND_RECORDED = 1, NATIVE_BOUND_COMPLETED };
+ typedef struct {
+     Interval interval;
+     uint64_t id, submission, producer_order, foreign_order;
+@@ -57,7 +58,7 @@
+     int native_conflict;
+     NativeImageProjection *native_projection;
+     RcRegistryPosition native_unprojected, native_unprojected_latest;
+-    uint8_t native_projected, native_unordered;
++    uint8_t native_projected, native_unordered, native_bound_whole;
+     ForeignCoverage *foreign_coverage;
+     uint64_t foreign_address;
+     ImageProducer *image_positions;
+@@ -501,6 +502,7 @@
+     if (!rc_registry_position_valid(w->native_output)) return;
+     r->native_image_outputs--;
+     w->native_output = (RcRegistryPosition){0};
++    w->native_bound_whole = 0;
+ }
+ 
+ static uint32_t image_span_room(const RcRegistry *r) {
+@@ -817,6 +819,11 @@
+     unlock_registry(r); return RC_REGISTRY_OK;
+ }
+ 
++static int native_bound_output(const Writer *held, RcRegistryImageBinding binding, RcRegistryPosition output) {
++    return held && held->state == WRITE_HOLD && held->image == binding.image &&
++        !held->image_forgotten && held->native_bound_whole && !rc_registry_position_compare(held->native_output, output);
++}
++
+ static ImageProducer *image_producer_affecting_projection(RcRegistry *r, Writer *writer,
+     RcRegistryPosition output, RcRegistryImageBinding binding) {
+     if (!writer || writer->state != WRITE_PENDING || writer->kind != RC_REGISTRY_IMAGE) return NULL;
+@@ -826,7 +833,8 @@
+     if (producer->unresolved || producer->unknown || !producer->active ||
+         rc_registry_position_compare(producer->position, output) || !image_binding_equal(producer->image, binding)) return NULL;
+     const Writer *held = writer_of(r, producer->image.hold);
+-    return producer->projected || (held && held->native_projected) ? producer : NULL;
++    return producer->projected || (held && held->native_projected) ||
++        native_bound_output(held, binding, output) ? producer : NULL;
+ }
+ 
+ int rc_registry_image_producer_projection_pending(RcRegistry *r, RcRegistryWrite ticket,
+@@ -836,6 +844,20 @@
+     int pending = image_producer_affecting_projection(r, writer_of(r, ticket), output, binding) != NULL;
+     unlock_registry(r);
+     return pending;
++}
++
++void rc_registry_image_producer_native_completed(RcRegistry *r, RcRegistryWrite ticket,
++    RcRegistryPosition output, RcRegistryImageBinding binding) {
++    if (!r) return;
++    lock_registry(r);
++    Writer *held = writer_of(r, binding.hold);
++    Writer *claim = writer_of(r, ticket);
++    if (native_bound_output(held, binding, output) && claim && !claim->image_incomplete &&
++        rc_range_equal(held->interval.range, claim->interval.range) &&
++        rc_registry_position_compare(output, r->handed) <= 0 &&
++        image_producer_affecting_projection(r, claim, output, binding))
++        held->native_bound_whole = NATIVE_BOUND_COMPLETED;
++    unlock_registry(r);
+ }
+ 
+ int rc_registry_image_producer_projection_abandon(RcRegistry *r, RcRegistryWrite ticket,
+@@ -846,6 +868,8 @@
+     ImageProducer *producer = image_producer_affecting_projection(r, writer, output, binding);
+     int found = producer != NULL;
+     if (producer) {
++        Writer *held = writer_of(r, binding.hold);
++        if (native_bound_output(held, binding, output)) native_image_output_clear(r, held);
+         native_projection_drop(r, binding, output);
+         producer->projected = 0;
+         if (may_have_executed) {
+@@ -3375,6 +3399,116 @@
+     return image && native_image_fragments(r, demands, count, read, image, NULL, 0, &fragments) == RC_REGISTRY_OK;
+ }
+ 
++int rc_registry_native_image_whole_written(RcRegistry *r, uint64_t image,
++    const RcRegistryImageWriteExtent *holders, uint32_t count, RcRegistryPosition output) {
++    if (!r || !image || !holders || !count || count > r->capacity.writers ||
++        !rc_registry_position_valid(output) || !(output.ordinal & 1)) return 0;
++    lock_registry(r);
++    int exact = !r->stats.fail_closed && read_position_open(r, output);
++    for (uint32_t i = 0; i < count && exact; ++i) {
++        const RcRegistryImageWriteExtent *owner = &holders[i];
++        Writer *w = writer_of(r, owner->hold);
++        exact = native_projected_interval(owner->interval) &&
++            native_image_hold_exact(r, w, owner->hold, image, &owner->interval) &&
++            !w->native_projected && !w->native_conflict && !rc_registry_position_compare(w->native_output, output);
++    }
++    if (exact) for (uint32_t i = 0; i < count; ++i)
++        writer_of(r, holders[i].hold)->native_bound_whole = NATIVE_BOUND_RECORDED;
++    unlock_registry(r);
++    return exact;
++}
++
++typedef struct {
++    RcRegistryImageBinding old;
++    uint64_t clone;
++    RcRegistryPosition output;
++} NativeImageRelocation;
++
++static int native_image_relocate_producer(RcRegistry *r, uint32_t i, void *data) {
++    const NativeImageRelocation *move = data;
++    Writer *w = &r->writers[i];
++    uint32_t at = image_position_lower(w, move->output);
++    if (at == w->image_count) return 0;
++    ImageProducer *p = &w->image_positions[at];
++    if (rc_registry_position_compare(p->position, move->output) || !p->active || p->unresolved ||
++        p->unknown || !image_binding_equal(p->image, move->old)) return 0;
++    p->image.image = move->clone;
++    p->projected = 1;
++    if (at < w->image_dirty) w->image_dirty = at;
++    return 0;
++}
++
++static int native_image_relocation_witness(RcRegistry *r, uint32_t i, void *data) {
++    const NativeImageRead *source = data;
++    Writer *claim = &r->writers[i];
++    const Writer *held = writer_of(r, source->binding.hold);
++    return !claim->image_incomplete && rc_range_equal(claim->interval.range, held->interval.range) &&
++        image_producer_affecting_projection(r, claim, source->output, source->binding) != NULL;
++}
++
++static RcRegistryResult native_image_relocation_current(RcRegistry *r, uint64_t image,
++    const RcRegistryImageWriteExtent *holders, uint32_t count, RcRegistryPosition output, RcRegistryPosition read) {
++    if (r->stats.fail_closed || !read_position_open(r, read)) return RC_REGISTRY_STALE;
++    if (rc_registry_position_compare(output, r->handed) > 0) return RC_REGISTRY_BLOCKED;
++    for (uint32_t i = 0; i < count; ++i) {
++        const RcRegistryImageWriteExtent *owner = &holders[i];
++        RcInterval interval = owner->interval;
++        Writer *w = writer_of(r, owner->hold);
++        if (!native_projected_interval(interval)) return RC_REGISTRY_INVALID;
++        if (!native_image_hold_exact(r, w, owner->hold, image, &interval) || !w->native_bound_whole || w->native_projected ||
++            rc_registry_position_compare(w->native_output, output)) return RC_REGISTRY_STALE;
++        for (uint32_t j = 0; j < i; ++j)
++            if (rc_range_overlap(holders[j].interval.range, interval.range)) return RC_REGISTRY_INVALID;
++        NativeImageRead state = {output, read, {image, owner->hold}};
++        if (w->native_conflict || authority_overlaps(r, interval.range, native_image_read_blocker, &state) ||
++            (w->native_bound_whole != NATIVE_BOUND_COMPLETED &&
++             !authority_overlaps(r, interval.range, native_image_relocation_witness, &state)))
++            return RC_REGISTRY_BLOCKED;
++    }
++    return RC_REGISTRY_OK;
++}
++
++RcRegistryResult rc_registry_native_image_relocate(RcRegistry *r, uint64_t image, uint64_t clone,
++    const RcRegistryImageWriteExtent *holders, uint32_t count, RcRegistryPosition output, RcRegistryPosition read) {
++    if (!r || !image || !clone || image == clone || !holders || !count || count > r->capacity.writers ||
++        !rc_registry_position_valid(output) || !(output.ordinal & 1) ||
++        !rc_registry_position_valid(read) || (read.ordinal & 1) ||
++        rc_registry_position_compare(output, read) >= 0) return RC_REGISTRY_INVALID;
++
++    lock_registry(r);
++    RcRegistryResult result = native_image_relocation_current(r, image, holders, count, output, read);
++    NativeImageProjection *staged = NULL;
++    if (result == RC_REGISTRY_OK && count > image_span_room(r)) result = RC_REGISTRY_CAPACITY;
++    if (result == RC_REGISTRY_OK) for (uint32_t i = 0; i < count; ++i) {
++        NativeImageProjection *p = malloc(sizeof *p + sizeof *p->spans);
++        if (!p) { result = RC_REGISTRY_CAPACITY; break; }
++        RcSourceRange range = holders[i].interval.range;
++        *p = (NativeImageProjection){.next = staged, .output = output, .count = 1, .capacity = 1, .confirmed = 1};
++        p->spans[0] = (NativeImageSpan){range.offset, range.offset + range.size};
++        staged = p;
++        r->native_projection_spans++;
++    }
++    if (result == RC_REGISTRY_OK) for (uint32_t i = count; i; --i) {
++        const RcRegistryImageWriteExtent *owner = &holders[i - 1];
++        Writer *w = writer_of(r, owner->hold);
++        NativeImageProjection *p = staged;
++        staged = p->next;
++        p->next = NULL;
++        w->native_projection = p;
++        w->native_projected = 1;
++        w->image = clone;
++        native_image_output_clear(r, w);
++        NativeImageRelocation move = {{image, owner->hold}, clone, output};
++        authority_overlaps(r, owner->interval.range, native_image_relocate_producer, &move);
++        // A recorded binding to the original physical image now has to retain it independently.
++        // Guest bytes, mapping and producer order remained unchanged.
++        invalidate_content(r, owner->interval.range, 0);
++    }
++    else while (staged) native_projection_remove(r, &staged);
++    unlock_registry(r);
++    return result;
++}
++
+ typedef struct { RcSourceRange range; RcRegistryPosition read; } NativeImageOverlap;
+ 
+ static int native_projection_overlaps_read(RcRegistry *r, uint32_t i, void *data) {
+--- a/runtime/resource_command_effects.c
++++ b/runtime/resource_command_effects.c
+@@ -601,10 +601,14 @@
+         if(c->shared) {
+             if(!c->position_resolved)
+                 rc_registry_image_producer_resolve(rc_registry_runtime(),c->shared->ticket,e->position,NULL,!e->emitted && !recorded);
+-            if (!completed) for (EffectActual *a=c->actual;a;a=a->next) {
+-                if (a->recorded && a->owned && rc_registry_image_producer_projection_abandon(rc_registry_runtime(),
+-                        c->shared->ticket,e->position,(RcRegistryImageBinding){a->image,a->hold},may_have_executed) &&
+-                    may_have_executed) a->owned=0;
++            for (EffectActual *a=c->actual;a;a=a->next) {
++                if (!a->recorded || !a->owned) continue;
++                RcRegistryImageBinding image={a->image,a->hold};
++                if (completed) rc_registry_image_producer_native_completed(rc_registry_runtime(),
++                    c->shared->ticket,e->position,image);
++                else if (rc_registry_image_producer_projection_abandon(rc_registry_runtime(),
++                            c->shared->ticket,e->position,image,may_have_executed) &&
++                         may_have_executed) a->owned=0;
+             }
+             shared_image_release(c->shared,c->actual,completed,may_have_executed);
+         }

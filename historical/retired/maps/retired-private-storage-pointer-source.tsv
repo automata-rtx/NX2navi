@@ -1,0 +1,7 @@
+private-storage-pointer-source/reviewed.patch	files/04/04f20fbf3cfa311d454e61183605459f327d27f15c3f6ba3c76ba9c0f41b0b1c.patch
+private-storage-pointer-source/runtime/vk.h	files/c4/c4de766a932cd746b425600bb1063be1681df40e7f71dff6e02c3367fa98f657.h
+private-storage-pointer-source/runtime/vk_exec_draw.c	files/29/293b57a73beb9cea18a8f7699e7c709aecf9fd7b7a3080587c6bdcd6d474f36c.c
+private-storage-pointer-source/runtime/vk_memory.c	files/c7/c7d91173af429800ba042b0c5feb8af39f0ef5776b77cda2790c8969377625a9.c
+private-storage-pointer-source/stage.py	files/16/16dad1aa52d383a4900898919622151ad32033f2c9d7ce0fd5a821f30b3a933a.py
+private-storage-pointer-source/syntax.py	files/a1/a129937e75d0e3ba86fe8beacc8b12240a0c0bec6495eaec57ae550a660ca084.py
+private-storage-pointer-source/tests/indirect_span_capture_check.py	files/0e/0ed82f73a6e7fc1964fbe35f99329fbef71f3044e7237401cec8ace376c0bb89.py

@@ -1,0 +1,575 @@
+"""Host check of ordered graphics feedback planning and HUD pipeline shape.
+
+Extract the planner, activation and HUD shape from the production recorder.
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+
+def function(source, name):
+    match = re.search(r"^(?:static )?[^\n;{}]*\b" + re.escape(name) + r"\([^;{}]*\)\s*\{", source, re.M)
+    if not match:
+        raise ValueError(name)
+    depth = 1
+    end = match.end()
+    while depth:
+        depth += (source[end] == "{") - (source[end] == "}")
+        end += 1
+    return source[match.start():end]
+
+
+STUBS = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <vulkan/vulkan.h>
+
+enum { VK_FEEDBACK_OFF, VK_FEEDBACK_RESTART, VK_FEEDBACK_LAYOUT };
+enum {
+    NVN_FORMAT_R8 = 1, NVN_LOGIC_OP_COPY = 0, NVN_BLEND_EQUATION_ADD = 1,
+    NVN_BLEND_FUNC_ZERO, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_SRC_ALPHA,
+    NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA, NVN_BLEND_FUNC_SRC_COLOR, NVN_BLEND_FUNC_DST_COLOR
+};
+enum Coverage { REPLACE, SOURCE_OVER, MULTIPLY, MULTIPLY_PLUS_ALPHA, ADD_ALPHA };
+typedef struct { int id; } GfxShader;
+typedef struct { VkImage image; VkImageAspectFlags aspect; int fb_usage, fb_learned; } VkTexImage;
+typedef struct {
+    VkImage image;
+    const VkTexImage *img;
+    uint32_t level, base_layer, layers, width, height, samples, is3d;
+} VkExecTarget;
+typedef struct {
+    VkExecTarget color[8], depth;
+    uint64_t fence;
+    uint32_t pass_ncolor, pass_layers, fb_dirty, fbl_mask;
+    int in_pass;
+    VkExtent2D tonemap_extent;
+} VkExec;
+typedef struct { VkImage image; uint32_t l0, l1, a0, a1; } SubRange;
+typedef struct {
+    unsigned target, src_rgb, dst_rgb, src_a, dst_a, eq_rgb, eq_a;
+} blend_st;
+typedef struct {
+    const GfxShader *fs;
+    int32_t color_fmt[8];
+    struct { unsigned mask; } chmask;
+    struct { unsigned logic_op, blend_en; } color;
+    blend_st blend[8];
+} VkPipeState;
+typedef struct { int feedback; } VkCtx;
+static VkCtx C;
+static const VkCtx *vk_ctx(void) { return &C; }
+static struct { unsigned fb_draws, fb_restarts; } vk_exec_frame;
+static struct {
+    VkImage hud_target;
+    uint64_t hl_at, presents;
+    struct { uint32_t w, h; VkImageView view; } alpha;
+} D;
+static unsigned incomplete, begin_count, end_count;
+static int tonemap_shape;
+
+static void vk_dlaa_hud_incomplete(void) { incomplete++; }
+static int has_image(const VkImage *images, int n, VkImage image) {
+    for (int i = 0; i < n; i++) if (images[i] == image) return 1;
+    return 0;
+}
+static unsigned vk_pipeline_target_wmask(const VkPipeState *s, int i) {
+    return (s->chmask.mask >> (4 * i)) & 15u;
+}
+static const GfxShader primary = {1}, coverage = {2};
+static int variant_available;
+static const GfxShader *variant_for(const GfxShader *fs, enum Coverage mode) {
+    assert(fs == &primary && mode == REPLACE);
+    return variant_available ? &coverage : NULL;
+}
+'''
+
+SEAM = r'''
+static uint32_t pass_mask_from_recorder(const VkExec *ex, int tonemap) {
+'''  # Body below is cut verbatim from vk_exec_pass_begin.
+
+ADAPTERS = r'''
+static SubRange selected[4];
+static unsigned nselected;
+static uint32_t feedback_scan(VkExec *ex, const GfxShader *fs) {
+    assert(fs);
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < nselected; i++) mask |= attached_as(ex, &selected[i]);
+    return mask;
+}
+static void vk_exec_pass_end(VkExec *ex) {
+    assert(ex->in_pass);
+    ex->in_pass = 0;
+    end_count++;
+}
+static void vk_exec_pass_begin(VkExec *ex) {
+    assert(!ex->in_pass);
+    ex->in_pass = 1;
+    ex->fbl_mask = pass_mask_from_recorder(ex, tonemap_shape);
+    ex->fb_dirty = 0;
+    begin_count++;
+}
+'''
+
+READY_STUBS = r'''
+typedef enum {
+    VK_EXEC_GRAPHICS_READY, VK_EXEC_GRAPHICS_NEEDS_ORDERED, VK_EXEC_GRAPHICS_STOPPED,
+    VK_EXEC_GRAPHICS_UNAVAILABLE, VK_EXEC_GRAPHICS_NOOP, VK_EXEC_GRAPHICS_COMPAT
+} VkExecGraphicsResult;
+typedef enum {
+    VK_GRAPHICS_READY, VK_GRAPHICS_PENDING, VK_GRAPHICS_STOPPED, VK_GRAPHICS_TERMINAL
+} VkGraphicsPipelineResult;
+typedef enum { VK_SYNC_PROGRESS_COMPLETE, VK_SYNC_PROGRESS_STOPPED, VK_SYNC_PROGRESS_STOPPED_AFTER_CUT,
+               VK_SYNC_PROGRESS_UNAVAILABLE } VkSyncProgressResult;
+typedef struct { int pool; } VkPipeInfo;
+typedef struct { const VkPipeInfo *info; VkPipeline pipeline; void *revision; } VkGraphicsPipelineUse;
+typedef struct { const char *reason; int error; } VkGraphicsPipelineFailure;
+typedef struct { int pending; } VkGraphicsPipelineWait;
+typedef struct { int withheld; } VkExecGraphicsPass;
+typedef struct { int placeholder; } VkExecGraphicsScratch;
+typedef struct { int placeholder; } VkExecPoolRequirement;
+typedef struct { int placeholder; } VkMemSpan;
+typedef struct { int placeholder; } VkMemSpanCapture;
+typedef struct { uint64_t ind; } p_draw_mesh_ind;
+typedef struct { int selected; } RcVmaDependency;
+typedef struct { int placeholder; } RcBudgetReadiness;
+typedef struct { VkExec *ex; uint64_t bytes; } VkDrawScratchWaitContext;
+typedef struct {
+    VkPipeState state;
+    VkGraphicsPipelineUse use;
+    VkGraphicsPipelineWait *wait;
+    VkExecGraphicsScratch *scratch;
+    VkExecGraphicsPass *pass;
+    const void *payload;
+    uint64_t program_serial;
+    uint32_t opcode;
+    int activated, mesh, direct_mesh, hud_incomplete;
+    GraphicsFeedback feedback;
+    VkMemSpan indirect;
+    VkMemSpanCapture *indirect_hold;
+#if REAL_VERTEX_INPUT
+    int exact_index;
+    VkMemSpan index;
+    VkMemSpanCapture *index_hold;
+#endif
+    VkDeviceSize mesh_ring_offset;
+} VkExecGraphicsDraw;
+enum { OP_DRAW_MESH_IND = 17 };
+#define VK_MEM_USE(span) ((void)(span))
+#define rt_log(...) ((void)0)
+
+static int waits, prior_waits, builds, activations, writes, failed, grows, stop_requested, hard_requested;
+static const VkPipeState *needed_state;
+static VkGraphicsPipelineWait pending_pipeline;
+static VkExecGraphicsScratch granted_scratch;
+static const VkPipeInfo fast_info = {0};
+static int pool_on(void) { return 1; }
+static int vk_sync_stopping(void) { return stop_requested; }
+static int vk_device_is_lost(void) { return 0; }
+static void vk_device_lost_check(VkResult result, const char *what) { (void)result; (void)what; }
+static VkSyncProgressResult vk_exec_graphics_progress_prepare(VkExec *ex, int (*prepare)(void *), void *context) {
+    assert(ex->fence && !writes && !activations);
+    return prepare(context) ? VK_SYNC_PROGRESS_COMPLETE : VK_SYNC_PROGRESS_STOPPED;
+}
+static VkGraphicsPipelineResult vk_pipeline_graphics_prepare(const VkPipeState *state, int allow_start,
+    VkGraphicsPipelineWait **wait, VkGraphicsPipelineUse *use, VkGraphicsPipelineFailure *failure) {
+    assert(state == needed_state && !writes && !activations);
+    if (hard_requested) {
+        failure->error = VK_ERROR_INITIALIZATION_FAILED;
+        return VK_GRAPHICS_TERMINAL;
+    }
+    if (stop_requested) return VK_GRAPHICS_STOPPED;
+    if (!allow_start) return VK_GRAPHICS_PENDING;
+    if (waits < 2) {
+        if (!*wait) builds++;
+        *wait = &pending_pipeline;
+        return VK_GRAPHICS_PENDING;
+    }
+    *wait = NULL;
+    *use = (VkGraphicsPipelineUse){&fast_info, (VkPipeline)(uintptr_t)13, &pending_pipeline};
+    return VK_GRAPHICS_READY;
+}
+static int vk_pipeline_graphics_wait(VkGraphicsPipelineWait *wait) {
+    assert(wait == &pending_pipeline && !writes && !activations);
+    waits++;
+    return 1;
+}
+static VkResult vk_exec_draw_graphics_scratch_prepare(VkExec *ex, const VkPipeState *state, const VkPipeInfo *info,
+    uint32_t opcode, const void *payload, int ordered, VkExecGraphicsScratch **out, uint64_t *bytes, RcVmaDependency *dep) {
+    assert(ex->fence && state == needed_state && info == &fast_info && !opcode && payload && ordered && !*out && !writes);
+    *bytes = 144;
+    if (++grows < 3) {
+        dep->selected = 1;
+        return VK_NOT_READY;
+    }
+    *out = &granted_scratch;
+    return VK_SUCCESS;
+}
+static void resource_core_budget_readiness(int required, RcBudgetReadiness *out) { assert(required && out); }
+static uint64_t vk_exec_draw_graphics_scratch_prior_useful(VkExec *ex, uint64_t bytes,
+    const RcVmaDependency *dep, const RcBudgetReadiness *now) {
+    assert(ex->fence && bytes == 144 && dep->selected && now);
+    return (uint64_t)grows;
+}
+static uint64_t vk_sync_fence_done(void) { return 0; }
+static VkSyncProgressResult vk_sync_progress_wait_prior(uint64_t older) {
+    assert(older == (uint64_t)++prior_waits && !writes);
+    return VK_SYNC_PROGRESS_COMPLETE;
+}
+static int vk_exec_draw_graphics_scratch_spare_ready(void *context) { (void)context; return 0; }
+static VkSyncProgressResult vk_sync_progress_wait_capacity(const RcVmaDependency *dep,
+    int (*ready)(void *), void *context) { (void)dep; (void)ready; (void)context; assert(0); return VK_SYNC_PROGRESS_UNAVAILABLE; }
+static void vk_exec_required_graphics_unavailable(VkExec *ex, uint32_t opcode, const char *why) {
+    assert(ex && !opcode && why);
+    failed++;
+}
+static int vk_exec_graphics_pass_activate(VkExec *ex, VkExecGraphicsPass *pass) {
+    assert(pass && !writes);
+    if (pass->withheld) return 0;
+    ex->in_pass = 1;
+    activations++;
+    return 1;
+}
+#if REAL_VERTEX_INPUT
+static int graphics_vertices_record(VkExec *ex,VkExecGraphicsDraw *draw) { assert(ex&&draw);return 1; }
+static int vk_mem_span_record_input(const VkMemSpanCapture *hold,const VkMemSpan *span) {
+    (void)hold;(void)span;assert(0);return 0;
+}
+static void graphics_record_input_provider(VkExec *ex,VkMemSpanCapture **hold) { (void)ex;(void)hold;assert(0); }
+#endif
+static int graphics_argument_use(VkExec *ex, uint32_t opcode, uint64_t addr, uint64_t bytes,
+                                 VkMemSpan *span, VkMemSpanCapture **hold) {
+    (void)ex; (void)opcode; (void)addr; (void)bytes; (void)span; (void)hold;
+    assert(0);
+    return 0;
+}
+static int mesh_ring_entry(VkExec *ex, const p_draw_mesh_ind *d, const VkMemSpan *span, VkDeviceSize *offset) {
+    (void)ex; (void)d; (void)span; (void)offset; assert(0); return 0;
+}
+static int graphics_record_state(VkExec *ex, const VkPipeState *state, VkPipeline pipeline, const VkPipeInfo *info,
+    uint32_t feedback, int mesh, int fb, int direct_mesh, VkExecPoolRequirement *req, VkExecGraphicsDraw *draw) {
+    assert(ex->in_pass && state == needed_state && info == &fast_info && pipeline == (VkPipeline)(uintptr_t)13);
+    assert(!feedback && !mesh && !fb && !direct_mesh && !req && draw->scratch == &granted_scratch);
+    assert(draw->activated && !writes);
+    writes++;
+    return 1;
+}
+'''
+
+READY_TESTS = r'''
+static void test_required_one_shot(void) {
+    VkExec ex = {.fence = 7};
+    VkExecGraphicsPass pass = {0};
+    VkExecGraphicsDraw draw = {.program_serial = 11, .payload = &ex, .pass = &pass};
+    needed_state = &draw.state;
+    assert(graphics_pipeline_ready(&ex, &draw, 0) == VK_EXEC_GRAPHICS_NEEDS_ORDERED);
+    assert(!writes && !builds && !activations && !grows);
+    assert(graphics_pipeline_ready(&ex, &draw, 1) == VK_EXEC_GRAPHICS_READY);
+    assert(builds == 1 && waits == 2 && !writes && !activations);
+    assert(graphics_scratch_ready(&ex, &draw, 1) == VK_EXEC_GRAPHICS_READY);
+    assert(prior_waits == 2 && grows == 3 && !writes && !activations);
+    assert(graphics_draw_activate(&ex, &draw, NULL) && activations == 1 && writes == 1);
+    assert(!graphics_draw_activate(&ex, &draw, NULL) && failed == 1 && writes == 1);
+
+    VkExecGraphicsDraw denied = {.payload = &ex, .pass = &pass};
+    needed_state = &denied.state;
+    writes = activations = 0;
+    hard_requested = 1;
+    assert(graphics_pipeline_ready(&ex, &denied, 1) == VK_EXEC_GRAPHICS_UNAVAILABLE);
+    assert(!graphics_draw_activate(&ex, &denied, NULL) && failed == 2 && !writes && !activations);
+    hard_requested = 0;
+    stop_requested = 1;
+    assert(graphics_pipeline_ready(&ex, &denied, 1) == VK_EXEC_GRAPHICS_STOPPED);
+    assert(!writes && !activations);
+}
+'''
+
+SAMPLE_STUBS = r'''
+typedef enum { VK_TEXTURE_SAMPLE_READY, VK_TEXTURE_SAMPLE_FALLBACK } VkTextureSampleStatus;
+typedef struct {
+    const VkTexImage *image;
+    uint64_t registration;
+    int native_slot, historical, canonical;
+} VkTextureSample;
+typedef struct { uint64_t registration; int native_slot, canonical; } VkTextureReadKey;
+typedef struct { int exact; } GfxShaderRes;
+typedef struct { uint64_t scene, ordinal; } RcRegistryPosition;
+typedef struct {
+    const GfxShaderRes *resource;
+    uint64_t handle, token;
+    VkTextureSample sample;
+    VkTexImage image;
+} GraphicsSample;
+typedef struct { uint64_t serial; } TestDescriptor;
+typedef struct { TestDescriptor t; } Tex;
+typedef struct {
+    struct { uint64_t id; } handle;
+    uint64_t publication;
+    TestDescriptor descriptor;
+} TestRegistration;
+typedef struct { int used,finalized; uint64_t pool_owner; TestRegistration *registration; Tex *entry; } TexSlot;
+enum { VK_TEXTURE_REGISTRATION_EXACT = 1 };
+#define NVN_HANDLE_TEX(h) ((int)((h) & 0xfffff))
+static const VkTexImage warm_sample = {(VkImage)(uintptr_t)91, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+static TexSlot tslots[1256];
+static const int ntslots = sizeof tslots / sizeof *tslots;
+static struct { int calls; } binding_path;
+static int compatibility_current, canonical_current = 1;
+static uint64_t vk_exec_texture_pool(void) { return 7; }
+static uint64_t vk_texture_registration_publication(void) { return 5; }
+static Tex *texture_binding_entry(const TexSlot *slot, int native) {
+    assert(native == 1255);
+    return slot->entry;
+}
+static Tex *texture_read_key_image(const TexSlot *slot, VkImage image) {
+    assert(image == warm_sample.image);
+    return slot->entry;
+}
+static int source_binding_receipt(Tex *owner, RcRegistryPosition *write) {
+    assert(owner && !write);
+    return canonical_current;
+}
+static VkTextureSampleStatus vk_texture_sample_query_locked(int native, VkTextureSample *sample) {
+    assert(native == 258);
+    *sample = (VkTextureSample){.image = &warm_sample, .canonical = 1};
+    return VK_TEXTURE_SAMPLE_READY;
+}
+static uint64_t token_of(uint64_t handle) { return handle + 1; }
+static int vk_texture_binding_receipt_locked(int native, VkImage image, RcRegistryPosition *write) {
+    assert(!write);
+    return image == warm_sample.image && (native == 258 || (native == 1255 && compatibility_current));
+}
+static int vk_texture_registration_expected_locked(int logical, VkImage *image) {
+    (void)logical; (void)image;
+    return 0;
+}
+
+static int warm_sample_current(int native, int ordered) {
+    (void)ordered;
+    const GfxShaderRes *resource = &(GfxShaderRes){0};
+    int historical = 0;
+    VkTextureSample sample = {0};
+    VkTextureSampleStatus status = VK_TEXTURE_SAMPLE_FALLBACK;
+'''
+
+SAMPLE_ASSERTIONS = r'''
+    assert(status == VK_TEXTURE_SAMPLE_READY && sample.image == &warm_sample && sample.canonical);
+    uint64_t handle = 258;
+    GraphicsSample selected = {.handle = handle, .token = token_of(handle), .sample = sample, .image = *sample.image};
+    return graphics_sample_shape_current(&selected);
+}
+
+static void test_warm_sample_selection(void) {
+    assert(warm_sample_current(258, 0));
+    assert(warm_sample_current(258, 1));
+}
+'''
+
+SAMPLE_COMPATIBILITY_CASES = r'''
+static void test_noncanonical_sample_admission(void) {
+    TestRegistration registration = {.handle.id = 6540, .publication = 5, .descriptor.serial = 80};
+    Tex backing = {.t.serial = 40};
+    tslots[1255] = (TexSlot){.used = 1, .pool_owner = 7, .registration = &registration, .entry = &backing};
+    const GfxShaderRes *resource = &(GfxShaderRes){.exact = 1};
+    uint64_t handle = 1255;
+    VkTextureSample sample = {.image = &warm_sample, .registration = 6540, .native_slot = 1255};
+
+    compatibility_current = 1;
+    assert(choose_sample_admission(resource, handle, sample, 1) == VK_EXEC_GRAPHICS_COMPAT);
+    assert(choose_sample_admission(resource, handle, sample, 0) == VK_EXEC_GRAPHICS_NEEDS_ORDERED);
+    backing.t.serial = 80;
+    assert(choose_sample_admission(resource, handle, sample, 0) == VK_EXEC_GRAPHICS_READY);
+    assert(choose_sample_admission(resource, handle, sample, 1) == VK_EXEC_GRAPHICS_READY);
+    compatibility_current = 0;
+    assert(choose_sample_admission(resource, handle, sample, 1) == VK_EXEC_GRAPHICS_COMPAT);
+    sample.canonical = 1;
+    assert(choose_sample_admission(resource, handle, sample, 1) == VK_EXEC_GRAPHICS_READY);
+    canonical_current = 0;
+    assert(choose_sample_admission(resource, handle, sample, 0) == VK_EXEC_GRAPHICS_NEEDS_ORDERED);
+    assert(choose_sample_admission(resource, handle, sample, 1) == VK_EXEC_GRAPHICS_UNAVAILABLE);
+    canonical_current = 1;
+}
+'''
+
+def sample_identity(draw, texture):
+    name = "graphics_stage_samples" if "static VkExecGraphicsResult graphics_stage_samples(" in draw else "graphics_feedback_select"
+    select = function(draw, name)
+    choose = next(line for line in select.splitlines()
+                  if "if (!restoring && !historical && !resource->exact) status =" in line or
+                  "if (!historical && !resource->exact) status =" in line)
+    if "!restoring" in choose:
+        choose = choose.replace("!restoring && ", "")
+    parts = SAMPLE_STUBS.split("static int warm_sample_current(", 1)
+    helper = function(draw, "graphics_sample_query_locked")
+    provider = "\n".join(function(texture, name) for name in
+                         ("texture_read_key_slot", "texture_read_key_compatibility", "vk_texture_resolved_receipt_locked"))
+    chooser = """
+static VkExecGraphicsResult choose_sample_admission(const GfxShaderRes *resource, uint64_t handle,
+                                                      VkTextureSample sample, int ordered) {
+    GraphicsSample selected = {.resource = resource, .handle = handle, .token = token_of(handle),
+                               .sample = sample, .image = *sample.image};
+    return graphics_sample_admit(&selected, ordered);
+}
+"""
+    return "\n".join((parts[0], helper, provider, function(draw, "graphics_sample_shape_current"),
+                      function(draw, "graphics_sample_admit"), "static int warm_sample_current(" + parts[1], choose,
+                      SAMPLE_ASSERTIONS, chooser, SAMPLE_COMPATIBILITY_CASES))
+
+TESTS = r'''
+static VkExecTarget target(const VkTexImage *image, unsigned mip, unsigned layer) {
+    return (VkExecTarget){
+        .image = image->image, .img = image, .level = mip, .base_layer = layer, .layers = 1,
+        .width = 80, .height = 40, .samples = 1,
+    };
+}
+
+static void test_feedback(void) {
+    VkTexImage color = {(VkImage)(uintptr_t)1, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0};
+    VkTexImage depth = {(VkImage)(uintptr_t)2, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1};
+    VkTexImage no_usage = {(VkImage)(uintptr_t)3, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    VkExec ex = {.pass_ncolor = 3, .pass_layers = 1, .in_pass = 1, .fbl_mask = 0x100};
+    ex.color[0] = target(&color, 2, 3);
+    ex.color[1] = target(&color, 1, 3);
+    ex.color[2] = target(&no_usage, 0, 0);
+    ex.depth = target(&depth, 0, 0);
+    selected[0] = (SubRange){color.image, 2, 3, 3, 4};
+    selected[1] = (SubRange){depth.image, 0, 1, 0, 1};
+    selected[2] = (SubRange){no_usage.image, 0, 1, 0, 1};
+    nselected = 3;
+    assert(attached_as(&ex, &selected[0]) == 1);
+    SubRange wrong_layer = {color.image, 2, 3, 2, 3};
+    SubRange wrong_image = {(VkImage)(uintptr_t)4, 2, 3, 3, 4};
+    assert(attached_as(&ex, &wrong_layer) == 0);
+    assert(attached_as(&ex, &wrong_image) == 0);
+
+    C.feedback = VK_FEEDBACK_LAYOUT;
+    ex.fb_dirty = 0x107;
+    GraphicsFeedback plan = feedback_plan(&ex, feedback_scan(&ex, &primary), 0, 0, C.feedback);
+    assert(plan.sampled == 0x105 && plan.learn == 0x101 && plan.layouts == 0x103 && plan.restart);
+    assert(ex.fb_dirty == 0x107 && ex.fbl_mask == 0x100 && !color.fb_learned && !begin_count && !end_count);
+    feedback_apply(&ex, &plan, 1);
+    assert((plan.sampled & ex.fbl_mask) == 0x101);
+    /* Layout belongs to both views of the image, feedback to the actual overlap only. */
+    assert(begin_count == 1 && end_count == 1 && ex.fbl_mask == 0x103);
+    assert(color.fb_learned && !no_usage.fb_learned && ex.fb_dirty == 0);
+
+    ex.fb_dirty = 1;
+    GraphicsFeedback reopen = feedback_plan(&ex, plan.sampled, 1, 0, C.feedback);
+    assert(reopen.layouts == 0x103 && !reopen.restart && !reopen.learn && !reopen.dirty);
+    assert(feedback_prepare(&ex, &primary) == 0x101 && begin_count == 1);
+    ex.fb_dirty = 1;
+    tonemap_shape = 1;
+    ex.fbl_mask = 0;
+    assert(feedback_prepare(&ex, &primary) == 0 && begin_count == 2 && ex.fbl_mask == 0);
+
+    tonemap_shape = 0;
+    C.feedback = VK_FEEDBACK_RESTART;
+    ex.fb_dirty = 1;
+    assert(feedback_prepare(&ex, &primary) == 0 && begin_count == 3 && end_count == 3);
+    C.feedback = VK_FEEDBACK_OFF;
+    ex.fb_dirty = 1;
+    assert(feedback_prepare(&ex, &primary) == 0 && begin_count == 3);
+}
+
+static void test_hud_shape(void) {
+    VkTexImage color = {(VkImage)(uintptr_t)5, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+    VkExec ex = {.pass_ncolor = 1, .pass_layers = 1};
+    ex.color[0] = target(&color, 0, 0);
+    VkRenderingAttachmentInfo extra = {0};
+    assert(!vk_dlaa_hud_attachment(&ex, &extra));
+
+    D.hud_target = color.image;
+    D.hl_at = D.presents = 7;
+    D.alpha.w = 80;
+    D.alpha.h = 40;
+    D.alpha.view = (VkImageView)(uintptr_t)6;
+    assert(vk_dlaa_hud_attachment(&ex, &extra) && extra.imageView == D.alpha.view);
+    assert(incomplete == 0);
+
+    VkPipeState state = {.fs = &primary, .color_fmt = {77}, .chmask.mask = 0xf};
+    variant_available = 0;
+    assert(!vk_hud_alpha_pipeline(&state));
+    assert(state.color_fmt[0] == 77 && state.color_fmt[1] == NVN_FORMAT_R8);
+    assert(state.fs == &primary && !(state.chmask.mask & 0xf0));
+    variant_available = 1;
+    assert(vk_hud_alpha_pipeline(&state));
+    assert(state.fs == &coverage && (state.chmask.mask & 0xf0) == 0x10 && (state.color.blend_en & 2));
+
+    ex.color[0].samples = 4;
+    assert(!vk_dlaa_hud_attachment(&ex, &extra) && incomplete == 1);
+    ex.color[0].samples = 1;
+    D.presents++;
+    assert(!vk_dlaa_hud_attachment(&ex, &extra) && incomplete == 1);
+}
+
+int main(void) {
+    test_feedback();
+    test_hud_shape();
+    test_required_one_shot();
+    test_warm_sample_selection();
+    test_noncanonical_sample_admission();
+    return 0;
+}
+'''
+
+
+def fixture(sources, draw_source):
+    draw = (draw_source or sources / "vk_exec_draw.c").read_text(encoding="utf-8")
+    exec_source = (sources / "vk_exec.c").read_text(encoding="utf-8")
+    dlaa = (sources / "vk_dlaa.c").read_text(encoding="utf-8")
+    hud = (sources / "vk_hud_alpha.c").read_text(encoding="utf-8")
+    texture = (sources / "vk_texture.c").read_text(encoding="utf-8")
+    begin = function(exec_source, "pass_begin")
+    a = begin.index("    VkImage want[9];")
+    b = begin.index("    barrier_to_why(ex, want,", a)
+    planned = begin.index("    int tonemap = !admitted && vk_dlaa_tonemap_target(ex);", a)
+    loop = begin.index("    for (uint32_t i = 0; !tonemap && i < 9; i++)", planned)
+    pass_mask = begin[a:planned] + begin[loop:b]
+    start = draw.index("typedef struct {\n    uint32_t sampled, dirty, learn, layouts;")
+    feedback = draw[start:draw.index("// By-region barrier inside the pass:", start)]
+    compiler_at = draw.index("typedef struct {\n    VkExecGraphicsDraw *draw;")
+    compiler = draw[compiler_at:draw.index("uint32_t vk_exec_pool_shader_kinds(", compiler_at)]
+    return "\n".join((
+        f"#define REAL_VERTEX_INPUT {int('static int graphics_vertices_record(' in draw)}",
+        STUBS, function(draw, "feedback_overlap"), function(draw, "attached_as"), SEAM, pass_mask,
+        "    (void)wasp;\n    return fbl;\n}",
+        ADAPTERS, feedback, function(dlaa, "vk_dlaa_hud_attachment"),
+        function(hud, "vk_hud_alpha_pipeline"), READY_STUBS, compiler, function(draw, "graphics_scratch_ready"),
+        function(draw, "graphics_draw_activate"),
+        READY_TESTS, sample_identity(draw, texture), TESTS,
+    ))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sources", type=Path, default=Path(__file__).resolve().parents[1] / "runtime")
+    parser.add_argument("--draw-source", type=Path, help="Read draw source from a recorded checkpoint")
+    parser.add_argument("--emit", type=Path, help="Only emit extracted C at this path")
+    args = parser.parse_args()
+    source = fixture(args.sources, args.draw_source)
+    if args.emit:
+        args.emit.write_text(source, encoding="utf-8")
+        return
+    cc = os.environ.get("CC") or shutil.which("clang")
+    if not cc:
+        raise SystemExit("Clang is required (set CC)")
+    cc = Path(shutil.which(cc) or cc).resolve()
+    env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))
+    with tempfile.TemporaryDirectory(prefix="graphics-shape-") as directory:
+        c = Path(directory) / "check.c"
+        exe = Path(directory) / ("check.exe" if os.name == "nt" else "check")
+        c.write_text(source, encoding="utf-8")
+        subprocess.run([str(cc), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=undefined", "-fsanitize-trap=undefined", str(c), "-o", str(exe)],
+                       env=env, check=True)
+        subprocess.run([str(exe)], env=env, check=True, timeout=20)
+    print("Graphics readiness: exact sampled receipts, cold draw, feedback and HUD shape passed")
+
+
+if __name__ == "__main__":
+    main()

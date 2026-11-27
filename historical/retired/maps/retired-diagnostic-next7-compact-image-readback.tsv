@@ -1,0 +1,6 @@
+diagnostic-next7-compact-image-readback/probe-only.patch	files/cd/cd54f99a3bb4d76fd1be0ab97a94a61d5867d7a103c6722cc1f70689d960a6d6.patch
+diagnostic-next7-compact-image-readback/reviewed.patch	files/ea/eaf4d888d1c19d8391bbf519e60c797f96181664988a090cd302dd73fe19a8c7.patch
+diagnostic-next7-compact-image-readback/run_correctness.py	files/c0/c08a4e11b2d8a5cced0c60141623a76a2436f3ef6ac58a89d9dcb2def713e7e3.py
+diagnostic-next7-compact-image-readback/source-checkpoint.zip/probe-only.patch	files/cd/cd54f99a3bb4d76fd1be0ab97a94a61d5867d7a103c6722cc1f70689d960a6d6.patch
+diagnostic-next7-compact-image-readback/source-checkpoint.zip/reviewed.patch	files/ea/eaf4d888d1c19d8391bbf519e60c797f96181664988a090cd302dd73fe19a8c7.patch
+diagnostic-next7-compact-image-readback/source-checkpoint.zip/runtime/resource_core_registry.c	files/e5/e5ddaf6296cf42bcd3695175962bdcc66bf08c0c8f63ea1a134d0eb0e33e7802.c

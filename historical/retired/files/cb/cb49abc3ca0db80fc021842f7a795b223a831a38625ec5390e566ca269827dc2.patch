@@ -1,0 +1,112 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -5221,29 +5221,40 @@
+                  .source_copy = source->bytes};
+ }
+ 
+-static VkTextureRestore *restore_capture_locked(Tex *e, uint64_t serial) {
++static int restore_plan_locked(Tex *e, uint64_t serial, TextureRecoveryCopy *copy, TextureSourceStamp *stamp) {
+     TextureMaterial *m = e ? e->material : NULL;
+     MaterialSource *p = m ? m->provider : NULL;
+-    VkTextureRestore *restore = NULL;
+-    if (p && m->ready && !m->retired && !m->resident.image && rc_input_exact(&m->input) && !e->pub.image &&
+-        !e->released && e->t.serial == serial && e->source_canonical && content_image_eligible(e)) {
+-        Tex recipe = restore_recipe(p, &m->key);
+-        TextureRecoveryCopy copy = {0};
+-        TextureSourceObservation observation;
+-        if (recovery_copy_layout(&recipe, &copy) && source_observe(e, &e->source_stamp, &observation) == TEX_SOURCE_CLEAN) {
+-            restore = calloc(1, sizeof *restore);
+-            if (!restore || p->restore_refs == UINT32_MAX) rt_fatal("vk: texture restoration receipt capacity exhausted");
+-            texture_material_acquire(m, 0);
+-            p->restore_refs++;
+-            restore->source = p;
+-            restore->material = m;
+-            restore->copy = copy;
+-            restore->picture = p->representation;
+-            restore->picture.addr = (uintptr_t)e->t.mem;
+-            restore->sample_stamp = observation.stamp;
+-        }
+-    }
++    if (!p || !m->ready || m->retired || m->resident.image || !rc_input_exact(&m->input) || e->pub.image ||
++        e->released || e->t.serial != serial || !e->source_canonical || !content_image_eligible(e)) return 0;
++    Tex recipe = restore_recipe(p, &m->key);
++    TextureSourceObservation observation;
++    *copy = (TextureRecoveryCopy){0};
++    if (!recovery_copy_layout(&recipe, copy) || source_observe(e, &e->source_stamp, &observation) != TEX_SOURCE_CLEAN)
++        return 0;
++    *stamp = observation.stamp;
++    return 1;
++}
++
++static VkTextureRestore *restore_take_plan_locked(Tex *e, const TextureRecoveryCopy *copy, const TextureSourceStamp *stamp) {
++    TextureMaterial *m = e->material;
++    MaterialSource *p = m->provider;
++    VkTextureRestore *restore = calloc(1, sizeof *restore);
++    if (!restore || p->restore_refs == UINT32_MAX) rt_fatal("vk: texture restoration receipt capacity exhausted");
++    texture_material_acquire(m, 0);
++    p->restore_refs++;
++    restore->source = p;
++    restore->material = m;
++    restore->copy = *copy;
++    restore->picture = p->representation;
++    restore->picture.addr = (uintptr_t)e->t.mem;
++    restore->sample_stamp = *stamp;
+     return restore;
++}
++
++static VkTextureRestore *restore_capture_locked(Tex *e, uint64_t serial) {
++    TextureRecoveryCopy copy;
++    TextureSourceStamp stamp;
++    return restore_plan_locked(e, serial, &copy, &stamp) ? restore_take_plan_locked(e, &copy, &stamp) : NULL;
+ }
+ 
+ VkTextureRestore *vk_texture_restore_capture(const tex_t *t, VkTexImage *shape) {
+@@ -8180,22 +8191,39 @@
+ }
+ // RESOURCE_SAMPLE_END
+ 
+-VkTextureRestore *vk_texture_sample_restore_capture_locked(int logical) {
++int vk_texture_sample_restore_plan_locked(int logical, VkTextureRestoreShape *shape, VkTextureRestore **out) {
++    if (out) *out = NULL;
+     const TextureRegistration *record;
+     int native;
+     if (texture_registration_resolve(logical, &record, &native) != VK_TEXTURE_REGISTRATION_CURRENT ||
+-        native < 0 || native >= ntslots || !sample_slot_eligible(&tslots[native])) return NULL;
++        native < 0 || native >= ntslots || !sample_slot_eligible(&tslots[native])) return 0;
+     const TexSlot *slot = &tslots[native];
+     Tex *e = texture_registration_source(slot);
+     RcRegistryPosition read = vk_exec_resource_position();
+     if (!slot->registration || !rc_registry_position_valid(read) || !sample_entry_eligible(e) ||
+-        !source_private_sample(e)) return NULL;
+-    VkTextureRestore *restore = restore_capture_locked(e, slot->registration->descriptor.serial);
+-    if (!restore) return NULL;
+-    restore->sample_read = read;
+-    restore->sample_logical = logical;
+-    restore->sample_native = native;
+-    restore->sample_registration = texture_slot_registration(native);
++        !source_private_sample(e)) return 0;
++    TextureRecoveryCopy copy;
++    TextureSourceStamp stamp;
++    if (!restore_plan_locked(e, slot->registration->descriptor.serial, &copy, &stamp)) return 0;
++    if (shape) {
++        const MaterialSource *source = e->material->provider;
++        shape->image = source->representation;
++        slot_result_view(slot, e, &shape->view, &shape->has_view);
++    }
++    if (out) {
++        VkTextureRestore *restore = restore_take_plan_locked(e, &copy, &stamp);
++        restore->sample_read = read;
++        restore->sample_logical = logical;
++        restore->sample_native = native;
++        restore->sample_registration = texture_slot_registration(native);
++        *out = restore;
++    }
++    return 1;
++}
++
++VkTextureRestore *vk_texture_sample_restore_capture_locked(int logical) {
++    VkTextureRestore *restore;
++    vk_texture_sample_restore_plan_locked(logical, NULL, &restore);
+     return restore;
+ }
+ 

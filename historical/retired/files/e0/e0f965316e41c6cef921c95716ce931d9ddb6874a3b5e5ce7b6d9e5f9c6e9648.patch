@@ -1,0 +1,315 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -824,8 +824,10 @@
+ const VkTexImage *vk_texture_get_write(const tex_t *t); // private writable contents, before writable view capture
+ const VkTexImage *vk_texture_get_transfer_write(const tex_t *t);
+ int vk_texture_alias_region_transfer(const tex_t *, const view_t *, const NVNcopyRegion *);
++int vk_texture_alias_depth_clear_candidate(const tex_t *);
+ const VkTexImage *vk_texture_get_alias_transfer_write(const tex_t *);
+ void vk_texture_alias_transfer_written(const tex_t *, VkImage, const view_t *, const NVNcopyRegion *);
++void vk_texture_alias_depth_clear_written(const tex_t *, VkImage, const NVNcopyRegion *);
+ typedef struct VkTextureAliasRead VkTextureAliasRead;
+ typedef enum {
+     VK_TEXTURE_ALIAS_ORDER, VK_TEXTURE_ALIAS_MAPPING, VK_TEXTURE_ALIAS_LAYOUT, VK_TEXTURE_ALIAS_COVERAGE,
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -1898,14 +1898,17 @@
+     }
+ }
+ 
+-static void clear_color_fragment(const VkExecTarget *target, VkRect2D region, uint32_t layers) {
++static void clear_image_fragment(const VkExecTarget *target, VkRect2D region, uint32_t layers, VkImageAspectFlags aspect) {
+     if (!target->tex || !target->img || target->image != target->img->image || target->level ||
+         target->base_layer || layers != 1 || target->img->scale > 1 || target->blocks ||
+-        target->bc_backing || target->format != target->img->format || target->aspect != VK_IMAGE_ASPECT_COLOR_BIT)
++        target->bc_backing || target->format != target->img->format || target->aspect != aspect)
+         return;
+     const NVNcopyRegion box = {region.offset.x, region.offset.y, 0,
+                                (int)region.extent.width, (int)region.extent.height, 1};
+-    vk_texture_alias_transfer_written(target->tex, target->image, NULL, &box);
++    if (aspect == VK_IMAGE_ASPECT_COLOR_BIT)
++        vk_texture_alias_transfer_written(target->tex, target->image, NULL, &box);
++    else if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT && target->format == VK_FORMAT_D32_SFLOAT)
++        vk_texture_alias_depth_clear_written(target->tex, target->image, &box);
+ }
+ 
+ static void clear_attachment(VkExec *ex, const VkClearAttachment *a) {
+@@ -1924,8 +1927,7 @@
+     ex->bc_written_mask |= ex->bc_target_mask & bit;
+     if (capture) vk_texture_pinned_write_recorded(capture);
+     else if (target) resource_target_written(target);
+-    if (target && a->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT)
+-        clear_color_fragment(target, cr.rect, cr.layerCount);
++    if (target) clear_image_fragment(target, cr.rect, cr.layerCount, a->aspectMask);
+     ex->recorded++;
+     ex->fb_dirty |= bit;
+ }
+@@ -1949,12 +1951,11 @@
+            t ? t->width : 0, t ? t->height : 0);
+ }
+ 
+-static void clear_independent_color(VkExec *ex, const p_clear_color *clear) {
+-    int i = clear->index;
++static void clear_independent_target(VkExec *ex, unsigned slot) {
+     const p_set_rt *rt = &ex->rt;
+-    if (ex->in_pass || ex->rt_resolved || (clear->mask & 0xf) != 0xf ||
+-        i < 0 || i >= (int)rt_color_count(rt) || !rt->color[i] || rt->has_cview[i]) return;
+-    const tex_t *t = rt->color[i];
++    if (ex->in_pass || ex->rt_resolved) return;
++    const tex_t *t = slot == 8 ? rt->depth : slot < rt_color_count(rt) ? rt->color[slot] : NULL;
++    if (!t || (slot == 8 ? rt->has_dview : rt->has_cview[slot])) return;
+     const int width = t->d.width, height = t->d.height;
+     if (ex->has_scissor && (ex->scissor.x > 0 || ex->scissor.y > 0 ||
+         (int64_t)ex->scissor.x + ex->scissor.w < width || (int64_t)ex->scissor.y + ex->scissor.h < height)) return;
+@@ -1964,7 +1965,9 @@
+                       other->d.width < width || other->d.height < height)) return;
+     }
+     const NVNcopyRegion whole = {0, 0, 0, width, height, 1};
+-    if (vk_texture_alias_region_transfer(t, NULL, &whole)) vk_texture_get_alias_transfer_write(t);
++    int supported = slot == 8 ? vk_texture_alias_depth_clear_candidate(t) :
++                               vk_texture_alias_region_transfer(t, NULL, &whole);
++    if (supported) vk_texture_get_alias_transfer_write(t);
+ }
+ 
+ static void clear_color(VkExec *ex, const p_clear_color *c) {
+@@ -1973,7 +1976,8 @@
+     clear_cond_log(ex, "colour", c->index);
+     if (ex->has_render_cond) ex->render_disabled ? vk_cond_clears_skip++ : vk_cond_clears_run++;
+     if (ex->render_disabled) return;
+-    clear_independent_color(ex, c);
++    if ((c->mask & 0xf) == 0xf && c->index >= 0 && c->index < 8)
++        clear_independent_target(ex, (unsigned)c->index);
+     resolve_rt(ex);
+     if (vk_texture_deferred()) return;
+     int i = c->index;
+@@ -1999,7 +2003,7 @@
+         vkCmdClearColorImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &r);
+         ex->recorded++;
+         clear_target_written(t, &capture);
+-        clear_color_fragment(t, (VkRect2D){{0, 0}, {t->width, t->height}}, t->layers);
++        clear_image_fragment(t, (VkRect2D){{0, 0}, {t->width, t->height}}, t->layers, r.aspectMask);
+         return;
+     }
+     VkClearAttachment a = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = (uint32_t)i};
+@@ -2012,6 +2016,7 @@
+     clear_cond_log(ex, "depth", -1);
+     if (ex->has_render_cond) ex->render_disabled ? vk_cond_clears_skip++ : (vk_cond_clears_run++, vk_cond_depth_run++);
+     if (ex->render_disabled) return;
++    if (c->depth_mask) clear_independent_target(ex, 8);
+     resolve_rt(ex);
+     if (vk_texture_deferred()) return;
+     const VkExecTarget *t = &ex->depth;
+@@ -2034,6 +2039,7 @@
+         vkCmdClearDepthStencilImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
+         ex->recorded++;
+         clear_target_written(t, &capture);
++        clear_image_fragment(t, (VkRect2D){{0, 0}, {t->width, t->height}}, t->layers, r.aspectMask);
+         return;
+     }
+     VkClearAttachment a = {.aspectMask = asp};
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2485,7 +2485,7 @@
+ static int test_current_alias_sample(const GfxBackend *b, pool_t *output_pool, tex_t *source,
+                                      const uint8_t *expected, int mode) {
+     enum { LEFT = 17, RIGHT = 18, SAMPLER = 3, KIND = 2 };
+-    int finite = mode == 4, dynamic = mode == 5;
++    int finite = mode == 4, dynamic = mode == 5 || mode == 19;
+     const int source_width = source->d.width, source_height = source->d.height;
+     const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv, sizeof hdr_fullscreen_spv / sizeof *hdr_fullscreen_spv,
+         "{\"key\":\"current-alias-vs\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
+@@ -2583,9 +2583,10 @@
+     const int mrt_load = mode == 15;
+     int replacement_load = mode == 12 || mode == 13 || mrt_load || dormant_load, fresh_load = mode == 8 || mode == 9;
+     int padded_bound = mode == 14;
+-    int clear_texture = mode >= 11, migrate = mode >= 10;
++    int depth_alias = mode == 18 || mode == 19;
++    int clear_texture = mode >= 11 && mode <= 16, migrate = mode >= 10 && mode <= 16;
+     int mixed_load = fresh_load || replacement_load;
+-    int partial = mode == 2 || fresh_load, rendered = mode == 6 || mode == 7, raster = mode == 7;
++    int partial = mode == 2 || fresh_load, rendered = mode == 6 || mode == 7 || depth_alias, raster = mode == 7;
+     enum { DRAW_X = 65, DRAW_Y = 32, DRAW_W = 31, DRAW_H = 19, DRAW_VALUE = 83,
+            LOAD_WIDTH = 64, LOAD_HEIGHT = 64, LOAD_BYTES = LOAD_WIDTH * LOAD_HEIGHT,
+            LOAD_X = 29, LOAD_Y = 22, LOAD_W = 19, LOAD_H = 13 };
+@@ -2598,13 +2599,13 @@
+     CHECK(b->pool_init(&physical, &physical) && b->pool_init(&imported, &imported), "current alias probe pools");
+     tex_t old, newer;
+     init_tex(&old, &physical, 0, NVN_FORMAT_R8);
+-    init_tex(&newer, &physical, 0, NVN_FORMAT_R32UI);
++    init_tex(&newer, &physical, 0, depth_alias ? NVN_FORMAT_DEPTH32F : NVN_FORMAT_R32UI);
+     old.serial = nvn_new_serial();
+     newer.serial = nvn_new_serial();
+     old.d.width = OLD_WIDTH, old.d.height = padded_bound ? OLD_HEIGHT - 1 : OLD_HEIGHT;
+     const unsigned old_pixels = old.d.width * old.d.height;
+     newer.d.width = partial ? NEW_WIDTH * 2 : NEW_WIDTH;
+-    newer.d.height = partial ? NEW_HEIGHT * 2 : NEW_HEIGHT;
++    newer.d.height = depth_alias ? NEW_HEIGHT - 1 : partial ? NEW_HEIGHT * 2 : NEW_HEIGHT;
+     nvn_tex_layout(&old.d, &old.L);
+     nvn_tex_layout(&newer.d, &newer.L);
+     CHECK(old.mem == newer.mem && newer.L.size < old.L.size && old.L.size <= 0x10000,
+@@ -2630,10 +2631,16 @@
+         memset(previous + y * OLD_WIDTH + DRAW_X, DRAW_VALUE, DRAW_W);
+     for (unsigned i = 0; i < NEW_BYTES; i++) patch[i] = rendered || clear_texture ? (uint8_t)(0xd4c3b2a1u >> ((i % 4) * 8)) :
+         (uint8_t)(140 + (i * 17) % 97);
++    const float depth_value = 0.6875f;
++    if (depth_alias) for (unsigned i = 0; i < NEW_BYTES; i += sizeof depth_value)
++        memcpy(patch + i, &depth_value, sizeof depth_value);
+     CHECK(!nvn_swizzle(&old.d, 0, 0, previous, OLD_WIDTH, guest_bytes), "pack first layout reference");
+-    const NVNcopyRegion new_extent = {partial ? 5 : 0, partial ? 3 : 0, 0, NEW_WIDTH, NEW_HEIGHT, 1};
++    const NVNcopyRegion new_extent = {partial ? 5 : 0, partial ? 3 : 0, 0, NEW_WIDTH,
++                                      depth_alias ? NEW_HEIGHT - 1 : NEW_HEIGHT, 1};
++    const unsigned written_bytes = NEW_WIDTH * 4 * new_extent.height;
++    if (depth_alias) CHECK(newer.L.size > written_bytes, "depth producer includes unmodified physical padding");
+     CHECK(!nvn_texels_box(&newer.d, 0, 0, new_extent.xoffset * 4, new_extent.yoffset, 0, NEW_WIDTH * 4,
+-                         NEW_HEIGHT, guest_bytes, patch, NEW_WIDTH * 4, 0), "pack later box in the same guest bytes");
++                         new_extent.height, guest_bytes, patch, NEW_WIDTH * 4, 0), "pack later box in the same guest bytes");
+     CHECK(!nvn_deswizzle(&old.d, 0, 0, guest_bytes, expected, OLD_WIDTH), "recover expected original-layout pixels");
+     tex_t load = {0};
+     uint8_t load_expected[OLD_BYTES];
+@@ -2723,7 +2730,14 @@
+         next = put(next, OP_SCISSOR, &full, sizeof full);
+     }
+     next = put(next, OP_COPY_T2B, &original, sizeof original);
+-    if (rendered) {
++    if (depth_alias) {
++        const p_set_rt target = {.depth = &newer};
++        const p_scissor scissor = {0, 0, new_extent.width, new_extent.height};
++        const p_clear_ds clear = {.depth = depth_value, .depth_mask = 1};
++        next = put(next, OP_SET_RT, &target, sizeof target);
++        next = put(next, OP_SCISSOR, &scissor, sizeof scissor);
++        next = put(next, OP_CLEAR_DS, &clear, sizeof clear);
++    } else if (rendered) {
+         const p_set_rt target = {.n = 1, .color = {&newer}};
+         p_clear_color clear = {0, 0xf, {0, 0, 0, 0}};
+         const uint32_t value = UINT32_C(0xd4c3b2a1);
+@@ -2816,7 +2830,7 @@
+           "all current receiver pixels match exact retained bytes and actual raster");
+     unsigned changed = 0;
+     for (unsigned i = 0; i < old_pixels; i++) changed += expected[i] != previous[i];
+-    CHECK(changed == NEW_BYTES, "only the strict known later byte subset changed (%u bytes)", changed);
++    CHECK(changed == written_bytes, "only the strict known later byte subset changed (%u bytes)", changed);
+     const VkTexImage *a = vk_texture_get(receiver), *c = vk_texture_get(&newer);
+     CHECK(a && c && a->image && c->image && a->image != c->image && !a->bound && !c->bound,
+           "two actually separate native image placements at the same guest address");
+@@ -2832,7 +2846,15 @@
+                    old.d.width, old.d.height, old_pixels, (unsigned long long)old.L.size);
+         vk_texture_present_release(retained_bound);
+     }
+-    if (mode >= 3 && mode <= 5) {
++    if (depth_alias) {
++        CHECK(c->format == VK_FORMAT_D32_SFLOAT && c->aspect == VK_IMAGE_ASPECT_DEPTH_BIT && c->gpu_owned &&
++              c->height == newer.d.height && c->width == newer.d.width, "actual owned D32 pixels supplied the color alias");
++        printf("probe-vkexec: current image alias mode %d actual full ClearDepthStencil D32 %ux%u VkImage %p, "
++               "%u initialized bytes of %llu physical bytes, %u earlier and %u exact mixed color pixels\n",
++               mode, c->width, c->height, (void *)c->image, written_bytes, (unsigned long long)newer.L.size,
++               old_pixels, old_pixels);
++    }
++    if ((mode >= 3 && mode <= 5) || mode == 19) {
+         int bad = test_current_alias_sample(b, &imported, &old, expected, mode);
+         if (bad) return bad;
+     }
+@@ -2946,7 +2968,7 @@
+     const char *alias_setting = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS");
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+-    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 16);
++    const int current_alias_only = alias_end && !*alias_end && ((current_alias >= 1 && current_alias <= 16) || current_alias == 18 || current_alias == 19);
+     if (current_alias_only) {
+         bad = test_current_image_alias(b, guest, (int)current_alias);
+     } else if (segmented_only) {
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -6879,6 +6879,12 @@
+         format.vk == format.ideal && !format.expand_rgb && !format.astc_bw && !format.astc_bc && !format.depth && !format.stencil;
+ }
+ 
++int vk_texture_alias_depth_clear_candidate(const tex_t *t) {
++    return t && t->d.format == NVN_FORMAT_DEPTH32F && t->d.target == NVN_TEXTURE_TARGET_2D &&
++        t->d.levels == 1 && t->d.samples <= 1 && t->L.size && t->L.size <= VK_TEXTURE_ALIAS_MAX_BYTES &&
++        nvn_gpu_only((uintptr_t)t->mem);
++}
++
+ const VkTexImage *vk_texture_get_alias_transfer_write(const tex_t *t) {
+     // Transfer writes are independent of the old pixels. Only the actually emitted box contributes to
+     // guest contents; a future read that spans other producers must acquire their exact coverage.
+@@ -7738,8 +7744,12 @@
+ }
+ 
+ static int image_alias_exact_layout(const Tex *e, VkTextureAliasLayout *layout) {
+-    return e && e->pub.image && !e->pub.gone && !e->pub.skip &&
+-        e->pub.scale <= 1 && e->pub.samples == 1 && e->pub.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
++    if (!e || !e->pub.image || e->pub.gone || e->pub.skip) return 0;
++    // Buffer transfers of the single D32 aspect use one float per texel, matching the guest D32F words.
++    const int exact_aspect = e->pub.aspect == VK_IMAGE_ASPECT_COLOR_BIT ||
++        (e->pub.aspect == VK_IMAGE_ASPECT_DEPTH_BIT && e->pub.format == VK_FORMAT_D32_SFLOAT &&
++         e->t.d.format == NVN_FORMAT_DEPTH32F);
++    return e->pub.scale <= 1 && e->pub.samples == 1 && exact_aspect &&
+         e->f.vk == e->f.ideal && !e->f.expand_rgb && !e->f.astc_bw && !e->f.astc_bc &&
+         !e->pub.block_views && (e->pub.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+         e->t.L.size && e->t.L.size <= VK_TEXTURE_ALIAS_MAX_BYTES && texture_alias_layout(&e->t.d, &e->pub, layout);
+@@ -7851,8 +7861,8 @@
+     }
+ }
+ 
+-void vk_texture_alias_transfer_written(const tex_t *t, VkImage image, const view_t *view,
+-                                        const NVNcopyRegion *region) {
++static void image_alias_region_written(const tex_t *t, VkImage image, const view_t *view,
++                                       const NVNcopyRegion *region, VkImageAspectFlags aspect) {
+     if (!t || !image || !region || !nvn_gpu_only((uintptr_t)t->mem) || region->xoffset < 0 || region->yoffset < 0 ||
+         region->zoffset || region->width <= 0 || region->height <= 0 || region->depth != 1 ||
+         t->d.target != NVN_TEXTURE_TARGET_2D || t->d.levels != 1 ||
+@@ -7870,7 +7880,7 @@
+         make_key(t, &key);
+         e = nvn_hm_get(&by_key, &key);
+     }
+-    if (e && e->t.serial == t->serial && e->pub.image == image) {
++    if (e && e->t.serial == t->serial && e->pub.image == image && e->pub.aspect == aspect) {
+         if (e->bound_to) {
+             if (!region->xoffset && !region->yoffset && region->width == t->d.width && region->height == t->d.height) {
+                 bound_alias_forget(e);
+@@ -7879,6 +7889,16 @@
+         } else image_alias_note_written(e, region, (uint32_t)pixel, output);
+     }
+     unlock();
++}
++
++void vk_texture_alias_transfer_written(const tex_t *t, VkImage image, const view_t *view,
++                                        const NVNcopyRegion *region) {
++    image_alias_region_written(t, image, view, region, VK_IMAGE_ASPECT_COLOR_BIT);
++}
++
++void vk_texture_alias_depth_clear_written(const tex_t *t, VkImage image, const NVNcopyRegion *region) {
++    if (vk_texture_alias_depth_clear_candidate(t))
++        image_alias_region_written(t, image, NULL, region, VK_IMAGE_ASPECT_DEPTH_BIT);
+ }
+ 
+ enum { IMAGE_ALIAS_MAX_SOURCES = 8 };
+@@ -8301,7 +8321,7 @@
+         .oldLayout = alias->target_hold ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = alias->result.image,
+-        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
++        .subresourceRange = {alias->result.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+     VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &initialize};
+     vkCmdPipelineBarrier2(cb, &dependency);
+@@ -8643,7 +8663,7 @@
+             .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+             .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-            .image = entry->clone, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS,
++            .image = entry->clone, .subresourceRange = {entry->source.aspect, 0, VK_REMAINING_MIP_LEVELS,
+                                                        0, VK_REMAINING_ARRAY_LAYERS}};
+         VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+             .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &initialize};
+--- a/runtime/vk_texture_alias_bytes.h
++++ b/runtime/vk_texture_alias_bytes.h
+@@ -45,7 +45,7 @@
+             VkTextureAliasPlane *plane = &out->planes[out->count++];
+             *plane = (VkTextureAliasPlane){
+                 .copy = {.bufferOffset = aligned,
+-                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1},
++                    .imageSubresource = {image->aspect, lv, layer, 1},
+                     .imageExtent = {w, h, depth}},
+                 .rows = rows, .row_bytes = row_bytes, .slices = depth,
+             };

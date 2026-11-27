@@ -1,0 +1,23 @@
+--- a/tests/resource_core_native_image_check.c
++++ b/tests/resource_core_native_image_check.c
+@@ -851,14 +851,18 @@
+     assert(!rc_registry_native_image_covers_handed(r, 200, &center, 1));
+     OK(rc_registry_write_submit(r, first, 1));
+     assert(rc_registry_native_image_covers_handed(r, 100, &whole, 1));
+-    OK(rc_registry_write_complete(r, first, 0));
++    rc_registry_image_producer_native_completed(r, first, at(3),
++        (RcRegistryImageBinding){100, old.hold});
++    OK(rc_registry_write_complete_effects(r, first, NULL, 0, NULL, 0));
+     assert(rc_registry_native_image_covers_handed(r, 100, &whole, 1));
+     OK(rc_registry_handoff_through(r, at(9)));
+     assert(rc_registry_native_image_covers_handed(r, 200, &center, 1));
+     assert(!rc_registry_native_image_covers_handed(r, 100, &whole, 1));
+     assert(!rc_registry_native_image_covers_handed(r, 200, &whole, 1));
+     OK(rc_registry_write_submit(r, update, 1));
+-    OK(rc_registry_write_complete(r, update, 0));
++    rc_registry_image_producer_native_completed(r, update, at(9),
++        (RcRegistryImageBinding){200, newer.hold});
++    OK(rc_registry_write_complete_effects(r, update, NULL, 0, NULL, 0));
+     assert(rc_registry_native_image_covers_handed(r, 200, &center, 1));
+     rc_registry_destroy(r);
+ 

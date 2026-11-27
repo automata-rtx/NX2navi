@@ -1,0 +1,51 @@
+--- a/tests/resource_writer_check.py
++++ b/tests/resource_writer_check.py
+@@ -200,7 +200,9 @@
+ 
+ int main(void) {
+     test_registry=rc_registry_create((RcRegistryConfig){128,128,16}); assert(test_registry);
+-    draws(); scopes(); shared_manifests(); shaders(); images(); rc_registry_destroy(test_registry);
++    draws(); scopes(); shared_manifests(); shaders(); images();
++    assert(!definite_scopes); // This extracted writer suite has no native projected donor inputs.
++    rc_registry_destroy(test_registry);
+     puts("resource writers: mapping arrival, image and buffer cancellation, visibility, handoff, merge and shader classification passed");
+ }
+ '''
+--- a/tests/ordered_dispatch_preparation_check.py
++++ b/tests/ordered_dispatch_preparation_check.py
+@@ -78,7 +78,7 @@
+ enum { NVN_STAGE_CS, W_PROGRAM, W_PIPELINE, W_INDIRECT, GFX_RES_TEX, GFX_RES_IMG, VK_MUSE_IND };
+ enum Event {
+     E_BARRIER, E_USE, E_PIPE_BIND, E_RESOURCES, E_COPY, E_COPY_BARRIER,
+-    E_DISPATCH, E_INDIRECT, E_WRITES, E_INDIRECT_COUNT, E_INDIRECT_BOUND,
++    E_DISPATCH, E_INDIRECT, E_GPA_PROOF, E_WRITES, E_INDIRECT_COUNT, E_INDIRECT_BOUND,
+ };
+ static const GfxShader old_shader = {7}, later_shader = {9};
+ static const GfxShader *visible_shader;
+@@ -218,8 +218,16 @@
+     return &mark;
+ }
+ static void vk_pass_mark_end(VkCommandBuffer cb, VkPassMark *actual) { assert(cb == active->cb && actual == &mark); }
++// The real GPA table/settlement implementation is covered by gpa_check. Verify the direct emitter passes the
++// exact selected arguments only after the actual dispatch. Indirect emission cannot request this proof.
++static void dispatch_gpa_definite_written(const p_dispatch *payload, const GfxShader *shader,
++                                            VkPipeline pipeline, const VkPipeInfo *info) {
++    assert(payload->x == 2 && payload->y == 3 && payload->z == 5 && shader == &old_shader &&
++           pipeline == compute_pipeline && info == &compute_info && nevents && events[nevents - 1] == E_DISPATCH);
++    record(E_GPA_PROOF);
++}
+ static void storage_images_written(VkExec *ex) {
+-    assert(ex == active && nevents && (events[nevents - 1] == E_DISPATCH || events[nevents - 1] == E_INDIRECT));
++    assert(ex == active && nevents && (events[nevents - 1] == E_GPA_PROOF || events[nevents - 1] == E_INDIRECT));
+     record(E_WRITES);
+ }
+ static void vk_dump_dispatch(VkExec *ex, const GfxShader *shader, VkPipeline pipe, const VkPipeInfo *info,
+@@ -691,7 +699,7 @@
+         assert(dispatch_current==&caller&&visible_shader==&later_shader&&visible_scope!=SCOPE);
+         assert(vk_texture_registration_scope_token()==SCOPE&&vk_texture_registration_publication()==SCOPE);
+         assert(!preparation&&!selections&&!warns&&lookups==(i!=0)&&touches==(i!=0));
+-        static const enum Event direct_order[]={E_BARRIER,E_PIPE_BIND,E_RESOURCES,E_DISPATCH,E_WRITES};
++        static const enum Event direct_order[]={E_BARRIER,E_PIPE_BIND,E_RESOURCES,E_DISPATCH,E_GPA_PROOF,E_WRITES};
+         static const enum Event indirect_order[]={E_BARRIER,E_USE,E_PIPE_BIND,E_RESOURCES,E_COPY,E_COPY_BARRIER,
+             E_INDIRECT,E_WRITES,E_INDIRECT_COUNT,E_INDIRECT_BOUND};
+         if(i)expect(indirect_order,sizeof indirect_order/sizeof indirect_order[0]);

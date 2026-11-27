@@ -1,0 +1,120 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2578,7 +2578,8 @@
+ 
+ static int test_current_image_alias(const GfxBackend *b, uint8_t *guest, int mode) {
+     int canceled_load = mode == 9 || mode == 13;
+-    int replacement_load = mode == 12 || mode == 13, fresh_load = mode == 8 || mode == 9;
++    const int mrt_load = mode == 15;
++    int replacement_load = mode == 12 || mode == 13 || mrt_load, fresh_load = mode == 8 || mode == 9;
+     int padded_bound = mode == 14;
+     int clear_texture = mode >= 11, migrate = mode >= 10;
+     int mixed_load = fresh_load || replacement_load;
+@@ -2728,8 +2729,9 @@
+                                    .c.u = {UINT32_C(0xd4c3b2a1), 0, 0, 0}};
+         next = put(next, OP_CLEAR_TEX, &clear, sizeof clear);
+     } else next = put(next, OP_COPY_B2T, &newer_write, sizeof newer_write);
+-    VkImage old_mixed = VK_NULL_HANDLE;
++    VkImage old_mixed = VK_NULL_HANDLE, peer_image = VK_NULL_HANDLE, depth_image = VK_NULL_HANDLE;
+     VkTexturePresentSource *retained_mixed = NULL;
++    tex_t peer = {0}, depth = {0};
+     if (replacement_load) {
+         CHECK(xf_submit(b, stream, next), "earlier bound image, relocation and later ClearTexture actually complete");
+         const VkTexImage *prior = vk_texture_get(&old);
+@@ -2740,8 +2742,34 @@
+         CHECK(retained_mixed, "retain the actual earlier clone across the next mixed LOAD");
+         next = put(stream, OP_BEGIN, NULL, 0);
+     }
++    if (mrt_load) {
++        init_tex(&peer, &imported, 0x60000, NVN_FORMAT_R8);
++        init_tex(&depth, &imported, 0x70000, NVN_FORMAT_DEPTH32F);
++        peer.serial = nvn_new_serial();
++        depth.serial = nvn_new_serial();
++        peer.d.width = depth.d.width = OLD_WIDTH;
++        peer.d.height = depth.d.height = OLD_HEIGHT;
++        nvn_tex_layout(&peer.d, &peer.L);
++        nvn_tex_layout(&depth.d, &depth.L);
++        CHECK(peer.L.size <= 0x10000 && depth.L.size <= 0x10000, "stock MRT peers occupy real disjoint imported intervals");
++        const p_set_rt peers = {.n = 1, .color = {&peer}, .depth = &depth};
++        const p_clear_color color_seed = {0, 0xf, {67.0f / 255.0f, 0, 0, 1}};
++        const p_clear_ds depth_seed = {0.75f, 1, 0, 0};
++        next = put(next, OP_SET_RT, &peers, sizeof peers);
++        next = put(next, OP_CLEAR_COLOR, &color_seed, sizeof color_seed);
++        next = put(next, OP_CLEAR_DS, &depth_seed, sizeof depth_seed);
++        CHECK(xf_submit(b, stream, next), "actual independent color and depth peers initialized");
++        const VkTexImage *color_owner = vk_texture_get(&peer), *depth_owner = vk_texture_get(&depth);
++        CHECK(color_owner && color_owner->image && depth_owner && depth_owner->image &&
++              color_owner->image != depth_owner->image && depth_owner->aspect == VK_IMAGE_ASPECT_DEPTH_BIT,
++              "MRT peers both have exact native owners");
++        peer_image = color_owner->image;
++        depth_image = depth_owner->image;
++        next = put(stream, OP_BEGIN, NULL, 0);
++    }
+     if (mixed_load) {
+-        const p_set_rt selected = {.n = 1, .color = {replacement_load ? &old : &load}};
++        const p_set_rt selected = {.n = mrt_load ? 2 : 1, .color = {replacement_load ? &old : &load,
++            mrt_load ? &peer : NULL}, .depth = mrt_load ? &depth : NULL};
+         next = put(next, OP_SET_RT, &selected, sizeof selected);
+         p_viewports viewport = {.n = 1};
+         viewport.v[0][2] = replacement_load ? OLD_WIDTH : LOAD_WIDTH;
+@@ -2750,6 +2778,15 @@
+         next = put(next, OP_VIEWPORTS, &viewport, sizeof viewport);
+         const p_scissor scissor = {LOAD_X, LOAD_Y, canceled_load ? 0 : LOAD_W, LOAD_H};
+         next = put(next, OP_SCISSOR, &scissor, sizeof scissor);
++        if (mrt_load) {
++            const chmask_st mask = {.mask = 0xf}; // FS writes color 0. Keep color 1 unchanged.
++            p_bind_state channels = {.kind = 2}, depth_state = {.kind = 5};
++            const ds_st state = {.dt = 1, .dw = 1, .df = NVN_DEPTH_FUNC_ALWAYS};
++            memcpy(channels.bytes, &mask, sizeof mask);
++            memcpy(depth_state.bytes, &state, sizeof state);
++            next = put(next, OP_BIND_STATE, &channels, sizeof channels);
++            next = put(next, OP_BIND_STATE, &depth_state, sizeof depth_state);
++        }
+         const p_bind_program bind = {&pipeline.program, 3};
+         next = put(next, OP_BIND_PROGRAM, &bind, sizeof bind);
+         const p_bind_handles texture = {.stage = NVN_STAGE_FS, .n = 1, .h = {(UINT64_C(3) << 20) | 17}};
+@@ -2761,7 +2798,7 @@
+     CHECK(xf_submit(b, stream, next), "ordered native current-byte alias copy completed");
+     uint64_t written_after, combined_after;
+     vk_texture_alias_probe_counts(&written_after, &combined_after);
+-    CHECK(written_after == writes + 2 - (unsigned)migrate + (unsigned)(raster || mode == 8 || mode == 12) &&
++    CHECK(written_after == writes + 2 - (unsigned)migrate + (unsigned)(raster || mode == 8 || mode == 12 || mrt_load) &&
+           combined_after == combined + 1 + (unsigned)canceled_load,
+           "actual staged renderer producers and one real composed output (actual %llu / %llu)",
+           (unsigned long long)(written_after - writes), (unsigned long long)(combined_after - combined));
+@@ -2793,6 +2830,26 @@
+         if (bad) return bad;
+     }
+     if (raster || mixed_load) b->texture_release(&paint);
++    if (mrt_load) {
++        const VkTexImage *color_owner = vk_texture_get(&peer), *depth_owner = vk_texture_get(&depth);
++        CHECK(color_owner && color_owner->image == peer_image && depth_owner && depth_owner->image == depth_image &&
++              peer_image != a->image && depth_image != a->image, "mixed LOAD keeps both exact disjoint peer images");
++        uint8_t color_pixels[OLD_BYTES];
++        float depth_pixels[OLD_BYTES];
++        b->read_texels(&peer, NULL, &old_extent, color_pixels, OLD_WIDTH, sizeof color_pixels);
++        b->read_texels(&depth, NULL, &old_extent, (uint8_t *)depth_pixels, OLD_WIDTH * sizeof(float), sizeof depth_pixels);
++        for (unsigned y = 0; y < OLD_HEIGHT; y++) for (unsigned x = 0; x < OLD_WIDTH; x++) {
++            const unsigned i = y * OLD_WIDTH + x;
++            const int drawn = x >= LOAD_X && x < LOAD_X + LOAD_W && y >= LOAD_Y && y < LOAD_Y + LOAD_H;
++            CHECK(color_pixels[i] == 67 && depth_pixels[i] == (drawn ? 0.0f : 0.75f),
++                  "disjoint MRT peer at (%u,%u) color %u depth %f", x, y, color_pixels[i], depth_pixels[i]);
++        }
++        printf("probe-vkexec: current image alias mode 15 actual disjoint color %p and depth %p, "
++               "%u unchanged second-color pixels and %d native depth writes\n",
++               (void *)peer_image, (void *)depth_image, OLD_BYTES, LOAD_W * LOAD_H);
++        b->texture_release(&depth);
++        b->texture_release(&peer);
++    }
+     if (replacement_load) {
+         CHECK(canceled_load ? a->image == old_mixed : a->image != old_mixed,
+               "the existing mixed receiver keeps its exact predecessor until a real draw issues");
+@@ -2874,7 +2931,7 @@
+     const char *alias_setting = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS");
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+-    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 14);
++    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 15);
+     if (current_alias_only) {
+         bad = test_current_image_alias(b, guest, (int)current_alias);
+     } else if (segmented_only) {

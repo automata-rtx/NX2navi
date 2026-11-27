@@ -1,0 +1,161 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -1376,6 +1376,58 @@
+ 
+ const VkExecGraphicsPassShape *vk_exec_graphics_pass_shape(const VkExecGraphicsPass *pass) {
+     return &pass->shape;
++}
++
++void vk_exec_atomic_order_trace(const VkExec *ex, const VkExecGraphicsPass *pass, const char *phase) {
++    const RcRegistryPosition read = vk_exec_resource_position();
++    VkExecGraphicsPassShape shape = {.in_pass = ex->in_pass, .pass_ncolor = ex->pass_ncolor,
++        .pass_w = ex->pass_w, .pass_h = ex->pass_h, .pass_layers = ex->pass_layers, .pass_samples = ex->pass_samples,
++        .pass_noatt = ex->pass_noatt, .fbl_mask = ex->fbl_mask, .tonemap_extent = ex->tonemap_extent, .hud_alpha_attachment = ex->hud_alpha_attachment,
++        .depth = ex->depth};
++    memcpy(shape.color, ex->color, sizeof shape.color);
++    const VkExecGraphicsPassShape *selected = pass ? &pass->shape : &shape;
++    const uint32_t raw_temporal = vk_dlaa_graphics_pass_work(ex, selected);
++    const uint32_t actual_hooks = graphics_pass_selected_hooks(ex, selected);
++    rt_log("vk: atomic pass state %s read %llu/%llu cb %p pass serial %u open %d resolved %d cb recorded %d "
++           "targets %#x blocks %#x written %#x feedback layout/dirty/read %#x/%#x/%#x "
++           "extent %ux%u layers %u samples %u color slots %u noatt %d tonemap %ux%u drawn %d HUD %d "
++           "raw temporal %#x current selected hooks %#x NGX %d contact %g swap %p",
++           phase, (unsigned long long)read.scene, (unsigned long long)read.ordinal, (void *)ex->cb,
++           ex->pass_serial, ex->in_pass, ex->rt_resolved, ex->recorded,
++           ex->target_binding_mask, ex->bc_target_mask, ex->bc_written_mask, ex->fbl_mask, ex->fb_dirty, ex->fb_read,
++           ex->pass_w, ex->pass_h, ex->pass_layers, ex->pass_samples, ex->pass_ncolor, ex->pass_noatt,
++           ex->tonemap_extent.width, ex->tonemap_extent.height, ex->tonemap_drawn, ex->hud_alpha_attachment,
++           raw_temporal, actual_hooks, vk_dlaa_available(), (double)vk_contact_strength(), (void *)vk_dlaa_swap_img);
++    if (pass) {
++        const unsigned restrictions = (!selected->in_pass ? 1u : 0u) | (pass->hook_cb ? 2u : 0u) |
++            (pass->barrier_cb ? 4u : 0u) | (selected->tonemap_extent.width ? 8u : 0u) |
++            (selected->tonemap_extent.height ? 16u : 0u) | (selected->hud_alpha_attachment ? 32u : 0u);
++        rt_log("vk: atomic pass receipt %s scene %llu open-shape %d activated %d reopen %d "
++               "hook cb %p serial %u barrier cb %p serial %u originally-open %d recorded-selected %#x "
++               "checks-selected %d observer %p ready-mask %#x",
++               phase, (unsigned long long)pass->fence, selected->in_pass, pass->activated, pass->reopen,
++               (void *)pass->hook_cb, pass->hook_pass, (void *)pass->barrier_cb, pass->barrier_pass,
++               pass->barrier_was_open, pass->selected_hook_work, pass->check_selected_hooks, (void *)pass->observer, restrictions);
++    }
++    const uint32_t live_feedback_count = ex->fbl_mask;
++    for (unsigned i = 0; i < 9; ++i) {
++        const VkExecTarget *live = i == 8 ? &ex->depth : &ex->color[i];
++        const VkExecTarget *t = i == 8 ? &selected->depth : &selected->color[i];
++        if (!live->image && !t->image) continue;
++        const VkTexImage *img = t->img;
++        const VkExecTargetBinding *binding = pass ? &pass->bindings[i] : &ex->target_bindings[i];
++        rt_log("vk: atomic pass attachment %s slot %u image %p live %p object %llu address %#llx format %d guest %d "
++               "aspect %#x level %u layer %u+%u extent %ux%u samples %u view-type %d current-layout feedback %u/%u "
++               "exact %d LOAD seed %p backing extents %u gpu %d raw %d bound %d BC backing %p",
++               phase, i, (void *)t->image, (void *)live->image,
++               (unsigned long long)(t->tex ? t->tex->serial : 0),
++               (unsigned long long)(img ? img->addr : 0), t->format, t->nvn_format, t->aspect, t->level,
++               t->base_layer, t->layers, t->width, t->height, t->samples, t->view_type,
++               (selected->fbl_mask >> i) & 1, (live_feedback_count >> i) & 1,
++               t->exact_snapshot, (void *)binding->load_seed, binding->extent_count,
++               img ? img->gpu_owned : 0, img ? img->preserve_pool_bytes : 0, img ? img->bound : 0, (void *)t->bc_backing);
++    }
++    vk_exec_oq_trace_atomic_order(ex);
+ }
+ 
+ int vk_exec_graphics_pass_current(const VkExec *ex, const VkExecGraphicsPass *pass) {
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -14149,23 +14149,62 @@
+     SelectedStorageWriters *writers = draw ? draw->selected_writers : NULL;
+     if (!writers || (!writers->rmw && !writers->rmw_bitmap) ||
+         draw->opcode == OP_DRAW_MESH_IND) return 1; // The mesh indirect ring orders earlier writes.
++    const int trace = cfg_bool("NX2NAVI_ATOMIC_PASS_TRACE");
+     VkExecGraphicsPass *before = draw->pass;
+     int temporary = ex->in_pass && !before;
+-    if (temporary &&
+-        vk_exec_graphics_pass_capture_seeded(ex, 1, draw->attachment_seeds, &before, NULL) != VK_EXEC_GRAPHICS_PASS_READY) {
+-        if (before) vk_exec_graphics_pass_cancel(&before);
+-        return 0;
++    int initial_result = -1, current_before = -1, allowed = -1;
++    if (trace) vk_exec_atomic_order_trace(ex, before, "entry");
++    if (temporary) {
++        VkExecPreparationFailure failure = {0};
++        initial_result = vk_exec_graphics_pass_capture_seeded(ex, 1, draw->attachment_seeds, &before, trace ? &failure : NULL);
++        if (trace)
++            rt_log("vk: atomic pass first capture opcode %u program %llu temporary %d result %d owner %d reason %d detail %d slot %u",
++                draw->opcode, (unsigned long long)draw->program_serial, temporary, initial_result,
++                failure.owner, failure.reason, failure.detail, failure.slot);
++        if (initial_result != VK_EXEC_GRAPHICS_PASS_READY) {
++            if (trace) vk_exec_atomic_order_trace(ex, before, "first-capture-refused");
++            if (before) vk_exec_graphics_pass_cancel(&before);
++            return 0;
++        }
+     }
+     const int reopened = ex->in_pass;
+-    int ready = !reopened || (before && vk_exec_graphics_pass_current(ex, before) && vk_exec_graphics_pass_reopen_allowed(before));
++    if (reopened && before) {
++        current_before = vk_exec_graphics_pass_current(ex, before);
++        if (current_before) allowed = vk_exec_graphics_pass_reopen_allowed(before);
++    }
++    int ready = !reopened || (current_before > 0 && allowed > 0);
++    if (trace) {
++        rt_log("vk: atomic pass before barrier opcode %u program %llu bitmap %d mesh %d compatibility %d "
++               "open %d first-capture %d current %d allowed %d ready %d",
++            draw->opcode, (unsigned long long)draw->program_serial, !!writers->rmw_bitmap, draw->mesh,
++            draw->compatibility, reopened, initial_result, current_before, allowed, ready);
++        vk_exec_atomic_order_trace(ex, before, "before-barrier");
++    }
+     if (ready && reopened) vk_exec_pass_end(ex);
+-    ready = ready && !ex->in_pass && (writers->rmw_bitmap ? vk_mem_native_rmw_bitmap_order(writers->rmw_bitmap, ex->cb)
+-                                                          : vk_mem_native_rmw_word_order(writers->rmw, ex->cb));
++    int ordered = -1;
++    if (ready && !ex->in_pass)
++        ordered = writers->rmw_bitmap ? vk_mem_native_rmw_bitmap_order(writers->rmw_bitmap, ex->cb)
++                                     : vk_mem_native_rmw_word_order(writers->rmw, ex->cb);
++    ready = ordered > 0;
++    if (trace)
++        rt_log("vk: atomic pass barrier outcome open-after-store %d recorder-called %d recorder-result %d",
++            ex->in_pass, ordered >= 0, ordered);
+     if (ready) ex->recorded++;
+     if (ready && reopened) {
+         VkExecGraphicsPass *after = NULL;
+-        ready = vk_exec_graphics_pass_capture_seeded(ex, 1, draw->attachment_seeds, &after, NULL) == VK_EXEC_GRAPHICS_PASS_READY &&
+-            after && vk_exec_graphics_pass_current(ex, after) && vk_exec_graphics_pass_reopen_match(before, after);
++        VkExecPreparationFailure failure = {0};
++        int capture = vk_exec_graphics_pass_capture_seeded(ex, 1, draw->attachment_seeds, &after, trace ? &failure : NULL);
++        int current = -1, match = -1;
++        if (capture == VK_EXEC_GRAPHICS_PASS_READY && after) {
++            current = vk_exec_graphics_pass_current(ex, after);
++            if (current) match = vk_exec_graphics_pass_reopen_match(before, after);
++        }
++        ready = match > 0;
++        if (trace) {
++            rt_log("vk: atomic pass after capture result %d owner %d reason %d detail %d slot %u open %d current %d match %d",
++                capture, failure.owner, failure.reason, failure.detail, failure.slot, ex->in_pass, current, match);
++            vk_exec_atomic_order_trace(ex, after, "after-capture");
++        }
+         if (ready && !temporary) {
+             vk_exec_graphics_pass_cancel(&draw->pass);
+             draw->pass = after;
+--- a/runtime/vk_exec_xfer.c
++++ b/runtime/vk_exec_xfer.c
+@@ -562,6 +562,12 @@
+ }
+ 
+ void vk_exec_oq_pass_end(VkExec *ex) { oq_close(ex); }
++void vk_exec_oq_trace_atomic_order(const VkExec *ex) {
++    rt_log("vk: atomic pass real query open-slot %d counting %d closed-segments %u state %d "
++           "keep %d report %d lost %d pass serial %u",
++           oq_open, oq_counting, oq_nseg, oq_state, oq_keep, oq_reported, oq_lost, ex->pass_serial);
++}
++
+ 
+ static void oq_batch_drop(void);   // the results kept by the completion thread (oq_take)
+ 
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -800,6 +800,8 @@
+ // when counting and none is active), and the open pass about to end (ends the active query).
+ void vk_exec_oq_draw(VkExec *ex);
+ void vk_exec_oq_pass_end(VkExec *ex);
++void vk_exec_oq_trace_atomic_order(const VkExec *);
++void vk_exec_atomic_order_trace(const VkExec *, const VkExecGraphicsPass *, const char *);
+ 
+ // Declaration runs in logical stream order, before parallel consumers. The opaque owner outlives retries; emitted
+ // effects transfer their obligations to actual completion/cancellation owners before this preparation ref is freed.

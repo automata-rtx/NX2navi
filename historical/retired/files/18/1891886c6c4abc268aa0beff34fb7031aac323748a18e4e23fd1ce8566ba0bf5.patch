@@ -1,0 +1,841 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -498,6 +498,8 @@
+ // Pin the exact selected native argument, and check the narrow logical range before using it again.
+ VkMemSpanCapture *vk_mem_span_capture(uint64_t address, uint64_t size, const VkMemSpan *selected);
+ int vk_mem_span_capture_current(const VkMemSpanCapture *, const VkMemSpan *selected);
++// The caller already owns this capture. Another owner can retain the same mapping/provider across a defer.
++VkMemSpanCapture *vk_mem_span_capture_retain(VkMemSpanCapture *);
+ void vk_mem_span_capture_release(VkMemSpanCapture **);
+ // Select an exact established native input. Optional mirror creation stays in compatibility.
+ RcRegistryResult vk_mem_span_native_input(uint64_t address, uint64_t size, int clamp, VkMemSpan *,
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -3927,7 +3927,8 @@
+ typedef struct {
+     uintptr_t shader, pipeline, info;
+     VkMemSpanCapture *argument;
+-    int selected;
++    VkMemSpan argument_span;
++    int selected, native_argument;
+ } GpaDispatchBinding;
+ 
+ typedef struct {
+@@ -3939,7 +3940,7 @@
+     const GpaDispatchBinding *prior_dispatch;
+     GpaDispatchBinding dispatch;
+     uint64_t indirect_address;
+-    VkMemSpan indirect;
++    VkMemSpanCapture *borrowed_argument;
+     int binding_recorded;
+     int compute, binding_checked;
+     RcRegistryPosition provisional_read;
+@@ -3989,20 +3990,22 @@
+ }
+ 
+ static int gpa_dispatch_same(const GpaDispatchBinding *expected, const GpaDispatchBinding *current,
+-                             const VkMemSpan *indirect) {
++                             const VkMemSpan *indirect, VkMemSpanCapture *argument) {
+     return expected->shader == current->shader && expected->pipeline == current->pipeline &&
+            expected->info == current->info && expected->selected == current->selected &&
+-           !!indirect == !!expected->argument &&
++           expected->native_argument == current->native_argument && !!indirect == !!expected->argument &&
++           (!argument || expected->argument == argument) &&
+            (!indirect || vk_mem_span_capture_current(expected->argument, indirect));
+ }
+ 
+ int vk_exec_gpa_dispatch_binding(VkExec *ex, const GfxShader *shader, VkPipeline pipeline, const VkPipeInfo *info,
+-                                 uint64_t indirect_address, const VkMemSpan *indirect, int repeatable, int selected) {
++                                 uint64_t indirect_address, const VkMemSpan *indirect, VkMemSpanCapture *argument,
++                                 int repeatable, int selected) {
+     GpaReadPreparation *prepare = gpa_read_preparation;
+     if (!prepare || prepare->ex != ex || !prepare->compute) return 1;
+     GpaDispatchBinding binding = {.shader = (uintptr_t)shader, .pipeline = (uintptr_t)pipeline,
+-        .info = (uintptr_t)info, .selected = selected};
+-    if (prepare->prior_dispatch && !gpa_dispatch_same(prepare->prior_dispatch, &binding, indirect)) {
++        .info = (uintptr_t)info, .selected = selected, .native_argument = argument != NULL};
++    if (prepare->prior_dispatch && !gpa_dispatch_same(prepare->prior_dispatch, &binding, indirect, argument)) {
+         rt_log("vk: ordered GPA retry changed the native dispatch input provider");
+         __atomic_store_n(&recording_failed, RECORDING_RESOURCE_UNAVAILABLE, __ATOMIC_RELEASE);
+         return 0;
+@@ -4011,7 +4014,8 @@
+     if (repeatable) {
+         prepare->dispatch = binding;
+         prepare->indirect_address = indirect_address;
+-        if (indirect) prepare->indirect = *indirect;
++        prepare->borrowed_argument = argument;
++        if (indirect) prepare->dispatch.argument_span = *indirect;
+         prepare->binding_recorded = ex->recorded;
+     }
+     return 1;
+@@ -4045,9 +4049,15 @@
+     }
+     VkGpaPrefixRequest request = {.guard = guard, .producer = producer, .read = read, .source = source};
+     if (!vk_gpa_write_prefix_ready(&request)) return 0;
+-    if (prepare->indirect.buffer) {
+-        prepare->dispatch.argument = vk_mem_span_capture(prepare->indirect_address, sizeof(VkDispatchIndirectCommand),
+-                                                         &prepare->indirect);
++    VkMemSpan *argument_span = &prepare->dispatch.argument_span;
++    if (argument_span->buffer) {
++        if (prepare->borrowed_argument) {
++            if (vk_mem_span_capture_current(prepare->borrowed_argument, argument_span))
++                prepare->dispatch.argument = vk_mem_span_capture_retain(prepare->borrowed_argument);
++        } else {
++            prepare->dispatch.argument = vk_mem_span_capture(prepare->indirect_address, sizeof(VkDispatchIndirectCommand),
++                                                             argument_span);
++        }
+         if (!prepare->dispatch.argument) {
+             rt_log("vk: ordered GPA read %llu/%llu could not retain its native indirect argument",
+                    (unsigned long long)read.scene, (unsigned long long)read.ordinal);
+@@ -4492,7 +4502,7 @@
+ }
+ 
+ static VkExecDispatchResult prepare_ordered_dispatch(VkExec *ex, const op_hdr *h, VkExecDispatch *dispatch,
+-                                                     RcRegistryPosition *attempted) {
++    RcRegistryPosition *attempted, const VkMemSpan *retry_span, VkMemSpanCapture *retry_capture) {
+     if (vk_sync_stopping() || vk_device_is_lost()) return -1;
+     if (ex->resource_next >= (UINT64_MAX - 1) / 2) rt_fatal("vk: dispatch input identity exhausted");
+ 
+@@ -4501,7 +4511,7 @@
+     RcRegistryPosition input = vk_exec_resource_position();
+     if (rc_registry_declare_through(rc_registry_runtime(), input) != RC_REGISTRY_OK)
+         rt_fatal("vk: dispatch input prefix could not be sealed");
+-    VkExecDispatchResult selected = vk_exec_dispatch_select(ex, h->op, nvn_op_payload(h), dispatch);
++    VkExecDispatchResult selected = vk_exec_dispatch_select(ex, h->op, nvn_op_payload(h), retry_span, retry_capture, dispatch);
+     ex->resource_op = 0;
+     if (selected != VK_EXEC_DISPATCH_NATIVE) return selected;
+ 
+@@ -4640,8 +4650,11 @@
+             size_t size = h->op == OP_DISPATCH ? sizeof(p_dispatch) : sizeof(p_dispatch_ind);
+             if (h->size < sizeof *h + size || (step && (step->opcode != h->op || step->ops != 1)))
+                 rt_fatal("vk: malformed ordered dispatch step");
+-            exact_dispatch = prepare_ordered_dispatch(ex, h, &dispatch, &gpa_attempted);
+             RcRegistryPosition next = {ex->fence, (ex->resource_next + 1) * 2};
++            int retry_native = gpa_retry_dispatch.native_argument && !rc_registry_position_compare(next, gpa_attempted);
++            exact_dispatch = prepare_ordered_dispatch(ex, h, &dispatch, &gpa_attempted,
++                retry_native ? &gpa_retry_dispatch.argument_span : NULL,
++                retry_native ? gpa_retry_dispatch.argument : NULL);
+             if (gpa_retry_dispatch.shader && !rc_registry_position_compare(next, gpa_attempted) &&
+                 exact_dispatch != (gpa_retry_dispatch.selected ? VK_EXEC_DISPATCH_NATIVE : VK_EXEC_DISPATCH_COMPAT)) {
+                 rt_log("vk: ordered GPA retry changed the native dispatch selection");
+@@ -4679,7 +4692,7 @@
+         default: {
+             VkExecGraphicsDraw *prior_graphics = vk_exec_graphics_draw_enter(graphics);
+             void *effect;
+-            const VkExecDispatch *prior_dispatch = NULL;
++            VkExecDispatch *prior_dispatch = NULL;
+             if (exact_dispatch == VK_EXEC_DISPATCH_NATIVE || exact_dispatch == VK_EXEC_DISPATCH_NOOP) {
+                 if (exact_dispatch == VK_EXEC_DISPATCH_NATIVE) {
+                     uint64_t prior_op = ex->resource_op;
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -234,6 +234,7 @@
+     struct VkExecPoolGrant *pool_grant;
+     VkMemSpan indirect;
+     VkMemSpanCapture *indirect_hold;
++    int indirect_native;
+ } VkExecDispatch;
+ 
+ typedef enum {
+@@ -249,9 +250,10 @@
+ } VkExecDispatchEffectResult;
+ 
+ // COMPAT is selected before any immutable dispatch promise. NATIVE transfers its image receipt only after Ready.
+-VkExecDispatchResult vk_exec_dispatch_select(VkExec *ex, uint32_t opcode, const void *payload, VkExecDispatch *dispatch);
++VkExecDispatchResult vk_exec_dispatch_select(VkExec *ex, uint32_t opcode, const void *payload,
++    const VkMemSpan *retry_span, VkMemSpanCapture *retry_capture, VkExecDispatch *dispatch);
+ void vk_exec_dispatch_cancel(VkExecDispatch *dispatch);
+-const VkExecDispatch *vk_exec_dispatch_enter(const VkExecDispatch *dispatch);
++VkExecDispatch *vk_exec_dispatch_enter(VkExecDispatch *dispatch);
+ void vk_exec_dispatch_validate(const VkExec *ex, VkExecDispatch *dispatch, uint32_t opcode, const void *payload);
+ VkExecDispatchEffectResult vk_exec_dispatch_effect_prepare(VkExec *ex, uint32_t opcode, const void *payload,
+                                                     const GfxShader **selected, VkExecDispatchImages **out);
+@@ -702,7 +704,8 @@
+ void vk_exec_gpa_sample_cancel(VkExecGpaSampleScope *);
+ // Both exact and compatible selection can reach the actual native dispatch binder. A partly recorded helper cannot park.
+ int vk_exec_gpa_dispatch_binding(VkExec *, const GfxShader *, VkPipeline, const VkPipeInfo *,
+-                                 uint64_t indirect_address, const VkMemSpan *indirect, int repeatable, int selected);
++                                 uint64_t indirect_address, const VkMemSpan *indirect, VkMemSpanCapture *argument,
++                                 int repeatable, int selected);
+ int vk_exec_gpa_dispatch_retrying(const VkExec *);
+ int vk_exec_effects_unrecorded(const void *effect);
+ void vk_exec_draw_cancel_unrecorded(VkExec *);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -119,7 +119,7 @@
+ 
+ typedef struct EffectDeclaration EffectDeclaration;
+ static _Thread_local EffectDeclaration *effect_current;
+-static _Thread_local const VkExecDispatch *dispatch_current;
++static _Thread_local VkExecDispatch *dispatch_current;
+ static const GfxShader *effect_selected_shader(VkExec *,int);
+ static int effect_uniform_descriptor(VkExec *,int,int,VkDescriptorBufferInfo *);
+ static int effect_storage_descriptor(VkExec *,int,const GfxShaderRes *,int,VkDescriptorBufferInfo *);
+@@ -6338,13 +6338,14 @@
+ typedef struct {
+     VkMemSpanCapture *capture;
+     VkMemSpan selected;
++    int owned;
+ } TwinIndirectReceipt;
+ 
+ static _Thread_local TwinIndirectReceipt *twin_indirect;
+ 
+ static void twin_indirect_end(TwinIndirectReceipt *receipt) {
+     if (twin_indirect == receipt) twin_indirect = NULL;
+-    vk_mem_span_capture_release(&receipt->capture);
++    if (receipt->owned) vk_mem_span_capture_release(&receipt->capture);
+ }
+ 
+ static _Thread_local TwinPlan **twin_capture;
+@@ -12816,7 +12817,7 @@
+     int repeatable = !specialized && before_flat == ex->recorded;
+     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+     cx->c0_dim[0] = (uint32_t)d->x, cx->c0_dim[1] = (uint32_t)d->y, cx->c0_dim[2] = (uint32_t)d->z;
+-    if (!vk_exec_gpa_dispatch_binding(ex, cs, p, info, 0, NULL, repeatable, dispatch_current != NULL)) return;
++    if (!vk_exec_gpa_dispatch_binding(ex, cs, p, info, 0, NULL, NULL, repeatable, dispatch_current != NULL)) return;
+     twin_dispatch = 1;
+     uint64_t bt = bt_now();
+     int bound = dispatch_bind_selected_resources(ex, OP_DISPATCH, cs, info);
+@@ -12842,15 +12843,23 @@
+     int flat_stage = NVN_STAGE_CS;
+     if (!flat3d_preflight(ex, &cs, &flat_stage, 1)) return;
+     int repeatable = !specialized && before_flat == ex->recorded;
+-    VK_MEM_USE(ip);
++    int exact = dispatch_current && dispatch_current->indirect_native;
++    VkMemSpanCapture *argument = exact ? dispatch_current->indirect_hold : NULL;
++    if (exact) {
++        if (!vk_mem_span_record_input(argument, &ip)) {
++            vk_exec_required_graphics_unavailable(ex, OP_DISPATCH_IND, "retained dispatch argument mapping changed");
++            return;
++        }
++    } else VK_MEM_USE(ip);
+     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+     cx->c0_dim[0] = cx->c0_dim[1] = cx->c0_dim[2] = 0;
+     cx->B.c0_valid[2] = 0;   // a fresh c0 range: the copy below must not change one an earlier dispatch reads
+-    if (!vk_exec_gpa_dispatch_binding(ex, cs, p, info, d->ind, &ip, repeatable, dispatch_current != NULL)) return;
++    if (!vk_exec_gpa_dispatch_binding(ex, cs, p, info, d->ind, &ip, argument, repeatable, dispatch_current != NULL)) return;
+     TwinIndirectReceipt indirect __attribute__((cleanup(twin_indirect_end))) = {0};
+     if (twin_may_bind(info)) {
+         indirect.selected = ip;
+-        indirect.capture = vk_mem_span_capture(d->ind, sizeof(VkDispatchIndirectCommand), &ip);
++        indirect.capture = exact ? argument : vk_mem_span_capture(d->ind, sizeof(VkDispatchIndirectCommand), &ip);
++        indirect.owned = !exact;
+         twin_indirect = &indirect;
+     }
+     twin_dispatch = 1;
+@@ -12860,6 +12869,13 @@
+     vk_exec_frame.bind_calls++;
+     twin_dispatch = 0;
+     if (!bound) return;
++    if (argument) {
++        if (!vk_mem_span_capture_current(argument, &ip)) {
++            vk_exec_required_graphics_unavailable(ex, OP_DISPATCH_IND, "retained dispatch argument changed during binding");
++            return;
++        }
++        vk_exec_record_native_input_provider(ex, &dispatch_current->indirect_hold);
++    }
+     if (cx->B.c0_valid[2]) {   // the shader binds c0
+         // NVN2 programs read the group counts from c0 byte 0 (c0_info); at 0x200 their bank holds pushed constants
+         // or the driver's tables, which the copy would overwrite
+@@ -12884,8 +12900,8 @@
+     if (vk_dump_armed) vk_dump_dispatch(ex, cs, p, info, &(p_dispatch){0, 0, 0, d->caller});
+ }
+ 
+-const VkExecDispatch *vk_exec_dispatch_enter(const VkExecDispatch *dispatch) {
+-    const VkExecDispatch *previous = dispatch_current;
++VkExecDispatch *vk_exec_dispatch_enter(VkExecDispatch *dispatch) {
++    VkExecDispatch *previous = dispatch_current;
+     dispatch_current = dispatch;
+     return previous;
+ }
+@@ -12938,16 +12954,18 @@
+     }
+     if (opcode == OP_DISPATCH_IND) {
+         const p_dispatch_ind *d = payload;
+-        VkMemSpan actual;
+-        if (!dispatch->indirect_hold || !vk_mem_resolve(d->ind, sizeof(VkDispatchIndirectCommand), &actual) ||
+-            !vk_mem_span_capture_current(dispatch->indirect_hold, &actual) ||
+-            actual.buffer != dispatch->indirect.buffer || actual.offset != dispatch->indirect.offset) {
++        VkMemSpan actual = dispatch->indirect;
++        int current = (dispatch->indirect_native || vk_mem_resolve(d->ind, sizeof(VkDispatchIndirectCommand), &actual)) &&
++            vk_mem_span_capture_current(dispatch->indirect_hold, &actual);
++        if (!current) {
+             vk_exec_dispatch_cancel(dispatch);
+             rt_fatal("vk: indirect dispatch arguments at %#llx changed after pipeline preparation",
+                      (unsigned long long)d->ind);
+         }
+-        vk_completion_add_owned(ex->fence, graphics_argument_release, graphics_argument_cancel, dispatch->indirect_hold);
+-        dispatch->indirect_hold = NULL;
++        if (!dispatch->indirect_native) {
++            vk_completion_add_owned(ex->fence, graphics_argument_release, graphics_argument_cancel, dispatch->indirect_hold);
++            dispatch->indirect_hold = NULL;
++        }
+     }
+ }
+ 
+@@ -12961,7 +12979,7 @@
+ }
+ 
+ VkExecDispatchResult vk_exec_dispatch_select(VkExec *ex, uint32_t opcode, const void *payload,
+-                                              VkExecDispatch *dispatch) {
++    const VkMemSpan *retry_span, VkMemSpanCapture *retry_capture, VkExecDispatch *dispatch) {
+     *dispatch = (VkExecDispatch){0};
+     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed())
+         return VK_EXEC_DISPATCH_STOPPED;
+@@ -12973,8 +12991,6 @@
+         warn_once(W_PROGRAM, "a dispatch without a bound program is skipped");
+         return VK_EXEC_DISPATCH_NOOP;
+     }
+-    VkMemSpan span = {0};
+-    if (opcode == OP_DISPATCH_IND && !dispatch_indirect_span(payload, &span, 1)) return VK_EXEC_DISPATCH_NOOP;
+     // SMAA composition can fall through to the guest shader after checking replacement inputs.
+     // Keep the complete compatibility path for that family and for the named tensor stand-in.
+     if ((vk_aa_mode() != VK_AA_GAME && vk_aa_role(cs_guest_hash(ex->prog)) != VK_AA_ROLE_NONE) || !native_tensor(ex))
+@@ -12986,9 +13002,32 @@
+     uint64_t registration = vk_texture_registration_publication();
+     const GfxShader *shader = NULL;
+     VkMemSpanCapture *hold = NULL;
++    VkMemSpan span = {0};
++    int native_argument = 0;
+     if (opcode == OP_DISPATCH_IND) {
+         const p_dispatch_ind *d = payload;
+-        hold = vk_mem_span_capture(d->ind, sizeof(VkDispatchIndirectCommand), &span);
++        uint64_t size = sizeof(VkDispatchIndirectCommand);
++        if (retry_capture) {
++            span = *retry_span;
++            if (vk_mem_span_capture_current(retry_capture, &span))
++                hold = vk_mem_span_capture_retain(retry_capture);
++            native_argument = 1;
++        } else {
++            RcRegistryResult retained = vk_mem_span_native_input(d->ind, size, 0, &span, &hold);
++            if (retained == RC_REGISTRY_OK) {
++                native_argument = 1;
++                if (span.offset % 4) {
++                    vk_mem_span_capture_release(&hold);
++                    warn_once(W_INDIRECT, "indirect dispatch arguments at %#llx are not aligned: skipped",
++                              (unsigned long long)d->ind);
++                    return VK_EXEC_DISPATCH_NOOP;
++                }
++            } else if (retained == RC_REGISTRY_UNSUPPORTED || !d->ind) {
++                // Cold/due mirrors and other unsupported providers select compatibility before any native promise.
++                if (!dispatch_indirect_span(d, &span, 1)) return VK_EXEC_DISPATCH_NOOP;
++                hold = vk_mem_span_capture(d->ind, size, &span);
++            }
++        }
+         if (!hold) {
+             vk_exec_required_graphics_unavailable(ex, opcode, "indirect compute argument mapping could not be retained");
+             return VK_EXEC_DISPATCH_STOPPED;
+@@ -13012,7 +13051,8 @@
+     }
+     *dispatch = (VkExecDispatch){.shader = shader, .program = program, .program_serial = serial,
+         .registration = registration, .opcode = opcode, .payload = payload, .selection = images,
+-        .indirect = span, .indirect_hold = hold, .read_position = vk_exec_resource_position()};
++        .indirect = span, .indirect_hold = hold, .indirect_native = native_argument,
++        .read_position = vk_exec_resource_position()};
+     if (!rc_registry_position_valid(dispatch->read_position) || !dispatch_read_current(ex, dispatch)) {
+         vk_exec_dispatch_cancel(dispatch);
+         return VK_EXEC_DISPATCH_COMPAT;
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -743,7 +743,7 @@
+     VkMemSpan selected;
+     uint64_t address, size, mirror_incarnation, import_mirror_scene;
+     int native_input, input_recorded;
+-    uint32_t device_count;
++    uint32_t references, device_count;
+     RcInterval *device_intervals;
+     RcInterval device_single;
+ };
+@@ -823,6 +823,7 @@
+     if (!capture) { *result = RC_REGISTRY_CAPACITY; return NULL; }
+     capture->address = address;
+     capture->size = size;
++    capture->references = 1;
+     capture->selected = *selected;
+     capture->native_input = native_input;
+     plat_mutex_lock_shared(&pool_lock);
+@@ -952,19 +953,35 @@
+     free(capture);
+ }
+ 
++VkMemSpanCapture *vk_mem_span_capture_retain(VkMemSpanCapture *capture) {
++    if (capture && __atomic_add_fetch(&capture->references, 1, __ATOMIC_RELAXED) == 0)
++        rt_fatal("vk: native span capture reference exhausted");
++    return capture;
++}
++
+ void vk_mem_span_capture_release(VkMemSpanCapture **owned) {
+     if (!owned || !*owned) return;
+     VkMemSpanCapture *capture = *owned;
+     *owned = NULL;
+-    span_capture_dispose(capture, 0);
++    if (__atomic_sub_fetch(&capture->references, 1, __ATOMIC_ACQ_REL) == 0)
++        span_capture_dispose(capture, 0);
+ }
+ 
+ VkMemInputProvider vk_mem_span_take_input_provider(VkMemSpanCapture **owned) {
+     if (!owned || !*owned || !(*owned)->input_recorded) return (VkMemInputProvider){0};
+     VkMemSpanCapture *capture = *owned;
+-    *owned = NULL;
+     VkMemInputProvider provider = {capture->provider, capture->mirror_incarnation};
+-    span_capture_dispose(capture, 1);
++    if (__atomic_load_n(&capture->references, __ATOMIC_ACQUIRE) == 1) {
++        *owned = NULL;
++        span_capture_dispose(capture, 1);
++    } else {
++        // The shared mapping and mirror remain held by the capture. The scene needs an independent physical pin.
++        pool_native_acquire(provider.pool);
++        if (provider.mirror_incarnation &&
++            __atomic_add_fetch(&capture->provider->mirror_input_refs, 1, __ATOMIC_RELAXED) == 0)
++            rt_fatal("vk: mirror input reference exhausted");
++        vk_mem_span_capture_release(owned);
++    }
+     return provider;
+ }
+ 
+--- a/tests/indirect_span_capture_check.py
++++ b/tests/indirect_span_capture_check.py
+@@ -5,7 +5,7 @@
+ import tempfile
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+-source = (ROOT / "runtime/vk_memory.c").read_text()
++source = (ROOT / "runtime/vk_memory.c").read_text()
+ device = source.index("static int pool_device_span(")
+ device_end = source.index("\n}", device) + 2
+ mirror = source.index("static int span_record_mirror_input(",source.index("static void mem_use_locked("))
+@@ -17,7 +17,7 @@
+ sync = (ROOT / "runtime/vk_sync.c").read_text()
+ publish_safe = sync.index("int vk_sync_mirror_publication_safe(")
+ publish_safe_end = sync.index("\n}", publish_safe) + 2
+-exec_source = (ROOT / "runtime/vk_exec.c").read_text()
++exec_source = (ROOT / "runtime/vk_exec.c").read_text()
+ mirror_policy = exec_source.index("VkMemMirrorInputPolicy vk_exec_mirror_input_policy(")
+ mirror_policy_end = exec_source.index("\n}", mirror_policy) + 2
+ begin = source.index("struct VkMemSpanCapture {")
+@@ -33,7 +33,7 @@
+ host_write = (ROOT / "runtime/resource_host_write.c").read_text()
+ slice_start = host_write.index("uint32_t resource_host_interval_slice(")
+ slice_end = host_write.index("\n}", slice_start) + 2
+-draw = (ROOT / "runtime/vk_exec_draw.c").read_text()
++draw = (ROOT / "runtime/vk_exec_draw.c").read_text()
+ motion = draw.index("static uint32_t mo_vertex_buffers(")
+ motion_end = draw.index("\n}", motion) + 2
+ vertices = draw.index("typedef struct {\n    NVNbufferRange input;")
+@@ -149,7 +149,7 @@
+     const PoolRec *r=index->buf;
+     return r&&address>=r->lo&&address-r->lo<=r->size&&size<=r->size-(address-r->lo)?index:NULL;
+ }
+-static void pool_native_acquire(PoolRec *r){assert(held&&r->refs);r->refs++;}
++static void pool_native_acquire(PoolRec *r){assert(r->refs);r->refs++;}
+ static void destroy_rec(VkCtx *c,PoolRec *r){assert(!c&&!held&&r->refs);r->refs--;}
+ typedef enum {
+     VK_EXEC_HOST_INPUT_READY,
+@@ -240,6 +240,9 @@
+     int vb_valid;
+ } CbState;
+ typedef struct {CbState B;} DrawCtx;
++static DrawCtx global_draw;
++static DrawCtx *dc=&global_draw;
++static uint64_t vk_exec_recording_fence(void){return recording_scene;}
+ typedef struct {
+     VkMemInputProvider *input_providers;
+     int ninput_providers,cinput_providers;
+@@ -294,7 +297,7 @@
+ #define vkCmdBindVertexBuffers2 record_vertex_binding
+ static void record_vertex_binding(VkCommandBuffer cb,uint32_t first,uint32_t count,const VkBuffer *buffers,
+                                   const VkDeviceSize *offsets,const VkDeviceSize *sizes,const VkDeviceSize *strides){
+-    assert(!cb&&!first&&count==17&&offsets&&!strides);
++    assert(cb==(VkCommandBuffer)(uintptr_t)5&&!first&&count==17&&offsets&&!strides);
+     memcpy(last_buffers,buffers,sizeof last_buffers);
+     memcpy(last_sizes,sizes,sizeof last_sizes);
+ }
+@@ -433,7 +436,8 @@
+ static void vertex_bindings(uint64_t address, uint64_t page, PoolRec *window, PoolRec *physical) {
+     VkPipeInfo info={.vs_inputs=7}; // 2 used usable attrs share slot 2, 1 fixed input has no usable format.
+     DrawCtx context={0};
+-    VkExec ex={.dc=&context,.fence=11};
++    VkExec ex={.dc=&context,.fence=11,.cb=(VkCommandBuffer)(uintptr_t)5};
++    recording_scene=ex.fence;
+     va_st a={.fmt=1,.stream=2};
+     memcpy(&ex.pipe.vattr[0],&a,sizeof a);
+     memcpy(&ex.pipe.vattr[1],&a,sizeof a);
+@@ -600,7 +604,17 @@
+     ++msub;optional_ready=1;
+     assert(vk_mem_span_prepare_native_input(args,size,1,VK_MEM_MIRROR_PREPARE,&exact,&direct)==RC_REGISTRY_OK);
+     assert(exact.buffer==imported.mbuf&&optional_attempts==2&&optional_installs==1&&imported.mirror_input_refs==1);
+-    vk_mem_span_capture_release(&direct);
++    VkMemSpanCapture *parked=vk_mem_span_capture_retain(direct);
++    assert(parked==direct && imported.mirror_input_refs==1 && imported.refs==2);
++    shared=1;
++    assert(vk_mem_span_record_input(direct,&exact));
++    VkMemInputProvider recorded=vk_mem_span_take_input_provider(&direct);
++    assert(recorded.pool==&imported && !direct && imported.mirror_input_refs==2 && imported.refs==3);
++    assert(vk_mem_span_capture_current(parked,&exact));
++    vk_mem_span_capture_release(&parked);
++    assert(imported.mirror_input_refs==1 && imported.refs==2);
++    vk_mem_input_provider_release(recorded);
++    assert(!imported.mirror_input_refs && imported.refs==1);
+     shared=1;vk_mirror_on=0;
+     assert(vk_mem_span_native_input(args,size,1,&exact,&direct)==RC_REGISTRY_OK);
+     assert(exact.buffer==imported.buf&&exact.avail==size);
+--- a/tests/ordered_dispatch_preparation_check.py
++++ b/tests/ordered_dispatch_preparation_check.py
+@@ -51,6 +51,7 @@
+ typedef struct { VkBuffer buffer; VkDeviceSize offset; int cls; } VkMemSpan;
+ typedef struct { uint64_t scene,ordinal; } RcRegistryPosition;
+ typedef struct VkMemSpanCapture { VkMemSpan span; unsigned mapping; } VkMemSpanCapture;
++typedef enum { RC_REGISTRY_OK, RC_REGISTRY_UNSUPPORTED } RcRegistryResult;
+ typedef struct VkExecPoolGrant { int held; } VkExecPoolGrant;
+ typedef struct { const VkPipeInfo *info; VkExecPoolGrant *grant; uint32_t opcode; } VkExecPoolBindScope;
+ typedef struct VkExecGpaSampleScope { int owned; } VkExecGpaSampleScope;
+@@ -81,6 +82,9 @@
+ static VkPipeInfo compute_info = {.bind_point = VK_PIPELINE_BIND_POINT_COMPUTE};
+ static const VkPipeline compute_pipeline = (VkPipeline)(uintptr_t)41;
+ static const VkBuffer arg_buffer = (VkBuffer)(uintptr_t)42, const_buffer = (VkBuffer)(uintptr_t)43;
++static const VkBuffer mirror_buffer = (VkBuffer)(uintptr_t)58;
++static int native_indirect, remap_on_bind;
++static VkBuffer input_buffer(void) { return native_indirect ? mirror_buffer : arg_buffer; }
+ static const VkCommandBuffer scene_cb = (VkCommandBuffer)(uintptr_t)44;
+ static const VkDeviceSize arg_offset = 20, c0_offset = 512;
+ static const uint64_t argument_address = 0x3000;
+@@ -89,11 +93,13 @@
+ typedef struct {
+     VkMemSpan selected;
+     VkMemSpanCapture *capture;
++    int owned;
+ } TwinIndirectReceipt;
+ static TwinIndirectReceipt *twin_indirect;
+-static int twin_may_bind(const VkPipeInfo *info) { assert(info);return 0; }
++static int twin_may_bind(const VkPipeInfo *info) { assert(info);return native_indirect; }
+ static void twin_indirect_end(TwinIndirectReceipt *receipt) {
+-    assert(!receipt->capture&&!twin_indirect);
++    if(receipt==twin_indirect) { assert(receipt->capture&&!receipt->owned);twin_indirect=NULL; }
++    else assert(!receipt->capture&&!twin_indirect);
+ }
+ static VkResult standins_result;
+ static unsigned standins_checked;
+@@ -101,7 +107,7 @@
+ static enum Event events[32];
+ static unsigned nevents, warns, selections, preparation;
+ static int deferred_binding, nvn2_mode, missing_indirect;
+-static unsigned touches, lookups, mapping, captures, capture_releases;
++static unsigned touches, lookups, mapping, captures, capture_releases, native_receipts, physical_adoptions, references;
+ static VkMemSpanCapture captured_span;
+ static VkMemSpanCapture *completed_span;
+ static void (*complete_span)(void *);
+@@ -123,8 +129,8 @@
+ }
+ 
+ #define RWT_CALL(region, expression) (expression)
+-#define VK_MEM_USE(span) do { assert((span).buffer == arg_buffer); record(E_USE); } while (0)
+-#define VK_MEM_BOUND(span) do { assert((span).buffer == arg_buffer); record(E_INDIRECT_BOUND); } while (0)
++#define VK_MEM_USE(span) do { assert(!native_indirect && (span).buffer == arg_buffer); record(E_USE); } while (0)
++#define VK_MEM_BOUND(span) do { assert((span).buffer == input_buffer()); record(E_INDIRECT_BOUND); } while (0)
+ 
+ static void warn_once(int kind, const char *message, ...) {
+     assert(kind == W_PROGRAM || kind == W_PIPELINE || kind == W_INDIRECT);
+@@ -177,11 +183,13 @@
+ }
+ static int vk_exec_gpa_dispatch_retrying(const VkExec *ex) { assert(ex == active); return 0; }
+ static int vk_exec_gpa_dispatch_binding(VkExec *ex,const GfxShader *shader,VkPipeline pipeline,
+-                                        const VkPipeInfo *info,uint64_t address,const VkMemSpan *indirect,int repeatable,int selected) {
++                                        const VkPipeInfo *info,uint64_t address,const VkMemSpan *indirect,VkMemSpanCapture *argument,
++                                        int repeatable,int selected) {
+     assert(ex==active && shader==&old_shader && pipeline==compute_pipeline && info==&compute_info && repeatable);
+     assert(selected==0 || selected==1);
+     if (!selected && compat_ambient) ambient_bound = 1;
+-    assert(indirect ? address==argument_address && indirect->buffer==arg_buffer && indirect->offset==arg_offset : !address);
++    assert(indirect ? address==argument_address && indirect->buffer==input_buffer() && indirect->offset==arg_offset : !address);
++    assert(native_indirect ? argument==&captured_span : !argument);
+     return 1;
+ }
+ static uint64_t bt_now(void) { return 9; }
+@@ -189,6 +197,9 @@
+     assert(ex == active && info == &compute_info && twin_dispatch);
+     assert(!info->pool || (binding.info == info && binding.grant && binding.grant->held));
+     record(E_RESOURCES);
++    if (native_indirect) assert(twin_indirect && twin_indirect->capture==&captured_span &&
++                               twin_indirect->selected.buffer==mirror_buffer);
++    if (remap_on_bind) mapping++;
+     if (!ex->dc->c0_dim[0]) {
+         assert(!ex->dc->B.c0_valid[2]);
+         ex->dc->B.c0_buf[2] = const_buffer;
+@@ -236,7 +247,7 @@
+ 
+ VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t count,
+                                            const VkBufferCopy *ranges) {
+-    assert(cb == active->cb && src == arg_buffer && dst == const_buffer && count == 1);
++    assert(cb == active->cb && src == input_buffer() && dst == const_buffer && count == 1);
+     assert(ranges->srcOffset == arg_offset && ranges->dstOffset == c0_offset + (nvn2_mode ? 0 : 0x200));
+     assert(ranges->size == sizeof(VkDispatchIndirectCommand));
+     record(E_COPY);
+@@ -247,7 +258,7 @@
+     record(E_DISPATCH);
+ }
+ VKAPI_ATTR void VKAPI_CALL vkCmdDispatchIndirect(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset) {
+-    assert(cb == active->cb && buffer == arg_buffer && offset == arg_offset && !active->dc->B.c0_valid[2]);
++    assert(cb == active->cb && buffer == input_buffer() && offset == arg_offset && !active->dc->B.c0_valid[2]);
+     record(E_INDIRECT);
+ }
+ static void vk_mem_count(int cls, int category, uint64_t bytes) {
+@@ -267,7 +278,8 @@
+ typedef struct { uint32_t op, size; } op_hdr;
+ typedef struct { uint32_t opcode,ops; } NvnExecStep;
+ static struct { uint64_t drained,out; } Q;
+-static struct { const GfxShader *shader; int selected; } gpa_retry_dispatch;
++static struct { uintptr_t shader; VkMemSpanCapture *argument; VkMemSpan argument_span; int selected, native_argument; }
++    gpa_retry_dispatch;
+ static RcRegistryPosition gpa_attempted;
+ enum { RECORDING_RESOURCE_UNAVAILABLE = 1 };
+ static int vk_gpa_write_scene_may_need_prefix(uint64_t scene) { (void)scene; abort(); }
+@@ -276,7 +288,7 @@
+ }
+ typedef struct { int unused; } RcRegistry;
+ typedef enum { VK_SYNC_PROGRESS_UNAVAILABLE,VK_SYNC_PROGRESS_COMPLETE,VK_SYNC_PROGRESS_STOPPED,VK_SYNC_PROGRESS_STOPPED_AFTER_CUT } VkSyncProgressResult;
+-enum { OP_DISPATCH,OP_DISPATCH_IND,PW_OP,RC_REGISTRY_OK };
++enum { OP_DISPATCH,OP_DISPATCH_IND,PW_OP };
+ enum { SCENE=19,SCOPE=23,ORDINAL=7,PEAK=64*1024*1024 };
+ enum { VK_AA_GAME,VK_AA_ROLE_NONE };
+ static DrawCtx draw_context,*dc=&draw_context;
+@@ -284,7 +296,7 @@
+ static const op_hdr walk_stopped;
+ static VkExec exec,*x_cur=&exec;
+ static VkExecDispatch caller;
+-static const VkExecDispatch *dispatch_current=&caller;
++static VkExecDispatch *dispatch_current=&caller;
+ static RcRegistry registry;
+ static int transaction,split_draws;
+ #define RWT_CHAIN(scope,stage)
+@@ -340,15 +352,46 @@
+ }
+ static VkMemSpanCapture *vk_mem_span_capture(uint64_t address,uint64_t size,const VkMemSpan *span) {
+     assert(address==argument_address&&size==12&&span->buffer==arg_buffer&&span->offset==arg_offset&&!captures);
+-    captured_span = (VkMemSpanCapture){.span=*span,.mapping=mapping}; captures++;
++    captured_span = (VkMemSpanCapture){.span=*span,.mapping=mapping}; captures++;references=1;
+     return &captured_span;
++}
++static RcRegistryResult vk_mem_span_native_input(uint64_t address,uint64_t size,int clamp,VkMemSpan *span,
++                                                 VkMemSpanCapture **out) {
++    assert(address==argument_address&&size==12&&!clamp&&!*out);
++    if (!native_indirect) return RC_REGISTRY_UNSUPPORTED;
++    native_receipts++;
++    assert(!references);
++    *span=(VkMemSpan){mirror_buffer,arg_offset,71};
++    captured_span=(VkMemSpanCapture){.span=*span,.mapping=mapping};
++    references=1;*out=&captured_span;
++    return RC_REGISTRY_OK;
++}
++static VkMemSpanCapture *vk_mem_span_capture_retain(VkMemSpanCapture *hold) {
++    assert(hold==&captured_span&&references);
++    references++;
++    return hold;
+ }
+ static int vk_mem_span_capture_current(const VkMemSpanCapture *hold,const VkMemSpan *span) {
+     return hold && hold == &captured_span && hold->mapping == mapping &&
+         hold->span.buffer == span->buffer && hold->span.offset == span->offset;
+ }
+ static void vk_mem_span_capture_release(VkMemSpanCapture **hold) {
+-    if (*hold) { assert(*hold==&captured_span&&!capture_releases); capture_releases++; *hold=NULL; }
++    if (*hold) {
++        assert(*hold==&captured_span&&references);
++        if (!--references) capture_releases++;
++        *hold=NULL;
++    }
++}
++static int vk_mem_span_record_input(VkMemSpanCapture *hold,const VkMemSpan *span) {
++    assert(native_indirect && hold==&captured_span && span->buffer==mirror_buffer);
++    if (!vk_mem_span_capture_current(hold,span)) return 0;
++    record(E_USE);
++    return 1;
++}
++static void vk_exec_record_native_input_provider(VkExec *ex,VkMemSpanCapture **hold) {
++    assert(ex==&exec&&native_indirect&&references&&*hold==&captured_span);
++    physical_adoptions++;
++    vk_mem_span_capture_release(hold);
+ }
+ static void graphics_argument_release(void *owner) {
+     VkMemSpanCapture *hold=owner; vk_mem_span_capture_release(&hold);
+@@ -440,7 +483,7 @@
+     before_ready();
+     assert(ex==&exec&&ex->registration_scope==SCOPE&&ex->prog==&program&&ex->resource_op==ORDINAL);
+     assert(payload==selected_payload&&op==selected_opcode&&dispatch_current==&caller&&ins==1&&!selection.owned);
+-    assert(ex->resource_next+1==ORDINAL&&lookups==(op==OP_DISPATCH_IND));
++    assert(ex->resource_next+1==ORDINAL&&lookups==(op==OP_DISPATCH_IND && !native_indirect));
+     selects++;
+     *shader=visible_shader;
+     *out=&selection;
+@@ -502,7 +545,8 @@
+     no_effects();
+     assert(!parked&&!stop&&!loss&&!failed&&ex==&exec&&payload==selected_payload&&op==selected_opcode);
+     assert(shader==&old_shader&&*inputs==&selection&&selection.owned==1&&dispatch_current==&caller);
+-    assert(touches==(op==OP_DISPATCH_IND) && !!completed_span==(op==OP_DISPATCH_IND));
++    assert(touches==(op==OP_DISPATCH_IND && !native_indirect) &&
++           !!completed_span==(op==OP_DISPATCH_IND && !native_indirect));
+     assert(ex->resource_op==ORDINAL&&ex->resource_next==ORDINAL&&pos.scene==SCENE&&pos.ordinal==2*ORDINAL+1);
+     *inputs=NULL;selection.owned=2;declarations++;
+     if (publish_disjoint_output) later_pool_authority=1;
+@@ -538,6 +582,8 @@
+ static void reset(const op_hdr *op) {
+     finish_capture();
+     captures=capture_releases=0; mapping=1;
++    native_indirect=remap_on_bind=0;
++    native_receipts=physical_adoptions=0; assert(!references);
+     standins_checked=0;standins_result=VK_SUCCESS;
+     replace_on_settle=prospective=compat_ambient=ambient_bound=0;
+     grants=grant_releases=settles=pending_cancels=pool_calls=warnings=0;
+@@ -601,7 +647,7 @@
+ 
+     reset(&direct.op);effect_answer=VK_EXEC_DISPATCH_EFFECT_COMPAT;
+     VkExecDispatch dispatch={0};
+-    assert(prepare_ordered_dispatch(&exec,&direct.op,&dispatch,&gpa_attempted)==VK_EXEC_DISPATCH_COMPAT);
++    assert(prepare_ordered_dispatch(&exec,&direct.op,&dispatch,&gpa_attempted,NULL,NULL)==VK_EXEC_DISPATCH_COMPAT);
+     assert(selects==1&&selection_cancels==1&&!selection.owned&&!dispatch.shader&&!probes&&!parks);
+     no_operation();
+ }
+@@ -638,9 +684,9 @@
+ static void check_indirect_retry_and_terminal(void) {
+     reset(&indirect.op);cache=1;
+     VkExecDispatch dispatch={0};
+-    assert(prepare_ordered_dispatch(&exec,&indirect.op,&dispatch,&gpa_attempted)==VK_EXEC_DISPATCH_NATIVE);
++    assert(prepare_ordered_dispatch(&exec,&indirect.op,&dispatch,&gpa_attempted,NULL,NULL)==VK_EXEC_DISPATCH_NATIVE);
+     vk_exec_dispatch_validate(&exec,&dispatch,OP_DISPATCH_IND,&indirect.payload);
+-    const VkExecDispatch *prior=vk_exec_dispatch_enter(&dispatch);
++    VkExecDispatch *prior=vk_exec_dispatch_enter(&dispatch);
+     deferred_binding=1;
+     op_dispatch_ind(&exec,&indirect.payload);
+     assert(!exec.recorded&&nevents==4&&events[3]==E_RESOURCES);
+@@ -706,6 +752,32 @@
+     expect((const enum Event[]){E_BARRIER,E_PIPE_BIND},2);
+     dispatch_current=&caller;
+ }
++static void check_retained_actual_mirror(void) {
++    reset(&indirect.op);cache=1;native_indirect=1;compute_info.pool=1;prospective=1;
++    assert(run_selected(&exec,&indirect.op,NULL));
++    assert(native_receipts==1 && physical_adoptions==1 && !lookups && !touches && !captures);
++    assert(settles==1&&pool_calls==2&&declarations==1&&emits==1&&!references&&capture_releases==1);
++
++    reset(&indirect.op);cache=1;native_indirect=1;
++    VkExecDispatch dispatch={0}, retry={0};
++    assert(prepare_ordered_dispatch(&exec,&indirect.op,&dispatch,&gpa_attempted,NULL,NULL)==VK_EXEC_DISPATCH_NATIVE);
++    VkMemSpanCapture *retained=vk_mem_span_capture_retain(dispatch.indirect_hold);
++    VkMemSpan original=dispatch.indirect;
++    vk_exec_dispatch_cancel(&dispatch);
++    assert(references==1&&!capture_releases);
++    ins=0; // The production GPA boundary reopens the same logical input prefix.
++    assert(prepare_ordered_dispatch(&exec,&indirect.op,&retry,&gpa_attempted,&original,retained)==VK_EXEC_DISPATCH_NATIVE);
++    assert(retry.indirect_hold==retained && native_receipts==1 && !touches && !lookups);
++    vk_exec_dispatch_validate(&exec,&retry,OP_DISPATCH_IND,&indirect.payload);
++    VkExecDispatch *prior=vk_exec_dispatch_enter(&retry);
++    remap_on_bind=1;
++    op_dispatch_ind(&exec,&indirect.payload);
++    assert(failed && !exec.recorded && !physical_adoptions);
++    vk_exec_dispatch_enter(prior);
++    vk_exec_dispatch_cancel(&retry);
++    vk_mem_span_capture_release(&retained);
++    assert(!references&&capture_releases==1);
++}
+ int main(void) {
+     check_retained();
+     check_incompatible_registration();
+@@ -716,6 +788,7 @@
+     check_standin_refusal();
+     check_indirect_retry_and_terminal();
+     check_pool_prefix_and_mapping();
++    check_retained_actual_mirror();
+     return 0;
+ }
+ '''
+--- a/tests/ordered_gpa_preparation_check.py
++++ b/tests/ordered_gpa_preparation_check.py
+@@ -5,7 +5,7 @@
+ import tempfile
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+-SOURCE = (ROOT / "runtime/vk_exec.c").read_text()
++SOURCE = (ROOT / "runtime/vk_exec.c").read_text()
+ begin = SOURCE.index("typedef struct {\n    uintptr_t shader, pipeline, info;")
+ end = SOURCE.index("static int prepare_ordered_scratch(", begin)
+ walk = SOURCE[SOURCE.index("static const op_hdr *walk(", end):]
+@@ -14,7 +14,7 @@
+ assert cancel < resume < walk.index("gpa_attempted = gpa_prepare.request.read;")
+ assert walk.index("gpa_attempted = gpa_prepare.request.read;") < walk.index("gpa_retry_dispatch = gpa_prepare.dispatch;")
+ assert "!retry && !gpa_prepare.request.guard.id" in walk
+-draw = (ROOT / "runtime/vk_exec_draw.c").read_text()
++draw = (ROOT / "runtime/vk_exec_draw.c").read_text()
+ for operation, emit in (("direct", "vkCmdDispatch("), ("indirect", "vkCmdDispatchIndirect(")):
+     begin_dispatch = draw.index(f"static void dispatch_{operation}_emit(")
+     end_dispatch = draw.index("\n}", begin_dispatch)
+@@ -69,12 +69,16 @@
+     argument=(VkMemSpanCapture){*selected,argument_mapping};argument_holds++;return &argument;
+ }
+ static int vk_mem_span_capture_current(const VkMemSpanCapture *capture,const VkMemSpan *selected){
+-    assert(capture==&argument&&argument_holds==1);
++    assert(capture==&argument&&argument_holds>0);
+     return argument_mapping==capture->mapping&&(!selected||
+         (selected->buffer==capture->span.buffer&&selected->offset==capture->span.offset&&selected->pool==capture->span.pool));
+ }
++static VkMemSpanCapture *vk_mem_span_capture_retain(VkMemSpanCapture *capture){
++    assert(capture==&argument&&argument_holds>0);
++    argument_holds++;return capture;
++}
+ static void vk_mem_span_capture_release(VkMemSpanCapture **capture){
+-    if(*capture){assert(*capture==&argument&&argument_holds==1);argument_holds--;*capture=NULL;}
++    if(*capture){assert(*capture==&argument&&argument_holds>0);argument_holds--;*capture=NULL;}
+ }
+ static VkExec *x_cur;
+ static struct {uint64_t drained,out;} Q;
+@@ -159,9 +163,9 @@
+     VkMemSpan indirect={.buffer=(VkBuffer)(uintptr_t)3,.offset=6,.pool=&ex};
+     GpaReadPreparation compute={.ex=&ex,.effect=&ex,.compute=1};gpa_read_preparation=&compute;
+     assert(!vk_exec_request_gpa_prefix(&ex,guard,producer,read,range)); // no actual compute binder
+-    assert(vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,0,0));
++    assert(vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,NULL,0,0));
+     assert(!vk_exec_request_gpa_prefix(&ex,guard,producer,read,range)); // alternate helper recorded or considered
+-    assert(vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,1,0));
++    assert(vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,NULL,1,0));
+     ex.recorded++; // a binder that emitted native work before the refused input cannot be rewound
+     assert(!vk_exec_request_gpa_prefix(&ex,guard,producer,read,range));
+     ex.recorded--;
+@@ -171,12 +175,12 @@
+     GpaReadPreparation replay={.ex=&ex,.effect=&ex,.compute=1,.attempted=read,.prior_dispatch=&compute.dispatch};
+     gpa_read_preparation=&replay;
+     assert(vk_exec_gpa_dispatch_retrying(&ex));
+-    assert(vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,1,0));
++    assert(vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,NULL,1,0));
+     assert(replay.binding_checked && !vk_exec_request_gpa_prefix(&ex,guard,producer,read,range)); // same ordinal once
+-    assert(!vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,1,1) && recording_failed);
++    assert(!vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,NULL,1,1) && recording_failed);
+     recording_failed=0;
+     argument_mapping++; // A re-created provider can deliberately reuse all native handle values.
+-    assert(!vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,1,0) && recording_failed);
++    assert(!vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,NULL,1,0) && recording_failed);
+     recording_failed=0;
+     assert(!prepare_ordered_gpa_source(&ex,&compute) && cuts==5 && settled==4 && recording_failed);
+     gpa_dispatch_release(&compute.dispatch);
+@@ -201,6 +205,25 @@
+     assert(scope&&!vk_exec_request_gpa_prefix(&ex,guard,producer,read,range));
+     assert(!vk_exec_gpa_sample_leave(scope));
+     vk_exec_gpa_sample_cancel(scope);
++    // Native binding borrows the actual receipt, and only an accepted scope retains a second owner.
++    ex.resource_next=67;ex.resource_op=67;recording_failed=0;
++    VkMemSpanCapture *native=vk_mem_span_capture(0x3000,sizeof(VkDispatchIndirectCommand),&indirect);
++    GpaReadPreparation exact={.ex=&ex,.effect=&ex,.compute=1};gpa_read_preparation=&exact;
++    assert(vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,native,1,1));
++    assert(argument_holds==1 && !exact.dispatch.argument);
++    assert(vk_exec_request_gpa_prefix(&ex,guard,producer,read,range));
++    assert(argument_holds==2 && exact.dispatch.argument==native && exact.dispatch.native_argument);
++    vk_mem_span_capture_release(&native);
++    assert(argument_holds==1 && prepare_ordered_gpa_source(&ex,&exact));
++    ex.resource_next=67;
++    GpaReadPreparation exact_retry={.ex=&ex,.effect=&ex,.compute=1,.attempted=read,.prior_dispatch=&exact.dispatch};
++    gpa_read_preparation=&exact_retry;
++    assert(vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,exact.dispatch.argument,1,1));
++    assert(!vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,NULL,1,1) && recording_failed);
++    recording_failed=0;argument_mapping++;
++    assert(!vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,exact.dispatch.argument,1,1));
++    assert(recording_failed);
++    gpa_dispatch_release(&exact.dispatch);assert(!argument_holds);
+     puts("ordered GPA source: actual prefix, same-position indirect retry, helper refusal, stop and mapping reuse passed");
+     return 0;
+ }

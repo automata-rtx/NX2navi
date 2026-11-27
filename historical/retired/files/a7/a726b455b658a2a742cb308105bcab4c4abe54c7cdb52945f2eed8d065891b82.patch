@@ -1,0 +1,101 @@
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -3807,21 +3807,36 @@
+ } NativeImageMixed;
+ 
+ static const RcRegistryBufferSpan *native_snapshot_baseline(const NativeImageMixed *mixed, RcInterval demand,
+-    uint32_t *index) {
++    NativeImageSlice *slice, uint32_t *index) {
+     if (!mixed) return NULL;
+     const RcRegistryBufferSpan *found = NULL;
++    const uint64_t begin = slice->range.offset;
++    int conflict = 0;
+     for (uint32_t i = 0; i < mixed->count; ++i) {
+         const RcRegistryBufferSpan *base = &mixed->baselines[i];
+         const RcInterval span = base->interval;
++        const uint64_t span_end = span.range.offset + span.range.size;
+         if (span.mapping != demand.mapping || span.range.backing != demand.range.backing ||
+-            span.range.offset > demand.range.offset || demand.range.size > span.range.size) continue;
+-        const uint64_t delta = demand.range.offset - span.range.offset;
+-        if (delta > span.range.size - demand.range.size || demand.address != span.address + delta) continue;
+-        if (found) return NULL; // An overlapping baseline vector supplies no unambiguous raw receipt.
+-        found = base;
+-        *index = i;
+-    }
+-    return found;
++            span.range.offset >= slice->end || span_end <= begin) continue;
++        const uint64_t overlap = span.range.offset > begin ? span.range.offset : begin;
++        if (demand.address + (overlap - demand.range.offset) != span.address + (overlap - span.range.offset))
++            continue;
++        if (span.range.offset > begin) {
++            slice->end = span.range.offset;
++            continue;
++        }
++        if (span_end < slice->end) slice->end = span_end;
++        RcRegistryBufferLocation at = base->native;
++        at.offset += begin - span.range.offset;
++        if (found) conflict |= !buffer_native_equal(slice->buffer, at);
++        else {
++            found = base;
++            slice->buffer = at;
++            *index = i;
++        }
++    }
++    // An independent image can still supply a slice whose raw certificates disagree.
++    return conflict ? NULL : found;
+ }
+ 
+ static RcRegistryResult native_image_fragments(RcRegistry *r, const RcInterval *demands, uint32_t count,
+@@ -3835,7 +3850,7 @@
+         return RC_REGISTRY_INVALID;
+     }
+     if (mixed) for (uint32_t j = 0; j < mixed->count; ++j) {
+-        if (!buffer_native_span_valid(mixed->baselines[j]) || !mixed->baselines[j].native.incarnation) {
++        if (!buffer_native_span_valid(mixed->baselines[j])) {
+             if (failure) failure->gate = RC_NATIVE_IMAGE_READ_INVALID_DEMAND;
+             return RC_REGISTRY_INVALID;
+         }
+@@ -3855,15 +3870,12 @@
+             break;
+         }
+         RcSourceRange remaining = demands[i].range;
+-        uint32_t baseline_index = UINT32_MAX;
+-        const RcRegistryBufferSpan *baseline = native_snapshot_baseline(mixed, demands[i], &baseline_index);
+         while (remaining.size) {
+             NativeImageSlice slice = {.range = remaining, .read = read, .end = remaining.offset + remaining.size,
+-                .failure = failure, .bound_snapshot = bound_snapshot, .baseline = baseline};
+-            if (baseline) {
+-                slice.buffer = baseline->native;
+-                slice.buffer.offset += remaining.offset - baseline->interval.range.offset;
+-            }
++                .failure = failure, .bound_snapshot = bound_snapshot};
++            uint32_t baseline_index = UINT32_MAX;
++            const RcRegistryBufferSpan *baseline = native_snapshot_baseline(mixed, demands[i], &slice, &baseline_index);
++            slice.baseline = baseline;
+             overlaps(r, &r->authority, r->authority.root, remaining, native_projection_select, &slice);
+             slice.range.size = slice.end - slice.range.offset;
+             const Writer *held = writer_of(r, slice.binding.hold);
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -364,8 +364,9 @@
+                                                        uint32_t count, RcRegistryPosition, RcRegistryGpuReadEvidence *);
+ RcRegistryResult rc_registry_gpu_capture_end(RcRegistry *, RcRegistryGpuCapture *);
+ 
+-// Native buffer identity from the actual retained adapter allocation. The registry stores only value
+-// provenance, never a Vulkan object or its lifetime. Offset is affine at the beginning of the interval.
++// Native buffer identity from the actual retained adapter allocation. A fixed physical buffer uses its
++// unique nonzero allocation publication and zero incarnation. A replaceable mirror has a nonzero incarnation.
++// Both identity fields must match. Offset is affine at the beginning of the interval.
+ typedef struct { uint64_t allocation, incarnation, offset; } RcRegistryBufferLocation;
+ typedef struct { RcInterval interval; RcRegistryBufferLocation native; } RcRegistryBufferSpan;
+ typedef struct {
+@@ -578,7 +579,8 @@
+ } RcRegistryNativeImageSnapshotFragment;
+ // Each baseline is a retained, positively initialized device-only physical buffer in the actual current mapping.
+ // Its caller proves backing lifetime and that writes in this domain preserve ordered registry authority. A virtual
+-// mapping alone supplies no origin. The snapshot partitions each demand into exact image or buffer providers.
++// mapping alone supplies no origin. Baselines may cover subranges of a demand. The snapshot partitions at
++// their affine boundaries as well as ordered writer coverage, and conflicting raw receipts grant no raw read.
+ // Image fragments have baseline UINT32_MAX and no buffer. Buffer fragments name the exact baseline and affine
+ // native offset, with a zero output only for its initialized origin. No fragment is returned on failure.
+ RcRegistryResult rc_registry_native_image_snapshot_mixed(RcRegistry *, const RcInterval *, uint32_t count,

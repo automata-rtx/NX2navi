@@ -1,0 +1,104 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -3444,8 +3444,13 @@
+     const VkGpaPrefixRequest *request = &prepare->request;
+     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return 0;
+     vk_exec_draw_cancel_unrecorded(ex);
+-    if (rc_registry_reopen_unemitted(rc_registry_runtime(), request->read) != RC_REGISTRY_OK ||
+-        !vk_gpa_write_prefix_ready(request)) goto refused;
++    RcRegistryResult reopen = rc_registry_reopen_unemitted(rc_registry_runtime(), request->read);
++    int ready = reopen == RC_REGISTRY_OK && vk_gpa_write_prefix_ready(request);
++    if (!ready) {
++        rt_log("probe GPA recovery: reopen=%u writer-ready=%d selected=%d native-indirect=%d",
++               reopen, ready, prepare->dispatch.selected, prepare->dispatch.buffer != 0);
++        goto refused;
++    }
+     // The canceled operation is reassigned its original ordinal on retry. The native split publishes only the
+     // earlier outputs even though their submitted commands and the eventual tail use one guest fence.
+     ex->resource_next--;
+@@ -3462,9 +3467,11 @@
+     if (tail) progress_adopt_tail(ex, tail);
+     if (result == VK_SYNC_PROGRESS_STOPPED || result == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT ||
+         vk_sync_stopping() || vk_device_is_lost()) return 0;
+-    if (result == VK_SYNC_PROGRESS_COMPLETE && vk_gpa_write_prefix_complete(request) &&
+-        prepare->registration == vk_texture_registration_publication() && gpa_source_current(request->source) &&
+-        (!prepare->dispatch.buffer || prepare->dispatch.topology == vk_mem_gen())) {
++    int settled = result == VK_SYNC_PROGRESS_COMPLETE && vk_gpa_write_prefix_complete(request);
++    uint64_t registration = settled ? vk_texture_registration_publication() : 0;
++    int source = settled && prepare->registration == registration && gpa_source_current(request->source);
++    uint64_t topology = source && prepare->dispatch.buffer ? vk_mem_gen() : 0;
++    if (source && (!prepare->dispatch.buffer || prepare->dispatch.topology == topology)) {
+         static unsigned reported;
+         if (reported < 12) {
+             reported++;
+@@ -3478,6 +3485,11 @@
+         }
+         return 1;
+     }
++    rt_log("probe GPA recovery: signal-result=%d settled=%d registration=%llu/%llu source-current=%d "
++           "argument-topology=%llu/%llu selected=%d native-indirect=%d",
++           result, settled, (unsigned long long)prepare->registration, (unsigned long long)registration,
++           source, (unsigned long long)prepare->dispatch.topology, (unsigned long long)topology,
++           prepare->dispatch.selected, prepare->dispatch.buffer != 0);
+ refused:
+     rt_log("vk: required sampled source %#llx+%#llx could not recover ordered GPA producer %llu/%llu",
+            (unsigned long long)request->source.address, (unsigned long long)request->source.range.size,
+--- a/runtime/vk_gpa.c
++++ b/runtime/vk_gpa.c
+@@ -475,11 +475,18 @@
+ 
+ int vk_gpa_write_prefix_complete(const VkGpaPrefixRequest *request) {
+     if (!request || !request->guard.id || request->read.ordinal < 2 ||
+-        !rc_registry_position_handed(rc_registry_runtime(), (RcRegistryPosition){request->read.scene, request->read.ordinal - 1})) return 0;
++        !rc_registry_position_handed(rc_registry_runtime(), (RcRegistryPosition){request->read.scene, request->read.ordinal - 1})) {
++        rt_log("probe GPA recovery: earlier read position not handed");
++        return 0;
++    }
+     plat_mutex_lock(&gpa_lock);
+     int resolved = 0;
+     for (VkGpaWriteScope *scope = write_scopes, *next; scope; scope = next) {
+         next = scope->next;
++        if (scope->guard.id == request->guard.id && scope->guard.index == request->guard.index)
++            rt_log("probe GPA recovery: actual handoff guard projected=%u uncertain=%u unknown=%d whole=%d eligible=%d",
++                   scope->canonical.written.count, scope->canonical.uncertain.count, !!scope->canonical.unknown,
++                   !!scope->whole_domain, prefix_eligible(scope, request->read));
+         if (!prefix_eligible(scope, request->read)) continue;
+         if (prefix_requested(scope, request)) resolved = 1;
+         // The native fence callback still owns the shell. It will only free it after this early settlement.
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -1,3 +1,4 @@
++#include <stdio.h>
+ #include "resource_core_registry.h"
+ #include <stdlib.h>
+ #include <string.h>
+@@ -1049,6 +1050,10 @@
+     lock_registry(r);
+     if (r->stats.fail_closed || rc_registry_position_compare(r->declared, output) ||
+         rc_registry_position_compare(r->handed, read) >= 0) {
++        fprintf(stderr, "probe GPA recovery: reopen stale at input %llu/%llu declared %llu/%llu handed %llu/%llu fail-closed %u\n",
++                (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                (unsigned long long)r->declared.scene, (unsigned long long)r->declared.ordinal,
++                (unsigned long long)r->handed.scene, (unsigned long long)r->handed.ordinal, r->stats.fail_closed);
+         unlock_registry(r);
+         return RC_REGISTRY_STALE;
+     }
+@@ -1057,12 +1062,18 @@
+         if (!w->state) continue;
+         if (!rc_registry_position_compare(w->position, output) ||
+             !rc_registry_position_compare(w->diagnostic_position, output)) {
++            fprintf(stderr, "probe GPA recovery: reopen writer %u state=%u kind=%u id=%llu position %llu/%llu diagnostic %llu/%llu\n",
++                    i, (unsigned)w->state, (unsigned)w->kind, (unsigned long long)w->id,
++                    (unsigned long long)w->position.scene, (unsigned long long)w->position.ordinal,
++                    (unsigned long long)w->diagnostic_position.scene, (unsigned long long)w->diagnostic_position.ordinal);
+             unlock_registry(r);
+             return RC_REGISTRY_BUSY;
+         }
+         uint32_t j = image_position_lower(w, output);
+         if (j < w->image_count && !rc_registry_position_compare(w->image_positions[j].position, output) &&
+             (w->image_positions[j].unresolved || w->image_positions[j].active)) {
++            fprintf(stderr, "probe GPA recovery: reopen shared image writer %u active=%u unresolved=%u\n",
++                    i, w->image_positions[j].active, w->image_positions[j].unresolved);
+             unlock_registry(r);
+             return RC_REGISTRY_BUSY;
+         }

@@ -1,0 +1,6 @@
+diagnostic-next7-scoped-texture-proof/build_variant.py	files/5d/5d1eaab83cfe0eee5297b22a6662f08b563a9ba7f6a31ba3c8e4609386068b9b.py
+diagnostic-next7-scoped-texture-proof/probe-only.patch	files/e9/e9cae5e93aed25de60e6085bd6b06a7b74e20b3875a419d99ea5f6ab4be10f5b.patch
+diagnostic-next7-scoped-texture-proof/run_correctness.py	files/6e/6eb30da9b924e595001cc5d79c69766ea07c74e280d5805ad1fa77637462082d.py
+diagnostic-next7-scoped-texture-proof/source-checkpoint.zip/probe-only.patch	files/e9/e9cae5e93aed25de60e6085bd6b06a7b74e20b3875a419d99ea5f6ab4be10f5b.patch
+diagnostic-next7-scoped-texture-proof/source-checkpoint.zip/runtime/vk_texture.c	files/e4/e47e9dd0227afe5515d79d25d5da3843433643661008728fa0bd0baeda9a9bcc.c
+diagnostic-next7-scoped-texture-proof/source-checkpoint.zip/texture-proof-reviewed.patch	files/e9/e9cae5e93aed25de60e6085bd6b06a7b74e20b3875a419d99ea5f6ab4be10f5b.patch

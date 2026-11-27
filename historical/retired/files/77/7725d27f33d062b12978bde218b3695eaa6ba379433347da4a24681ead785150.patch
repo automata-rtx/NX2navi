@@ -1,0 +1,452 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -1788,6 +1788,8 @@
+         .pDepthAttachment = ex->pass_depth ? depth : NULL, .pStencilAttachment = ex->pass_stencil ? stencil : NULL};
+ }
+ 
++extern void vk_texture_load_observe(const tex_t *, const VkTexImage *, VkImageSubresourceRange, RcRegistryPosition);
++
+ static void pass_begin(VkExec *ex, VkExecGraphicsPass *admitted, uint32_t opcode) {
+     if (ex->in_pass) return;
+     if (admitted && (vk_texture_deferred() || vk_exec_recording_failed())) return;
+@@ -1814,6 +1816,10 @@
+         VkTextureAliasRead *seed = admitted ? admitted->bindings[i].load_seed : NULL;
+         if ((seed && vk_texture_alias_target_current(seed, target->image)) ||
+             vk_texture_attachment_load_ready(image)) continue;
++        if (cfg_bool("NX2NAVI_ATTACHMENT_LOAD_TERMINAL"))
++            vk_texture_load_observe(target->tex, image,
++                (VkImageSubresourceRange){target->aspect, target->level, 1, target->base_layer, target->layers},
++                vk_exec_resource_position());
+         const VkExecPreparationFailure failure = {
+             .owner = VK_EXEC_PREPARATION_IMAGE, .reason = VK_EXEC_PREPARATION_ATTACHMENT,
+             .result = VK_EXEC_GRAPHICS_UNAVAILABLE,
+@@ -1829,6 +1835,51 @@
+                 .width = target->width, .height = target->height, .samples = target->samples,
+                 .level = target->level, .layer = target->base_layer, .layers = target->layers},
+         };
++        if (cfg_bool("NX2NAVI_ATTACHMENT_LOAD_TERMINAL")) {
++            const tex_t *game = i < 8 ? ex->rt.color[i] : ex->rt.depth;
++            const tex_t *selected = target->tex;
++            const view_t *view = i < 8 ? (ex->rt.has_cview[i] ? &ex->rt.cview[i] : NULL) :
++                (ex->rt.has_dview ? &ex->rt.dview : NULL);
++            const RcRegistryPosition read = failure.load.position;
++            rt_log("vk: load-terminal-position read=%llu/%llu op=%u resource-op=%llu slot=%u "
++                "admitted=%u exact-snapshot=%u held-seed=%u game-selected=%u game-serial=%llu selected-serial=%llu "
++                "pass=%ux%u layers=%u scale=%u colors=%u depth=%u stencil=%u",
++                (unsigned long long)read.scene, (unsigned long long)read.ordinal, opcode,
++                (unsigned long long)ex->resource_op, i, admitted != NULL, target->exact_snapshot, seed != NULL,
++                game && selected && game->serial == selected->serial && game->mem == selected->mem,
++                (unsigned long long)(game ? game->serial : 0),
++                (unsigned long long)(selected ? selected->serial : 0),
++                ex->pass_w, ex->pass_h, ex->pass_layers, ex->pass_scale, ex->pass_ncolor, ex->pass_depth, ex->pass_stencil);
++            const tex_t *descriptors[] = {game, selected};
++            const char *const origins[] = {"game", "selected"};
++            for (unsigned k = 0; k < 2; ++k) {
++                const tex_t *texture = descriptors[k];
++                if (!texture) continue;
++                rt_log("vk: load-terminal-descriptor read=%llu/%llu origin=%s target=%d flags=%#x pool=%#x format=%d "
++                    "extent=%ux%ux%u levels=%u samples=%d addr=%p offset=%#llx "
++                    "storage=%#llx layer-bytes=%#llx layers=%u bpb=%u tile=%u/%u",
++                    (unsigned long long)read.scene, (unsigned long long)read.ordinal, origins[k],
++                    texture->d.target, texture->d.flags, texture->pool_flags, texture->d.format,
++                    texture->d.width, texture->d.height, texture->d.depth, texture->d.levels, texture->d.samples,
++                    (void *)texture->mem, (unsigned long long)texture->off, (unsigned long long)texture->L.size,
++                    (unsigned long long)texture->L.layer_size, texture->L.layers, texture->L.bpb,
++                    texture->L.tileH, texture->L.tileD);
++            }
++            rt_log("vk: load-terminal-view read=%llu/%llu authored=%u target=%d/%u format=%d/%u "
++                "levels=%d/%u/%u layers=%d/%u/%u aspect-mode=%d/%u "
++                "native-view-type=%u aspect=%#x mip=%u layer=%u/%u image=%p image-type=%u image-view-type=%u "
++                "image-format=%u image-aspect=%#x image-extent=%ux%ux%u image-levels=%u image-layers=%u "
++                "image-samples=%u usage=%#x bound=%u owned=%u mirrored=%u skip=%u scale=%u",
++                (unsigned long long)read.scene, (unsigned long long)read.ordinal, view != NULL,
++                view && view->set_target, view ? view->target : 0, view && view->set_format, view ? view->format : 0,
++                view && view->set_levels, view ? view->base_level : 0, view ? view->nlevels : 0,
++                view && view->set_layers, view ? view->min_layer : 0, view ? view->nlayers : 0,
++                view && view->set_dsmode, view ? view->dsmode : 0, target->view_type, target->aspect,
++                target->level, target->base_layer, target->layers, (void *)image->image, image->type,
++                image->view_type, image->format, image->aspect, image->width, image->height, image->depth, image->levels,
++                image->layers, image->samples, image->usage, image->bound, image->gpu_owned, image->mirrored,
++                image->skip, image->scale);
++        }
+         graphics_preparation_unavailable(ex, opcode, failure.result, &failure,
+                                          "attachment LOAD has no preserved current source");
+         return;
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4465,6 +4465,18 @@
+         pipe->count <= 1 && !pipe->res->ptr && !pipe->res->cbuf_slot && c0_on() && !(size & 3);
+ }
+ 
++typedef struct {
++    RcRegistryPosition read;
++    const VkPipeBinding *pipe;
++    VkMemSpan span;
++    MemBackingCapturePlan mapping;
++    p_bind_buf binding;
++    uint64_t address, range, authority, lead, translation, alignment, attempted_word;
++    int stage, import, residue, affine, definite, existing_mirror;
++} StorageImportRefusal;
++
++static _Thread_local StorageImportRefusal storage_import_refusal;
++
+ static int selected_storage_plan(VkExec *ex, const VkPipeInfo *info, const VkPipeBinding *pipe, SelectedStoragePlan *plan,
+                                  int ordered, int definite_mirror, int affine,
+                                  const DeviceStoragePointer *sources, uint32_t source_count) {
+@@ -4530,7 +4542,18 @@
+     if (selected == RC_REGISTRY_OK && existing_mirror && !plan->native.mirror_incarnation)
+         return -2;
+     if (selected == RC_REGISTRY_STALE) return -2;
+-    if (selected == RC_REGISTRY_BLOCKED) return -3;
++    if (selected == RC_REGISTRY_BLOCKED) {
++        if (cfg_bool("NX2NAVI_STORAGE_IMPORT_TERMINAL")) {
++            storage_import_refusal = (StorageImportRefusal){
++                .read = vk_exec_resource_position(), .pipe = pipe, .span = span, .mapping = plan->mapping,
++                .binding = binding, .address = address, .range = range, .authority = authority, .lead = lead,
++                .translation = translation, .alignment = alignment, .attempted_word = plan->rmw_word,
++                .stage = stage, .import = import, .residue = policy_residue, .affine = affine,
++                .definite = definite_mirror, .existing_mirror = existing_mirror,
++            };
++        }
++        return -3;
++    }
+     if (selected != RC_REGISTRY_OK) return -1;
+     plan->range = range;
+     plan->binding = binding;
+@@ -13918,6 +13941,73 @@
+         a->add == b->add && a->align_mask == b->align_mask && a->index == b->index && a->storage_class == b->storage_class;
+ }
+ 
++void vk_mem_span_trace_import_blocker(const VkMemSpan *, const MemBackingCapturePlan *,
++    RcRegistryPosition, uint64_t word, uint64_t word_bytes);
++
++static void storage_import_terminal(VkExec *ex, const VkExecGraphicsDraw *draw, const VkPipeBinding *pipe,
++                                    VkExecGraphicsResult result, int ordered) {
++    if (!cfg_bool("NX2NAVI_STORAGE_IMPORT_TERMINAL")) return;
++    const RcRegistryPosition read = vk_exec_resource_position();
++    const StorageImportRefusal *refused = &storage_import_refusal;
++    if (refused->pipe != pipe || rc_registry_position_compare(refused->read, read)) return;
++    static unsigned flushed;
++    if (__atomic_exchange_n(&flushed, 1, __ATOMIC_RELAXED)) return;
++    const VkPipeInfo *info = draw->use.info;
++    const GfxShaderRes *resource = pipe->res;
++    const GfxShader *shader = pipe->stage == GFX_STAGE_TS ? draw->state.ts :
++        pipe->stage == GFX_STAGE_FS ? draw->state.fs : draw->state.vs;
++    uint64_t words = 0;
++    const uint32_t *code = shader ? gfx_shader_spirv(shader, &words) : NULL;
++    const uint8_t *bytes = shader ? gfx_shader_key(shader) : NULL;
++    char key[65] = {0};
++    for (unsigned i = 0; bytes && i < 32; ++i) snprintf(key + i * 2, 3, "%02x", bytes[i]);
++    RcNativeRmwWord observed = {0}, fragment = {0};
++    int word_proof = code && rc_native_rmw_word(code, words, &observed);
++    int bitmap_proof = pipe->stage == GFX_STAGE_FS && code && rc_native_rmw_fragment(code, words, &fragment);
++    uint64_t word = 0;
++    int word_address = word_proof && rc_native_rmw_word_address(&observed, (uint32_t)refused->binding.addr,
++        refused->address, refused->range, &word);
++    rt_log("vk: storage-import-terminal read %llu/%llu op %llu opcode %u program %llu mesh %d "
++           "stage shader/NVN %u/%d selected %u/%u reflected %u/%u slot %d cbuf %d+%#x flags %#x ptr %#x count %u/%u "
++           "ordered %d pass %d result %d module %s words %llu inventory %d writes %#x",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)ex->resource_op,
++           draw->opcode, (unsigned long long)draw->program_serial, draw->mesh, pipe->stage, refused->stage,
++           pipe->set, pipe->binding, resource->set, resource->binding, resource->slot, resource->cbuf_slot,
++           resource->handle * 4u, resource->flags, resource->ptr, pipe->count, resource->count, ordered, ex->in_pass,
++           result, key[0] ? key : "(none)", (unsigned long long)words,
++           shader && gfx_shader_write_inventory_complete(shader), gfx_shader_guest_writes(shader));
++    const RcNativeRmwWord actual = info->native_rmw;
++    rt_log("vk: storage-import-proof marker %u attested word/index %zu/%u set/bind %u/%u c0 %#x "
++           "word proof %d model %u binding %u/%u c0 %#x add %#x mask %#x address %d:%#llx selected %#llx "
++           "fragment proof %d import %d existing-mirror %d residue %d affine %d definite %d",
++           draw->state.native_rmw_marker, actual.atomic_word, actual.index, actual.storage_set, actual.storage_binding,
++           actual.c0_byte, word_proof, observed.execution_model, observed.storage_set, observed.storage_binding,
++           observed.c0_byte, observed.add, observed.align_mask, word_address, (unsigned long long)word,
++           (unsigned long long)refused->attempted_word, bitmap_proof, refused->import, refused->existing_mirror,
++           refused->residue, refused->affine, refused->definite);
++    rt_log("vk: storage-import-binding guest %#llx+%#llx descriptor %#llx+%#llx authority %#llx lead %#llx "
++           "span %p offset %#llx avail %#llx class %d align translate/storage/bind %llu/%llu/%llu",
++           (unsigned long long)refused->binding.addr, (unsigned long long)refused->binding.size,
++           (unsigned long long)refused->address, (unsigned long long)refused->range,
++           (unsigned long long)refused->authority, (unsigned long long)refused->lead, (void *)refused->span.buffer,
++           (unsigned long long)refused->span.offset, (unsigned long long)refused->span.avail, refused->span.cls,
++           (unsigned long long)refused->translation, (unsigned long long)refused->alignment,
++           (unsigned long long)LIM.sbo_align);
++    vk_mem_span_trace_import_blocker(&refused->span, &refused->mapping, read, word,
++                                    word_address ? sizeof(uint32_t) : 0);
++    // Write only the actual selected module into the diagnostic route's explicit private output.
++    const char *path = cfg_get("NX2NAVI_STORAGE_IMPORT_SPIRV");
++    if (code && words && words <= SIZE_MAX / sizeof *code && path && *path) {
++        FILE *out = fopen(path, "wb");
++        if (out) {
++            size_t written = fwrite(code, sizeof *code, (size_t)words, out);
++            int closed = fclose(out);
++            rt_log("vk: storage-import-module wrote %llu/%llu words closed %d",
++                   (unsigned long long)written, (unsigned long long)words, closed);
++        }
++    }
++}
++
+ static VkExecGraphicsResult graphics_storage_pipeline_ready(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
+     VkExecGraphicsResult result = graphics_pipeline_ready(ex, draw, ordered);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+@@ -13930,10 +14020,12 @@
+         } else if (result == VK_EXEC_GRAPHICS_READY && draw->selected_writers && draw->selected_writers->rmw) {
+             draw->state.native_rmw_marker = VK_PIPE_RMW_MESH_WORD;
+         } else {
+-            if (blocked_import)
++            if (blocked_import) {
++                storage_import_terminal(ex, draw, blocked_import, result, ordered);
+                 vk_exec_graphics_failure_set(draw, &(VkExecPreparationFailure){.owner = VK_EXEC_PREPARATION_DESCRIPTOR,
+                     .reason = VK_EXEC_PREPARATION_DESCRIPTOR_SOURCE, .result = result, .detail = RC_REGISTRY_BLOCKED,
+                     .role = blocked_import->stage, .slot = blocked_import->binding});
++            }
+             return result;
+         }
+         vk_pipeline_graphics_release(&draw->use);
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -6455,6 +6455,116 @@
+     }
+     return cursor == pool->import_hi;
+ }
++static int mirror_trace_overlap(uint64_t a, uint64_t na, uint64_t b, uint64_t nb) {
++    return na && nb && (a < b ? b - a < na : a - b < nb);
++}
++
++static void mirror_trace_tail(const char *kind, const PoolRec *pool, uint64_t offset, uint64_t bytes,
++                              const MemBackingCapturePlan *binding, uint64_t word, uint64_t word_bytes) {
++    uint64_t address = pool->import_lo + offset;
++    rt_log("vk: storage-import mirror blocker %s guest %#llx+%#llx native offset %#llx descriptor-overlap %d word-overlap %d",
++           kind, (unsigned long long)address, (unsigned long long)bytes, (unsigned long long)offset,
++           mirror_trace_overlap(address, bytes, binding->address, binding->size),
++           mirror_trace_overlap(address, bytes, word, word_bytes));
++}
++
++static RcRegistryResult mirror_trace_registry(RcSourceRange range, RcRegistryPosition read, const char *kind) {
++    RcRegistry *registry = rc_registry_runtime();
++    RcRegistryResult result = rc_registry_read_range_at(registry, range, read);
++    if (result == RC_REGISTRY_OK) return result;
++    RcRegistryReadBlocker blocker = {0};
++    int found = rc_registry_diagnose_read_blocker(registry, range, read, &blocker);
++    const RcRegistryDiagnosticSample *sample = &blocker.sample;
++    rt_log("vk: storage-import mirror blocker %s requested backing %llu off %#llx bytes %#llx status %d "
++           "blocker %s guard %u ticket %llu state %u effect %#llx+%#llx at %llu/%llu",
++           kind, (unsigned long long)range.backing, (unsigned long long)range.offset,
++           (unsigned long long)range.size, result, found ? rc_registry_diagnostic_name(blocker.reason) : "uncategorized",
++           blocker.guard_reason, (unsigned long long)sample->writer.id, sample->state,
++           (unsigned long long)sample->range.offset, (unsigned long long)sample->range.size,
++           (unsigned long long)sample->position.scene, (unsigned long long)sample->position.ordinal);
++    return result;
++}
++
++void vk_mem_span_trace_import_blocker(const VkMemSpan *span, const MemBackingCapturePlan *binding,
++                                      RcRegistryPosition read, uint64_t word, uint64_t word_bytes) {
++    // Same ordered recorder and lock as the refused plan. No capture, synchronization, or CPU byte read.
++    if (!span || !binding || vk_exec_shared()) return;
++    plat_mutex_lock_shared(&pool_lock);
++    const PoolRec *pool = snapshot_import_window(span, binding);
++    if (!pool) {
++        plat_mutex_unlock_shared(&pool_lock);
++        rt_log("vk: storage-import mirror blocker original retained import window unavailable");
++        return;
++    }
++    VkMemImportInputPlan native = {0};
++    PoolRec *window = NULL;
++    RcRegistryResult native_result = native_import_plan_locked(span, binding, 0, &native, &window);
++    rt_log("vk: storage-import mirror blocker retained-input plan %d exact window %d buffer %#llx offset %#llx room %#llx "
++           "publication %llu incarnation %llu import scene %llu authority epoch %llu",
++           native_result, window == pool, (unsigned long long)(uintptr_t)native.selected.buffer,
++           (unsigned long long)native.selected.offset, (unsigned long long)native.selected.avail,
++           (unsigned long long)native.publication, (unsigned long long)native.mirror_incarnation,
++           (unsigned long long)native.import_scene, (unsigned long long)rc_registry_authority_epoch(rc_registry_runtime()));
++    uint64_t bytes = pool->import_hi > pool->import_lo ? pool->import_hi - pool->import_lo : 0;
++    int mapping_current = bytes && pool->host_backing && mem_backing_current_range(pool->host_backing, pool->import_lo, bytes);
++    int word_current = word_bytes && pool->host_backing && mem_backing_current_range(pool->host_backing, word, word_bytes);
++    uint64_t done = vk_sync_fence_done();
++    int gpa_safe = vk_sync_mirror_publication_safe(read.scene);
++    rt_log("vk: storage-import mirror blocker provider publication %llu mirror incarnation %llu "
++           "import buffer %#llx mirror buffer %#llx selected offset %#llx window %#llx+%#llx "
++           "mapping cutoff %llu candidate mapping %llu/%u whole current %d word current %d "
++           "host backing %d mirror allocation %d coherent %d kept %d wb fence %llu done %llu "
++           "GPA record %d publication safe %d",
++           (unsigned long long)pool->publication, (unsigned long long)pool->mirror_incarnation,
++           (unsigned long long)(uintptr_t)pool->buf, (unsigned long long)(uintptr_t)pool->mbuf,
++           (unsigned long long)span->offset, (unsigned long long)pool->import_lo, (unsigned long long)bytes,
++           (unsigned long long)pool->host_mapping_cutoff, (unsigned long long)binding->latest_mapping, binding->count,
++           mapping_current, word_current, pool->host_backing != NULL, pool->malloc_ != NULL,
++           pool->gpa_host_coherent, pool->wb_kept, (unsigned long long)pool->wb_fence, (unsigned long long)done,
++           pool->gpa_rec != 0, gpa_safe);
++    int plain = 0, merge = 0, lazy = 0;
++    for (int i = 0; i < nwbl; ++i) if (wbl[i].r == pool) {
++        plain++;
++        if (plain <= 24) mirror_trace_tail("plain writeback", pool, wbl[i].off, wbl[i].size, binding, word, word_bytes);
++    }
++    for (int i = 0; i < nsnl; ++i) if (snl[i].r == pool) {
++        merge++;
++        if (merge <= 24) mirror_trace_tail("merge snapshot", pool, snl[i].off, snl[i].size, binding, word, word_bytes);
++    }
++    for (int i = 0; i < lz_nskip; ++i) if (lz_skip[i].sp.pool == pool) {
++        lazy++;
++        if (lazy <= 24) mirror_trace_tail("lazy skip", pool, lz_skip[i].sp.offset, lz_skip[i].size, binding, word, word_bytes);
++    }
++    int guest = bytes ? mirror_trace_registry((RcSourceRange){RC_GUEST_COMPATIBILITY_BACKING, pool->import_lo, bytes},
++                                               read, "whole guest range") : RC_REGISTRY_INVALID;
++    int guest_word = word_bytes ? mirror_trace_registry((RcSourceRange){RC_GUEST_COMPATIBILITY_BACKING, word, word_bytes},
++                                                        read, "word guest range") : RC_REGISTRY_INVALID;
++    uint32_t count = 0;
++    const RcInterval *parts = pool->host_backing ? mem_backing_intervals(pool->host_backing, &count) : NULL;
++    uint64_t cursor = pool->import_lo, covered_word = 0;
++    uint32_t bad_map = 0, blocked = 0, blocked_word = 0;
++    for (uint32_t i = 0; i < count; ++i) {
++        const RcInterval *part = &parts[i];
++        if (!part->mapping || part->address != cursor || part->range.backing == RC_GUEST_COMPATIBILITY_BACKING)
++            bad_map++;
++        cursor = part->address + part->range.size;
++        blocked += mirror_trace_registry(part->range, read, "whole canonical slice") != RC_REGISTRY_OK;
++        if (!mirror_trace_overlap(part->address, part->range.size, word, word_bytes)) continue;
++        uint64_t lo = part->address > word ? part->address : word, end = cursor < word + word_bytes ? cursor : word + word_bytes;
++        RcSourceRange slice = {part->range.backing, part->range.offset + lo - part->address, end - lo};
++        covered_word += slice.size;
++        rt_log("vk: storage-import mirror word canonical address %#llx mapping %llu backing %llu offset %#llx size %#llx",
++               (unsigned long long)lo, (unsigned long long)part->mapping, (unsigned long long)slice.backing,
++               (unsigned long long)slice.offset, (unsigned long long)slice.size);
++        blocked_word += mirror_trace_registry(slice, read, "word canonical slice") != RC_REGISTRY_OK;
++    }
++    rt_log("vk: storage-import mirror blocker summary plain %d merge %d lazy %d whole guest %d whole canonical blocked %u "
++           "mapping anomalies %u mapping reaches end %d word guest %d word canonical blocked %u word covered %llu",
++           plain, merge, lazy, guest, blocked, bad_map, cursor == pool->import_hi, guest_word, blocked_word,
++           (unsigned long long)covered_word);
++    plat_mutex_unlock_shared(&pool_lock);
++}
++
+ void vk_mem_gpu_wrote(const VkMemSpan *sp, uint64_t size) {
+     int lk = vk_exec_shared();
+     if (lk) plat_mutex_lock(&use_lock);
+@@ -8433,9 +8543,10 @@
+         rt_fatal("vk: native image baseline lost its retired capacity charge");
+ }
+ 
+-RcRegistryResult vk_mem_image_alias_baseline_capture(uint64_t address, uint64_t bytes, const RcInterval *mapping,
+-    uint32_t count, RcRegistryPosition read, VkMemImageAliasBaseline **out) {
+-    if (!out || *out || !address || !bytes || bytes > UINT64_MAX - address || !mapping || !count ||
++static RcRegistryResult image_alias_baseline_query(uint64_t address, uint64_t bytes, const RcInterval *mapping,
++    uint32_t count, RcRegistryPosition read, VkMemImageAliasBaseline **out,
++    RcRegistryBufferSpan *observed, uint32_t *observed_count) {
++    if ((!observed && (!out || *out)) || !address || !bytes || bytes > UINT64_MAX - address || !mapping || !count ||
+         !rc_registry_position_valid(read) || (read.ordinal & 1)) return RC_REGISTRY_INVALID;
+     if (!image_alias_baseline_read_current(read) || vk_device_is_lost()) return RC_REGISTRY_STALE;
+ 
+@@ -8475,6 +8586,20 @@
+             }
+         }
+     }
++    if (observed) {
++        if (result == RC_REGISTRY_OK && used) memcpy(observed, spans, used * sizeof *spans);
++        *observed_count = result == RC_REGISTRY_OK ? used : 0;
++        rt_log("vk: load-terminal-raw read=%llu/%llu status=%d cause=%s spans=%u publication=%llu "
++               "buffer=%p native-offset=%#llx initialized=%#llx fill=%llu submitted=%llu completed=%llu poison=%u",
++               (unsigned long long)read.scene, (unsigned long long)read.ordinal, result, reason, *observed_count,
++               (unsigned long long)(provider ? provider->publication : 0), (void *)native.buffer,
++               (unsigned long long)native.offset, (unsigned long long)(provider ? provider->physical_origin_bytes : 0),
++               (unsigned long long)(provider ? provider->physical_origin_upload : 0),
++               (unsigned long long)submitted, (unsigned long long)completed,
++               provider ? provider->physical_origin_poison_count : 0);
++        plat_mutex_unlock_shared(&pool_lock);
++        return result;
++    }
+     image_alias_baseline_trace(read, address, bytes, mapping, provider, &native, submitted, completed, used, result, reason);
+     if (result == RC_REGISTRY_OK && used) {
+         pool_native_acquire(window);
+@@ -8513,6 +8638,19 @@
+     }
+     *out = owner;
+     return RC_REGISTRY_OK;
++}
++
++RcRegistryResult vk_mem_image_alias_baseline_capture(uint64_t address, uint64_t bytes, const RcInterval *mapping,
++    uint32_t count, RcRegistryPosition read, VkMemImageAliasBaseline **out) {
++    return image_alias_baseline_query(address, bytes, mapping, count, read, out, NULL, NULL);
++}
++
++const RcRegistryBufferSpan *vk_mem_load_observe_raw(uint64_t address, uint64_t bytes, const RcInterval *mapping,
++    uint32_t count, RcRegistryPosition read, uint32_t *used, RcRegistryResult *result) {
++    static _Thread_local RcRegistryBufferSpan spans[IMAGE_ALIAS_BASELINE_LIMIT];
++    *used = 0;
++    *result = image_alias_baseline_query(address, bytes, mapping, count, read, NULL, spans, used);
++    return spans;
+ }
+ 
+ const RcRegistryBufferSpan *vk_mem_image_alias_baseline_spans(const VkMemImageAliasBaseline *owner, uint32_t *count) {
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8645,6 +8645,72 @@
+     int ready = entry && entry->pub.addr == selected->addr && preserve_pool_contents_current(entry);
+     unlock();
+     return ready;
++}
++
++extern const RcRegistryBufferSpan *vk_mem_load_observe_raw(uint64_t, uint64_t, const RcInterval *,
++    uint32_t, RcRegistryPosition, uint32_t *, RcRegistryResult *);
++
++void vk_texture_load_observe(const tex_t *texture, const VkTexImage *image, VkImageSubresourceRange selected,
++                             RcRegistryPosition read) {
++    if (!texture || !image) return;
++    lock();
++    const NativeTextureOutput *owner = nvn_hm_get(&alias_fragment_owners, &image->image);
++    const Tex *entry = owner ? owner->entry : NULL;
++    int same = entry && entry->pub.image == image->image && entry->pub.addr == image->addr &&
++        entry->t.serial == texture->serial;
++    VkMemSpan span = {0};
++    RcInterval *mapping = NULL;
++    const uint64_t address = (uintptr_t)texture->mem, size = texture->L.size;
++    uint32_t maps = vk_mem_lookup(address, size, &span) ?
++        vk_mem_device_intervals(&span, address, size, &mapping) : 0;
++    const RcInterval first = maps ? mapping[0] : (RcInterval){0};
++    rt_log("vk: load-terminal-owner read=%llu/%llu open=%d match=%d maps=%u mapping=%llu backing=%llu:%#llx+%#llx "
++           "image=%p full=%u private-maps=%u native-maps=%u writer=%llu/%llu revision=%llu",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++           rc_registry_position_open(rc_registry_runtime(), read), same, maps,
++           (unsigned long long)first.mapping, (unsigned long long)first.range.backing,
++           (unsigned long long)first.range.offset, (unsigned long long)first.range.size, (void *)image->image,
++           same ? entry->alias_full_count : 0, same ? entry->image_private_mapping_count : 0,
++           same ? entry->image_device_count : 0, (unsigned long long)(same ? entry->native_write.scene : 0),
++           (unsigned long long)(same ? entry->native_write.ordinal : 0),
++           (unsigned long long)(same ? entry->content_revision : 0));
++    const unsigned limit = IMAGE_ALIAS_MAX_WRITE_FRAGMENTS;
++    RcInterval *demands = malloc(limit * sizeof *demands);
++    RcRegistryNativeImageSnapshotFragment *fragments = malloc(limit * sizeof *fragments);
++    VkTextureAliasLayout layout;
++    int has_layout = texture_alias_layout(&texture->d, image, &layout) &&
++        texture_alias_clear_planes(selected, image, &layout);
++    uint32_t pieces = 0, baselines = 0, count = 0;
++    RcRegistryNativeImageFailure failed = {0};
++    RcRegistryResult raw = RC_REGISTRY_INVALID, mixed = RC_REGISTRY_INVALID;
++    if (has_layout && maps && demands && fragments &&
++        texture_alias_demand(&texture->d, &layout, mapping, maps, address, size, demands, limit, &pieces)) {
++        const RcRegistryBufferSpan *baseline = vk_mem_load_observe_raw(address, size, mapping, maps, read,
++                                                                      &baselines, &raw);
++        mixed = rc_registry_native_image_snapshot_mixed(rc_registry_runtime(), demands, pieces, baseline, baselines,
++                                                         read, fragments, limit, &count, &failed);
++    }
++    uint32_t from_image = 0, from_initial = 0, from_writer = 0;
++    uint64_t meaningful = 0;
++    for (uint32_t i = 0; i < pieces; ++i) meaningful += demands[i].range.size;
++    for (uint32_t i = 0; i < count; ++i) {
++        const RcRegistryNativeImageSnapshotFragment *piece = &fragments[i];
++        if (piece->baseline == UINT32_MAX) ++from_image;
++        else if (piece->fragment.output.scene) ++from_writer;
++        else ++from_initial;
++    }
++    rt_log("vk: load-terminal-coverage read=%llu/%llu layout=%d pieces=%u meaningful=%#llx baseline=%d/%u "
++           "mixed=%d fragments=%u image=%u raw-initial=%u raw-writer=%u gate=%u cause=%u "
++           "first-denied=%#llx+%#llx blocker=%llu/%u output=%llu/%llu",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal, has_layout, pieces,
++           (unsigned long long)meaningful, raw, baselines, mixed, count, from_image, from_initial, from_writer,
++           failed.gate, failed.cause, (unsigned long long)failed.interval.address,
++           (unsigned long long)failed.interval.range.size, (unsigned long long)failed.blocker.id, failed.blocker.index,
++           (unsigned long long)failed.blocking_output.scene, (unsigned long long)failed.blocking_output.ordinal);
++    free(fragments);
++    free(demands);
++    free(mapping);
++    unlock();
+ }
+ 
+ static void image_alias_stage_release(VkTextureAliasRead *alias) {

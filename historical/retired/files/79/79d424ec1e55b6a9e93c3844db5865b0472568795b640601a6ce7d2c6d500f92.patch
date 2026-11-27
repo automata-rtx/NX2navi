@@ -1,0 +1,36 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -4006,6 +4006,33 @@
+     GpaDispatchBinding binding = {.shader = (uintptr_t)shader, .pipeline = (uintptr_t)pipeline,
+         .info = (uintptr_t)info, .selected = selected, .native_argument = argument != NULL};
+     if (prepare->prior_dispatch && !gpa_dispatch_same(prepare->prior_dispatch, &binding, indirect, argument)) {
++        const GpaDispatchBinding *prior = prepare->prior_dispatch;
++        RcRegistryPosition read = vk_exec_resource_position();
++        const VkMemSpan old = prior->argument_span, received = indirect ? *indirect : (VkMemSpan){0};
++        const char *first = prior->shader != binding.shader ? "shader" :
++            prior->pipeline != binding.pipeline ? "pipeline" : prior->info != binding.info ? "pipeline info" :
++            prior->selected != binding.selected ? "dispatch selection" :
++            prior->native_argument != binding.native_argument ? "argument qualification" :
++            !!prior->argument != !!indirect ? "argument presence" :
++            argument && prior->argument != argument ? "capture changed" : "mapping changed";
++        rt_log("vk: ordered GPA retry mismatch %s scene/read %llu/%llu, shader %#llx/%#llx pipeline %#llx/%#llx "
++               "info %#llx/%#llx dispatch %d/%d native argument %d/%d receipt %p/%p old mapping current %d "
++               "equivalent to received %d, input address %#llx",
++               first, (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++               (unsigned long long)prior->shader, (unsigned long long)binding.shader,
++               (unsigned long long)prior->pipeline, (unsigned long long)binding.pipeline,
++               (unsigned long long)prior->info, (unsigned long long)binding.info,
++               prior->selected, binding.selected, prior->native_argument, binding.native_argument,
++               (void *)prior->argument, (void *)argument,
++               prior->argument ? vk_mem_span_capture_current(prior->argument, NULL) : -1,
++               prior->argument && indirect ? vk_mem_span_capture_current(prior->argument, indirect) : -1,
++               (unsigned long long)indirect_address);
++        rt_log("vk: ordered GPA retry span old/new buffer %#llx/%#llx offset %#llx/%#llx size %#llx/%#llx "
++               "pool %p/%p allocation %p/%p offset %#llx/%#llx",
++               (unsigned long long)(uintptr_t)old.buffer, (unsigned long long)(uintptr_t)received.buffer,
++               (unsigned long long)old.offset, (unsigned long long)received.offset,
++               (unsigned long long)old.avail, (unsigned long long)received.avail, old.pool, received.pool,
++               old.alloc, received.alloc, (unsigned long long)old.alloc_offset, (unsigned long long)received.alloc_offset);
+         rt_log("vk: ordered GPA retry changed the native dispatch input provider");
+         __atomic_store_n(&recording_failed, RECORDING_RESOURCE_UNAVAILABLE, __ATOMIC_RELEASE);
+         return 0;

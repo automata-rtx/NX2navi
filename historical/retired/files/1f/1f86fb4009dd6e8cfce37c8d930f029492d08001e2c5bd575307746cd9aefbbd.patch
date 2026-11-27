@@ -1,0 +1,127 @@
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -46,6 +46,9 @@
+     uint64_t image_address, image_mapping;
+     RcRegistryPosition native_output;
+     int native_conflict;
++    RcRegistryPosition native_conflict_first, native_conflict_last;
++    uint64_t native_conflict_first_image, native_conflict_last_image;
++    RcSourceRange native_conflict_first_range, native_conflict_last_range;
+     ForeignCoverage *foreign_coverage;
+     uint64_t foreign_address;
+     ImageProducer *image_positions;
+@@ -1403,7 +1406,7 @@
+ 
+ // Keep only visibility transitions relevant to an outstanding copy. The live writer tree remains the
+ // authority for pending and foreign bytes, and finished history never consumes recording capacity.
+-typedef struct { RcRegistryPosition output; uint64_t image; } NativeImageOutput;
++typedef struct { RcRegistryPosition output; uint64_t image; RcSourceRange range; } NativeImageOutput;
+ 
+ static int native_image_conflict(RcRegistry *r, uint32_t i, void *data) {
+     const NativeImageOutput *output = data;
+@@ -1411,8 +1414,17 @@
+     if (held->state == WRITE_HOLD && held->image && held->image != output->image &&
+         rc_registry_position_valid(held->native_output) &&
+         (!rc_registry_position_valid(output->output) ||
+-         rc_registry_position_compare(output->output, held->native_output) >= 0))
++         rc_registry_position_compare(output->output, held->native_output) >= 0)) {
++        if (!held->native_conflict) {
++            held->native_conflict_first = output->output;
++            held->native_conflict_first_image = output->image;
++            held->native_conflict_first_range = output->range;
++        }
+         held->native_conflict = 1;
++        held->native_conflict_last = output->output;
++        held->native_conflict_last_image = output->image;
++        held->native_conflict_last_range = output->range;
++    }
+     return 0;
+ }
+ 
+@@ -1420,7 +1432,7 @@
+     if (r->native_image_outputs && range.backing != RC_GUEST_COMPATIBILITY_BACKING) {
+         // Completing an actual visible overwrite removes its writer from the tree. A live bound image keeps
+         // the evidence of that overwrite until its next recorded write; a new read cannot resurrect it.
+-        NativeImageOutput output = {producer, 0};
++        NativeImageOutput output = {producer, 0, range};
+         authority_overlaps(r, range, native_image_conflict, &output);
+     }
+     if (!r->active_gpu_captures || range.backing == RC_GUEST_COMPATIBILITY_BACKING) return;
+@@ -2497,7 +2509,7 @@
+     const RcRegistryWrite *holds, uint32_t count, RcRegistryPosition output) {
+     if (!r || !image || !intervals || !holds || !count) return 0;
+     lock_registry(r);
+-    NativeImageOutput written = {output, image};
++    NativeImageOutput written = {output, image, {0}};
+     int exact = rc_registry_position_valid(output) && (output.ordinal & 1) && !r->stats.fail_closed &&
+         read_position_open(r, output);
+     for (uint32_t i = 0; i < count; ++i) {
+@@ -2510,6 +2522,7 @@
+             r->native_image_outputs--;
+             w->native_output = (RcRegistryPosition){0};
+         }
++        written.range = intervals[i].range;
+         authority_overlaps(r, intervals[i].range, native_image_conflict, &written);
+     }
+     if (exact) for (uint32_t i = 0; i < count; ++i) {
+@@ -2588,7 +2601,34 @@
+         Writer *w = writer_of(r, holds[i]);
+         NativeImageRead state = {output, read, {image, holds[i]}, trace};
+         if (!native_image_hold_exact(r, w, holds[i], image, &intervals[i])) gate = 5;
+-        else if (w->native_conflict) gate = 6;
++        else if (w->native_conflict) {
++            gate = 6;
++#ifndef RC_REGISTRY_SINGLE_THREADED
++            if (trace) {
++                extern void rt_log(const char *, ...);
++                static unsigned logs;
++                if (logs++ < 32) {
++                    rt_log("vk: bound conflict origin read %llu/%llu hold %llu selected %#llx output %llu/%llu "
++                           "range %llu:%#llx+%#llx first writer %#llx at %llu/%llu range %llu:%#llx+%#llx "
++                           "last writer %#llx at %llu/%llu range %llu:%#llx+%#llx",
++                           (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                           (unsigned long long)holds[i].id, (unsigned long long)image,
++                           (unsigned long long)output.scene, (unsigned long long)output.ordinal,
++                           (unsigned long long)intervals[i].range.backing, (unsigned long long)intervals[i].range.offset,
++                           (unsigned long long)intervals[i].range.size, (unsigned long long)w->native_conflict_first_image,
++                           (unsigned long long)w->native_conflict_first.scene, (unsigned long long)w->native_conflict_first.ordinal,
++                           (unsigned long long)w->native_conflict_first_range.backing,
++                           (unsigned long long)w->native_conflict_first_range.offset,
++                           (unsigned long long)w->native_conflict_first_range.size,
++                           (unsigned long long)w->native_conflict_last_image,
++                           (unsigned long long)w->native_conflict_last.scene, (unsigned long long)w->native_conflict_last.ordinal,
++                           (unsigned long long)w->native_conflict_last_range.backing,
++                           (unsigned long long)w->native_conflict_last_range.offset,
++                           (unsigned long long)w->native_conflict_last_range.size);
++                }
++            }
++#endif
++        }
+         else if (rc_registry_position_compare(w->native_output, output)) gate = 7;
+         else if (authority_overlaps(r, intervals[i].range, native_image_read_blocker, &state)) gate = 8;
+         if (gate && trace) {
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -10058,8 +10058,21 @@
+         if (result == VK_EXEC_GRAPHICS_READY) result = graphics_scratch_ready(ex, draw, 1);
+         if (result != VK_EXEC_GRAPHICS_READY) {
+             int ordered_gpa = result == VK_EXEC_GRAPHICS_NEEDS_ORDERED && vk_texture_deferred();
+-            if (result != VK_EXEC_GRAPHICS_STOPPED && result != VK_EXEC_GRAPHICS_NOOP && !ordered_gpa)
++            if (result != VK_EXEC_GRAPHICS_STOPPED && result != VK_EXEC_GRAPHICS_NOOP && !ordered_gpa) {
++                const GfxShader *selected[] = {draw->state.vs, draw->state.fs, draw->state.ts};
++                for (unsigned i = 0; i < sizeof selected / sizeof *selected; ++i) {
++                    unsigned kinds = selected[i] ? vk_exec_pool_shader_kinds(selected[i]) : 0;
++                    if (!kinds) continue;
++                    const uint8_t *key = gfx_shader_key(selected[i]);
++                    char hex[65];
++                    for (unsigned j = 0; j < 32; ++j) snprintf(hex + j * 2, 3, "%02x", key[j]);
++                    RcRegistryPosition read = vk_exec_resource_position();
++                    rt_log("vk: bound conflict shader %llu/%llu program %llu stage %d kinds %#x key %s",
++                           (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                           (unsigned long long)draw->program_serial, gfx_shader_stage(selected[i]), kinds, hex);
++                }
+                 vk_exec_required_graphics_unavailable(ex, draw->opcode, "required graphics pipeline or bindings unavailable");
++            }
+             return 0;
+         }
+         draw->activated = 1;

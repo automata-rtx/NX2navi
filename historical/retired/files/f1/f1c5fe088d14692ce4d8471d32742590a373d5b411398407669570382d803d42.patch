@@ -1,0 +1,81 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -8561,6 +8561,32 @@
+     return cell->set;
+ }
+ 
++
++static uint64_t probe_descriptor_program, probe_descriptor_granted, probe_descriptor_late;
++
++void vk_exec_probe_descriptor_arm(uint64_t program) {
++    __atomic_store_n(&probe_descriptor_granted, 0, __ATOMIC_RELAXED);
++    __atomic_store_n(&probe_descriptor_late, 0, __ATOMIC_RELAXED);
++    __atomic_store_n(&probe_descriptor_program, program, __ATOMIC_RELEASE);
++}
++
++void vk_exec_probe_descriptor_finish(uint64_t *granted, uint64_t *late) {
++    __atomic_store_n(&probe_descriptor_program, 0, __ATOMIC_RELEASE);
++    *granted = __atomic_load_n(&probe_descriptor_granted, __ATOMIC_RELAXED);
++    *late = __atomic_load_n(&probe_descriptor_late, __ATOMIC_RELAXED);
++}
++
++static void probe_descriptor_set(const VkExec *ex, const VkPipeInfo *info,
++                                 uint32_t index, VkDescriptorSetLayout layout, VkDescriptorSet set) {
++    uint64_t program = __atomic_load_n(&probe_descriptor_program, __ATOMIC_ACQUIRE);
++    if (!program || !ex->prog || ex->prog->serial != program || index != 1 || info->n_sets < 2 || info->push1) return;
++    uint64_t *counter = set ? &probe_descriptor_granted : &probe_descriptor_late;
++    if (__atomic_add_fetch(counter, 1, __ATOMIC_RELAXED) <= 4)
++        rt_log("probe-vkexec: selected non-push fragment set 1 %s scene %llu operation %llu layout %p set %p",
++               set ? "consumed grant" : "late allocation", (unsigned long long)ex->fence,
++               (unsigned long long)ex->resource_op, (void *)layout, (void *)set);
++}
++
+ static VkDescriptorSet draw_descriptor_bind_set(VkExec *ex, const VkPipeInfo *info, uint32_t index) {
+     VkDescriptorSetLayout layout = index ? info->set_layout1 : info->set_layout;
+     DrawDescriptorGrant *grant = descriptor_binding_grant;
+@@ -8570,8 +8596,10 @@
+             grant->owner->fence != ex->fence || !cell || cell->layout != layout)
+             return VK_NULL_HANDLE;
+         grant->set[index] = NULL;
++        probe_descriptor_set(ex, info, index, layout, cell->set);
+         return cell->set;
+     }
++    probe_descriptor_set(ex, info, index, layout, VK_NULL_HANDLE);
+     return alloc_set(ex, layout);
+ }
+ 
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -1805,6 +1805,9 @@
+ 
+ void vk_exec_probe_shader(const uint8_t *control, const GfxShader *shader);
+ 
++void vk_exec_probe_descriptor_arm(uint64_t);
++void vk_exec_probe_descriptor_finish(uint64_t *, uint64_t *);
++
+ static int test_sample_restore(const GfxBackend *b, uint8_t *guest) {
+     enum { SIDE = 32, TEX_SLOT = 17, SAMP_SLOT = 3 };
+     const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv, sizeof hdr_fullscreen_spv / sizeof *hdr_fullscreen_spv,
+@@ -1862,6 +1865,8 @@
+     put(next, OP_END, NULL, 0);
+     uint64_t handle = (uint64_t)(uintptr_t)stream;
+     const NVNcopyRegion full = {0, 0, 0, SIDE, SIDE, 1};
++    const int descriptor_probe = rt_knob("PROBE_SELECTED_DESCRIPTOR_GRANT", "0") == 1;
++    if (descriptor_probe) vk_exec_probe_descriptor_arm(program.serial);
+     uint64_t fence = b->submit(&handle, 1);
+     CHECK(b->fence_wait(fence, UINT64_C(5000000000)), "first actual sampled draw completed");
+     b->read_texels(&output, NULL, &full, (uint8_t *)warm, SIDE * sizeof *warm, sizeof warm);
+@@ -1879,6 +1884,13 @@
+     CHECK(vk_texture_restore_probe_count() == before + 1, "prepared direct sample issued one staged restoration");
+     b->read_texels(&output, NULL, &full, (uint8_t *)cold, SIDE * sizeof *cold, sizeof cold);
+     CHECK(!memcmp(warm, cold, sizeof warm), "all forced-cold output pixels equal the known warm sampled texels");
++    if (descriptor_probe) {
++        uint64_t granted, late;
++        vk_exec_probe_descriptor_finish(&granted, &late);
++        printf("probe-vkexec: selected descriptor warm/cold exact %u pixels each; native fragment set grants %llu, late allocations %llu\n",
++               SIDE * SIDE, (unsigned long long)granted, (unsigned long long)late);
++        CHECK(granted && !late, "real selected non-push fragment set must consume its exact grant without late allocation");
++    }
+     b->texture_release(&source);
+     b->texture_release(&output);
+     b->pool_fini(&pool);

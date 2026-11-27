@@ -1,0 +1,542 @@
+// The physical native holder carries the canonical registry owner as long as its image exists.
+#include "vk_native_image_plane.h"
+
+enum { VK_PLANE_SPAN_LIMIT = 65536, VK_PLANE_LOOKUP_BUCKETS = 128 };
+static VkNativeImageHold *plane_lookup[VK_PLANE_LOOKUP_BUCKETS];
+static uint32_t live_native_planes;
+static uint64_t native_plane_epoch;
+
+static VkNativeImageHold **plane_bucket(RcInterval interval) {
+    const uint64_t key = interval.mapping ^ interval.range.backing ^ interval.range.offset;
+    return &plane_lookup[(key ^ key >> 24 ^ key >> 47) & (VK_PLANE_LOOKUP_BUCKETS - 1)];
+}
+
+int vk_native_plane_read_possible(void) {
+    return __atomic_load_n(&live_native_planes, __ATOMIC_ACQUIRE) != 0;
+}
+
+uint64_t vk_native_plane_dependency_epoch(void) {
+    return __atomic_load_n(&native_plane_epoch, __ATOMIC_ACQUIRE);
+}
+
+static void native_plane_dependency_changed(void) {
+    if (!__atomic_add_fetch(&native_plane_epoch, 1, __ATOMIC_RELEASE))
+        rt_fatal("vk: native plane publication identity exhausted");
+}
+
+typedef struct { VkImagePlane seed; RcRegistryPosition output; int done; } AttachmentPlaneWatch;
+static AttachmentPlaneWatch plane_watch[2];
+static int plane_watch_enabled = -1;
+static unsigned plane_watch_pending;
+
+static int native_plane_watch_on(void) {
+    int enabled = __atomic_load_n(&plane_watch_enabled, __ATOMIC_RELAXED);
+    if (enabled < 0) {
+        enabled = rt_knob("IMAGE_PLANE_WATCH", "0") != 0;
+        __atomic_store_n(&plane_watch_enabled, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled;
+}
+
+void vk_native_plane_watch_seed(const VkImagePlaneWrite *write, unsigned opcode) {
+    if (write->preserves || (opcode != OP_CLEAR_COLOR && opcode != OP_CLEAR_DS) || !native_plane_watch_on()) return;
+    const int64_t world = frame_step_world_us();
+    if (world < 0) return;
+    const unsigned slot = opcode == OP_CLEAR_DS;
+    native_image_lock();
+    AttachmentPlaneWatch *watch = &plane_watch[slot];
+    if (!watch->seed.birth) {
+        *watch = (AttachmentPlaneWatch){write->plane, write->output, 0};
+        __atomic_or_fetch(&plane_watch_pending, 1u << slot, __ATOMIC_RELEASE);
+        const RcInterval extent = write->plane.interval;
+        rt_log("resource-core image-plane-watch seed watch=%u world_us=%lld scene=%llu ordinal=%llu part=%llu "
+               "image=%#llx birth=%llu owner=%llu format=%u address=%#llx mapping=%llu backing=%llu offset=%#llx bytes=%#llx command=%#llx",
+               slot + 1, (long long)world, (unsigned long long)write->output.scene, (unsigned long long)write->output.ordinal,
+               (unsigned long long)write->batch, (unsigned long long)(uintptr_t)write->plane.recipe.image,
+               (unsigned long long)write->plane.birth, (unsigned long long)write->plane.owner.id, write->plane.recipe.format,
+               (unsigned long long)extent.address, (unsigned long long)extent.mapping, (unsigned long long)extent.range.backing,
+               (unsigned long long)extent.range.offset, (unsigned long long)extent.range.size,
+               (unsigned long long)vk_exec_recording_command());
+    }
+    plat_rmutex_unlock(&cmd_lock);
+}
+
+unsigned vk_native_plane_watch_target(uint64_t address, VkImage image, RcRegistryPosition at) {
+    if (!__atomic_load_n(&plane_watch_pending, __ATOMIC_ACQUIRE)) return 0;
+    unsigned selected = 0;
+    native_image_lock();
+    for (unsigned i = 0; !selected && i < 2; i++) {
+        const AttachmentPlaneWatch *watch = &plane_watch[i];
+        if (!watch->done && watch->seed.birth && rc_registry_position_compare(watch->output, at) < 0 &&
+            (watch->seed.interval.address == address || watch->seed.recipe.image == image)) selected = i + 1;
+    }
+    plat_rmutex_unlock(&cmd_lock);
+    return selected;
+}
+
+void vk_native_plane_watch_load(unsigned slot, RcRegistryPosition at, uint64_t serial, VkImage image, VkImageView view,
+                                const VkPlaneLoadDiagnosis *diagnosis) {
+    if (!slot || slot > 2 || !view) return;
+    native_image_lock();
+    AttachmentPlaneWatch *watch = &plane_watch[slot - 1];
+    if (!watch->done) {
+        const RcRegistryNativeImageFailure *failure = &diagnosis->failure;
+        const RcInterval current = diagnosis->current;
+        const VkNativeImageHold *selected = *native_image_link(image);
+        watch->done = 1;
+        __atomic_and_fetch(&plane_watch_pending, ~(1u << (slot - 1)), __ATOMIC_RELEASE);
+        rt_log("resource-core image-plane-watch load watch=%u scene=%llu ordinal=%llu serial=%llu image=%#llx view=%#llx "
+               "birth=%llu same_birth=%d result=%s mapping=%llu backing=%llu offset=%#llx bytes=%#llx "
+               "gate=%u cause=%u writer_kind=%u writer_state=%u guard_reason=%u blocker=%llu "
+               "block_scene=%llu block_ordinal=%llu block_backing=%llu block_offset=%#llx block_bytes=%#llx "
+               "read_part=%llu read_command=%#llx block_part=%llu block_command=%#llx earlier_opaque=%llu earlier_scene=%llu earlier_ordinal=%llu "
+               "authored_format=%u has_view=%d view_flags=%u view_format=%u view_target=%u view_levels=%u,%u view_layers=%u,%u "
+               "actual_format=%u aspect=%u type=%u level=%u layer=%u layers=%u samples=%u",
+               slot, (unsigned long long)at.scene, (unsigned long long)at.ordinal, (unsigned long long)serial,
+               (unsigned long long)(uintptr_t)image, (unsigned long long)(uintptr_t)view,
+               (unsigned long long)(selected ? selected->fact.generation : 0),
+               selected && selected->fact.generation == watch->seed.birth, diagnosis->reason ? diagnosis->reason : "unknown",
+               (unsigned long long)current.mapping, (unsigned long long)current.range.backing,
+               (unsigned long long)current.range.offset, (unsigned long long)current.range.size,
+               failure->gate, failure->cause, failure->writer_kind, failure->writer_state, failure->guard_reason,
+               (unsigned long long)failure->blocker.id,
+               (unsigned long long)failure->blocking_output.scene, (unsigned long long)failure->blocking_output.ordinal,
+               (unsigned long long)failure->blocking_interval.range.backing, (unsigned long long)failure->blocking_interval.range.offset,
+               (unsigned long long)failure->blocking_interval.range.size,
+               (unsigned long long)diagnosis->recording.part, (unsigned long long)diagnosis->recording.command,
+               (unsigned long long)failure->blocking_recording.part, (unsigned long long)failure->blocking_recording.command,
+               (unsigned long long)failure->earlier_opaque.id,
+               (unsigned long long)failure->earlier_opaque_position.scene, (unsigned long long)failure->earlier_opaque_position.ordinal,
+               (unsigned)diagnosis->authored_format, diagnosis->has_view,
+               (unsigned)(diagnosis->authored_view.set_format | diagnosis->authored_view.set_target << 1 |
+                          diagnosis->authored_view.set_levels << 2 | diagnosis->authored_view.set_layers << 3),
+               (unsigned)diagnosis->authored_view.format, (unsigned)diagnosis->authored_view.target,
+               (unsigned)diagnosis->authored_view.base_level, (unsigned)diagnosis->authored_view.nlevels,
+               (unsigned)diagnosis->authored_view.min_layer, (unsigned)diagnosis->authored_view.nlayers,
+               diagnosis->actual_format, diagnosis->actual_aspect, diagnosis->actual_type,
+               diagnosis->actual_level, diagnosis->actual_layer, diagnosis->actual_layers, diagnosis->actual_samples);
+    }
+    plat_rmutex_unlock(&cmd_lock);
+}
+
+static void native_plane_watch_lost(const VkImagePlane *plane, const char *reason) {
+    if (!plane->birth || !__atomic_load_n(&plane_watch_pending, __ATOMIC_ACQUIRE)) return;
+    for (unsigned i = 0; i < 2; i++) {
+        AttachmentPlaneWatch *watch = &plane_watch[i];
+        if (!watch->done && watch->seed.birth == plane->birth) {
+            watch->done = 1;
+            __atomic_and_fetch(&plane_watch_pending, ~(1u << i), __ATOMIC_RELEASE);
+            const RcRegistryPosition at = vk_exec_resource_position();
+            rt_log("resource-core image-plane-watch end watch=%u birth=%llu scene=%llu ordinal=%llu result=%s",
+                   i + 1, (unsigned long long)plane->birth, (unsigned long long)at.scene,
+                   (unsigned long long)at.ordinal, reason);
+        }
+    }
+}
+
+void vk_native_plane_watch_finish(void) {
+    if (!native_plane_watch_on()) return;
+    native_image_lock();
+    for (unsigned i = 0; i < 2; i++) {
+        const AttachmentPlaneWatch *watch = &plane_watch[i];
+        if (!watch->done)
+            rt_log("resource-core image-plane-watch end watch=%u birth=%llu result=%s",
+                   i + 1, (unsigned long long)watch->seed.birth, watch->seed.birth ? "no-following-load" : "no-world-seed");
+    }
+    plat_rmutex_unlock(&cmd_lock);
+}
+
+typedef struct {
+    RcSourceRange *ranges;
+    RcInterval mapped;
+    uint32_t n, cap;
+    int invalid;
+    RcBudgetTicket charge;
+} PlaneProjection;
+
+static int plane_range_compare(const void *a, const void *b) {
+    uint64_t low = ((const RcSourceRange *)a)->offset, high = ((const RcSourceRange *)b)->offset;
+    return (low > high) - (low < high);
+}
+
+static void plane_range(void *context, uint64_t offset, uint64_t size) {
+    PlaneProjection *p = context;
+    if (p->invalid) return;
+    if (!size || !p->mapped.mapping || offset > p->mapped.range.size || size > p->mapped.range.size - offset) {
+        p->invalid = 1;
+        return;
+    }
+    if (p->n == p->cap) { p->invalid = 1; return; }
+    if (p->ranges) p->ranges[p->n] = (RcSourceRange){p->mapped.range.backing, p->mapped.range.offset + offset, size};
+    p->n++;
+}
+
+static int plane_project(const tex_t *original, const VkTexImage *image, RcInterval mapped, PlaneProjection *p) {
+    if (!mapped.mapping || !rc_range_valid(mapped.range) || (uintptr_t)original->mem != mapped.address ||
+        original->L.size != mapped.range.size || image->addr != mapped.address ||
+        image->type != VK_IMAGE_TYPE_2D || image->levels != 1 || image->layers != 1 || image->depth != 1 ||
+        image->samples != 1 || image->skip || image->mirrored || image->bound || image->scale > 1 ||
+        image->block_views || (image->aspect != VK_IMAGE_ASPECT_COLOR_BIT && image->aspect != VK_IMAGE_ASPECT_DEPTH_BIT) ||
+        (uint32_t)original->d.width != image->width || (uint32_t)original->d.height != image->height ||
+        original->d.levels != 1 || original->d.target != NVN_TEXTURE_TARGET_2D) return 0;
+    p->mapped = mapped;
+    p->cap = VK_PLANE_SPAN_LIMIT;
+    if (nvn_texels_slice_ranges(&original->d, 0, 0, 0, plane_range, p) || p->invalid || !p->n) return 0;
+    p->cap = p->n;
+    p->n = 0;
+    const size_t bytes = p->cap * (sizeof(RcSourceRange) + sizeof(RcInterval));
+    RcAdmissionVector cost = {{0}};
+    cost.amount[RC_BUDGET_RAM] = cost.amount[RC_BUDGET_COMMIT] = bytes;
+    if (resource_core_budget_reserve(RC_BUDGET_TEXTURE, 0, &cost, &p->charge) != RC_ADMISSION_OK)
+        return 0;
+    p->ranges = malloc(bytes);
+    if (!p->ranges) {
+        resource_core_budget_cancel(&p->charge);
+        return 0;
+    }
+    if (resource_core_budget_materialize(&p->charge, &cost) != RC_ADMISSION_OK)
+        rt_fatal("vk: native plane projection lost its metadata allowance");
+    if (nvn_texels_slice_ranges(&original->d, 0, 0, 0, plane_range, p) || p->invalid || !p->n) return 0;
+    qsort(p->ranges, p->n, sizeof *p->ranges, plane_range_compare);
+    uint32_t i = 0;
+    for (uint32_t j = 1; j < p->n; j++) {
+        RcSourceRange *active = &p->ranges[i], next = p->ranges[j];
+        uint64_t end = active->offset + active->size;
+        if (next.offset < end) return 0;
+        if (next.offset == end) active->size += next.size;
+        else p->ranges[++i] = next;
+    }
+    p->n = i + 1;
+    return 1;
+}
+
+static void plane_projection_release(RcSourceRange *ranges, RcBudgetTicket *charge) {
+    if (!ranges) return;
+    free(ranges);
+    if (resource_core_budget_retire(charge) != RC_ADMISSION_OK ||
+        resource_core_budget_destroyed(charge) != RC_ADMISSION_OK)
+        rt_fatal("vk: retiring native plane projection lost its ownership");
+}
+
+static void native_plane_forget(VkNativeImageHold *hold) {
+    if (!hold->plane.owner.id) return;
+    native_plane_watch_lost(&hold->plane, "plane-retired-before-load");
+    RcRegistry *registry = rc_registry_runtime();
+    const uint64_t image = (uint64_t)(uintptr_t)hold->image;
+    if (rc_registry_native_image_discard_superseded(registry, image, &hold->plane.owner, 1) != RC_REGISTRY_OK &&
+        rc_registry_image_hold_release_extents(registry, &hold->plane.owner, 1, 0) != RC_REGISTRY_OK)
+        rc_registry_fail_closed(registry);
+    VkNativeImageHold **slot = plane_bucket(hold->plane.interval);
+    while (*slot && *slot != hold) slot = &(*slot)->plane_next;
+    if (*slot) {
+        *slot = hold->plane_next;
+        __atomic_sub_fetch(&live_native_planes, 1, __ATOMIC_RELEASE);
+        native_plane_dependency_changed();
+    }
+    plane_projection_release(hold->plane_projection, &hold->plane_charge);
+    hold->plane = (VkImagePlane){0};
+    hold->plane_projection = NULL;
+    hold->plane_demands = NULL;
+    hold->plane_next = NULL;
+    hold->plane_spans = 0;
+}
+
+int vk_native_plane_acquire(VkNativeImageHold *hold, const tex_t *original, const VkTexImage *image, VkImagePlane *out) {
+    if (!hold || !original || !image) return 0;
+    native_image_lock();
+    const RcInterval mapped = hold->fact.placement.original.interval;
+    const uint64_t topology = vk_native_effect_topology();
+    int exact = hold->uses && hold->image == image->image && mapped.mapping;
+    if (exact && !hold->plane.owner.id) {
+        PlaneProjection p = {0};
+        RcRegistry *registry = rc_registry_runtime();
+        RcRegistryWrite owner = {0};
+        uint64_t native = (uint64_t)(uintptr_t)hold->image;
+        if (plane_project(original, image, mapped, &p) &&
+            rc_registry_image_hold_begin_extents(registry, native, &mapped, 1, &owner) == RC_REGISTRY_OK) {
+            RcRegistryNativeImageWrite possible = {{mapped, owner}, p.ranges, p.n};
+            if (rc_registry_native_image_possible(registry, native, &possible, 1) == RC_REGISTRY_OK) {
+                hold->plane = (VkImagePlane){.interval = mapped, .owner = owner, .recipe = *image,
+                    .birth = hold->fact.generation, .topology = topology, .authored_format = original->d.format};
+                hold->immutable_plane_recipe = *image;
+                hold->plane_projection = p.ranges;
+                hold->plane_demands = (RcInterval *)(p.ranges + p.cap);
+                hold->plane_charge = p.charge;
+                for (uint32_t i = 0; i < p.n; ++i)
+                    hold->plane_demands[i] = (RcInterval){
+                        mapped.address + p.ranges[i].offset - mapped.range.offset, mapped.mapping, p.ranges[i]};
+                hold->plane_spans = p.n;
+                VkNativeImageHold **slot = plane_bucket(mapped);
+                hold->plane_next = *slot;
+                *slot = hold;
+                __atomic_add_fetch(&live_native_planes, 1, __ATOMIC_RELEASE);
+                p.ranges = NULL;
+            } else if (rc_registry_native_image_discard_superseded(registry, native, &owner, 1) != RC_REGISTRY_OK)
+                rc_registry_fail_closed(registry);
+        }
+        plane_projection_release(p.ranges, &p.charge);
+    }
+    exact = exact && hold->plane.owner.id && hold->plane.topology == topology &&
+        hold->plane.recipe.format == image->format && hold->plane.recipe.width == image->width &&
+        hold->plane.recipe.height == image->height && hold->plane.recipe.aspect == image->aspect;
+    if (exact) *out = hold->plane;
+    plat_rmutex_unlock(&cmd_lock);
+    return exact;
+}
+
+const VkTexImage *vk_native_plane_recipe(VkNativeImageHold *hold, const VkImagePlane *plane) {
+    if (!hold) return NULL;
+    native_image_lock();
+    const VkTexImage *recipe = hold->uses && hold->fact.generation == plane->birth &&
+        hold->plane.owner.id == plane->owner.id ? &hold->immutable_plane_recipe : NULL;
+    plat_rmutex_unlock(&cmd_lock);
+    return recipe;
+}
+
+VkPlaneLoadHint vk_native_plane_load_hint(const VkTexImage *image) {
+    if (!image || !image->image) return VK_PLANE_LOAD_UNAVAILABLE;
+    native_image_lock();
+    const VkNativeImageHold *hold = *native_image_link(image->image);
+    VkPlaneLoadHint hint = VK_PLANE_LOAD_UNAVAILABLE;
+    if (hold && image == &hold->immutable_plane_recipe) hint = VK_PLANE_LOAD_PRESELECTED;
+    else if (hold && hold->plane.owner.id) hint = VK_PLANE_LOAD_CACHED;
+    plat_rmutex_unlock(&cmd_lock);
+    return hint;
+}
+
+int vk_native_plane_has_recipe(const VkTexImage *image) {
+    return vk_native_plane_load_hint(image) == VK_PLANE_LOAD_PRESELECTED;
+}
+
+void vk_native_plane_load_issued(const VkImagePlane *selected, VkImageView view, VkImageLayout layout, RcRegistryPosition at,
+                                 int cached) {
+    if (!view || !selected->owner.id || !rc_registry_position_valid(at) || !rt_knob("NATIVE_CUSTODY_LOG", "0")) return;
+    const VkImagePlane plane = *selected;
+    const VkTexImage *image = &plane.recipe;
+    static uint64_t reported[2][2];
+    const uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    const unsigned index = image->aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
+    const uint64_t window = frame / 120 + 1;
+    if (__atomic_exchange_n(&reported[index][!!cached], window, __ATOMIC_RELAXED) == window) return;
+    rt_log("resource-core image-plane load-issued scene=%llu ordinal=%llu producer_scene=%llu producer_ordinal=%llu "
+           "producer_part=%llu owner=%llu birth=%llu image=%#llx view=%#llx format=%u layout=%u mapping=%llu backing=%llu frame=%llu path=%s",
+           (unsigned long long)at.scene, (unsigned long long)at.ordinal, (unsigned long long)plane.output.scene,
+           (unsigned long long)plane.output.ordinal, (unsigned long long)plane.batch, (unsigned long long)plane.owner.id,
+           (unsigned long long)plane.birth, (unsigned long long)(uintptr_t)image->image, (unsigned long long)(uintptr_t)view,
+           image->format, (unsigned)layout, (unsigned long long)plane.interval.mapping,
+           (unsigned long long)plane.interval.range.backing, (unsigned long long)frame, cached ? "cached-target" : "preselected");
+}
+
+static int native_plane_lookup(const VkNativeMapping *mapped, int authored_format, RcRegistryPosition read,
+                               VkImagePlane *out, int prove, RcRegistryNativeRecording recording,
+                               RcRegistryNativeImageFailure *failure) {
+    if (!rc_registry_position_valid(read) || !mapped->interval.mapping || !vk_native_plane_read_possible()) return 0;
+    native_image_lock();
+    int found = 0;
+    uint64_t topology = vk_native_effect_topology();
+    for (const VkNativeImageHold *hold = *plane_bucket(mapped->interval); hold; hold = hold->plane_next) {
+        const VkImagePlane *plane = &hold->plane;
+        if (!rc_registry_position_valid(plane->output) || plane->topology != topology ||
+            plane->authored_format != authored_format ||
+            !vk_native_mapping_equal(&hold->fact.placement.original, mapped) ||
+            rc_registry_position_compare(plane->output, read) >= 0) continue;
+        const RcRegistryNativeImageOrder *order = NULL;
+        if (recording.part && recording.command && plane->initialization.recording.part == recording.part &&
+            plane->initialization.recording.command == recording.command) order = &plane->initialization;
+        if (prove && !rc_registry_native_image_resident_covers_ordered(rc_registry_runtime(), (uint64_t)(uintptr_t)hold->image,
+                &plane->owner, 1, hold->plane_demands, hold->plane_spans, read, order, failure)) continue;
+        if (found) { found = !prove; break; }
+        *out = *plane;
+        found = 1;
+    }
+    plat_rmutex_unlock(&cmd_lock);
+    return found;
+}
+
+int vk_native_plane_find(const VkNativeMapping *mapped, int authored_format, RcRegistryPosition read,
+                         VkImagePlane *out) {
+    return native_plane_lookup(mapped, authored_format, read, out, 1, (RcRegistryNativeRecording){0}, NULL);
+}
+
+int vk_native_plane_find_checked(const VkNativeMapping *mapped, int authored_format, RcRegistryPosition read,
+                                 RcRegistryNativeRecording recording, VkImagePlane *out, RcRegistryNativeImageFailure *failure) {
+    return native_plane_lookup(mapped, authored_format, read, out, 1, recording, failure);
+}
+
+int vk_native_plane_dependency(const VkNativeMapping *mapped, int authored_format, RcRegistryPosition read,
+                               VkImagePlane *out) {
+    return native_plane_lookup(mapped, authored_format, read, out, 0, (RcRegistryNativeRecording){0}, NULL);
+}
+
+static int native_plane_record_write(const VkImagePlaneWrite *write, int project) {
+    VkNativeImageHold *hold = write->native;
+    native_image_lock();
+    const VkImagePlane *p = &hold->plane;
+    const uint64_t native = (uint64_t)(uintptr_t)hold->image;
+    int current = hold->uses && p->owner.id == write->plane.owner.id &&
+        p->birth == write->plane.birth && p->topology == vk_native_effect_topology();
+    int physical = 0;
+    if (current) {
+        // The issued command advances the independent native version only with a whole write or a proved prior
+        // physical version. The following projection must prove any guest-byte authority separately.
+        physical = rc_registry_native_attachment_write(rc_registry_runtime(), (RcRegistryImageBinding){native, p->owner}, p->birth,
+            write->output, (RcRegistryNativeRecording){write->batch, vk_exec_recording_command()}, !write->preserves);
+    }
+    if (current && project) {
+        resource_effects_image_written_interval(native, p->interval);
+        resource_effects_image_owned_interval(native, p->interval, p->owner);
+        if (write->preserves)
+            current = resource_effects_image_preserved_intervals(native, &p->interval, &p->owner, 1, write->output, 0);
+        else {
+            RcRegistryNativeImageWrite full = {{p->interval, p->owner}, hold->plane_projection, hold->plane_spans};
+            current = resource_effects_image_emitted_intervals(native, &p->interval, &p->owner, 1, write->output, 1) &&
+                rc_registry_native_image_write_fragments(rc_registry_runtime(), native, &full, 1, write->output) == RC_REGISTRY_OK;
+        }
+    }
+    if (current && project) {
+        hold->plane.output = write->output;
+        hold->plane.batch = write->batch;
+        hold->plane.completed = 0;
+        if (!write->preserves)
+            hold->plane.initialization = (RcRegistryNativeImageOrder){write->output,
+                {write->batch, vk_exec_recording_command()}};
+        native_plane_dependency_changed();
+    } else if (p->owner.id) {
+        native_plane_watch_lost(p, "unchecked-write-before-load");
+        if (rc_registry_position_valid(hold->plane.output)) native_plane_dependency_changed();
+        hold->plane.output = (RcRegistryPosition){0};
+        rc_registry_image_hold_unordered(rc_registry_runtime(), native, &p->owner, 1);
+    }
+    plat_rmutex_unlock(&cmd_lock);
+    return project ? current : physical;
+}
+
+int vk_native_plane_write(const VkImagePlaneWrite *write) {
+    return native_plane_record_write(write, 1);
+}
+
+int vk_native_plane_copy_issued(const VkImagePlaneWrite *write) {
+    RcRegistryPosition issued = vk_exec_resource_position();
+    issued.ordinal |= 1;
+    return write->native && !rc_registry_position_compare(issued, write->output) &&
+        native_plane_record_write(write, 0);
+}
+
+void vk_native_transfer_fact(VkImage image, RcRegistryPosition read, RcRegistryNativeRecording recording,
+                              VkTransferPlaneFact *out) {
+    native_image_lock();
+    const VkNativeImageHold *hold = *native_image_link(image);
+    if (hold) {
+        const VkNativeImageFact *f = &hold->fact;
+        const VkImagePlane *plane = &hold->plane;
+        *out = (VkTransferPlaneFact){.memory = f->placement.memory, .offset = f->placement.offset,
+            .size = f->placement.size, .birth = f->generation, .owner = plane->owner.id,
+            .initialization = f->init, .initial_position = f->init_position};
+        if (rc_registry_position_compare(plane->output, read) < 0) {
+            out->plane_output = plane->output;
+            out->plane_part = plane->batch;
+            out->plane_completed = plane->completed;
+        }
+        RcRegistryNativeAttachment version;
+        const RcRegistryImageBinding binding = {(uint64_t)(uintptr_t)image, plane->owner};
+        if (plane->owner.id && rc_registry_native_attachment_read(rc_registry_runtime(), binding,
+                plane->birth, read, recording, &version)) {
+            out->physical_seed = version.initialized;
+            out->physical_output = version.output;
+            out->physical_version = version.version;
+            out->physical_part = version.recording.part;
+            out->physical_completed = version.completed;
+        }
+        if (rc_registry_position_compare(f->last_effect, read) < 0) out->last_effect = f->last_effect;
+    }
+    plat_rmutex_unlock(&cmd_lock);
+}
+
+static RcRegistryImageBinding plane_binding(const VkNativeImageHold *hold) {
+    return (RcRegistryImageBinding){(uint64_t)(uintptr_t)hold->image, hold->plane.owner};
+}
+
+int vk_native_plane_attachment_read(VkNativeImageHold *hold, const VkTexImage *chosen, RcRegistryPosition at,
+    RcRegistryNativeRecording recording, VkImagePlane *plane, RcRegistryNativeAttachment *version) {
+    if (!hold || !chosen || chosen->bound || chosen->mirrored || chosen->gone) return 0;
+    native_image_lock();
+    const VkImagePlane *p = &hold->plane;
+    int found = hold->uses && hold->image == chosen->image && p->owner.id &&
+        p->birth == hold->fact.generation && p->topology == vk_native_effect_topology() &&
+        p->recipe.format == chosen->format && p->recipe.aspect == chosen->aspect &&
+        p->recipe.width == chosen->width && p->recipe.height == chosen->height &&
+        rc_registry_native_attachment_read(rc_registry_runtime(), plane_binding(hold), p->birth, at, recording, version);
+    if (found) *plane = *p;
+    plat_rmutex_unlock(&cmd_lock);
+    return found;
+}
+
+void vk_native_plane_attachment_update(VkImage image, RcRegistryPosition output, RcRegistryNativeRecording recording) {
+    if (!image) return;
+    native_image_lock();
+    VkNativeImageHold *hold = *native_image_link(image);
+    if (hold && hold->plane.owner.id) {
+        if (hold->plane.topology != vk_native_effect_topology() || !recording.part)
+            rc_registry_native_attachment_discard(rc_registry_runtime(), plane_binding(hold));
+        else
+            rc_registry_native_attachment_write(rc_registry_runtime(), plane_binding(hold), hold->plane.birth, output, recording, 0);
+    }
+    plat_rmutex_unlock(&cmd_lock);
+}
+
+void vk_native_plane_attachment_discard(VkImage image) {
+    vk_native_plane_attachment_update(image, (RcRegistryPosition){0}, (RcRegistryNativeRecording){0});
+}
+
+void vk_native_plane_attachment_load_issued(const VkImagePlane *selected, const RcRegistryNativeAttachment *version,
+    VkImageView view, VkImageLayout layout, RcRegistryPosition at, uint64_t batch) {
+    if (!view || !version->version || !batch || !rt_knob("NATIVE_CUSTODY_LOG", "0")) return;
+    static uint64_t last[2];
+    static uint32_t trace_count;
+    uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    unsigned index = selected->recipe.aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
+    const uint64_t window = frame / 120 + 1;
+    if (rt_knob("NATIVE_ATTACHMENT_TRACE", "0")) {
+        if (__atomic_fetch_add(&trace_count, 1, __ATOMIC_RELAXED) >= 64) return;
+    } else if (__atomic_exchange_n(&last[index], window, __ATOMIC_RELAXED) == window) return;
+    rt_log("resource-core native-attachment load-issued scene=%llu ordinal=%llu part=%llu seed_scene=%llu seed_ordinal=%llu "
+           "prior_scene=%llu prior_ordinal=%llu prior_part=%llu prior_completed=%d owner=%llu birth=%llu version=%llu "
+           "image=%p view=%p format=%d aspect=%u layout=%u mapping=%llu backing=%llu frame=%llu domain=native-only",
+           (unsigned long long)at.scene, (unsigned long long)at.ordinal, (unsigned long long)batch,
+           (unsigned long long)version->initialized.scene, (unsigned long long)version->initialized.ordinal,
+           (unsigned long long)version->output.scene, (unsigned long long)version->output.ordinal,
+           (unsigned long long)version->recording.part, version->completed, (unsigned long long)selected->owner.id,
+           (unsigned long long)version->birth, (unsigned long long)version->version, (void *)selected->recipe.image,
+           (void *)view, selected->recipe.format, (unsigned)selected->recipe.aspect, (unsigned)layout,
+           (unsigned long long)selected->interval.mapping, (unsigned long long)selected->interval.range.backing,
+           (unsigned long long)frame);
+}
+
+void vk_native_plane_finish(VkNativeImageHold *hold, uint64_t batch, int handed) {
+    native_image_lock();
+    if (hold->plane.owner.id)
+        rc_registry_native_attachment_finish(rc_registry_runtime(), plane_binding(hold), batch, handed);
+    if (hold->plane.batch == batch) {
+        if (handed) hold->plane.completed = 1;
+        else {
+            native_plane_watch_lost(&hold->plane, "unhanded-before-load");
+            if (rc_registry_position_valid(hold->plane.output)) native_plane_dependency_changed();
+            hold->plane.output = (RcRegistryPosition){0};
+            rc_registry_image_hold_unordered(rc_registry_runtime(), (uint64_t)(uintptr_t)hold->image, &hold->plane.owner, 1);
+        }
+    }
+    plat_rmutex_unlock(&cmd_lock);
+}
+
+void vk_native_plane_revoke(VkImage image) {
+    if (!image || !vk_native_plane_read_possible()) return;
+    native_image_lock();
+    VkNativeImageHold *hold = *native_image_link(image);
+    if (hold && hold->plane.owner.id) {
+        native_plane_watch_lost(&hold->plane, "compatibility-write-before-load");
+        if (rc_registry_position_valid(hold->plane.output)) native_plane_dependency_changed();
+        hold->plane.output = (RcRegistryPosition){0};
+        rc_registry_image_hold_unordered(rc_registry_runtime(), (uint64_t)(uintptr_t)image, &hold->plane.owner, 1);
+    }
+    plat_rmutex_unlock(&cmd_lock);
+}

@@ -1,0 +1,232 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -1013,6 +1013,66 @@
+ static VkExecGraphicsPassResult graphics_attachment_failure(VkExecPreparationFailure *failure,
+     VkExecPreparationReason reason, VkExecGraphicsPassResult result, unsigned slot, int detail);
+ 
++void vk_texture_probe_load_hook_seed(const VkTextureAliasRead *, unsigned slot);
++void vk_dlaa_probe_load_hook_state(const VkExec *);
++
++typedef struct {
++    VkExecTarget target[9];
++    int resolved, open, no_attachment;
++    uint32_t serial, feedback;
++} SeedPassObservation;
++
++static void observe_seed_pass_target(const char *label, unsigned i, const VkExecTarget *target) {
++    rt_log("vk: seeded pass target %s slot %u image %p texture %p native-format %u "
++           "extent %ux%u level %u layer %u+%u samples %u scale %u aspect %#x "
++           "bc-backing %p exact %u block-view %u",
++           label, i, (void *)target->image, (void *)target->img, target->format,
++           target->width, target->height, target->level, target->base_layer, target->layers,
++           target->samples, target->scale, target->aspect, (void *)target->bc_backing,
++           target->exact_snapshot, target->blocks);
++}
++
++static void observe_seed_pass_refusal(const VkExec *ex, const VkExecGraphicsPass *pass,
++    VkTextureAliasRead *const *seeds, unsigned first_seed, unsigned failed_slot, const char *predicate,
++    const SeedPassObservation *before, int ordered, int materialized, unsigned work) {
++    static unsigned observations;
++    if (__atomic_fetch_add(&observations, 1, __ATOMIC_RELAXED) >= 8) return;
++    const RcRegistryPosition read = vk_exec_resource_position();
++    const VkExecGraphicsPassShape *shape = &pass->shape;
++    rt_log("vk: seeded pass refusal read %llu/%llu predicate %s seed %u fail-slot %u ordered %d materialized %d "
++           "before resolved/open/noatt %d/%d/%d serial %u feedback %#x "
++           "after resolved/open/noatt %d/%d/%d serial %u feedback %#x shape open %u feedback %#x "
++           "hook %#x swap %p tonemap %ux%u hud %u",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal, predicate, first_seed, failed_slot,
++           ordered, materialized, before->resolved, before->open, before->no_attachment, before->serial, before->feedback,
++           ex->rt_resolved, ex->in_pass, ex->pass_noatt, ex->pass_serial, ex->fbl_mask, shape->in_pass, shape->fbl_mask,
++           work, (void *)vk_dlaa_swap_img, ex->tonemap_extent.width, ex->tonemap_extent.height, ex->hud_alpha_attachment);
++    for (unsigned i = 0; i < 9; i++) {
++        const tex_t *tex = i == 8 ? pass->rt.depth : i < rt_color_count(&pass->rt) ? pass->rt.color[i] : NULL;
++        if (!tex) continue;
++        const VkExecTargetBinding *binding = &pass->bindings[i];
++        const int seed = i < 8 && seeds[i];
++        const VkTexImage *replacement = seed ? vk_texture_alias_target_replacement(seeds[i]) : NULL;
++        const VkExecTarget *current = i == 8 ? &ex->depth : &ex->color[i];
++        const VkExecTarget *effective = i == 8 ? &shape->depth : &shape->color[i];
++        const int viewed = i == 8 ? pass->rt.has_dview : pass->rt.has_cview[i];
++        const view_t *view = i == 8 ? &pass->rt.dview : &pass->rt.cview[i];
++        rt_log("vk: seeded pass candidate slot %u guest %#llx+%#llx serial %llu guest-format %u "
++               "extent %dx%dx%d view %u format %u/%u base-mip %u base-layer %u seed %d replacement %p "
++               "loan %p bound-image %#llx extents %u equal-effective-open %u",
++            i, (unsigned long long)(uintptr_t)tex->mem, (unsigned long long)tex->L.size,
++            (unsigned long long)tex->serial, tex->d.format, tex->d.width, tex->d.height, tex->d.depth,
++            viewed, view->set_format, view->format, view->base_level, view->min_layer,
++            seed, (void *)(replacement ? replacement->image : VK_NULL_HANDLE), (void *)pass->loan[i],
++            (unsigned long long)binding->binding.image, binding->extent_count, target_same(effective, current));
++        observe_seed_pass_target("before", i, &before->target[i]);
++        observe_seed_pass_target("open", i, current);
++        observe_seed_pass_target("effective", i, effective);
++        if (seed) vk_texture_probe_load_hook_seed(seeds[i], i);
++    }
++    vk_dlaa_probe_load_hook_state(ex);
++}
++
+ static VkExecGraphicsPassResult graphics_pass_capture(VkExec *ex, int allow_ordered, int after_barrier,
+     VkTextureAliasRead *const *seeds, VkExecGraphicsPass **out, VkExecPreparationFailure *failure) {
+     *out = NULL;
+@@ -1024,6 +1084,19 @@
+     int reopen = !after_barrier && ex->in_pass && ex->pass_noatt && (w > ex->pass_w || h > ex->pass_h);
+     unsigned first_seed = 0;
+     while (first_seed < 8 && (!seeds || !seeds[first_seed])) first_seed++;
++    const int observe = first_seed < 8 && cfg_bool("NX2NAVI_GRAPHICS_PREP_TRACE");
++    SeedPassObservation before;
++    if (observe) {
++        for (unsigned i = 0; i < 8; ++i) before.target[i] = ex->color[i];
++        before.target[8] = ex->depth;
++        before.resolved = ex->rt_resolved;
++        before.open = ex->in_pass;
++        before.no_attachment = ex->pass_noatt;
++        before.serial = ex->pass_serial;
++        before.feedback = ex->fbl_mask;
++    }
++    const char *refusal = "none";
++    unsigned failed_slot = UINT32_MAX;
+     const int selected_hooks = first_seed < 8 || after_barrier;
+     const int compatibility_hooks = !selected_hooks && graphics_pass_hooks_active();
+     if (after_barrier && (!ex->cb || ex->tonemap_extent.width || ex->hud_alpha_attachment))
+@@ -1073,6 +1146,7 @@
+         const int depth = i == 8;
+         const tex_t *tex = depth ? r->depth : i < n ? r->color[i] : NULL;
+         if (!tex) continue;
++        failed_slot = i;
+         VkExecTarget *target = depth ? &shape->depth : &shape->color[i];
+         const VkExecTarget *open = depth ? &ex->depth : &ex->color[i];
+         const view_t *view = depth ? &r->dview : &r->cview[i];
+@@ -1080,26 +1154,26 @@
+         if (materialized && !open->image) continue;  // The existing resolver proved the attachment is absent.
+         VkImage native = materialized ? (open->bc_backing ? open->bc_backing : open->image) : VK_NULL_HANDLE;
+         const VkTexImage *replacement = seeds && i < 8 ? vk_texture_alias_target_replacement(seeds[i]) : NULL;
+-        if (replacement && (shape->in_pass || (materialized && open->bc_backing))) goto compatibility;
++        if (replacement && (shape->in_pass || (materialized && open->bc_backing))) { refusal = shape->in_pass ? "replacement-open-rendering" : "replacement-compressed-standin"; goto compatibility; }
+         VkTextureTargetLoan *loan = replacement ? NULL : vk_texture_target_loan(tex, native, materialized);
+-        if (!replacement && !loan) goto compatibility;
++        if (!replacement && !loan) { refusal = "exact-target-loan-missing"; goto compatibility; }
+         pass->loan[i] = loan;
+         // A prepared mixed LOAD already owns its physical replacement and its dormant predecessor.
+         const VkTexImage *image = replacement ? replacement : vk_texture_target_loan_image(loan);
+         if (!depth && materialized && open->bc_backing) {
+-            if (!shape->in_pass && !(pass->standin[i] = bc_target_hold(open))) goto compatibility;
++            if (!shape->in_pass && !(pass->standin[i] = bc_target_hold(open))) { refusal = "compressed-standin-hold-missing"; goto compatibility; }
+             *target = *open;
+             target->img = image;
+-            if (!target_same(target, open)) goto compatibility;
++            if (!target_same(target, open)) { refusal = "compressed-effective-target-changed"; goto compatibility; }
+         } else {
+             resolve_target_image(tex, view, has_view, depth, image, 0, target);
+-            if (!target->image || (materialized && !replacement && !target_same(target, open))) goto compatibility;
+-        }
+-        if (!target->image) goto compatibility;
++            if (!target->image || (materialized && !replacement && !target_same(target, open))) { refusal = target->image ? "effective-target-changed" : "effective-image-missing"; goto compatibility; }
++        }
++        if (!target->image) { refusal = "selected-image-missing"; goto compatibility; }
+         target->exact_snapshot = 1;
+         VkExecTargetBinding *binding = &pass->bindings[i];
+         if (seeds && i < 8 && seeds[i]) {
+-            if (!vk_texture_alias_target_current(seeds[i], image->image)) goto compatibility;
++            if (!vk_texture_alias_target_current(seeds[i], image->image)) { refusal = "seed-registration-or-image-stale"; goto compatibility; }
+             binding->load_seed = vk_texture_alias_read_retain(seeds[i]);
+         }
+         binding->range = (RcSourceRange){1, image->addr, tex->L.size};
+@@ -1107,6 +1181,7 @@
+                                       &binding->extents, &binding->extent_count))
+             binding->binding = (RcRegistryImageBinding){.image = (uint64_t)(uintptr_t)image->image};
+     }
++    failed_slot = UINT32_MAX;
+     target_shape(ex, shape);
+     if (shape->in_pass) {
+         shape->pass_w = ex->pass_w;
+@@ -1117,11 +1192,13 @@
+         shape->fbl_mask = 0;
+         shape->feedback_count = 0;
+     }
+-    if (shape->in_pass && ex->fbl_mask != shape->fbl_mask) goto compatibility;
++    if (shape->in_pass && ex->fbl_mask != shape->fbl_mask) { refusal = "feedback-mask-changed"; goto compatibility; }
+     if (pass->check_selected_hooks) {
+         const uint32_t work = graphics_pass_selected_hooks(ex, shape);
+         if (work) {
+             if (first_seed == 8) goto compatibility;
++            if (observe) observe_seed_pass_refusal(ex, pass, seeds, first_seed, first_seed,
++                "selected-temporal-role-active", &before, allow_ordered, materialized, work);
+             uint32_t count;
+             const RcInterval *range = vk_texture_alias_read_intervals(seeds[first_seed], &count);
+             vk_exec_graphics_pass_cancel(&pass);
+@@ -1137,6 +1214,8 @@
+     return VK_EXEC_GRAPHICS_PASS_READY;
+ 
+ compatibility:
++    if (observe) observe_seed_pass_refusal(ex, pass, seeds, first_seed, failed_slot, refusal,
++        &before, allow_ordered, materialized, 0);
+     vk_exec_graphics_pass_cancel(&pass);
+     if (first_seed < 8)
+         return graphics_attachment_failure(failure, VK_EXEC_PREPARATION_ATTACHMENT,
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8123,6 +8123,41 @@
+     } views[VK_POOL_KINDS];
+     uint32_t view_count;
+ };
++
++void vk_texture_probe_load_hook_seed(const VkTextureAliasRead *alias, unsigned slot) {
++    const VkTexImage *target = &alias->result;
++    const RcRegistryPosition read = alias->read;
++    rt_log("vk: seeded LOAD receiver read %llu/%llu slot %u target %p predecessor %p serial %llu fmt %u "
++           "extent %ux%ux%u aspect %#x mip-count %u layer-count %u newly-created %u "
++           "native sources %u raw slices %u image fragments %u baseline %u",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, slot,
++        (void *)target->image, (void *)alias->predecessor, (unsigned long long)alias->receiver->serial,
++        target->format, target->width, target->height, target->depth, target->aspect, target->levels, target->layers,
++        alias->target_created, alias->source_count, alias->buffer_count, alias->fragment_count, !!alias->baseline);
++    typedef struct { RcRegistryPosition output; uint64_t image, allocation, bytes; unsigned fragments; } Origin;
++    Origin group[8] = {0};
++    unsigned used = 0, omitted = 0;
++    for (unsigned i = 0; i < alias->fragment_count; ++i) {
++        const RcRegistryNativeImageSnapshotFragment *fragment = &alias->fragments[i];
++        const RcRegistryNativeImageFragment *part = &fragment->fragment;
++        unsigned j = 0;
++        for (; j < used; ++j)
++            if (!rc_registry_position_compare(group[j].output, part->output) && group[j].image == part->binding.image &&
++                group[j].allocation == fragment->native_buffer.allocation) break;
++        if (j == used) {
++            if (used == sizeof group / sizeof *group) { omitted++; continue; }
++            group[used++] = (Origin){.output=part->output, .image=part->binding.image,
++                                    .allocation=fragment->native_buffer.allocation};
++        }
++        group[j].bytes += part->interval.range.size;
++        group[j].fragments++;
++    }
++    for (unsigned i = 0; i < used; ++i)
++        rt_log("vk: seeded LOAD producer slot %u output %llu/%llu image %#llx allocation %llu bytes %#llx fragments %u omitted %u",
++            slot, (unsigned long long)group[i].output.scene, (unsigned long long)group[i].output.ordinal,
++            (unsigned long long)group[i].image, (unsigned long long)group[i].allocation,
++            (unsigned long long)group[i].bytes, group[i].fragments, omitted);
++}
+ 
+ static int image_alias_guest_mapping_current(uint64_t address, uint64_t bytes, const RcInterval *expected,
+                                              uint32_t count) {
+--- a/runtime/vk_dlaa.c
++++ b/runtime/vk_dlaa.c
+@@ -3824,6 +3824,21 @@
+     return work;
+ }
+ 
++void vk_dlaa_probe_load_hook_state(const VkExec *ex) {
++    unsigned out[2], scene[2];
++    res_sizes(out, scene);
++    const VkExecTarget *color = &D.color, *depth = &D.depth;
++    const RcRegistryPosition read = vk_exec_resource_position();
++    rt_log("vk: seeded LOAD temporal hook read %llu/%llu active %u armed %u done %u early %u gbuffer %u ended %u "
++           "before-bloom %u output %ux%u reported-scene %ux%u scene-min-width %u share %.5f share-off %u "
++           "scene-sampled %u with-bloom %u composite %p color %p fmt %u %ux%u depth %p fmt %u %ux%u",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, dl_active(), D.armed, D.done, D.early,
++        D.gbuf, D.ended, before_bloom, out[0], out[1], scene[0], scene[1], DLAA_SCENE_MIN_W, wide_dlss_share(),
++        D.share_off, D.armed && samples_scene(ex, 0), D.armed && samples_scene(ex, 1), (void *)D.composite,
++        (void *)color->image, color->format, color->width, color->height,
++        (void *)depth->image, depth->format, depth->width, depth->height);
++}
++
+ void vk_dlaa_pass(VkExec *ex) {
+     if (!dl_active()) return;
+     const DlaaPassTargets targets = {ex->color, &ex->depth, ex->pass_ncolor, ex->pass_w, ex->pass_layers};

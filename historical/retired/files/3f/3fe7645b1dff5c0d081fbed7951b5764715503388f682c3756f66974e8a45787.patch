@@ -1,0 +1,194 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -2581,6 +2581,7 @@
+     uint32_t gpa_count;
+     uint32_t opcode, gpa_stage;
+     int gpa_unknown,gpa_declared,gpa_prepared,gpa_recorded;
++    int opaque_trace;
+ };
+ static int effect_storage_input_read(EffectInputCapture *,uint32_t,uint32_t,uint64_t,size_t,void *);
+ static int effect_input_builtin(void *,uint32_t,uint32_t,uint64_t *,uint64_t *);
+@@ -11675,6 +11676,36 @@
+ 
+ // ---- complete ordered output declarations and immutable shader inputs
+ 
++// Diagnostic only. Use the actual whole-command output position to join the guard with a later source refusal.
++static void effect_trace_opaque(EffectDeclaration *d, const char *reason, int stage, const GfxShader *shader,
++                                int kind, uint64_t address, uint64_t size, const RcInterval *mapped, uint32_t count,
++                                int result) {
++    static int64_t start = -1;
++    static uint32_t lines;
++    int64_t first = __atomic_load_n(&start, __ATOMIC_RELAXED);
++    if (first < 0) {
++        const char *value = cfg_get("NX2NAVI_OPAQUE_EFFECT_TRACE_FROM");
++        first = value ? strtoll(value, NULL, 10) : 0;
++        if (first < 1) first = 0;
++        __atomic_store_n(&start, first, __ATOMIC_RELAXED);
++    }
++    if (!first || d->position.scene < (uint64_t)first) return;
++    if (__atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) >= 4096) return;
++    d->opaque_trace = 1;
++    uint64_t key[4] = {0};
++    const uint8_t *hash = shader ? gfx_shader_key(shader) : NULL;
++    if (hash) memcpy(key, hash, sizeof key);
++    RcInterval sample = count ? mapped[0] : (RcInterval){0};
++    rt_log("vk: opaque declaration %llu/%llu opcode %u program %llu stage %d cause %s shader %016llx%016llx%016llx%016llx "
++           "kind %d guest %#llx+%#llx binding extents %u first %llu:%#llx+%#llx mapping %llu native image captures %u result %d",
++           (unsigned long long)d->position.scene, (unsigned long long)d->position.ordinal, d->opcode,
++           (unsigned long long)d->program_serial, stage, reason, (unsigned long long)key[0], (unsigned long long)key[1],
++           (unsigned long long)key[2], (unsigned long long)key[3], kind,
++           (unsigned long long)address, (unsigned long long)size, count, (unsigned long long)sample.range.backing,
++           (unsigned long long)sample.range.offset, (unsigned long long)sample.range.size,
++           (unsigned long long)sample.mapping, d->image_count, result);
++}
++
+ static void effect_declare_host(EffectDeclaration *d, const VkMemSpan *native, uint64_t address, uint64_t size,
+                                 uint64_t written, uint64_t written_size, RcRegistryWriterKind kind) {
+     if (!size) return;
+@@ -11684,10 +11715,16 @@
+     uint32_t descriptors = native ? vk_mem_writer_intervals(native, address, size, &descriptor) :
+         resource_host_current_intervals(address, size, &descriptor);
+     uint32_t effects = written_size ? resource_host_interval_slice(descriptor, descriptors, written, written_size, &effect) : 0;
+-    if ((!descriptors || (written_size && !effects) ||
+-         resource_effects_add_intervals(d->commands, effect, effects, descriptor, descriptors, kind) != RC_REGISTRY_OK) &&
+-        resource_effects_opaque_intervals(d->commands, NULL) != RC_REGISTRY_OK)
+-        rc_registry_fail_closed(rc_registry_runtime());
++    RcRegistryResult publication = RC_REGISTRY_UNSUPPORTED;
++    if (descriptors && (!written_size || effects))
++        publication = resource_effects_add_intervals(d->commands, effect, effects, descriptor, descriptors, kind);
++    if (publication != RC_REGISTRY_OK) {
++        const char *reason = !descriptors ? "no mapped output" : written_size && !effects ? "output outside mapping" :
++                             "normalized output declaration";
++        effect_trace_opaque(d, reason, -1, NULL, kind, address, size, descriptor, descriptors, publication);
++        if (resource_effects_opaque_intervals(d->commands, NULL) != RC_REGISTRY_OK)
++            rc_registry_fail_closed(rc_registry_runtime());
++    }
+     free(effect);
+     free(descriptor);
+ }
+@@ -11938,6 +11975,7 @@
+     uint32_t first_image=d->image_count;int attempt=0,present,pending;
+     const VkExecGraphicsDraw *selected = graphics_current && !graphics_current->compatibility ? graphics_current : NULL;
+     const GfxShader *shader;
++    const char *reason = NULL;
+ retry:
+     present=pending=0;
+     if (selected) {
+@@ -11950,45 +11988,62 @@
+         else if(vk_texture_deferred())effect_stats.shader_answers_deferred++;
+         else effect_stats.shader_failed++;
+         effect_stats.shader_unknown++;d->gpa_unknown=1;
++        effect_trace_opaque(d, pending ? "shader pending" : vk_texture_deferred() ? "shader answers pending" : "shader absent",
++                            st, shader, -1, 0, 0, NULL, 0, 0);
+         effect_emit(d,0,UINT64_MAX,RC_REGISTRY_BUFFER);effect_emit(d,0,UINT64_MAX,RC_REGISTRY_IMAGE);return;
+     }
+     uint32_t queried_tex,queried_img;
+     gfx_shader_slot_dependencies(shader,&queried_tex,&queried_img);
+     // Dynamic sampled-type, bindless and transformed clone paths retain ordinary replay until their exact
+     // substitution identities participate. The installed corpus's dependencies are direct storage-image formats.
+-    if(queried_tex || (vk_ctx()->mesh_fallback && (st==NVN_STAGE_TASK || st==NVN_STAGE_MESH)))goto compatibility;
++    if(queried_tex || (vk_ctx()->mesh_fallback && (st==NVN_STAGE_TASK || st==NVN_STAGE_MESH))) {
++        reason = queried_tex ? "sampled type dependency" : "mesh fallback variant";
++        goto compatibility;
++    }
+     uint32_t write_class=gfx_shader_guest_writes(shader);
+-    if((write_class&RC_EFFECT_WRITES_UNKNOWN) || !gfx_shader_write_inventory_complete(shader))goto compatibility;
++    if((write_class&RC_EFFECT_WRITES_UNKNOWN) || !gfx_shader_write_inventory_complete(shader)) {
++        reason = write_class&RC_EFFECT_WRITES_UNKNOWN ? "unknown guest writes" : "incomplete write inventory";
++        goto compatibility;
++    }
+     if(write_class || queried_img) {
+         GfxShaderAnswers actual_answers={0};
+         int prepared=effect_stage_image_inputs(d,ex,st,shader,queried_img,&actual_answers,0);
+         if(prepared!=1) {
+             if(prepared==-1 && attempt++==0){effect_images_truncate(d,first_image);vk_texture_deferred_take();vk_exec_turn();goto retry;}
++            reason = "storage image input preparation";
+             goto compatibility;
+         }
+         if(queried_img && !selected) {
+             // Never compile under the texture lock. These answers belong to the captured images/views, not to a
+             // mutable registration which the recording worker could see later.
+             shader=shader_for_resolve_answers(ex,st,&present,&pending,0,&actual_answers);
+-            if(!shader || pending)goto compatibility;
++            if(!shader || pending) { reason = "storage variant unavailable"; goto compatibility; }
+             uint32_t next_tex,next_img;gfx_shader_slot_dependencies(shader,&next_tex,&next_img);
+             if(next_tex || next_img!=queried_img) {
+                 if(attempt++==0){effect_images_truncate(d,first_image);vk_texture_deferred_take();vk_exec_turn();goto retry;}
++                reason = "storage variant changed dependencies";
+                 goto compatibility;
+             }
+             const GfxShaderRes *textures;int nt=gfx_shader_resources(shader,GFX_RES_TEX,&textures);
+-            for(int i=0;i<nt;i++)if(textures[i].pool)goto compatibility;
++            for(int i=0;i<nt;i++)if(textures[i].pool) { reason = "storage variant uses bindless"; goto compatibility; }
+         }
+         // Exact graphics reflection is already selected. An incompatible image capture can keep conservative
+         // authority here, but it cannot substitute a new shader variant after the pipeline is Ready.
+-        if(!effect_stage_image_match(d,st,shader,first_image,queried_img))goto compatibility;
++        if(!effect_stage_image_match(d,st,shader,first_image,queried_img)) {
++            reason = "storage image capture mismatch";
++            goto compatibility;
++        }
+         effect_stage_image_views(d,ex,first_image,0);
+     }
+     write_class=gfx_shader_guest_writes(shader);
+-    if((write_class&RC_EFFECT_WRITES_UNKNOWN) || !gfx_shader_write_inventory_complete(shader))goto compatibility;
++    if((write_class&RC_EFFECT_WRITES_UNKNOWN) || !gfx_shader_write_inventory_complete(shader)) {
++        reason = "selected variant lacks write inventory";
++        goto compatibility;
++    }
+     effect_stage_publish(d,ex,st,op,payload,shader,first_image);
+     return;
+ compatibility:
++    effect_trace_opaque(d, reason, st, shader, -1, 0, 0, NULL, 0, 0);
+     effect_images_truncate(d,first_image);d->shader[st]=NULL;
+     resource_effects_opaque(d->commands);d->gpa_unknown=1;effect_stats.opaque_stages++;
+ }
+@@ -12085,7 +12140,11 @@
+     } else {
+         // Unknown descriptor offsets without a proven robustness envelope cannot be discharged by the normal
+         // descriptor-sized completion range. Keep the existing emitted-command opaque obligation instead.
+-        if(whole){resource_effects_opaque(d->commands);effect_stats.opaque_stages++;}
++        if(whole){
++            effect_trace_opaque(d, "SSBO without robust output range", st, shader, RC_REGISTRY_BUFFER,
++                                0, 0, NULL, 0, result);
++            resource_effects_opaque(d->commands);effect_stats.opaque_stages++;
++        }
+         effect_stats.effect_unknown++;if(!bindings_known)effect_stats.input_refused++;
+         if(gpa)d->gpa_unknown=1,effect_stats.gpa_unknown++;
+         for(int i=0;i<nr;i++) if((rs[i].flags&1) && rs[i].cbuf_slot!=VK_GPA_CB_SLOT &&
+@@ -12122,6 +12181,7 @@
+     // A later stage detached a writable alias after an earlier stage captured its readonly peer. Replay's
+     // whole-pipeline writable-first preparation must select these together.
+     for(int st=0;st<8;st++){d->shader[st]=NULL;if(d->capture[st])d->capture[st]->narrowed=0;}
++    effect_trace_opaque(d, "cross-stage image alias", -1, NULL, RC_REGISTRY_IMAGE, 0, 0, NULL, 0, 0);
+     effect_images_truncate(d,0);d->gpa_unknown=1;resource_effects_opaque(d->commands);effect_stats.revoked_inputs++;
+ }
+ static void effect_validate_command_inputs(EffectDeclaration *d) {
+@@ -12295,6 +12355,7 @@
+                                    opcode == OP_COPY_T2T ? ((const p_copy_t2t *)payload)->dst : NULL;
+         if (!(destination && vk_texture_declare_pin_write(destination, d->commands)) &&
+             !vk_exec_xfer_effects(ex,opcode,payload,effect_emit,d)) {
++            effect_trace_opaque(d, "transfer output incomplete", -1, NULL, -1, 0, 0, NULL, 0, 0);
+             effect_emit(d,0,UINT64_MAX,RC_REGISTRY_BUFFER);effect_emit(d,0,UINT64_MAX,RC_REGISTRY_IMAGE);
+         }
+     } else if(graphics || opcode==OP_CLEAR_COLOR || opcode==OP_CLEAR_DS) {
+@@ -12315,6 +12376,7 @@
+                 if(effect_tensor_outputs(d,ex))effect_stats.tensor_precise++;
+                 else {
+                     effect_stats.tensor_broad++;
++                    effect_trace_opaque(d, "tensor output incomplete", NVN_STAGE_CS, NULL, -1, 0, 0, NULL, 0, 0);
+                     effect_emit(d,0,UINT64_MAX,RC_REGISTRY_IMAGE);effect_emit(d,0,UINT64_MAX,RC_REGISTRY_BUFFER);
+                 }
+             }
+@@ -12387,6 +12449,11 @@
+ void vk_exec_effects_release(void *declaration) {
+     EffectDeclaration *d=declaration;if(!d)return;
+     RWT_CHAIN(work_release,RWT_REGION_EFFECT_RELEASE);
++    if (d->opaque_trace) rt_log("vk: opaque disposition %llu/%llu opcode %u program %llu normal emission %d "
++                                "unrecorded %d GPA recorded %d GPA unknown %d exact GPA ranges %u image captures %u",
++        (unsigned long long)d->position.scene, (unsigned long long)d->position.ordinal, d->opcode,
++        (unsigned long long)d->program_serial, !resource_effects_before_emission(d->commands),
++        vk_exec_effects_unrecorded(d), d->gpa_recorded, d->gpa_unknown, d->gpa_count, d->image_count);
+     resource_effects_release(d->commands);
+     for(int st=0;st<8;st++)if(d->capture[st]) {free(d->capture[st]->storage);free(d->capture[st]);}
+     effect_images_truncate(d,0);

@@ -1,0 +1,5 @@
+diagnostic-next7-joint-slot741/probe-only.patch	files/59/5907c11ce64761f99616db10f110642afc85fc567b11df9f4e30b59383b66877.patch
+diagnostic-next7-joint-slot741/run_correctness.py	files/a7/a739c5dc2725a91f49a69472412af9c6c273e08782861ec41a222ed1cedf4679.py
+diagnostic-next7-joint-slot741/source-checkpoint.zip/probe-only.patch	files/59/5907c11ce64761f99616db10f110642afc85fc567b11df9f4e30b59383b66877.patch
+diagnostic-next7-joint-slot741/source-checkpoint.zip/reviewed-graphics-sample-refusal.patch	files/59/5907c11ce64761f99616db10f110642afc85fc567b11df9f4e30b59383b66877.patch
+diagnostic-next7-joint-slot741/source-checkpoint.zip/runtime/vk_exec_draw.c	files/f1/f10b69b7172c8e9da2e4621efca287b3f9b8dee064859934c910742e19b0ba3d.c

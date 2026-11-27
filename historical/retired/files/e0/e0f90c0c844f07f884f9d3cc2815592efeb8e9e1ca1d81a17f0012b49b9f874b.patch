@@ -1,0 +1,37 @@
+--- a/tests/ordered_graphics_feedback_check.py
++++ b/tests/ordered_graphics_feedback_check.py
+@@ -214,6 +214,19 @@
+ #endif
+     VkDeviceSize mesh_ring_offset;
+ } VkExecGraphicsDraw;
++#if REAL_SCRATCH_FAILURE
++struct VkExecPreparationFailure {
++    int owner, reason, result, detail;
++    uint32_t role, slot;
++};
++typedef struct VkExecPreparationFailure VkExecPreparationFailure;
++typedef enum { VK_EXEC_PREPARATION_MAPPING, VK_EXEC_PREPARATION_PLACEMENT,
++               VK_EXEC_PREPARATION_PRESSURE } VkExecPreparationReason;
++enum { VK_EXEC_PREPARATION_SCRATCH = 3, VK_MUSE_IB = 1 };
++static void vk_exec_graphics_failure_set(VkExecGraphicsDraw *draw, const VkExecPreparationFailure *cause) {
++    assert(draw && cause->owner == VK_EXEC_PREPARATION_SCRATCH && cause->slot == UINT32_MAX);
++}
++#endif
+ enum { OP_DRAW_MESH_IND = 17, OP_DRAW_IDX, OP_DRAW_IDX_IND };
+ static int argument_probe, argument_current, input_records, mesh_records;
+ static VkMemSpanCapture argument_capture;
+@@ -922,12 +935,14 @@
+         f"#define REAL_UBO_REOPEN_ALLOWED {int(ubo_reopen_allowed)}",
+         f"#define REAL_UBO_NATIVE_RECORD {int(ubo_pass_split or 'graphics_ubo_merge_record_native(' in activate)}",
+         f"#define REAL_VERTEX_INPUT {int('static int graphics_vertices_record(' in draw)}",
++        f"#define REAL_SCRATCH_FAILURE {int('static VkExecGraphicsResult graphics_scratch_failure(' in draw)}",
+         STUBS, function(draw, "feedback_overlap"), function(draw, "attached_as"), SEAM, pass_mask,
+         "    (void)wasp;\n    return fbl;\n}",
+         ADAPTERS, feedback, function(dlaa, "vk_dlaa_hud_attachment"),
+         function(hud, "vk_hud_alpha_pipeline"), *index_types, pass_shape, READY_STUBS, pass_match, compiler,
+         function(draw, "graphics_widen_route") if byte_index else "",
+         function(draw, "graphics_ubo_merges_current") if ubo_merge else "",
++        function(draw, "graphics_scratch_failure") if "static VkExecGraphicsResult graphics_scratch_failure(" in draw else "",
+         function(draw, "graphics_scratch_ready"),
+         FIXED_ARGUMENT_STUBS if "graphics_indirect_select(" in draw else "",
+         function(draw, "graphics_indirect_select") if "graphics_indirect_select(" in draw else "",

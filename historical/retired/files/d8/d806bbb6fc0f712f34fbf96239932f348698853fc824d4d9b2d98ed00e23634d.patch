@@ -1,0 +1,11 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -5605,7 +5605,7 @@
+         uint32_t entry = binding * VK_POOL_TEX + id;
+         VkImage image = PL.image[entry];
+         PoolAliasMember *member = graphics_pool_restore ? pool_alias_member(graphics_pool_restore->aliases, id) : NULL;
+-        VkTextureAliasRead *alias = member && member->image.image == image ? member->read : NULL;
++        VkTextureAliasRead *alias = member && image && member->image.image == image ? member->read : NULL;
+         if (!alias) alias = vk_texture_publication_alias_locked(PL.publication[PL.cur], entry, image);
+         if (!alias) alias = vk_texture_publication_alias_locked(pool_transfer_images, entry, image);
+         vk_texture_publication_update(PL.publication[owner], entry, image);

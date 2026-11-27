@@ -1,0 +1,891 @@
+// Included by vk_texture.c after its material/content helpers. The texture lock owns these tables and all core
+// transitions. Queue hand-over only publishes a leaf atomic state; it never acquires the texture or upload lock.
+#pragma once
+#include "resource_command_effects.h"
+
+#include "vk_regular_buffer.h"
+
+enum { TEXTURE_USE_BUCKETS = 256, TEXTURE_IMAGE_BUCKETS = 4096,
+       TEXTURE_USE_LIMIT = 262144, TEXTURE_BATCH_LIMIT = 8192, TEXTURE_PUBLICATION_LIMIT = 4096 };
+enum { TEXTURE_BATCH_RECORDING, TEXTURE_BATCH_SEALED, TEXTURE_BATCH_HANDED, TEXTURE_BATCH_ABANDONED };
+
+typedef struct TextureUseNode {
+    TextureMaterialUse use;
+    struct TextureUseNode *next, *prev, *hash_next;
+    struct TextureUseNode *instance_prev, *instance_next;
+    struct TextureUseNode *publication_pending_next;
+    uint32_t publication_refs;
+    uint8_t publication_pending;
+} TextureUseNode;
+
+typedef struct TextureNativeUse {
+    VkNativeImageHold *hold;
+    struct TextureNativeUse *next;
+} TextureNativeUse;
+
+typedef struct TextureSamplerUse {
+    VkSamplerSetLease *lease;
+    struct TextureSamplerUse *next;
+} TextureSamplerUse;
+
+typedef struct TextureOutputUse {
+    VkNativeOutputVersion version;
+    struct TextureOutputUse *next;
+    int reported, issued;
+} TextureOutputUse;
+
+typedef struct RegularBufferBatchUse {
+    struct RegularBufferBatchUse *next;
+    void *storage;
+    VkRegularBufferStorage kind;
+    VkBuffer buffer;
+} RegularBufferBatchUse;
+
+typedef struct {
+    uint32_t refs, handover;
+} TextureEffectPart;
+
+struct TextureUseBatch {
+    uint64_t id, fence, upload_submitted;
+    uint32_t handover;
+    TextureEffectPart *effect_part;
+    TextureUseNode *head, *buckets[TEXTURE_USE_BUCKETS];
+    TextureNativeUse *native;
+    TextureSamplerUse *samplers;
+    RegularBufferBatchUse *buffers;
+    TextureOutputUse *outputs;
+    struct TextureUseBatch *next, *active_next;
+};
+struct TextureImagePublication {
+    TextureUseNode *head, *buckets[TEXTURE_USE_BUCKETS];
+    uint64_t last_batch;
+    struct TexturePublicationEntry *entries;
+    TextureUseNode *pending;
+    uint32_t entry_limit, entry_count, entry_capacity;
+};
+typedef struct TexturePublicationEntry { uint32_t index; TextureUseNode *use; } TexturePublicationEntry;
+static struct {
+    TextureMaterialInstance *images[TEXTURE_IMAGE_BUCKETS];
+    TextureUseBatch *active[TEXTURE_USE_BUCKETS], *sealed_head, *sealed_tail;
+    uint64_t next_batch, completed, upload_completed;
+    uint32_t nodes, batches, publications, native_nodes, output_nodes;
+} texture_uses;
+
+static unsigned texture_use_hash(uint64_t value, unsigned mask) {
+    value ^= value >> 33; value *= UINT64_C(0xff51afd7ed558ccd); value ^= value >> 33;
+    return (unsigned)value & mask;
+}
+static unsigned texture_use_image_hash(VkImage image) {
+    return texture_use_hash((uint64_t)(uintptr_t)image, TEXTURE_IMAGE_BUCKETS - 1);
+}
+static TextureMaterialInstance *content_use_image_find(VkImage image) {
+    for (TextureMaterialInstance *p = texture_uses.images[texture_use_image_hash(image)]; p; p = p->use_map_next)
+        if (p->value.image == image) return p;
+    return NULL;
+}
+static void content_use_image_add(TextureMaterialInstance *instance) {
+    if (!instance || instance->use_mapped) return;
+    if (content_use_image_find(instance->value.image)) rt_fatal("vk: material image identity already published");
+    unsigned at = texture_use_image_hash(instance->value.image);
+    instance->use_map_next = texture_uses.images[at];
+    texture_uses.images[at] = instance;
+    instance->use_mapped = 1;
+}
+static void content_use_image_remove(TextureMaterialInstance *instance) {
+    if (!instance || !instance->use_mapped) return;
+    TextureMaterialInstance **link = &texture_uses.images[texture_use_image_hash(instance->value.image)];
+    while (*link && *link != instance) link = &(*link)->use_map_next;
+    if (!*link || instance->lifetime.captures || instance->use_head)
+        rt_fatal("vk: material image retired while published or recorded");
+    *link = instance->use_map_next;
+    instance->use_map_next = NULL; instance->use_mapped = 0;
+}
+static TextureUseNode *texture_use_find(TextureUseNode *const *buckets, const TextureMaterialInstance *instance) {
+    unsigned at = texture_use_hash(instance->value.id, TEXTURE_USE_BUCKETS - 1);
+    for (TextureUseNode *p = buckets[at]; p; p = p->hash_next)
+        if (p->use.instance == instance) return p;
+    return NULL;
+}
+static TextureUseNode *texture_use_insert(TextureUseNode **head, TextureUseNode **buckets, TextureMaterialInstance *instance,
+                                         const TextureMaterialUse *previous) {
+    TextureUseNode *existing = texture_use_find(buckets, instance);
+    if (existing) return existing;
+    if (texture_uses.nodes == TEXTURE_USE_LIMIT) rt_fatal("vk: recorded material-use capacity exhausted");
+    TextureUseNode *node = calloc(1, sizeof *node);
+    if (!node) rt_fatal("vk: allocating recorded material use");
+    // A wanted image copied between descriptor sets may already be detached from its material. Its lookup entry
+    // remains valid while an existing recording/publication owns it, and that owning ticket is the exact provider.
+    if (!previous && instance->use_head) previous = &instance->use_head->use;
+    RcLifetimeResult result = previous ? texture_material_use_fork(previous, &node->use) :
+                                        texture_material_use_begin(instance->material, &node->use);
+    if (result != RC_LIFETIME_OK || node->use.instance != instance)
+        rt_fatal("vk: stale material image publication (%d)", (int)result);
+    unsigned at = texture_use_hash(instance->value.id, TEXTURE_USE_BUCKETS - 1);
+    node->next = *head;
+    if (node->next) node->next->prev = node;
+    *head = node;
+    node->hash_next = buckets[at]; buckets[at] = node;
+    node->instance_next = instance->use_head;
+    if (node->instance_next) node->instance_next->instance_prev = node;
+    instance->use_head = node;
+    texture_uses.nodes++;
+    return node;
+}
+static void texture_use_unlink(TextureUseNode *node) {
+    TextureMaterialInstance *instance = node->use.instance;
+    if (node->instance_prev) node->instance_prev->instance_next = node->instance_next;
+    else instance->use_head = node->instance_next;
+    if (node->instance_next) node->instance_next->instance_prev = node->instance_prev;
+}
+static TextureUseBatch *texture_use_active(uint64_t fence, int create) {
+    if (!fence) return NULL; // A guest query outside an actual replay recording is not a scene consumer.
+    unsigned at = texture_use_hash(fence, TEXTURE_USE_BUCKETS - 1);
+    for (TextureUseBatch *p = texture_uses.active[at]; p; p = p->active_next)
+        if (p->fence == fence) return p;
+    if (!create) return NULL;
+    if (texture_uses.batches == TEXTURE_BATCH_LIMIT || texture_uses.next_batch == UINT64_MAX)
+        rt_fatal("vk: recorded material-batch capacity exhausted");
+    TextureUseBatch *batch = calloc(1, sizeof *batch);
+    if (!batch) rt_fatal("vk: allocating recorded material batch");
+    batch->id = ++texture_uses.next_batch; batch->fence = fence;
+    batch->active_next = texture_uses.active[at]; texture_uses.active[at] = batch;
+    texture_uses.batches++;
+    return batch;
+}
+#include "vk_gpu_output_observer_batch.inc"
+
+static void texture_use_active_remove(TextureUseBatch *batch) {
+    TextureUseBatch **link = &texture_uses.active[texture_use_hash(batch->fence, TEXTURE_USE_BUCKETS - 1)];
+    while (*link && *link != batch) link = &(*link)->active_next;
+    if (!*link) rt_fatal("vk: missing recording material batch");
+    *link = batch->active_next; batch->active_next = NULL;
+}
+
+static void effect_part_unref(TextureEffectPart *part) {
+    if (part && !__atomic_sub_fetch(&part->refs, 1, __ATOMIC_ACQ_REL)) free(part);
+}
+
+static int effect_part_known_unhanded(const void *opaque) {
+    const TextureEffectPart *part = opaque;
+    const uint32_t state = __atomic_load_n(&part->handover, __ATOMIC_ACQUIRE);
+    return state == TEXTURE_BATCH_RECORDING || state == TEXTURE_BATCH_ABANDONED;
+}
+
+static void effect_part_dispose(void *part, void *owner, int known_unhanded) {
+    (void)owner;
+    (void)known_unhanded;
+    effect_part_unref(part);
+}
+
+void vk_texture_retain_effect_part(uint64_t fence) {
+    if (!fence || fence != vk_exec_recording_fence()) return;
+    lock();
+    TextureUseBatch *batch = texture_use_active(fence, 1);
+    if (batch && !batch->effect_part) {
+        batch->effect_part = malloc(sizeof *batch->effect_part);
+        if (batch->effect_part) *batch->effect_part = (TextureEffectPart){.refs = 1};
+    }
+    TextureEffectPart *part = batch ? batch->effect_part : NULL;
+    if (part && !__atomic_add_fetch(&part->refs, 1, __ATOMIC_RELAXED))
+        rt_fatal("vk: normalized effect part reference overflow");
+    unlock();
+    if (part) resource_effects_retain_part_disposition(part, effect_part_known_unhanded, part, effect_part_dispose);
+}
+static VkNativeImageHold *texture_native_use(const tex_t *texture, VkImage image, uint64_t *batch_id,
+                                            int mapped_only, VkNativeMappingQualification *qualification) {
+    if (!vk_exec_recording_fence() || texture->d.target != NVN_TEXTURE_TARGET_2D ||
+        !nvn_gpu_only((uintptr_t)texture->mem)) return NULL;
+    VkNativeMapping mapping;
+    VkNativeMappingResult status = vk_native_mapping_probe(texture, &mapping);
+    if (status != VK_NATIVE_MAP_OK && mapped_only) return NULL;
+    if (qualification) *qualification = (VkNativeMappingQualification){.result = status, .pool = texture->pool,
+        .flags = texture->pool_flags, .serial = texture->serial, .address = (uintptr_t)texture->mem,
+        .offset = texture->off, .size = texture->L.size};
+    VkNativeImageHold *hold = vk_native_image_acquire_mapping(image, &mapping, qualification);
+    if (!hold) return NULL;
+    TextureUseBatch *batch = texture_use_active(vk_exec_recording_fence(), 1);
+    TextureNativeUse *use = batch->native;
+    while (use && use->hold != hold) use = use->next;
+    if (use) vk_native_image_release(hold);
+    else {
+        if (texture_uses.native_nodes == TEXTURE_USE_LIMIT)
+            rt_fatal("vk: recorded native image use capacity exhausted");
+        use = malloc(sizeof *use);
+        if (!use) rt_fatal("vk: allocating recorded native image use");
+        *use = (TextureNativeUse){hold, batch->native};
+        batch->native = use;
+        texture_uses.native_nodes++;
+    }
+    *batch_id = batch->id;
+    return hold;
+}
+
+VkNativeImageHold *vk_texture_native_use_locked(int id, VkImage image, uint64_t *registration,
+                                                uint64_t *serial, uint64_t *batch_id,
+                                                VkNativeMappingQualification *qualification) {
+    if (id < 0 || id >= ntslots || !tslots[id].used) return NULL;
+    const TexSlot *slot = &tslots[id];
+    VkNativeImageHold *hold = texture_native_use(&slot->t, image, batch_id, 0, qualification);
+    if (hold) {
+        *registration = sinfo[id] >> 16;
+        *serial = slot->t.serial;
+    }
+    return hold;
+}
+
+int vk_texture_plane_source_locked(int id) {
+    if (id < 0 || id >= ntslots || !tslots[id].used) return 0;
+    const tex_t *texture = &tslots[id].t;
+    return nvn_gpu_only((uintptr_t)texture->mem) && texture->d.target == NVN_TEXTURE_TARGET_2D &&
+        texture->d.levels == 1;
+}
+
+static int texture_plane_disposition(const VkImagePlane *plane, uint64_t fence) {
+    if (plane->completed) return 1;
+    const TextureUseBatch *current = texture_use_active(fence, 0);
+    if (current && current->id == plane->batch) return 1;
+    for (const TextureUseBatch *batch = texture_uses.sealed_head; batch; batch = batch->next) {
+        if (batch->id == plane->batch && batch->fence <= fence)
+            return __atomic_load_n(&batch->handover, __ATOMIC_ACQUIRE) == TEXTURE_BATCH_HANDED;
+    }
+    return 0;
+}
+
+int vk_texture_plane_read_locked(int id, RcRegistryPosition read, uint64_t fence, VkImagePlane *plane,
+                                 view_t *view, int *has_view) {
+    if (!vk_texture_plane_source_locked(id)) return 0;
+    const TexSlot *slot = &tslots[id];
+    const tex_t *texture = &slot->t;
+    *view = slot->v;
+    *has_view = slot->has_view;
+    if (*has_view && ((view->set_format && view->format != texture->d.format) ||
+        (view->set_target && view->target != NVN_TEXTURE_TARGET_2D) ||
+        (view->set_levels && (view->base_level || view->nlevels != 1)) ||
+        (view->set_layers && (view->min_layer || view->nlayers != 1)))) return 0;
+    VkNativeMapping mapped;
+    if (!vk_native_mapping_capture(texture, &mapped) ||
+        !vk_native_plane_find(&mapped, texture->d.format, read, plane) ||
+        !texture_plane_disposition(plane, fence) ||
+        !vk_texture_image_live_locked(&plane->recipe)) return 0;
+    uint64_t batch = 0;
+    if (!texture_native_use(texture, plane->recipe.image, &batch, 1, NULL)) return 0;
+    if (!*has_view || !view->set_swizzle) {
+        const nvn_texdesc *d = &texture->d;
+        uint8_t sw[4] = {(uint8_t)d->swizzle_r, (uint8_t)d->swizzle_g, (uint8_t)d->swizzle_b, (uint8_t)d->swizzle_a};
+        if (!(sw[0] | sw[1] | sw[2] | sw[3])) {
+            sw[0] = NVN_TEXTURE_SWIZZLE_R; sw[1] = NVN_TEXTURE_SWIZZLE_G;
+            sw[2] = NVN_TEXTURE_SWIZZLE_B; sw[3] = NVN_TEXTURE_SWIZZLE_A;
+        }
+        memcpy(view->swz, sw, sizeof sw);
+        view->set_swizzle = 1;
+        *has_view = 1;
+    }
+    return 1;
+}
+
+const VkTexImage *vk_texture_plane_load(const tex_t *texture, const view_t *view, int has_view,
+                                        VkImageUsageFlags need, RcRegistryPosition read, uint64_t fence) {
+    if (!texture || !vk_native_plane_read_possible() || !rc_registry_position_valid(read) ||
+        fence != vk_exec_recording_fence() || !nvn_gpu_only((uintptr_t)texture->mem) ||
+        (has_view && ((view->set_format && view->format != texture->d.format) ||
+         (view->set_target && view->target != NVN_TEXTURE_TARGET_2D) ||
+         (view->set_levels && (view->base_level || view->nlevels != 1)) ||
+         (view->set_layers && (view->min_layer || view->nlayers != 1))))) return NULL;
+    lock();
+    VkNativeMapping mapped;
+    VkImagePlane plane;
+    const VkTexImage *recipe = NULL;
+    if (vk_native_mapping_capture(texture, &mapped) &&
+        vk_native_plane_find(&mapped, texture->d.format, read, &plane) && (plane.recipe.usage & need) == need &&
+        texture_plane_disposition(&plane, fence) && vk_texture_image_live_locked(&plane.recipe)) {
+        uint64_t batch = 0;
+        VkNativeImageHold *hold = texture_native_use(texture, plane.recipe.image, &batch, 1, NULL);
+        recipe = vk_native_plane_recipe(hold, &plane);
+    }
+    unlock();
+    return recipe;
+}
+
+int vk_texture_plane_preserve_prepare(const tex_t *texture, const VkTexImage *image, VkImageSubresourceRange range,
+                                      uint64_t fence, VkImagePlaneWrite *out) {
+    const RcRegistryPosition read = vk_exec_resource_position();
+    if (!texture || !image || !rc_registry_position_valid(read) || (read.ordinal & 1) ||
+        fence != vk_exec_recording_fence() || range.aspectMask != image->aspect || range.baseMipLevel ||
+        range.levelCount != 1 || range.baseArrayLayer || range.layerCount != 1) return 0;
+    VkNativeMapping mapped;
+    VkImagePlane plane;
+    lock();
+    uint64_t batch = 0;
+    const RcRegistryPosition output = {read.scene, read.ordinal | 1};
+    const uint64_t native = (uint64_t)(uintptr_t)image->image;
+    int ready = vk_native_mapping_capture(texture, &mapped) &&
+        vk_native_plane_find(&mapped, texture->d.format, read, &plane) && plane.recipe.image == image->image &&
+        texture_plane_disposition(&plane, fence) && vk_native_effect_plane_check(mapped.interval, output) &&
+        resource_effects_image_prepare_intervals(native, &mapped.interval, 1);
+    VkNativeImageHold *hold = ready ? texture_native_use(texture, image->image, &batch, 1, NULL) : NULL;
+    if (hold) *out = (VkImagePlaneWrite){.plane = plane, .native = hold, .output = output, .batch = batch, .preserves = 1};
+    unlock();
+    return hold != NULL;
+}
+
+int vk_texture_plane_storage_prepare(int id, VkImage image, VkImageSubresourceRange range, uint64_t fence,
+                                     VkImagePlaneWrite *out) {
+    tex_t original;
+    VkImagePlane selected;
+    int found = 0;
+    lock();
+    if (vk_texture_plane_source_locked(id)) {
+        original = tslots[id].t;
+        VkNativeMapping mapped;
+        const RcRegistryPosition read = vk_exec_resource_position();
+        found = vk_native_mapping_capture(&original, &mapped) &&
+            vk_native_plane_find(&mapped, original.d.format, read, &selected) && selected.recipe.image == image &&
+            (selected.recipe.usage & VK_IMAGE_USAGE_STORAGE_BIT) && texture_plane_disposition(&selected, fence);
+    }
+    unlock();
+    return found && vk_texture_plane_preserve_prepare(&original, &selected.recipe, range, fence, out);
+}
+
+int vk_texture_plane_clear_prepare(const tex_t *texture, const VkTexImage *image, VkImageSubresourceRange range,
+                                   uint64_t fence, VkImagePlaneWrite *out) {
+    const RcRegistryPosition read = vk_exec_resource_position();
+    if (!image || !image->image || !texture || !nvn_gpu_only((uintptr_t)texture->mem) ||
+        !rc_registry_position_valid(read) || (read.ordinal & 1) || fence != vk_exec_recording_fence() ||
+        range.aspectMask != image->aspect || range.baseMipLevel || range.levelCount != 1 ||
+        range.baseArrayLayer || range.layerCount != 1 || image->levels != 1 || image->layers != 1) return 0;
+    lock();
+    uint64_t batch = 0;
+    VkNativeImageHold *hold = texture_native_use(texture, image->image, &batch, 1, NULL);
+    VkNativeImageFact actual;
+    VkImagePlane plane;
+    const uint64_t native = (uint64_t)(uintptr_t)image->image;
+    const RcRegistryPosition output = {read.scene, read.ordinal | 1};
+    int ready = hold && vk_native_image_fact(hold, &actual, NULL) &&
+        vk_native_effect_plane_check(actual.placement.original.interval, output) &&
+        resource_effects_image_prepare_intervals(native, &actual.placement.original.interval, 1) &&
+        vk_native_plane_acquire(hold, texture, image, &plane);
+    if (ready) *out = (VkImagePlaneWrite){.plane = plane, .native = hold,
+                                         .output = {read.scene, read.ordinal | 1}, .batch = batch};
+    unlock();
+    return ready;
+}
+
+int vk_texture_plane_issued(const VkImagePlaneWrite *write, unsigned opcode) {
+    RcRegistryPosition issued = vk_exec_resource_position();
+    issued.ordinal |= 1;
+    if (!write->native || rc_registry_position_compare(issued, write->output) || !vk_native_plane_write(write))
+        return 0;
+    if (rt_knob("NATIVE_CUSTODY_LOG", "0")) {
+        const uint64_t frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        const uint64_t window = frame / 120 + 1;
+        static uint64_t reported[OP_COUNT_];
+        if (opcode < OP_COUNT_ &&
+            1)
+            rt_log("resource-core image-plane issued role=%s opcode=%u scene=%llu ordinal=%llu part=%llu "
+                   "birth=%llu owner=%llu image=%#llx format=%u mapping=%llu backing=%llu width=%u height=%u",
+                   write->preserves ? "preserve" : "initialize", opcode,
+                   (unsigned long long)write->output.scene, (unsigned long long)write->output.ordinal,
+                   (unsigned long long)write->batch, (unsigned long long)write->plane.birth,
+                   (unsigned long long)write->plane.owner.id, (unsigned long long)(uintptr_t)write->plane.recipe.image,
+                   write->plane.recipe.format, (unsigned long long)write->plane.interval.mapping,
+                   (unsigned long long)write->plane.interval.range.backing, write->plane.recipe.width,
+                   write->plane.recipe.height);
+    }
+    return 1;
+}
+
+void vk_texture_native_clear(const tex_t *texture, VkImage image, uint64_t fence, RcRegistryPosition at) {
+    if (!rc_registry_position_valid(at) || fence != vk_exec_recording_fence()) return;
+    lock();
+    VkNativeImageIssue clear = {.position = at, .fence = fence};
+    VkNativeImageHold *hold = texture_native_use(texture, image, &clear.batch, 1, NULL);
+    if (hold) vk_native_image_guest_clear(hold, &clear);
+    unlock();
+}
+
+int vk_texture_native_content_active_locked(uint64_t fence) {
+    TextureUseBatch *batch = texture_use_active(fence, 0);
+    for (const TextureNativeUse *use = batch ? batch->native : NULL; use; use = use->next) {
+        VkNativeImageFact fact;
+        if (vk_native_image_fact(use->hold, &fact, NULL) && fact.content_image.image && fact.producer.batch == batch->id)
+            return 1;
+    }
+    return 0;
+}
+
+int vk_texture_native_content_select_locked(int id, RcRegistryPosition read, uint64_t fence,
+                                            VkNativeImageFact *selected, view_t *view, int *has_view,
+                                            VkNativeEffectResult *status) {
+    *status = VK_NATIVE_EFFECT_NO_EXACT_WRITER;
+    if (id < 0 || id >= ntslots || !tslots[id].used || !rc_registry_position_valid(read) || (read.ordinal & 1)) return 0;
+    TextureUseBatch *batch = texture_use_active(fence, 0);
+    if (!batch || !batch->native) return 0;
+    const TexSlot *slot = &tslots[id];
+    const tex_t *texture = &slot->t;
+    VkNativeMapping current;
+    if (!vk_native_mapping_capture(texture, &current)) return 0;
+    *view = slot->v;
+    *has_view = slot->has_view;
+    if (*has_view && ((view->set_format && view->format != texture->d.format) ||
+        (view->set_target && view->target != NVN_TEXTURE_TARGET_2D) ||
+        (view->set_levels && (view->base_level || view->nlevels != 1)) ||
+        (view->set_layers && (view->min_layer || view->nlayers != 1)))) return 0;
+    int found = 0;
+    for (const TextureNativeUse *use = batch->native; use; use = use->next) {
+        VkNativeImageFact fact;
+        if (!vk_native_image_fact(use->hold, &fact, NULL) || !fact.content_image.image || fact.content_image.gone ||
+            fact.content_serial != texture->serial || fact.producer.batch != batch->id || fact.producer.fence != fence ||
+            fact.content_image.width != texture->d.width || fact.content_image.height != texture->d.height ||
+            !vk_native_mapping_equal(&current, &fact.placement.original) ||
+            rc_registry_position_compare(fact.producer.position, fact.last_effect) != 0 ||
+            rc_registry_position_compare(fact.producer.position, read) >= 0 ||
+            !vk_texture_image_live_locked(&fact.content_image)) continue;
+        RcRegistryPosition seed = fact.producer_clear.position, written = fact.producer.position, end = read;
+        seed.ordinal |= 1;
+        written.ordinal |= 1;
+        end.ordinal |= 1;
+        *status = vk_native_effect_check(current.interval.range, seed, end, written,
+                                         fact.content_image.image, fact.content_slot);
+        if (found) *status = VK_NATIVE_EFFECT_CONFLICT;
+        if (*status != VK_NATIVE_EFFECT_READY) return 0;
+        *selected = fact;
+        found = 1;
+    }
+    return found;
+}
+
+// One hold per physical generation in the exact recorder part. Queue completion and known-unhanded
+// cancellation settle it via the same part that owns ordinary image uses.
+static uint64_t texture_sampler_publication_use_locked(VkSamplerSetLease *lease) {
+    TextureUseBatch *batch = texture_use_active(vk_exec_recording_fence(), 1);
+    if (!batch) rt_fatal("vk: sampler set used outside an active recording");
+    TextureSamplerUse *use = batch->samplers;
+    while (use && use->lease != lease) use = use->next;
+    if (!use) {
+        use = malloc(sizeof *use);
+        if (!use) rt_fatal("vk: out of memory for sampler set recording use");
+        *use = (TextureSamplerUse){lease, batch->samplers};
+        batch->samplers = use;
+        __atomic_add_fetch(&lease->users, 1, __ATOMIC_RELEASE);
+    }
+    return batch->id;
+}
+
+#include "vk_native_output_texture.inc"
+
+uint64_t vk_regular_buffer_execute_use(void *storage, VkRegularBufferStorage kind, VkBuffer buffer) {
+    lock();
+    TextureUseBatch *batch = texture_use_active(vk_exec_recording_fence(), 1);
+    if (!storage || !batch) rt_fatal("vk: regular buffer issued without recorded storage custody");
+    RegularBufferBatchUse *use = batch->buffers;
+    while (use && use->storage != storage) use = use->next;
+    if (!use) {
+        use = malloc(sizeof *use);
+        if (!use) rt_fatal("vk: out of memory for regular buffer recording custody");
+        vk_regular_buffer_storage_retain(storage, kind);
+        *use = (RegularBufferBatchUse){.next = batch->buffers, .storage = storage, .kind = kind, .buffer = buffer};
+        batch->buffers = use;
+    }
+    uint64_t part = batch->id;
+    unlock();
+    return part;
+}
+
+static void regular_buffer_batch_release(TextureUseBatch *batch) {
+    int trace = batch->buffers && vk_regular_buffer_trace();
+    for (RegularBufferBatchUse *use = batch->buffers; use;) {
+        RegularBufferBatchUse *next = use->next;
+        static unsigned traced;
+        if (trace && traced++ < 512) {
+            uint32_t disposition = __atomic_load_n(&batch->handover, __ATOMIC_ACQUIRE);
+            rt_log("resource-core regular-buffer retire scene=%llu part=%llu buffer=%p kind=%u disposition=%s",
+                (unsigned long long)batch->fence, (unsigned long long)batch->id, (void *)use->buffer,
+                (unsigned)use->kind, disposition == TEXTURE_BATCH_HANDED ? "completed" : "canceled");
+        }
+        vk_regular_buffer_storage_release(use->storage, use->kind);
+        free(use);
+        use = next;
+    }
+}
+
+static void texture_native_uses_release(TextureUseBatch *batch) {
+    effect_part_unref(batch->effect_part);
+    regular_buffer_batch_release(batch);
+    texture_output_uses_release(batch);
+    for (TextureSamplerUse *use = batch->samplers; use;) {
+        TextureSamplerUse *next = use->next;
+        if (vk_sampler_publication_trace()) {
+            static uint32_t traced;
+            if (traced++ < 256) {
+                uint32_t state = __atomic_load_n(&batch->handover, __ATOMIC_ACQUIRE);
+                rt_log("resource-core sampler-pool retire set_gen=%llu scene=%llu part=%llu disposition=%s",
+                    (unsigned long long)use->lease->generation, (unsigned long long)batch->fence,
+                    (unsigned long long)batch->id, state == TEXTURE_BATCH_HANDED ? "completed" : "canceled");
+            }
+        }
+        __atomic_sub_fetch(&use->lease->users, 1, __ATOMIC_ACQ_REL);
+        free(use);
+        use = next;
+    }
+    for (TextureNativeUse *use = batch->native; use;) {
+        TextureNativeUse *next = use->next;
+        uint32_t state = __atomic_load_n(&batch->handover, __ATOMIC_ACQUIRE);
+        vk_native_plane_finish(use->hold, batch->id, state == TEXTURE_BATCH_HANDED);
+        vk_native_image_release(use->hold);
+        free(use);
+        texture_uses.native_nodes--;
+        use = next;
+    }
+}
+
+static void content_use(Tex *e) {
+    if (!e || !e->material || !e->material->ready || !e->material->resident.instance) return;
+    TextureUseBatch *batch = texture_use_active(vk_exec_recording_fence(), 1);
+    if (batch) texture_use_insert(&batch->head, batch->buckets, e->material->resident.instance, NULL);
+}
+
+void vk_texture_use_images(const VkImage *images, size_t count) {
+    lock();
+    TextureUseBatch *batch = texture_use_active(vk_exec_recording_fence(), count != 0);
+    for (size_t i = 0; batch && i < count; ++i) {
+        TextureMaterialInstance *instance = content_use_image_find(images[i]);
+        if (instance) texture_use_insert(&batch->head, batch->buckets, instance, NULL);
+    }
+    unlock();
+}
+TextureImagePublication *vk_texture_publication_create(const VkImage *images, size_t count,
+                                                       const TextureImagePublication *previous) {
+    RWT_REGION_CALL(RWT_REGION_PUBLICATION_LOCK, lock());
+    if (texture_uses.publications == TEXTURE_PUBLICATION_LIMIT)
+        rt_fatal("vk: material descriptor-publication capacity exhausted");
+    TextureImagePublication *publication = calloc(1, sizeof *publication);
+    if (!publication) rt_fatal("vk: allocating material descriptor publication");
+    texture_uses.publications++;
+    {
+        RWT_REGION(work_create, RWT_REGION_PUBLICATION_CREATE);
+        for (size_t i = 0; i < count; ++i) {
+            TextureMaterialInstance *instance = content_use_image_find(images[i]);
+            if (!instance) continue; // Nonordinary images retain their existing backend ownership.
+            TextureUseNode *old = previous ? texture_use_find(previous->buckets, instance) : NULL;
+            texture_use_insert(&publication->head, publication->buckets, instance, old ? &old->use : NULL);
+        }
+    }
+    unlock();
+    return publication;
+}
+TextureImagePublication *vk_texture_publication_create_indexed(uint32_t entry_limit) {
+    if (!entry_limit || entry_limit > UINT32_MAX / 2)
+        rt_fatal("vk: invalid indexed publication extent");
+    TextureImagePublication *publication = vk_texture_publication_create(NULL, 0, NULL);
+    publication->entry_limit = entry_limit;
+    return publication;
+}
+static uint32_t texture_publication_entry_at(const TextureImagePublication *publication, uint32_t index) {
+    uint32_t mask = publication->entry_capacity - 1;
+    uint32_t at = texture_use_hash(index, mask);
+    while (publication->entries[at].use && publication->entries[at].index != index) at = (at + 1) & mask;
+    return at;
+}
+static void texture_publication_entry_reserve(TextureImagePublication *publication) {
+    if (publication->entry_count < publication->entry_capacity / 2) return;
+    uint32_t capacity = publication->entry_capacity ? publication->entry_capacity * 2 : 16;
+    if (capacity < publication->entry_capacity || (size_t)capacity > SIZE_MAX / sizeof(TexturePublicationEntry))
+        rt_fatal("vk: indexed publication capacity overflow");
+    TexturePublicationEntry *entries = calloc(capacity, sizeof *entries);
+    if (!entries) rt_fatal("vk: allocating indexed material publication");
+    TexturePublicationEntry *old = publication->entries;
+    uint32_t old_capacity = publication->entry_capacity;
+    publication->entries = entries; publication->entry_capacity = capacity;
+    for (uint32_t i = 0; i < old_capacity; ++i) if (old[i].use)
+        entries[texture_publication_entry_at(publication, old[i].index)] = old[i];
+    free(old);
+}
+static void texture_publication_entry_remove(TextureImagePublication *publication, uint32_t at) {
+    uint32_t mask = publication->entry_capacity - 1, hole = at;
+    publication->entry_count--;
+    // Close the probe chain without tombstones; repeated replacement cannot force a whole-table cleanup.
+    for (uint32_t next = (at + 1) & mask; publication->entries[next].use; next = (next + 1) & mask) {
+        uint32_t home = texture_use_hash(publication->entries[next].index, mask);
+        if (((next - home) & mask) >= ((hole - home) & mask)) {
+            publication->entries[hole] = publication->entries[next]; hole = next;
+        }
+    }
+    publication->entries[hole] = (TexturePublicationEntry){0};
+}
+static void texture_publication_use_remove(TextureImagePublication *publication, TextureUseNode *node) {
+    if (node->publication_refs) rt_fatal("vk: removing a referenced material publication");
+    unsigned at = texture_use_hash(node->use.instance->value.id, TEXTURE_USE_BUCKETS - 1);
+    TextureUseNode **link = &publication->buckets[at];
+    while (*link && *link != node) link = &(*link)->hash_next;
+    if (!*link) rt_fatal("vk: indexed publication lost its material hold");
+    *link = node->hash_next;
+    if (node->prev) node->prev->next = node->next; else publication->head = node->next;
+    if (node->next) node->next->prev = node->prev;
+    texture_use_unlink(node);
+    texture_material_require(texture_material_use_cancel(&node->use));
+    free(node); texture_uses.nodes--;
+}
+void vk_texture_publication_update(TextureImagePublication *publication, uint32_t entry, VkImage image) {
+    if (!publication || !publication->entry_limit || entry >= publication->entry_limit)
+        rt_fatal("vk: invalid indexed publication update");
+    lock();
+    TextureMaterialInstance *instance = image ? content_use_image_find(image) : NULL;
+    uint32_t at = publication->entry_capacity ? texture_publication_entry_at(publication, entry) : 0;
+    TextureUseNode *old = publication->entry_capacity ? publication->entries[at].use : NULL;
+    if ((old ? old->use.instance : NULL) == instance) { unlock(); return; }
+    TextureUseNode *replacement = NULL;
+    if (instance) {
+        if (!old) {
+            if (publication->entry_count == publication->entry_limit)
+                rt_fatal("vk: indexed publication exceeds its descriptor extent");
+            texture_publication_entry_reserve(publication);
+            at = texture_publication_entry_at(publication, entry);
+        }
+        replacement = texture_use_insert(&publication->head, publication->buckets, instance, NULL);
+        if (replacement->publication_refs == UINT32_MAX) rt_fatal("vk: material publication reference overflow");
+        replacement->publication_refs++;
+        // Only additions need a scene capture after this publication was already used in the current batch.
+        // A sealed part has no active batch: the next real use captures the current manifest independently.
+        TextureUseBatch *batch = texture_use_active(vk_exec_recording_fence(), 0);
+        if (batch && publication->last_batch == batch->id)
+            texture_use_insert(&batch->head, batch->buckets, instance, &replacement->use);
+        publication->entries[at] = (TexturePublicationEntry){entry, replacement};
+        if (!old) publication->entry_count++;
+    } else if (old) texture_publication_entry_remove(publication, at);
+    // Acquire the incoming exact hold and required scene capture before releasing the outgoing association.
+    if (old && !--old->publication_refs && !old->publication_pending) {
+        old->publication_pending = 1;
+        old->publication_pending_next = publication->pending;
+        publication->pending = old;
+    }
+    // A native descriptor batch can still contain earlier writes naming a now-removed instance. Keep its hold
+    // until the caller flushes that batch, even if a later lookup reclaims materials on this same thread.
+    unlock();
+}
+void vk_texture_publication_commit_updates(TextureImagePublication *publication) {
+    if (!publication || !publication->entry_limit) rt_fatal("vk: invalid indexed publication commit");
+    lock();
+    while (publication->pending) {
+        TextureUseNode *node = publication->pending;
+        publication->pending = node->publication_pending_next;
+        node->publication_pending_next = NULL; node->publication_pending = 0;
+        if (!node->publication_refs) texture_publication_use_remove(publication, node);
+    }
+    unlock();
+}
+static void texture_publication_use_locked(TextureImagePublication *publication) {
+    RWT_REGION(work_use, RWT_REGION_PUBLICATION_USE);
+    // An indexed set can acquire its first material after an earlier draw used the empty set. Remember that real
+    // batch too, so the later descriptor update captures its incoming instance before the set can reach the GPU.
+    TextureUseBatch *batch = texture_use_active(vk_exec_recording_fence(), publication->head != NULL || publication->entry_limit);
+    if (batch && publication->last_batch != batch->id) {
+        for (TextureUseNode *p = publication->head; p; p = p->next)
+            texture_use_insert(&batch->head, batch->buckets, p->use.instance, &p->use);
+        publication->last_batch = batch->id;
+    }
+}
+uint64_t vk_sampler_publication_use(TextureImagePublication *images, VkSamplerSetLease *lease) {
+    lock();
+    texture_publication_use_locked(images);
+    uint64_t part = texture_sampler_publication_use_locked(lease);
+    unlock();
+    return part;
+}
+
+void vk_texture_publication_use(TextureImagePublication *publication) {
+    if (!publication) return;
+    RWT_REGION_CALL(RWT_REGION_PUBLICATION_LOCK, lock());
+    texture_publication_use_locked(publication);
+    unlock();
+}
+// Descriptor pools retain the union of their published instances until their completion owner releases them.
+// Extending that union also captures new entries for this recording segment; unchanged entries are hash lookups.
+void vk_texture_publication_add_and_use(TextureImagePublication *publication, const VkImage *images, size_t count) {
+    if (!publication) return;
+    if (publication->entry_limit) rt_fatal("vk: indexed publication used as an unindexed descriptor union");
+    lock();
+    texture_publication_use_locked(publication);
+    TextureUseBatch *batch = texture_use_active(vk_exec_recording_fence(), count != 0);
+    for (size_t i = 0; i < count; ++i) {
+        TextureMaterialInstance *instance = content_use_image_find(images[i]);
+        if (!instance) continue;
+        texture_use_insert(&publication->head, publication->buckets, instance, NULL);
+        if (batch) {
+            TextureUseNode *published = texture_use_find(publication->buckets, instance);
+            texture_use_insert(&batch->head, batch->buckets, instance, &published->use);
+        }
+    }
+    if (batch) publication->last_batch = batch->id;
+    unlock();
+}
+static void texture_use_nodes_cancel(TextureUseNode *head) {
+    while (head) {
+        TextureUseNode *next = head->next;
+        texture_use_unlink(head);
+        texture_material_require(texture_material_use_cancel(&head->use));
+        free(head); texture_uses.nodes--; head = next;
+    }
+}
+// Pressure recovery asks about dormant descriptor manifests, not active scene captures. A queued physical
+// instance has already lost its material residency and is waiting only for actual lifetime obligations.
+int vk_texture_publication_has_retired(TextureImagePublication *publication) {
+    if (!publication) return 0;
+    lock();
+    int retired = 0;
+    for (TextureUseNode *p = publication->head; p; p = p->next)
+        if (p->use.instance->queued) { retired = 1; break; }
+    unlock();
+    return retired;
+}
+void vk_texture_publication_release(TextureImagePublication *publication) {
+    if (!publication) return;
+    RWT_REGION_CALL(RWT_REGION_PUBLICATION_LOCK, lock());
+    RWT_REGION_CALL(RWT_REGION_PUBLICATION_CANCEL, texture_use_nodes_cancel(publication->head));
+    free(publication->entries);
+    free(publication); texture_uses.publications--;
+    RWT_REGION_CALL(RWT_REGION_PUBLICATION_COLLECT, content_collect(64));
+    unlock();
+}
+
+TextureUseBatch *vk_texture_uses_seal(uint64_t fence, uint64_t upload_submitted) {
+    lock();
+    TextureUseBatch *batch = texture_use_active(fence, 0);
+    if (batch) {
+        texture_use_active_remove(batch);
+        // Every upload needed by this closed recording must actually precede its scene queue hand-over.
+        for (TextureUseNode *p = batch->head; p; p = p->next)
+            if (p->use.instance->upload_sequence > upload_submitted)
+                rt_fatal("vk: scene material upload was not submitted before its consumer");
+        batch->upload_submitted = upload_submitted;
+        __atomic_store_n(&batch->handover, TEXTURE_BATCH_SEALED, __ATOMIC_RELEASE);
+        if (batch->effect_part)
+            __atomic_store_n(&batch->effect_part->handover, TEXTURE_BATCH_SEALED, __ATOMIC_RELEASE);
+            if (vk_gpu_output_observer_on() || vk_present_observe_initialized()) gpu_output_batch_transition(batch->id, GPU_OUTPUT_BATCH_SEALED);
+        if (texture_uses.sealed_tail) texture_uses.sealed_tail->next = batch;
+        else texture_uses.sealed_head = batch;
+        texture_uses.sealed_tail = batch;
+    }
+    unlock();
+    return batch;
+}
+// These two functions are the only calls allowed while the queue lock is held. No allocation, texture lock or
+// Vulkan call occurs here. The queue drops its pointer before completion can reclaim the batch.
+void vk_texture_uses_handed(TextureUseBatch *batch) {
+    if (!batch) return;
+    uint32_t expected = TEXTURE_BATCH_SEALED;
+    if (!__atomic_compare_exchange_n(&batch->handover, &expected, TEXTURE_BATCH_HANDED, 0,
+                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED)) abort();
+    if (batch->effect_part)
+        __atomic_store_n(&batch->effect_part->handover, TEXTURE_BATCH_HANDED, __ATOMIC_RELEASE);
+    if (vk_gpu_output_observer_on() || vk_present_observe_initialized()) gpu_output_batch_transition(batch->id, GPU_OUTPUT_BATCH_HANDED);
+}
+void vk_texture_uses_abandon(TextureUseBatch *batch) {
+    if (!batch) return;
+    uint32_t expected = TEXTURE_BATCH_SEALED;
+    if (!__atomic_compare_exchange_n(&batch->handover, &expected, TEXTURE_BATCH_ABANDONED, 0,
+                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED)) abort();
+    if (batch->effect_part)
+        __atomic_store_n(&batch->effect_part->handover, TEXTURE_BATCH_ABANDONED, __ATOMIC_RELEASE);
+    if (vk_gpu_output_observer_on() || vk_present_observe_initialized()) gpu_output_batch_transition(batch->id, GPU_OUTPUT_BATCH_ABANDONED);
+}
+void vk_texture_uses_cancel(uint64_t fence) {
+    lock();
+    TextureUseBatch *batch = texture_use_active(fence, 0);
+    if (batch) {
+        texture_use_active_remove(batch);
+        if (vk_gpu_output_observer_on() || vk_present_observe_initialized()) gpu_output_batch_transition(batch->id, GPU_OUTPUT_BATCH_ABANDONED);
+        texture_use_nodes_cancel(batch->head);
+        texture_native_uses_release(batch); free(batch); texture_uses.batches--;
+    }
+    unlock();
+}
+static void texture_use_completed_locked(void) {
+    TextureUseBatch **link = &texture_uses.sealed_head;
+    while (*link) {
+        TextureUseBatch *batch = *link;
+        uint32_t state = __atomic_load_n(&batch->handover, __ATOMIC_ACQUIRE);
+        if (state != TEXTURE_BATCH_ABANDONED &&
+            (state != TEXTURE_BATCH_HANDED || batch->fence > texture_uses.completed)) break;
+        if (state == TEXTURE_BATCH_ABANDONED) texture_use_nodes_cancel(batch->head);
+        else {
+            RcLifetimeCompletion done = {0};
+            texture_material_require(rc_lifetime_completion_add(&done, TEXTURE_MATERIAL_GRAPHICS_DOMAIN, batch->fence));
+            for (TextureUseNode *p = batch->head; p;) {
+                TextureUseNode *next = p->next;
+                texture_use_unlink(p);
+                texture_material_require(texture_material_use_submit(&p->use, batch->upload_submitted, &done));
+                texture_material_require(texture_material_use_complete(&p->use, texture_uses.upload_completed, &done));
+                free(p); texture_uses.nodes--; p = next;
+            }
+        }
+        *link = batch->next;
+        texture_native_uses_release(batch); free(batch); texture_uses.batches--;
+    }
+    if (!texture_uses.sealed_head) texture_uses.sealed_tail = NULL;
+}
+void vk_texture_uses_complete(uint64_t fence, uint64_t upload_completed) {
+    lock();
+    if (fence > texture_uses.completed) texture_uses.completed = fence;
+    if (upload_completed > texture_uses.upload_completed) texture_uses.upload_completed = upload_completed;
+    texture_use_completed_locked();
+    content_collect(64);
+    unlock();
+}
+void vk_texture_uses_idle(uint64_t last_handed, uint64_t upload_completed) {
+    lock();
+    uint64_t completed = texture_uses.completed;
+    if (last_handed > texture_uses.completed) texture_uses.completed = last_handed;
+    if (upload_completed > texture_uses.upload_completed) texture_uses.upload_completed = upload_completed;
+    texture_use_completed_locked();
+    // The proof covers these handed batches, not a future scene reusing an unsignaled timeline value after restart.
+    texture_uses.completed = completed;
+    content_collect(64);
+    unlock();
+}
+void vk_texture_uses_cancel_unsubmitted(uint64_t last_handed) {
+    lock();
+    for (unsigned i = 0; i < TEXTURE_USE_BUCKETS; ++i) {
+        TextureUseBatch **link = &texture_uses.active[i];
+        while (*link) {
+            TextureUseBatch *batch = *link;
+            if (batch->fence <= last_handed) { link = &batch->active_next; continue; }
+            *link = batch->active_next;
+            if (vk_gpu_output_observer_on() || vk_present_observe_initialized()) gpu_output_batch_transition(batch->id, GPU_OUTPUT_BATCH_ABANDONED);
+            texture_use_nodes_cancel(batch->head);
+            texture_native_uses_release(batch); free(batch); texture_uses.batches--;
+        }
+    }
+    // The queue has already detached its abandoned pointers. Earlier handed work may still be in flight, so
+    // remove only canceled batches rather than advancing the normal completion frontier across that work.
+    TextureUseBatch **link = &texture_uses.sealed_head, *tail = NULL;
+    while (*link) {
+        TextureUseBatch *batch = *link;
+        if (__atomic_load_n(&batch->handover, __ATOMIC_ACQUIRE) != TEXTURE_BATCH_ABANDONED) {
+            tail = batch; link = &batch->next; continue;
+        }
+        *link = batch->next;
+        texture_use_nodes_cancel(batch->head);
+        texture_native_uses_release(batch); free(batch); texture_uses.batches--;
+    }
+    texture_uses.sealed_tail = tail;
+    content_collect(64);
+    unlock();
+}
+// Healthy shutdown calls this after all issued scene work and uploads completed and replay stopped. Unsealed CPU
+// recording is canceled explicitly. Publications belong to their descriptor sets and are released by that owner.
+void vk_texture_uses_shutdown(void) {
+    lock();
+    texture_use_completed_locked();
+    if (texture_uses.sealed_head) rt_fatal("vk: material scene uses remain pending at healthy shutdown");
+    for (unsigned i = 0; i < TEXTURE_USE_BUCKETS; ++i) {
+        TextureUseBatch *batch = texture_uses.active[i];
+        while (batch) {
+            TextureUseBatch *next = batch->active_next;
+            texture_use_nodes_cancel(batch->head);
+            texture_native_uses_release(batch); free(batch); texture_uses.batches--; batch = next;
+        }
+        texture_uses.active[i] = NULL;
+    }
+    content_collect(UINT64_MAX);
+    unlock();
+}

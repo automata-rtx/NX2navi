@@ -1,0 +1,202 @@
+--- a/runtime/vk_gpa.c
++++ b/runtime/vk_gpa.c
+@@ -42,6 +42,7 @@
+ // noted as a GPU write: it does not come back to guest memory, and the next whole copy-in of its page overwrites it.
+ // vk_memory.c "Pages a shader stores into through the device address table" has the sequence, what was measured, and
+ // the switch that keeps the stores (NX2NAVI_SHADOW_TABLE_STORES).
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -127,6 +128,8 @@
+     RcRegistryWrite guard;
+     GpaCoverage canonical;
+     GpaSceneManifest *manifest;
++    VkGpaWriteOrigin origin;
++    int origin_recorded;
+ };
+ static VkGpaWriteScope *write_scopes;
+ static struct {uint64_t scopes,mappings,uncertainty,begin_ns,end_ns,map_joins,manifests,manifest_reuses;uint32_t live,peak;} writer_cost;
+@@ -315,6 +318,61 @@
+ VkGpaWriteScope *vk_gpa_write_begin(void) {return vk_gpa_write_begin_at(NULL,0,0,(RcRegistryPosition){0});}
+ VkGpaWriteScope *vk_gpa_write_begin_ranges(const VkGpaEffectRange *ranges,uint32_t count) {
+     return vk_gpa_write_begin_at(ranges,count,1,(RcRegistryPosition){0});
++}
++
++void vk_gpa_write_note_recorded(VkGpaWriteScope *scope, const VkGpaWriteOrigin *origin) {
++    if (!scope || !origin) return;
++    // The recorder still owns the scope. Completion cannot remove it before this one publication.
++    scope->origin = *origin;
++    __atomic_store_n(&scope->origin_recorded, 1, __ATOMIC_RELEASE);
++}
++
++static RcSourceRange matching_projection(const GpaRanges *ranges, RcSourceRange target) {
++    for (uint32_t i = 0; i < ranges->count; ++i)
++        if (rc_range_overlap(ranges->items[i], target)) return ranges->items[i];
++    return (RcSourceRange){0};
++}
++
++void vk_gpa_report_write_blocker(RcRegistryWrite guard, RcSourceRange target) {
++    if (!guard.id) return;
++    VkGpaWriteOrigin origin = {0};
++    RcSourceRange mapped = {0}, uncertain = {0};
++    uint32_t count = 0, mapped_count = 0, uncertain_count = 0;
++    int recorded = 0, whole = 0, coverage_unknown = 0;
++    uint64_t first_lo = 0, first_hi = 0;
++    plat_mutex_lock(&gpa_lock);
++    const VkGpaWriteScope *scope = write_scopes;
++    while (scope && (scope->guard.id != guard.id || scope->guard.index != guard.index)) scope = scope->next;
++    if (scope) {
++        const GpaCoverage *coverage = scope->manifest ? &scope->manifest->canonical : &scope->canonical;
++        mapped = matching_projection(&coverage->written, target);
++        uncertain = matching_projection(&coverage->uncertain, target);
++        mapped_count = coverage->written.count;
++        uncertain_count = coverage->uncertain.count;
++        coverage_unknown = coverage->unknown;
++        recorded = __atomic_load_n(&scope->origin_recorded, __ATOMIC_ACQUIRE);
++        if (recorded) origin = scope->origin;
++        whole = scope->whole_domain;
++        count = scope->count;
++        if (count) first_lo = scope->ranges[0].lo, first_hi = scope->ranges[0].hi;
++    }
++    int found = scope != NULL;
++    plat_mutex_unlock(&gpa_lock);
++    if (!found) {
++        rt_log("vk_gpa: source blocker %llu/%u no longer has a live scope", (unsigned long long)guard.id, guard.index);
++        return;
++    }
++    char shader[65];
++    for (size_t i = 0; i < sizeof origin.shader_key; ++i)
++        snprintf(shader + i * 2, 3, "%02x", origin.shader_key[i]);
++    rt_log("vk_gpa: source blocker %llu/%u recorded %d program %llu op %u stage %u set %u binding %u shader %s; "
++           "guest %s %u ranges first %#llx..%#llx; canonical projected %u uncertain %u unresolved %d; "
++           "target overlap projected %llu:%#llx+%#llx uncertain %llu:%#llx+%#llx",
++           (unsigned long long)guard.id, guard.index, recorded, (unsigned long long)origin.program, origin.opcode,
++           origin.stage, origin.set, origin.binding, shader, whole ? "whole-domain" : "bounded", count,
++           (unsigned long long)first_lo, (unsigned long long)first_hi, mapped_count, uncertain_count, coverage_unknown,
++           (unsigned long long)mapped.backing, (unsigned long long)mapped.offset, (unsigned long long)mapped.size,
++           (unsigned long long)uncertain.backing, (unsigned long long)uncertain.offset, (unsigned long long)uncertain.size);
+ }
+ static void finish_canonical_scope(VkGpaWriteScope *scope, uint64_t fence, int abandoned) {
+     if (!scope->guard.id) return;
+--- a/runtime/vk_gpa.h
++++ b/runtime/vk_gpa.h
+@@ -31,6 +31,11 @@
+ // before their page entries become visible. End only at command cancellation or actual submission completion.
+ typedef struct VkGpaWriteScope VkGpaWriteScope;
+ typedef struct { uint64_t addr, size; } VkGpaEffectRange;
++typedef struct {
++    uint64_t program;
++    uint32_t opcode, stage, set, binding;
++    uint8_t shader_key[32]; // selected shader if its reflection supplied the actual table descriptor
++} VkGpaWriteOrigin;
+ VkGpaWriteScope *vk_gpa_write_begin(void);
+ VkGpaWriteScope *vk_gpa_write_begin_at(const VkGpaEffectRange *ranges, uint32_t count, int complete, RcRegistryPosition position);
+ // Complete proven guest-address effects, not descriptor extents. Mapping additions retain only their intersection
+@@ -39,6 +44,8 @@
+ void vk_gpa_write_cancel(VkGpaWriteScope *scope);
+ void vk_gpa_write_abandon(VkGpaWriteScope *scope, int may_have_executed);
+ void vk_gpa_write_complete(VkGpaWriteScope *scope, uint64_t fence);
++void vk_gpa_write_note_recorded(VkGpaWriteScope *, const VkGpaWriteOrigin *);
++void vk_gpa_report_write_blocker(RcRegistryWrite, RcSourceRange);
+ void vk_gpa_report(void);
+ void vk_gpa_effects_report(uint64_t frame);
+ void vk_gpa_shutdown(void);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -123,7 +123,7 @@
+ static const GfxShader *effect_selected_shader(VkExec *,int);
+ static int effect_uniform_descriptor(VkExec *,int,int,VkDescriptorBufferInfo *);
+ static int effect_storage_descriptor(VkExec *,int,const GfxShaderRes *,int,VkDescriptorBufferInfo *);
+-static int effect_gpa_prepare(VkExec *);
++static int effect_gpa_prepare(VkExec *, int stage, const GfxShaderRes *);
+ static void effect_gpa_commit(void);
+ static int effect_capture_enabled(void);
+ static void effect_uniform_record(VkExec *,int,int,VkDescriptorBufferInfo,const uint8_t *);
+@@ -2442,7 +2442,9 @@
+     uint32_t image_count;
+     VkGpaWriteScope *gpa;
+     VkGpaEffectRange *gpa_effects;
++    const GfxShaderRes *gpa_binding;
+     uint32_t gpa_count;
++    uint32_t opcode, gpa_stage;
+     int gpa_unknown,gpa_declared,gpa_prepared,gpa_recorded;
+ };
+ static int effect_storage_input_read(EffectInputCapture *,uint32_t,uint32_t,uint64_t,size_t,void *);
+@@ -2848,13 +2850,30 @@
+     }
+     return 1;
+ }
+-static int effect_gpa_prepare(VkExec *ex) {
++static int effect_gpa_prepare(VkExec *ex, int stage, const GfxShaderRes *binding) {
+     EffectDeclaration *d=effect_current;
+     if(!d || !d->gpa || d->position.scene!=ex->fence) return 0;
++    if (!d->gpa_prepared) d->gpa_binding = binding, d->gpa_stage = (uint32_t)stage;
+     d->gpa_prepared=1;return 1;
+ }
+ static void effect_gpa_commit(void) {
+-    if(effect_current && effect_current->gpa_prepared) effect_current->gpa_recorded=1;
++    EffectDeclaration *d = effect_current;
++    if (!d || !d->gpa_prepared || d->gpa_recorded) return;
++    d->gpa_recorded = 1;
++    const GfxShaderRes *binding = d->gpa_binding;
++    VkGpaWriteOrigin origin = {.program = d->program_serial, .opcode = d->opcode, .stage = d->gpa_stage,
++                               .set = binding->set, .binding = binding->binding};
++    const GfxShader *shader = d->gpa_stage < 8 ? d->shader[d->gpa_stage] : NULL;
++    if (shader) {
++        const GfxShaderRes *resources;
++        int count = gfx_shader_resources(shader, GFX_RES_SSBO, &resources);
++        for (int i = 0; i < count; ++i) if (&resources[i] == binding) {
++            const uint8_t *key = gfx_shader_key(shader);
++            if (key) memcpy(origin.shader_key, key, sizeof origin.shader_key);
++            break;
++        }
++    }
++    vk_gpa_write_note_recorded(d->gpa, &origin);
+ }
+ 
+ static VkDescriptorBufferInfo ssbo_info(VkExec *ex, int st, const GfxShaderRes *r, int written) {
+@@ -2872,7 +2891,7 @@
+     if (r->cbuf_slot == VK_GPA_CB_SLOT) {
+         vk_mem_shadow_table_read();
+         VkDescriptorBufferInfo t = vk_gpa_info();
+-        if (written && t.buffer && !effect_gpa_prepare(ex)) {
++        if (written && t.buffer && !effect_gpa_prepare(ex, st, r)) {
+             CbRes *resources = cb_res(ex);
+             if (!resources->gpa_writes) resources->gpa_writes = vk_gpa_write_begin();
+         }
+@@ -10606,6 +10625,7 @@
+     if(!receipt || !selected)rt_fatal("resource effects: dispatch committed without its prepared inputs");
+     *inputs=NULL;
+     EffectDeclaration *d=effect_declaration_new(ex,position);
++    d->opcode=opcode;
+     d->images=receipt->images;d->image_count=receipt->count;
+     free(receipt);
+     EffectDeclaration *old=effect_current;effect_current=NULL;
+@@ -10638,6 +10658,7 @@
+     default:return NULL;
+     }
+     EffectDeclaration *d = effect_declaration_new(ex, position);
++    d->opcode=opcode;
+     // Front preparation can be nested while a serial command helps older workers. Never consume the caller's pins.
+     EffectDeclaration *old=effect_current;effect_current=NULL;
+     ResourceCommandEffects *previous=resource_effects_enter(NULL);
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -31,6 +31,7 @@
+ #include "vk.h"
+ #include "vk_dlaa.h"
+ #include "vk_exec.h"
++#include "vk_gpa.h"
+ #include "prof.h"
+ #include "replay_work_trace.h"
+ #include "platform/platform.h"
+@@ -4375,6 +4376,8 @@
+                (unsigned long long)s->position.scene, (unsigned long long)s->position.ordinal,
+                (unsigned long long)s->submission, (unsigned long long)s->writer_image,
+                (unsigned long long)blocker.writer_address, (unsigned long long)blocker.writer_mapping, s->flags);
++        if (blocker.guard_reason == RC_REGISTRY_GUARD_GPA_PROJECTION)
++            vk_gpa_report_write_blocker(s->writer, interval->range);
+         return;
+     }
+     rt_log("vk: refused source has no current overlapping registry blocker");

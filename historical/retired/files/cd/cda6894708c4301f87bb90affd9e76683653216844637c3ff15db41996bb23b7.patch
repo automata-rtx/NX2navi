@@ -1,0 +1,149 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -3878,6 +3878,12 @@
+     uint64_t scene, generation, pool, scope, publication;
+     uint32_t index, kinds;
+     int held;
++    RcRegistryPosition diagnostic_read;
++    const void *diagnostic_active_scope;
++    const TextureImagePublication *diagnostic_images;
++    uint64_t diagnostic_authority, diagnostic_mapping, diagnostic_protection;
++    uint64_t diagnostic_complete, diagnostic_synced, diagnostic_logn;
++    uint32_t diagnostic_slots, diagnostic_epoch;
+ };
+ 
+ typedef struct {
+@@ -8336,17 +8342,41 @@
+ static _Thread_local VkExecGraphicsDraw *graphics_current;
+ static _Thread_local VkExecPoolBindScope pool_binding;
+ 
++enum {
++    POOL_ID_GEN0 = 1u<<0, POOL_ID_INDEX = 1u<<1, POOL_ID_FENCE = 1u<<2,
++    POOL_ID_EXEC_POOL = 1u<<3, POOL_ID_AMBIENT_SCOPE = 1u<<4, POOL_ID_AMBIENT_PUB = 1u<<5,
++    POOL_ID_CUR = 1u<<6, POOL_ID_SET = 1u<<7, POOL_ID_CUR_FENCE = 1u<<8, POOL_ID_SET_FENCE = 1u<<9,
++    POOL_ID_SET_GEN = 1u<<10, POOL_ID_PLAN_POOL = 1u<<11, POOL_ID_PLAN_SCOPE = 1u<<12,
++    POOL_ID_PLAN_PUB = 1u<<13, POOL_ID_IMAGES = 1u<<14, POOL_ID_REBUILD = 1u<<15,
++    POOL_ID_RECONCILE = 1u<<16, POOL_ID_CATCHUP = 1u<<17, POOL_ID_PENDING_WRITE = 1u<<18,
++    POOL_ID_KINDS = 1u<<19
++};
++
++static uint32_t graphics_pool_identity_failure(const VkExec *ex, const VkExecPoolGrant *grant) {
++    uint32_t result = (!grant->generation ? POOL_ID_GEN0 : 0) |
++        (grant->scene != ex->fence ? POOL_ID_FENCE : 0) |
++        (grant->pool != ex->tex_pool ? POOL_ID_EXEC_POOL : 0) |
++        (grant->scope != vk_texture_registration_scope_token() ? POOL_ID_AMBIENT_SCOPE : 0) |
++        (grant->publication != vk_texture_registration_publication() ? POOL_ID_AMBIENT_PUB : 0) |
++        (PL.cur != (int)grant->index ? POOL_ID_CUR : 0) |
++        (PL.cur_fence != grant->scene ? POOL_ID_CUR_FENCE : 0) |
++        (PL.registration_pool != grant->pool ? POOL_ID_PLAN_POOL : 0) |
++        (PL.registration_scope != grant->scope ? POOL_ID_PLAN_SCOPE : 0) |
++        (PL.registration_publication != grant->publication ? POOL_ID_PLAN_PUB : 0) |
++        (PL.wanted_reconcile ? POOL_ID_RECONCILE : 0) |
++        (pool_nw ? POOL_ID_PENDING_WRITE : 0) |
++        ((PL.kinds & grant->kinds) != grant->kinds ? POOL_ID_KINDS : 0);
++    uint32_t i = grant->index;
++    if (i >= (uint32_t)PL.nsets) return result | POOL_ID_INDEX;
++    return result | (PL.sets[i] != grant->set ? POOL_ID_SET : 0) |
++        (PL.set_fence[i] != grant->scene ? POOL_ID_SET_FENCE : 0) |
++        (PL.set_generation[i] != grant->generation ? POOL_ID_SET_GEN : 0) |
++        (!PL.publication[i] ? POOL_ID_IMAGES : 0) | (PL.set_rebuild[i] ? POOL_ID_REBUILD : 0) |
++        (PL.set_synced[i] != PL.logn ? POOL_ID_CATCHUP : 0);
++}
++
+ static int graphics_pool_identity_locked(const VkExec *ex, const VkExecPoolGrant *grant) {
+-    if (!grant->generation || grant->index >= (uint32_t)PL.nsets || grant->scene != ex->fence ||
+-        grant->pool != ex->tex_pool || grant->scope != vk_texture_registration_scope_token() ||
+-        grant->publication != vk_texture_registration_publication()) return 0;
+-    uint32_t i = grant->index;
+-    return PL.cur == (int)i && PL.sets[i] == grant->set && PL.cur_fence == grant->scene &&
+-        PL.set_fence[i] == grant->scene && PL.set_generation[i] == grant->generation &&
+-        PL.registration_pool == grant->pool && PL.registration_scope == grant->scope &&
+-        PL.registration_publication == grant->publication && PL.publication[i] &&
+-        !PL.set_rebuild[i] && !PL.wanted_reconcile && PL.set_synced[i] == PL.logn && !pool_nw &&
+-        (PL.kinds & grant->kinds) == grant->kinds;
++    return graphics_pool_identity_failure(ex, grant) == 0;
+ }
+ 
+ int vk_exec_pool_grant_current(const VkExec *ex, const VkExecPoolGrant *grant) {
+@@ -8390,7 +8420,8 @@
+     plat_mutex_lock(&pool_mt);
+     int same_info = pool_binding.info == info;
+     int held = grant && grant->held;
+-    int identity = same_info && held && graphics_pool_identity_locked(ex, grant);
++    uint32_t differences = same_info && held ? graphics_pool_identity_failure(ex, grant) : UINT32_MAX;
++    int identity = differences == 0;
+     unsigned missing = identity ? PL.set_registration_gone[grant->index] : 0;
+     int layout = identity && !missing &&
+         vk_texture_pool_gpu_layout_current(PL.publication[grant->index], ex->fbl_img, (uint32_t)ex->nfbl);
+@@ -8399,6 +8430,57 @@
+         PL.sealed = PL.registration_bound = 1;
+         PL.set_prefix_complete[grant->index] = 0;
+         *out = grant->set;
++    }
++    if (!layout && held) {
++        RcRegistryPosition read = vk_exec_resource_position();
++        uint32_t i = grant->index;
++        int indexed = i < (uint32_t)PL.nsets;
++        rt_log("vk: prepared pool identity mask %#x before read %llu/%llu set %p idx %u generation %llu "
++               "scene %llu after read %llu/%llu set %p idx %d generation %llu fence exec/current/index %llu/%llu/%llu "
++               "refs %u bound %d sealed %d prefix %u complete %llu/%llu",
++               differences, (unsigned long long)grant->diagnostic_read.scene,
++               (unsigned long long)grant->diagnostic_read.ordinal, (void *)grant->set, i,
++               (unsigned long long)grant->generation, (unsigned long long)grant->scene,
++               (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++               (void *)(indexed ? PL.sets[i] : VK_NULL_HANDLE), PL.cur,
++               (unsigned long long)(indexed ? PL.set_generation[i] : 0), (unsigned long long)ex->fence,
++               (unsigned long long)PL.cur_fence, (unsigned long long)(indexed ? PL.set_fence[i] : 0),
++               indexed ? PL.set_prepare_refs[i] : 0, PL.registration_bound, PL.sealed,
++               indexed ? PL.set_prefix_complete[i] : 0,
++               (unsigned long long)grant->diagnostic_complete, (unsigned long long)PL.completed_generation);
++        rt_log("vk: prepared pool view guest pool %llu/%llu/%llu actual scope %p/%p relative scope %llu/%llu/%llu "
++               "publication %llu/%llu/%llu target %llu material manifest %p/%p kinds %#x/%#x missing %u "
++               "rebuild %u reconcile %d synced %llu/%llu log %llu/%llu write batch %u",
++               (unsigned long long)grant->pool, (unsigned long long)ex->tex_pool, (unsigned long long)PL.registration_pool,
++               grant->diagnostic_active_scope, (void *)vk_exec_texture_registration_scope(),
++               (unsigned long long)grant->scope, (unsigned long long)vk_texture_registration_scope_token(),
++               (unsigned long long)PL.registration_scope, (unsigned long long)grant->publication,
++               (unsigned long long)vk_texture_registration_publication(), (unsigned long long)PL.registration_publication,
++               (unsigned long long)PL.registration_target, (void *)grant->diagnostic_images,
++               (void *)(indexed ? PL.publication[i] : NULL), grant->kinds, PL.kinds,
++               indexed ? PL.set_registration_gone[i] : 0, indexed ? PL.set_rebuild[i] : 0, PL.wanted_reconcile,
++               (unsigned long long)grant->diagnostic_synced, (unsigned long long)(indexed ? PL.set_synced[i] : 0),
++               (unsigned long long)grant->diagnostic_logn, (unsigned long long)PL.logn, pool_nw);
++        rt_log("vk: prepared pool authority %llu/%llu mapping %llu/%llu protection %llu/%llu slots %u/%u epoch %u/%u",
++               (unsigned long long)grant->diagnostic_authority,
++               (unsigned long long)rc_registry_authority_epoch(rc_registry_runtime()),
++               (unsigned long long)grant->diagnostic_mapping, (unsigned long long)mem_mapping_serial(),
++               (unsigned long long)grant->diagnostic_protection, (unsigned long long)mem_protection_serial(),
++               grant->diagnostic_slots, vk_texture_slots_gen(), grant->diagnostic_epoch, vk_texture_epoch());
++        if (graphics_current) {
++            const VkPipeState *state = &graphics_current->state;
++            const GfxShader *selected[] = {state->vs, state->fs, state->ts};
++            for (unsigned j = 0; j < sizeof selected / sizeof *selected; ++j) {
++                unsigned kinds = selected[j] ? vk_exec_pool_shader_kinds(selected[j]) : 0;
++                if (!kinds) continue;
++                const uint8_t *key = gfx_shader_key(selected[j]);
++                char hex[65];
++                for (unsigned k = 0; k < 32; ++k) snprintf(hex + k * 2, 3, "%02x", key[k]);
++                rt_log("vk: bound conflict shader %llu/%llu program %llu stage %d kinds %#x key %s",
++                       (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                       (unsigned long long)graphics_current->program_serial, gfx_shader_stage(selected[j]), kinds, hex);
++            }
++        }
+     }
+     plat_mutex_unlock(&pool_mt);
+     if (!*out) {
+@@ -9228,7 +9310,12 @@
+ static VkExecPoolGrant graphics_pool_snapshot(VkExec *ex, uint32_t kinds) {
+     return (VkExecPoolGrant){.set = PL.set, .scene = ex->fence, .generation = PL.set_generation[PL.cur],
+         .pool = ex->tex_pool, .scope = PL.registration_scope, .publication = PL.registration_publication,
+-        .index = (uint32_t)PL.cur, .kinds = kinds};
++        .index = (uint32_t)PL.cur, .kinds = kinds, .diagnostic_read = vk_exec_resource_position(),
++        .diagnostic_active_scope = vk_exec_texture_registration_scope(), .diagnostic_images = PL.publication[PL.cur],
++        .diagnostic_authority = rc_registry_authority_epoch(rc_registry_runtime()),
++        .diagnostic_mapping = mem_mapping_serial(), .diagnostic_protection = mem_protection_serial(),
++        .diagnostic_complete = PL.completed_generation, .diagnostic_synced = PL.set_synced[PL.cur],
++        .diagnostic_logn = PL.logn, .diagnostic_slots = vk_texture_slots_gen(), .diagnostic_epoch = vk_texture_epoch()};
+ }
+ 
+ static int graphics_pool_restore_current(void *opaque) {

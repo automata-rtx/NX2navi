@@ -1,0 +1,131 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4622,16 +4622,25 @@
+     pool_legacy_authority=legacy;
+     return 1;
+ }
++static unsigned pool_frontier_reason_probe;
++static struct {
++    RcRegistryPosition position;
++    unsigned initial, frontier, association;
++    uint64_t deadline, authority, legacy, mapping, protection;
++    uint32_t slots, epoch, samplers, member, owner;
++} pool_order_probe;
++
+ static int pool_frontier_prepare(uint32_t kinds,int count) {
+     RWT_REGION(work_frontier, RWT_REGION_POOL_FRONTIER);
++    pool_frontier_reason_probe = 0;
+     RcRegistryPosition position=vk_exec_resource_position();
+     uint64_t generation=pool_member_generation();
+     uint64_t authority=rc_registry_authority_epoch(rc_registry_runtime());
+     uint64_t legacy=rc_registry_authority_epoch(rc_registry_runtime());
+     uint32_t epoch=vk_texture_epoch();
+-    if(!generation || !position.scene){pool_frontier_state.generation=0;return 0;}
+-    if(!pool_frontier_source_changes(authority))return 0;
+-    if(!pool_frontier_legacy_changes(legacy))return 0;
++    if(!generation || !position.scene){pool_frontier_state.generation=0;pool_frontier_reason_probe=1;return 0;}
++    if(!pool_frontier_source_changes(authority)){pool_frontier_reason_probe=2;return 0;}
++    if(!pool_frontier_legacy_changes(legacy)){pool_frontier_reason_probe=3;return 0;}
+     if(pool_frontier_state.generation && !vk_texture_dirty_slots_locked(&pool_frontier_state.dirty,
+         pool_frontier_dirty_slot,pool_frontier_dirty_group,NULL)) {
+         pool_association_clear();pool_frontier_state.generation=0;pool_frontier_reason[7]++;
+@@ -4657,7 +4666,10 @@
+             pool_slot_binding_receipt((uint32_t)id,kinds,NULL);
+             pool_member_schedule((uint32_t)id); // A still-current member may have taken its fast path.
+         }
+-        if(generation!=pool_member_generation() || authority!=rc_registry_authority_epoch(rc_registry_runtime()))return 0;
++        if(generation!=pool_member_generation() || authority!=rc_registry_authority_epoch(rc_registry_runtime())){
++            pool_frontier_reason_probe=generation!=pool_member_generation()?4:5;
++            return 0;
++        }
+         pool_frontier_state.generation=generation;
+         pool_frontier_state.authority=authority;
+     } else if(new_epoch || new_scene || backwards) {
+@@ -4669,11 +4681,13 @@
+                 if(id<VK_POOL_TEX)pool_member_invalidate(id);
+             }
+     }
+-    if(epoch!=vk_texture_epoch())return 0;
++    if(epoch!=vk_texture_epoch()){pool_frontier_reason_probe=6;return 0;}
+     pool_frontier_state.authority=authority;
+     pool_frontier_state.position=position;
+     pool_frontier_state.epoch=epoch;
+-    if(pool_legacy_count && legacy!=rc_registry_authority_epoch(rc_registry_runtime()))return 0;
++    if(pool_legacy_count && legacy!=rc_registry_authority_epoch(rc_registry_runtime())){
++        pool_frontier_reason_probe=7;return 0;
++    }
+     return 1;
+ }
+ static void pool_order_publish(void) {
+@@ -4685,15 +4699,28 @@
+     uint32_t slots=vk_texture_slots_gen(),epoch=vk_texture_epoch(),samplers=vk_sampler_gen();
+     int valid=!PL.set_registration_gone[PL.cur] && position.scene && authority && mapping && protection &&
+         rc_registry_position_open(rc_registry_runtime(),position);
++    pool_order_probe = (typeof(pool_order_probe)){.position=position,.initial=valid,.authority=authority,
++        .legacy=legacy,.mapping=mapping,.protection=protection,.slots=slots,.epoch=epoch,.samplers=samplers,
++        .member=UINT32_MAX,.owner=UINT32_MAX};
+     RWT_REGION_CALL(RWT_REGION_TEXTURE_LOCK, vk_texture_lock());
+     int count=pool_visible_slots();
+-    if(valid)valid=pool_frontier_prepare(PL.kinds,count);
++    if(valid) {
++        valid=pool_frontier_prepare(PL.kinds,count);
++        pool_order_probe.frontier=pool_frontier_reason_probe;
++    }
+     if(valid && pool_frontier.count) {
+-        uint64_t edge=pool_frontier.deadline[pool_frontier.ids[0]];
++        uint32_t first=pool_frontier.ids[0];
++        uint64_t edge=pool_frontier.deadline[first];
++        pool_order_probe.member=first;
++        pool_order_probe.deadline=edge;
+         if(edge<=position.ordinal)valid=0;
+         else next=(RcRegistryPosition){position.scene,edge};
+     }
+-    if(valid && pool_association_frontier.count)valid=0;
++    if(valid && pool_association_frontier.count) {
++        pool_order_probe.association=pool_association_frontier.count;
++        pool_order_probe.owner=pool_association_frontier.ids[0]+1;
++        valid=0;
++    }
+     if(authority!=rc_registry_authority_epoch(rc_registry_runtime()) || mapping!=mem_mapping_serial() ||
+        (pool_legacy_count && legacy!=rc_registry_authority_epoch(rc_registry_runtime())) ||
+        protection!=mem_protection_serial() || slots!=vk_texture_slots_gen() ||
+@@ -9173,6 +9200,39 @@
+             PL.set_prepare_refs[PL.cur]++;
+             *out = grant;
+         }
++        if (!*out && eligible && !missing && !request.restore && !vk_texture_deferred() && !pool_order_current()) {
++            uint32_t first=pool_order_probe.member;
++            uint32_t owner=pool_order_probe.owner;
++            PoolAssociation *a=owner && owner<=pool_association_next ? pool_associations[owner-1] : NULL;
++            rt_log("vk: pool order dependency read %llu/%llu origin %llu/%llu limit %llu/%llu publication attempt %llu/%llu "
++                   "initial %u frontier failure %u due member %u at %llu associations %u first owner %u rep %u "
++                   "registry open %d legacy members %u",
++                   (unsigned long long)read.scene,(unsigned long long)read.ordinal,
++                   (unsigned long long)pool_order.scene,(unsigned long long)pool_order.ordinal,
++                   (unsigned long long)pool_order.next_scene,(unsigned long long)pool_order.next_ordinal,
++                   (unsigned long long)pool_order_probe.position.scene,(unsigned long long)pool_order_probe.position.ordinal,
++                   pool_order_probe.initial,pool_order_probe.frontier,first,(unsigned long long)pool_order_probe.deadline,
++                   pool_order_probe.association,owner,a?a->representative:UINT32_MAX,
++                   rc_registry_position_open(rc_registry_runtime(),read),pool_legacy_count);
++            rt_log("vk: pool order dependency serials expected/current authority %llu/%llu legacy %llu "
++                   "mapping %llu/%llu protection %llu/%llu texture slots %u/%u texture epoch %u/%u "
++                   "samplers %u/%u used kinds %#x/%#x",
++                   (unsigned long long)pool_order.authority,(unsigned long long)rc_registry_authority_epoch(rc_registry_runtime()),
++                   (unsigned long long)pool_order.legacy_authority,(unsigned long long)pool_order.mapping,
++                   (unsigned long long)mem_mapping_serial(),(unsigned long long)pool_order.protection,
++                   (unsigned long long)mem_protection_serial(),pool_order.slots,vk_texture_slots_gen(),
++                   pool_order.epoch,vk_texture_epoch(),pool_order.samplers,vk_sampler_gen(),
++                   pool_order.kinds,__atomic_load_n(&vk_pool_kinds_used,__ATOMIC_RELAXED));
++            if (first<VK_POOL_TEX) {
++                PoolMemberReceipt *member=&pool_member[first];
++                rt_log("vk: pool order dependency due member %u token %llu registration %llu source %u kinds %#x "
++                       "origin %llu/%llu next writer %llu/%llu",
++                       first,(unsigned long long)member->token,(unsigned long long)PL.ps[first].selected.registration,
++                       member->source,member->kinds,(unsigned long long)member->origin.scene,
++                       (unsigned long long)member->origin.ordinal,(unsigned long long)member->next.scene,
++                       (unsigned long long)member->next.ordinal);
++            }
++        }
+         if (!*out && (!request.restore || !eligible)) {
+             rt_log("vk: late graphics pool refusal at selection %llu/%llu kinds %#x eligible %d missing member %u "
+                    "reason %u restore member %u deferred %d order current %d grant generation %llu",

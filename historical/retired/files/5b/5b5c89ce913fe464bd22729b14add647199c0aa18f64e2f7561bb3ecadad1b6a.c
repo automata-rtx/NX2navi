@@ -1,0 +1,251 @@
+#include "rc_native_rmw_word.h"
+#include "resource_core_inventory.h"
+
+#include <stdlib.h>
+
+enum {
+    SpvEntryPoint = 15, SpvTypeInt = 21, SpvTypeFloat = 22, SpvTypeVector = 23, SpvTypeArray = 28,
+    SpvTypeRuntimeArray = 29, SpvTypeStruct = 30, SpvTypePointer = 32, SpvConstant = 43,
+    SpvFunction = 54, SpvFunctionEnd = 56, SpvVariable = 59, SpvLoad = 61, SpvAccessChain = 65,
+    SpvDecorate = 71, SpvMemberDecorate = 72, SpvDecorationGroup = 73, SpvGroupMemberDecorate = 75,
+    SpvBitcast = 124, SpvIAdd = 128, SpvISub = 130,
+    SpvShiftRightLogical = 194, SpvBitwiseAnd = 199, SpvAtomicIAdd = 234,
+    SpvUniform = 2, SpvStorageBuffer = 12,
+    SpvBlock = 2, SpvArrayStride = 6, SpvBinding = 33, SpvDescriptorSet = 34, SpvOffset = 35,
+};
+
+typedef struct {
+    const uint32_t *words;
+    const uint32_t **definitions;
+    size_t count;
+    uint32_t bound;
+} NativeWordModule;
+
+static uint32_t opcode(const uint32_t *instruction) {
+    return *instruction & UINT16_MAX;
+}
+
+static uint32_t length(const uint32_t *instruction) {
+    return *instruction >> 16;
+}
+
+static unsigned result_slot(uint32_t op) {
+    switch (op) {
+    case SpvTypeInt: case SpvTypeFloat: case SpvTypeVector: case SpvTypeArray:
+    case SpvTypeRuntimeArray: case SpvTypeStruct: case SpvTypePointer:
+        return 1;
+    case SpvConstant: case SpvVariable: case SpvLoad: case SpvAccessChain: case SpvBitcast:
+    case SpvIAdd: case SpvISub: case SpvShiftRightLogical: case SpvBitwiseAnd:
+        return 2;
+    default:
+        return 0;
+    }
+}
+
+static const uint32_t *definition(const NativeWordModule *module, uint32_t id, uint32_t op, uint32_t len) {
+    const uint32_t *instruction = id < module->bound ? module->definitions[id] : NULL;
+    return instruction && opcode(instruction) == op && length(instruction) == len ? instruction : NULL;
+}
+
+static int int32(const NativeWordModule *module, uint32_t id) {
+    const uint32_t *type = definition(module, id, SpvTypeInt, 4);
+    return type && type[2] == 32;
+}
+
+static int constant32(const NativeWordModule *module, uint32_t id, uint32_t *value) {
+    const uint32_t *instruction = definition(module, id, SpvConstant, 4);
+    if (!instruction || !int32(module, instruction[1])) return 0;
+    *value = instruction[3];
+    return 1;
+}
+
+static uint32_t pointee(const NativeWordModule *module, uint32_t type, uint32_t storage) {
+    const uint32_t *ptr = definition(module, type, SpvTypePointer, 4);
+    return ptr && ptr[2] == storage ? ptr[3] : 0;
+}
+
+static uint32_t object_type(const NativeWordModule *module, uint32_t id, uint32_t storage) {
+    const uint32_t *var = definition(module, id, SpvVariable, 4);
+    return var && var[3] == storage ? pointee(module, var[1], storage) : 0;
+}
+
+static int decoration(const NativeWordModule *module, uint32_t id, uint32_t member, uint32_t kind, uint32_t *value) {
+    unsigned hits = 0;
+    const int is_member = member != UINT32_MAX;
+    const uint32_t op = is_member ? SpvMemberDecorate : SpvDecorate;
+    const unsigned tag = is_member ? 3 : 2;
+    for (size_t at = 5; at < module->count; at += length(module->words + at)) {
+        const uint32_t *p = module->words + at;
+        if (opcode(p) != op || length(p) <= tag || p[1] != id || p[tag] != kind ||
+            (is_member && p[2] != member)) continue;
+        if (length(p) != tag + 1 + (value != NULL) || ++hits != 1) return 0;
+        if (value) *value = p[tag + 1];
+    }
+    return hits == 1;
+}
+
+static int layout(const NativeWordModule *module, uint32_t structure) {
+    uint32_t base;
+    return decoration(module, structure, UINT32_MAX, SpvBlock, NULL) &&
+           decoration(module, structure, 0, SpvOffset, &base) && base == 0;
+}
+
+static int descriptor(const NativeWordModule *module, uint32_t id, uint32_t *set, uint32_t *binding) {
+    if (!decoration(module, id, UINT32_MAX, SpvDescriptorSet, set) ||
+        !decoration(module, id, UINT32_MAX, SpvBinding, binding)) return 0;
+    for (size_t at = 5; at < module->count; at += length(module->words + at)) {
+        const uint32_t *p = module->words + at;
+        uint32_t other_set;
+        if (opcode(p) == SpvDecorate && length(p) == 4 && p[1] != id &&
+            p[2] == SpvBinding && p[3] == *binding &&
+            decoration(module, p[1], UINT32_MAX, SpvDescriptorSet, &other_set) && other_set == *set) return 0;
+    }
+    return 1;
+}
+
+static int c0_source(const NativeWordModule *module, uint32_t id, uint32_t *variable, uint32_t *byte) {
+    const uint32_t *cast = definition(module, id, SpvBitcast, 4);
+    const uint32_t *load = cast ? definition(module, cast[3], SpvLoad, 4) : NULL;
+    const uint32_t *source = load ? definition(module, load[3], SpvAccessChain, 7) : NULL;
+    uint32_t member, row, component;
+    if (!cast || !int32(module, cast[1]) || !source ||
+        pointee(module, source[1], SpvUniform) != load[1] ||
+        !constant32(module, source[4], &member) || member != 0 ||
+        !constant32(module, source[5], &row) || !constant32(module, source[6], &component) ||
+        component >= 4 || row > (UINT32_MAX - 12) / 16) return 0;
+    const uint32_t var_struct = object_type(module, source[3], SpvUniform);
+    const uint32_t *structure = definition(module, var_struct, SpvTypeStruct, 3);
+    const uint32_t *array = structure ? definition(module, structure[2], SpvTypeArray, 4) : NULL;
+    const uint32_t *vector = array ? definition(module, array[2], SpvTypeVector, 4) : NULL;
+    const uint32_t *scalar = vector ? definition(module, vector[2], SpvTypeFloat, 3) : NULL;
+    uint32_t stride, rows;
+    if (!scalar || scalar[2] != 32 || vector[2] != load[1] || vector[3] != 4 ||
+        !constant32(module, array[3], &rows) || row >= rows || !layout(module, var_struct) ||
+        !decoration(module, structure[2], UINT32_MAX, SpvArrayStride, &stride) || stride != 16) return 0;
+    *variable = source[3];
+    *byte = row * 16 + component * 4;
+    return 1;
+}
+
+static int address_expression(const NativeWordModule *module, uint32_t id, RcNativeRmwWord *word) {
+    const uint32_t *shift = definition(module, id, SpvShiftRightLogical, 5);
+    const uint32_t *delta = shift ? definition(module, shift[3], SpvISub, 5) : NULL;
+    const uint32_t *sum = delta ? definition(module, delta[3], SpvIAdd, 5) : NULL;
+    const uint32_t *align = delta ? definition(module, delta[4], SpvBitwiseAnd, 5) : NULL;
+    uint32_t amount, var, other, other_byte;
+    if (!sum || !align || !int32(module, shift[1]) || !int32(module, delta[1]) ||
+        !int32(module, sum[1]) || !int32(module, align[1]) ||
+        !constant32(module, shift[4], &amount) || amount != 2 ||
+        !constant32(module, sum[4], &word->add) ||
+        !constant32(module, align[4], &word->align_mask) ||
+        !c0_source(module, sum[3], &var, &word->c0_byte) ||
+        !c0_source(module, align[3], &other, &other_byte) || var != other || word->c0_byte != other_byte)
+        return 0;
+    const uint32_t low_bits = ~word->align_mask;
+    return word->align_mask && !(low_bits & (low_bits + 1)) &&
+        word->add <= UINT32_MAX - low_bits && descriptor(module, var, &word->c0_set, &word->c0_binding);
+}
+
+static int storage_layout(const NativeWordModule *module, const uint32_t *chain, uint32_t atomic_type) {
+    const uint32_t var_struct = object_type(module, chain[3], SpvStorageBuffer);
+    const uint32_t *structure = definition(module, var_struct, SpvTypeStruct, 3);
+    const uint32_t *array = structure ? definition(module, structure[2], SpvTypeRuntimeArray, 3) : NULL;
+    uint32_t member, stride;
+    return array && int32(module, atomic_type) && array[2] == atomic_type &&
+        pointee(module, chain[1], SpvStorageBuffer) == atomic_type &&
+        constant32(module, chain[4], &member) && member == 0 && layout(module, var_struct) &&
+        decoration(module, structure[2], UINT32_MAX, SpvArrayStride, &stride) && stride == 4;
+}
+
+// Conservative raw-operand scan confined to function bodies. A coincident literal can cause refusal.
+static int only_storage_access(const NativeWordModule *module, const uint32_t *chain, const uint32_t *atomic) {
+    int function = 0;
+    for (size_t i = 5; i < module->count; i += length(module->words + i)) {
+        const uint32_t *p = module->words + i;
+        if (opcode(p) == SpvFunction) function = 1;
+        if (opcode(p) == SpvFunctionEnd) function = 0;
+        if (!function) continue;
+        for (uint32_t k = 1; k < length(p); ++k) {
+            if (p[k] == chain[3] && (p != chain || k != 3)) return 0;
+            if (p[k] == chain[2] && (p != chain || k != 2) && (p != atomic || k != 3)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int only_output(void *context, const RcWriteBinding *binding) {
+    const RcNativeRmwWord *word = context;
+    return binding->kind == RC_INVENTORY_BUFFER && binding->count == 1 &&
+        binding->set == word->storage_set && binding->binding == word->storage_binding;
+}
+
+static int is_graphics_model(uint32_t model) {
+    return model <= 4 || model == 5267 || model == 5268 || model == 5364 || model == 5365;
+}
+
+int rc_native_rmw_word(const uint32_t *words, size_t count, RcNativeRmwWord *out) {
+    if (!out) return 0;
+    *out = (RcNativeRmwWord){0};
+    if (!words || count < 5 || words[0] != 0x07230203 || !words[3] || words[3] > (1u << 20)) return 0;
+    NativeWordModule module = {.words = words, .count = count, .bound = words[3]};
+    module.definitions = calloc(module.bound, sizeof *module.definitions);
+    if (!module.definitions) return 0;
+    RcNativeRmwWord word = {0};
+    int result = 0, function = 0;
+    const uint32_t *atomic = NULL;
+    for (size_t i = 5; i < count;) {
+        const uint32_t *p = words + i;
+        const uint32_t op = opcode(p), len = length(p), slot = result_slot(op);
+        if (!len || len > count - i || slot >= len) goto done;
+        if (slot) {
+            uint32_t id = p[slot];
+            if (!id || id >= module.bound || module.definitions[id]) goto done;
+            module.definitions[id] = p;
+        }
+        if (op >= SpvDecorationGroup && op <= SpvGroupMemberDecorate) goto done;
+        if (op == SpvFunction) {
+            if (function || len != 5) goto done;
+            function = 1;
+        } else if (op == SpvFunctionEnd) {
+            if (!function || len != 1) goto done;
+            function = 0;
+        } else if (op == SpvAtomicIAdd && !function) goto done;
+        if (op == SpvEntryPoint) {
+            if (len < 4 || word.entry || !p[2] || p[2] >= module.bound || !is_graphics_model(p[1])) goto done;
+            word.execution_model = p[1];
+            word.entry = p[2];
+        }
+        i += len;
+    }
+    if (function) goto done;
+    for (size_t i = 5; i < count; i += length(words + i)) {
+        const uint32_t *p = words + i;
+        if (opcode(p) != SpvAtomicIAdd) continue;
+        if (length(p) != 7) goto done;
+        const uint32_t *chain = definition(&module, p[3], SpvAccessChain, 6);
+        if (!chain || !object_type(&module, chain[3], SpvStorageBuffer)) continue;
+        if (atomic || !storage_layout(&module, chain, p[1]) ||
+            !descriptor(&module, chain[3], &word.storage_set, &word.storage_binding) ||
+            !address_expression(&module, chain[5], &word) || !only_storage_access(&module, chain, p)) goto done;
+        atomic = p;
+        word.atomic_word = i;
+    }
+    if (!word.entry || !atomic || !rc_write_inventory_covered(words, count, only_output, &word)) goto done;
+    *out = word;
+    result = 1;
+done:
+    free(module.definitions);
+    return result;
+}
+
+int rc_native_rmw_word_address(const RcNativeRmwWord *plan, uint32_t c0_value, uint64_t descriptor_address,
+                               uint64_t descriptor_size, uint64_t *word) {
+    if (!word) return 0;
+    *word = 0;
+    if (!plan || !plan->atomic_word || !descriptor_address || (descriptor_address & 3) ||
+        descriptor_size < 4 || descriptor_size > UINT64_MAX - descriptor_address) return 0;
+    const uint32_t relative = ((c0_value + plan->add) - (c0_value & plan->align_mask)) & ~(uint32_t)3;
+    if (relative > descriptor_size - 4) return 0;
+    *word = descriptor_address + relative;
+    return 1;
+}

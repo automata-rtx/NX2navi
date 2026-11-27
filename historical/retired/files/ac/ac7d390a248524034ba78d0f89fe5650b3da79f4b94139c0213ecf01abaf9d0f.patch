@@ -1,0 +1,130 @@
+--- a/tests/resource_core_native_image_check.c
++++ b/tests/resource_core_native_image_check.c
+@@ -265,7 +265,127 @@
+     rc_registry_destroy(r);
+ }
+ 
++static void relocate_whole_bound_image(void) {
++    RcRegistry *r = rc_registry_create((RcRegistryConfig){16, 16, 4});
++    assert(r);
++    const RcInterval old_parts[] = {
++        interval(2, 100, 40, 0x1000, 10),
++        interval(3, 200, 60, 0x1028, 11),
++    };
++    RcRegistryWrite owners[2];
++    OK(rc_registry_image_hold_begin_extents(r, 100, old_parts, 2, owners));
++    const RcRegistryImageWriteExtent holds[] = {{old_parts[0], owners[0]}, {old_parts[1], owners[1]}};
++    RcRegistryWrite old_writes[] = {declare_image(r, old_parts[0], at(3)), declare_image(r, old_parts[1], at(3))};
++    RcRegistryWrite prior_unknown;
++    OK(rc_registry_write_guard_begin_at(r, RC_REGISTRY_UNKNOWN, at(5), &prior_unknown));
++    OK(rc_registry_declare_through(r, at(14)));
++    assert(rc_registry_native_image_written(r, 100, old_parts, owners, 2, at(3)));
++    assert(rc_registry_native_image_whole_written(r, 100, holds, 2, at(3)));
++    for (unsigned i = 0; i < 2; i++) {
++        record(r, old_writes[i], 100, holds[i], at(3));
++        assert(rc_registry_image_producer_projection_pending(r, old_writes[i], at(3),
++            (RcRegistryImageBinding){100, owners[i]}));
++    }
++    assert(!rc_registry_native_image_has_prior_projection(r, old_parts, 2, at(4)));
++    assert(rc_registry_native_image_relocate(r, 100, 101, holds, 2, at(3), at(4)) == RC_REGISTRY_BLOCKED);
++    OK(rc_registry_handoff_through(r, at(3)));
++    assert(rc_registry_native_image_relocate(r, 100, 101, holds, 2, at(3), at(6)) == RC_REGISTRY_BLOCKED);
++    OK(rc_registry_write_cancel(r, prior_unknown));
++    RcRegistryImageWriteExtent remap[] = {holds[0], holds[1]};
++    remap[1].interval.mapping++;
++    assert(rc_registry_native_image_relocate(r, 100, 101, remap, 2, at(3), at(6)) == RC_REGISTRY_STALE);
++    assert(rc_registry_image_binding_current(r, (RcRegistryImageBinding){100, owners[0]}));
++    assert(rc_registry_image_binding_current(r, (RcRegistryImageBinding){100, owners[1]}));
++    uint32_t before = r->native_projection_spans;
++    r->native_projection_spans += image_span_room(r) - 1;
++    assert(rc_registry_native_image_relocate(r, 100, 101, holds, 2, at(3), at(6)) == RC_REGISTRY_CAPACITY);
++    r->native_projection_spans = before;
++    assert(!rc_registry_native_image_has_prior_projection(r, old_parts, 2, at(6)));
++    for (unsigned i = 0; i < 2; i++) {
++        Writer *w = writer_of(r, old_writes[i]);
++        image_position_prefix(w, 1);
++        assert(w->image_positions[0].prefix_image.image == 100 && w->image_dirty == 1);
++    }
++    OK(rc_registry_native_image_relocate(r, 100, 101, holds, 2, at(3), at(6)));
++    assert(r->native_projection_spans == 2 && !r->native_image_outputs);
++    for (unsigned i = 0; i < 2; i++) {
++        assert(!rc_registry_image_binding_current(r, (RcRegistryImageBinding){100, owners[i]}));
++        assert(rc_registry_image_binding_current(r, (RcRegistryImageBinding){101, owners[i]}));
++        Writer *w = writer_of(r, old_writes[i]);
++        assert(!w->image_dirty && w->image_positions[0].projected);
++        image_position_prefix(w, 1);
++        assert(w->image_positions[0].prefix_image.image == 101);
++        // An unissued remainder cannot cancel this already completed old physical clone copy.
++        assert(!rc_registry_image_producer_projection_abandon(r, old_writes[i], at(3), (RcRegistryImageBinding){100, owners[i]}, 0));
++        OK(rc_registry_write_cancel(r, old_writes[i]));
++    }
++    RcRegistryNativeImageFragment output[4];
++    uint32_t fragments;
++    RcInterval demands[] = {interval(2, 100, 40, 0x4000, 90), interval(3, 200, 60, 0x4050, 91)};
++    OK(rc_registry_native_image_fragments(r, demands, 2, at(6), output, 4, &fragments));
++    assert(fragments == 2);
++    expect_fragment(output[0], 0, 101, owners[0], old_parts[0], at(3));
++    expect_fragment(output[1], 1, 101, owners[1], old_parts[1], at(3));
++
++    RcInterval later = interval(2, 116, 8, 0x5000, 101);
++    RcRegistryImageWriteExtent newer = hold(r, 200, later);
++    RcRegistryWrite new_write = declare_image(r, later, at(15));
++    OK(rc_registry_declare_through(r, at(16)));
++    publish(r, 200, newer, &later.range, 1, at(15));
++    record(r, new_write, 200, newer, at(15));
++    OK(rc_registry_native_image_fragments(r, demands, 2, at(16), output, 4, &fragments));
++    assert(fragments == 4);
++    expect_fragment(output[0], 0, 101, owners[0], interval(2, 100, 16, 0x1000, 10), at(3));
++    expect_fragment(output[1], 0, 200, newer.hold, later, at(15));
++    expect_fragment(output[2], 0, 101, owners[0], interval(2, 124, 16, 0x1018, 10), at(3));
++    expect_fragment(output[3], 1, 101, owners[1], old_parts[1], at(3));
++    OK(rc_registry_write_abandon(r, new_write, 0));
++    OK(rc_registry_native_image_fragments(r, demands, 2, at(16), output, 4, &fragments));
++    assert(fragments == 2);
++    rc_registry_image_hold_forget(r, owners[0]);
++    assert(rc_registry_native_image_fragments(r, demands, 2, at(16), output, 4, &fragments) == RC_REGISTRY_BLOCKED);
++    OK(rc_registry_image_hold_release_extents(r, owners, 2, 0));
++    assert(!r->native_projection_spans);
++    rc_registry_destroy(r);
++}
++
++
++static void relocate_bound_recording_fate(void) {
++    enum { PARTIAL, DROPPED, UNSENT, UNKNOWN, COMPLETED };
++    for (int state = PARTIAL; state <= COMPLETED; ++state) {
++        RcRegistry *r = rc_registry_create((RcRegistryConfig){16, 16, 4});
++        assert(r);
++        RcInterval span = interval(2, 100, 64, 0x1000, 10);
++        RcRegistryImageWriteExtent owner = hold(r, 100, span);
++        RcRegistryWrite writer = declare_image(r, span, at(3));
++        OK(rc_registry_declare_through(r, at(8)));
++        assert(rc_registry_native_image_written(r, 100, &span, &owner.hold, 1, at(3)));
++        if (state != PARTIAL) assert(rc_registry_native_image_whole_written(r, 100, &owner, 1, at(3)));
++        record(r, writer, 100, owner, at(3));
++        RcRegistryImageBinding source = {100, owner.hold};
++        if (state == UNSENT || state == UNKNOWN)
++            assert(rc_registry_image_producer_projection_abandon(r, writer, at(3), source, state == UNKNOWN));
++        if (state == COMPLETED) {
++            OK(rc_registry_handoff_through(r, at(3)));
++            rc_registry_image_producer_native_completed(r, writer, at(3), source);
++        }
++        OK(rc_registry_write_cancel(r, writer));
++        // The next recording can advance past a previously canceled ordinal. It does not prove the old image.
++        const RcRegistryPosition successor = {2, 2};
++        OK(rc_registry_declare_through(r, successor));
++        OK(rc_registry_handoff_through(r, (RcRegistryPosition){2, 1}));
++        RcRegistryResult result = rc_registry_native_image_relocate(r, 100, 101, &owner, 1, at(3), successor);
++        assert((result == RC_REGISTRY_OK) == (state == COMPLETED));
++        assert(rc_registry_image_binding_current(r, (RcRegistryImageBinding){state == COMPLETED ? 101 : 100, owner.hold}));
++        assert(!rc_registry_native_image_covers(r, 100, &span, 1, successor));
++        assert(rc_registry_native_image_covers(r, 101, &span, 1, successor) == (state == COMPLETED));
++        rc_registry_destroy(r);
++    }
++}
++
+ int main(void) {
++    relocate_whole_bound_image();
++    relocate_bound_recording_fate();
+     latest_exact_sparse_alias();
+     canceled_and_settled_writes();
+     contradictory_output_cannot_be_proved_after_handoff();

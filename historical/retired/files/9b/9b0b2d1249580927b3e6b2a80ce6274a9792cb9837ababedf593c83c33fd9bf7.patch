@@ -1,0 +1,574 @@
+--- a/runtime/resource_command_effects.c
++++ b/runtime/resource_command_effects.c
+@@ -102,6 +102,7 @@
+     EffectActual *actual;
+     EffectActual inline_actual;
+     uint8_t inline_used, position_resolved;
++    uint64_t lineage_sequence;
+ } EffectClaim;
+ struct ResourceCommandEffects {
+     RcRegistryPosition position;
+@@ -109,8 +110,150 @@
+     RcRegistryWriteCompletion opaque;
+     RcSourceRange *opaque_ranges;
+     int emitted, opaque_resolved;
++    uint32_t lineage_opcode;
++    uint64_t lineage_program;
+ };
+ static _Thread_local ResourceCommandEffects *current;
++
++enum { IMAGE_LINEAGE_HISTORY = 32768, IMAGE_LINEAGE_ACTUALS = 4 };
++typedef struct {
++    RcInterval interval;
++    RcRegistryImageBinding binding;
++    uint8_t prepared, recorded, visible, owned;
++} ImageLineageActual;
++typedef struct {
++    RcRegistryPosition output;
++    RcRegistryWrite writer;
++    RcInterval effect, descriptor;
++    uint64_t program, pinned;
++    uint32_t opcode, result, actual_count, durable;
++    uint8_t known, implicit, deferred, fate;
++    ImageLineageActual actual[IMAGE_LINEAGE_ACTUALS];
++} ImageLineageEvent;
++typedef struct {
++    RcRegistryPosition output;
++    ResourceImageLineageTarget target;
++} ImageLineageTargetEvent;
++static ImageLineageEvent image_lineage_writes[IMAGE_LINEAGE_HISTORY];
++static ImageLineageTargetEvent image_lineage_targets[IMAGE_LINEAGE_HISTORY];
++static uint64_t image_lineage_write_next, image_lineage_target_next;
++static PlatMutex image_lineage_lock = PLAT_MUTEX_INIT;
++static PlatOnce image_lineage_once = PLAT_ONCE_INIT;
++static int image_lineage_enabled;
++static void image_lineage_init(void *unused) {
++    (void)unused;
++    image_lineage_enabled = rt_knob("IMAGE_PRODUCER_LINEAGE", "0");
++}
++static int image_lineage_active(void) {
++    plat_once(&image_lineage_once, image_lineage_init, NULL);
++    return image_lineage_enabled;
++}
++
++void resource_effects_lineage_origin(ResourceCommandEffects *e, uint32_t opcode, uint64_t program_serial) {
++    if (!e || !image_lineage_active()) return;
++    e->lineage_opcode = opcode;
++    e->lineage_program = program_serial;
++}
++
++void resource_effects_lineage_target(RcRegistryPosition output, const ResourceImageLineageTarget *target) {
++    if (!image_lineage_active() || !target || !target->image || !rc_registry_position_valid(output)) return;
++    plat_mutex_lock(&image_lineage_lock);
++    image_lineage_targets[image_lineage_target_next++ % IMAGE_LINEAGE_HISTORY] = (ImageLineageTargetEvent){output, *target};
++    plat_mutex_unlock(&image_lineage_lock);
++}
++
++static void image_lineage_emitted(const ResourceCommandEffects *e, EffectClaim *claim, RcRegistryWrite writer,
++                                  RcRegistryResult result, int known, int implicit) {
++    if (!image_lineage_active()) return;
++    ImageLineageEvent event = {.output = e->position, .writer = writer, .effect = claim->effect,
++        .descriptor = claim->descriptor, .program = e->lineage_program, .opcode = e->lineage_opcode,
++        .pinned = claim->pinned_image, .result = result, .known = known, .implicit = implicit};
++    for (const EffectActual *actual = claim->actual; actual; actual = actual->next) {
++        uint32_t at = event.actual_count++;
++        event.durable += actual->recorded && actual->owned;
++        if (at < IMAGE_LINEAGE_ACTUALS)
++            event.actual[at] = (ImageLineageActual){.interval = actual->interval, .binding = {actual->image, actual->hold},
++                .prepared = actual->prepared, .recorded = actual->recorded, .visible = actual->visible, .owned = actual->owned};
++    }
++    plat_mutex_lock(&image_lineage_lock);
++    claim->lineage_sequence = ++image_lineage_write_next;
++    image_lineage_writes[(claim->lineage_sequence - 1) % IMAGE_LINEAGE_HISTORY] = event;
++    plat_mutex_unlock(&image_lineage_lock);
++}
++
++static void image_lineage_fate(const ResourceCommandEffects *e, int queued, uint8_t fate) {
++    if (!image_lineage_active()) return;
++    for (const EffectClaim *claim = e->claims; claim; claim = claim->next) {
++        if (!claim->lineage_sequence) continue;
++        plat_mutex_lock(&image_lineage_lock);
++        if (image_lineage_write_next - claim->lineage_sequence < IMAGE_LINEAGE_HISTORY) {
++            ImageLineageEvent *event = &image_lineage_writes[(claim->lineage_sequence - 1) % IMAGE_LINEAGE_HISTORY];
++            event->deferred |= queued;
++            if (fate) event->fate = fate;
++        }
++        plat_mutex_unlock(&image_lineage_lock);
++    }
++}
++
++void resource_effects_lineage_report(RcRegistryWrite blocker, RcRegistryPosition output) {
++    if (!image_lineage_active() || !blocker.id || !rc_registry_position_valid(output)) return;
++    // The terminal's blocker is exact. Copy bounded records and log without holding the trace lock.
++    ImageLineageEvent events[8];
++    ImageLineageTargetEvent targets[16];
++    uint32_t event_count = 0, target_count = 0, total_events = 0, total_targets = 0;
++    plat_mutex_lock(&image_lineage_lock);
++    uint64_t end = image_lineage_write_next, begin = end > IMAGE_LINEAGE_HISTORY ? end - IMAGE_LINEAGE_HISTORY : 0;
++    while (end > begin) {
++        const ImageLineageEvent *event = &image_lineage_writes[--end % IMAGE_LINEAGE_HISTORY];
++        if (event->writer.id != blocker.id || event->writer.index != blocker.index ||
++            rc_registry_position_compare(event->output, output)) continue;
++        if (event_count < sizeof events / sizeof events[0]) events[event_count++] = *event;
++        total_events++;
++    }
++    end = image_lineage_target_next;
++    begin = end > IMAGE_LINEAGE_HISTORY ? end - IMAGE_LINEAGE_HISTORY : 0;
++    while (end > begin) {
++        const ImageLineageTargetEvent *target = &image_lineage_targets[--end % IMAGE_LINEAGE_HISTORY];
++        if (rc_registry_position_compare(target->output, output)) continue;
++        if (target_count < sizeof targets / sizeof targets[0]) targets[target_count++] = *target;
++        total_targets++;
++    }
++    plat_mutex_unlock(&image_lineage_lock);
++    rt_log("vk: image producer lineage blocker %llu/%u output %llu/%llu events %u targets %u",
++        (unsigned long long)blocker.id, blocker.index, (unsigned long long)output.scene, (unsigned long long)output.ordinal,
++        total_events, total_targets);
++    for (uint32_t i = 0; i < event_count; ++i) {
++        const ImageLineageEvent *event = &events[i];
++        rt_log("vk: image producer lineage op %u program %llu result %u known %u implicit %u queued %u fate %u "
++               "pinned %llx actuals %u owned %u normalized address %llx map %llu backing %llu %llx+%llx "
++               "descriptor address %llx size %llx",
++            event->opcode, (unsigned long long)event->program, event->result, event->known, event->implicit,
++            event->deferred, event->fate, (unsigned long long)event->pinned, event->actual_count, event->durable,
++            (unsigned long long)event->effect.address, (unsigned long long)event->effect.mapping,
++            (unsigned long long)event->effect.range.backing, (unsigned long long)event->effect.range.offset,
++            (unsigned long long)event->effect.range.size, (unsigned long long)event->descriptor.address,
++            (unsigned long long)event->descriptor.range.size);
++        for (uint32_t j = 0; j < event->actual_count && j < IMAGE_LINEAGE_ACTUALS; ++j) {
++            const ImageLineageActual *a = &event->actual[j];
++            rt_log("vk: image producer actual %u image %llx hold %llu/%u prepared %u recorded %u visible %u owned %u "
++                "address %llx map %llu backing %llu %llx+%llx", j,
++                (unsigned long long)a->binding.image, (unsigned long long)a->binding.hold.id, a->binding.hold.index,
++                a->prepared, a->recorded, a->visible, a->owned, (unsigned long long)a->interval.address,
++                (unsigned long long)a->interval.mapping, (unsigned long long)a->interval.range.backing,
++                (unsigned long long)a->interval.range.offset, (unsigned long long)a->interval.range.size);
++        }
++    }
++    for (uint32_t i = 0; i < target_count; ++i) {
++        const ResourceImageLineageTarget *t = &targets[i].target;
++        rt_log("vk: image producer target slot %u image %llx view %llx descriptor %llu address %llx fmt %u/%u "
++            "size %ux%u aspect %x level %u layer %u/%u samples %u layout/load/store %u/%u/%u "
++            "rect %d,%d %ux%u pinned %u complete-load %u block %u", t->slot,
++            (unsigned long long)t->image, (unsigned long long)t->view, (unsigned long long)t->serial,
++            (unsigned long long)t->address, t->guest_format, t->native_format,t->width,t->height,
++            t->aspect,t->level,t->layer,t->layers,t->samples,t->layout,t->load,t->store,
++            t->x,t->y,t->rect_width,t->rect_height,t->pinned,t->complete_load,t->bc);
++    }
++}
+ static RcInterval guest_interval(RcSourceRange range) {
+     return (RcInterval){.address=range.offset,.range=range};
+ }
+@@ -568,7 +711,8 @@
+         }
+         // Actual command emission without a captured destination is not cancellation. Preserve the declared
+         // range through real completion; this can conservatively include an unused output of that command.
+-        if(!recorded && e->emitted) {
++        int implicit = !recorded && e->emitted;
++        if(implicit) {
+             uint32_t prepared=0;for(EffectActual *a=c->actual;a;a=a->next)prepared+=a->prepared!=0;
+             rc_registry_diagnose_missing_image(rc_registry_runtime(),image_writer,e->position,prepared);
+             EffectActual *a=actual(c,0,c->effect,0);
+@@ -576,8 +720,9 @@
+             recorded=1;known=0;
+         }
+         if(!recorded)continue;
+-        rc_registry_image_producer_resolve(rc_registry_runtime(),image_writer,e->position,known?&image:NULL,0);
++        RcRegistryResult resolved = rc_registry_image_producer_resolve(rc_registry_runtime(),image_writer,e->position,known?&image:NULL,0);
+         c->position_resolved=1;
++        image_lineage_emitted(e, c, image_writer, resolved, known, implicit);
+     }
+ }
+ static void settle_normalized(ResourceCommandEffects *e,int completed,int maybe) {
+@@ -641,6 +786,7 @@
+ }
+ static void dispose(ResourceCommandEffects *e,int completed,int may_have_executed) {
+     resource_effects_recorded(e,0);
++    image_lineage_fate(e, 0, completed ? 1 : may_have_executed ? 2 : 3);
+     settle_opaque(e,completed,may_have_executed);
+     settle_normalized(e,completed,may_have_executed);
+     EffectClaim *c=e->claims;
+@@ -733,6 +879,7 @@
+             e->opaque.ticket=(RcRegistryWrite){0};
+         }
+         cancel_normalized_idle(e,idle);
++        image_lineage_fate(e, 1, 0);
+         vk_completion_add_owned(e->position.scene,completed,canceled,e);
+     }
+     else dispose(e,0,0);
+--- a/runtime/resource_command_effects.h
++++ b/runtime/resource_command_effects.h
+@@ -63,4 +63,15 @@
+ void resource_effects_recorded(ResourceCommandEffects *, int emitted);
+ void resource_effects_release(ResourceCommandEffects *);
+ 
++typedef struct {
++    uint64_t image, view, address, serial;
++    uint32_t slot, native_format, guest_format, aspect, level, layer, layers, samples, layout, load, store;
++    uint32_t width, height;
++    int32_t x, y;
++    uint32_t rect_width, rect_height;
++    uint8_t pinned, complete_load, bc;
++} ResourceImageLineageTarget;
++void resource_effects_lineage_origin(ResourceCommandEffects *, uint32_t opcode, uint64_t program_serial);
++void resource_effects_lineage_target(RcRegistryPosition output, const ResourceImageLineageTarget *);
++void resource_effects_lineage_report(RcRegistryWrite blocker, RcRegistryPosition output);
+ void resource_effects_report(uint64_t frame);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -11077,6 +11077,16 @@
+     return 1;
+ }
+ 
++static int finite_pool_census_enabled(const VkExec *ex) {
++    const char *census = cfg_get("NX2NAVI_GRAPHICS_POOL_CENSUS");
++    if (!ex || !ex->prog || !census || !*census || !strcmp(census, "0")) return 0;
++    const char *value = cfg_get("NX2NAVI_POOL_INDEX_TRACE_PROGRAM");
++    if (!value || !*value) return 1;
++    char *end;
++    uint64_t program = strtoull(value, &end, 10);
++    return program && !*end && ex->prog->serial == program;
++}
++
+ static uint64_t pool_finite_native_bindings;
+ 
+ uint64_t vk_exec_pool_probe_finite_bindings(void) {
+@@ -11094,6 +11104,14 @@
+     unsigned missing = identity && !grant->finite ? PL.set_registration_gone[grant->index] : 0;
+     int layout = identity && !missing && (!grant->finite || graphics_pool_grant_read_current(grant)) &&
+         graphics_pool_layout_matches(ex,grant);
++    if (grant && grant->finite && finite_pool_census_enabled(ex)) {
++        RcRegistryPosition read = vk_exec_resource_position();
++        rt_log("vk: finite pool bind read %llu/%llu expected %llu/%llu set %u mask %#x members %u "
++               "same-info %d held %d identity %d layout-authorized %d",
++               (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++               (unsigned long long)grant->read.scene, (unsigned long long)grant->read.ordinal,
++               grant->index, grant->kinds, grant->indices.count, same_info, held, identity, layout);
++    }
+     if (layout) {
+         vk_texture_publication_use(PL.publication[grant->index]);
+         PL.sealed = PL.registration_bound = 1;
+@@ -12222,19 +12240,65 @@
+ 
+ // Called with the physical descriptor publication locked. A separately advancing host writer must
+ // not leave a certificate assembled from different authority states.
++// Caller holds the texture and pool locks. Inspecting rows that the normal check short-circuited
++// is diagnostic only. It never captures an alias, changes a descriptor or grants a read.
++static void finite_pool_census_members_locked(const VkExecPoolIndices *indices, RcRegistryPosition read,
++    const char *site, uint32_t checked, unsigned status, uint32_t failed_kind) {
++    const TextureImagePublication *images = pool_member_installed_images();
++    for (uint32_t i = 0; i < indices->count; i++) {
++        uint32_t id = indices->entries[i].slot, kinds = indices->entries[i].kinds;
++        VkImage historical;
++        int history = vk_texture_registration_expected_locked((int)id, &historical);
++        const uint64_t token = pool_slot_token((int)id);
++        for (uint32_t k = 0; k < VK_POOL_KINDS; k++) if ((kinds >> k) & 1) {
++            uint32_t at = k * VK_POOL_TEX + id;
++            VkImage image = PL.image[at];
++            VkTextureAliasRead *alias = vk_texture_publication_alias_locked(images, at, image);
++            VkTextureAliasFailure failure = {0};
++            int inspected = vk_texture_alias_sample_inspect_locked((int)id, read, alias != NULL, &failure);
++            int checked_status = i >= checked ? -1 : i + 1 == checked ? (int)status : POOL_EXACT_READY;
++            rt_log("vk: finite pool %s read %llu/%llu member %u native %d kind %u mask %#x "
++                   "history %d registration-token %llu selected-registration %llu inspected-registration %llu "
++                   "installed-token %llx current-token %llx expected %p image %p view %p "
++                   "owner %d missing %u member-status %d failed-kind %u inspect %d phase %d status %d gate %d cause %d "
++                   "blocker %llu/%llu backing %llu offset %#llx size %#llx",
++                   site, (unsigned long long)read.scene, (unsigned long long)read.ordinal, id,
++                   pool_native_slot((int)id), k, kinds, history, (unsigned long long)(token >> 32),
++                   (unsigned long long)PL.ps[id].selected.registration, (unsigned long long)failure.registration,
++                   (unsigned long long)PL.tok[id], (unsigned long long)token, (void *)historical, (void *)image,
++                   (void *)PL.view[at], images && image && vk_texture_publication_contains_image_locked(images, at, image),
++                   PL.registration_gone[id], checked_status, i + 1 == checked ? failed_kind : UINT32_MAX,
++                   inspected, failure.phase, failure.status, failure.coverage.gate, failure.coverage.cause,
++                   (unsigned long long)failure.coverage.blocking_output.scene,
++                   (unsigned long long)failure.coverage.blocking_output.ordinal,
++                   (unsigned long long)failure.coverage.blocking_interval.range.backing,
++                   (unsigned long long)failure.coverage.blocking_interval.range.offset,
++                   (unsigned long long)failure.coverage.blocking_interval.range.size);
++        }
++    }
++}
++
+ static int pool_selected_members_current(const VkExecPoolIndices *indices, RcRegistryPosition read) {
+     RcRegistry *registry = rc_registry_runtime();
+     uint64_t authority = rc_registry_authority_epoch(registry);
+     uint64_t mapping = mem_mapping_serial(), protection = mem_protection_serial();
+     int current = authority && mapping && protection && rc_registry_position_open(registry, read);
+     vk_texture_lock();
+-    for (uint32_t i = 0; current && i < indices->count; i++) {
+-        uint32_t failed_kind;
+-        current = pool_selected_member_status(indices->entries[i].slot, indices->entries[i].kinds,
+-                                              &failed_kind) == POOL_EXACT_READY;
+-    }
+-    current &= authority == rc_registry_authority_epoch(registry) && mapping == mem_mapping_serial() &&
++    uint32_t checked = 0, failed_kind = UINT32_MAX;
++    unsigned status = POOL_EXACT_READ;
++    for (; current && checked < indices->count; checked++) {
++        status = pool_selected_member_status(indices->entries[checked].slot, indices->entries[checked].kinds,
++                                             &failed_kind);
++        current = status == POOL_EXACT_READY;
++    }
++    int stable = authority == rc_registry_authority_epoch(registry) && mapping == mem_mapping_serial() &&
+         protection == mem_protection_serial() && rc_registry_position_open(registry, read);
++    if (graphics_pool_restore && finite_pool_census_enabled(graphics_pool_restore->ex)) {
++        rt_log("vk: finite pool member check read %llu/%llu checked %u/%u status %u stable %d",
++               (unsigned long long)read.scene, (unsigned long long)read.ordinal, checked, indices->count, status, stable);
++        finite_pool_census_members_locked(indices, read, "member check", checked, status, failed_kind);
++    }
++    current &= stable;
+     vk_texture_unlock();
+     return current;
+ }
+@@ -12306,7 +12370,7 @@
+     if (needed) pool_need_alias_locked(request, (uint32_t)logical, (uint32_t)__builtin_ctz(needed), stale_reconstruction);
+ }
+ 
+-enum { POOL_CENSUS_GROUPS = 40, POOL_CENSUS_EXAMPLES = 4 };
++enum { POOL_CENSUS_GROUPS = 40, POOL_CENSUS_EXAMPLES = 16 };
+ 
+ typedef struct {
+     int phase, status, gate, cause;
+@@ -12404,6 +12468,8 @@
+     issue->count++;
+     if (issue->count <= POOL_CENSUS_EXAMPLES)
+         graphics_pool_census_example(logical, sample, needed, published, force, &failure);
++    if (coverage->blocker.id)
++        resource_effects_lineage_report(coverage->blocker, coverage->blocking_output);
+ }
+ 
+ // Call at the first already-decided refusal, while the ordinary pool identity can still be inspected.
+@@ -12510,6 +12576,15 @@
+         if (!rc_registry_position_valid(read)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+         plat_mutex_lock(&pool_mt);
+         GraphicsPoolRestore request = {.ex = ex, .kinds = kinds, .read = read, .indices = indices, .aliases = &aliases};
++        int trace = indices && finite_pool_census_enabled(ex);
++        if (trace)
++            rt_log("vk: finite pool begin prog %llu op %llu read %llu/%llu kinds %#x installed %#x count %u "
++                   "partial %d current-set %d current-set-fence %llu scope %llu publication %llu prefix %d",
++                   (unsigned long long)ex->prog->serial, (unsigned long long)ex->resource_op,
++                   (unsigned long long)read.scene, (unsigned long long)read.ordinal, kinds, PL.kinds,
++                   indices->count, PL.partially_bound, PL.cur, (unsigned long long)PL.cur_fence,
++                   (unsigned long long)vk_texture_registration_scope_token(),
++                   (unsigned long long)vk_texture_registration_publication(), allow_prefix);
+         if (!indices) {
+             // A per-invocation shader can reach every current member in its declared kinds. Discover exact
+             // projected owners before legacy group/receipt shortcuts, even when the physical set is still cold.
+@@ -12526,13 +12601,19 @@
+         // member prevents the aggregate order certificate.
+         if (indices && !graphics_pool_alias_pending(&aliases) && !vk_texture_deferred() && PL.cur_fence == ex->fence) {
+             VkExecPoolGrant base = graphics_pool_snapshot(ex, kinds);
+-            if (graphics_pool_identity_locked(ex, &base)) {
++            int identity = graphics_pool_identity_locked(ex, &base);
++            if (trace)
++                rt_log("vk: finite pool installed set %u generation %llu identity %d refs %u",
++                       base.index, (unsigned long long)base.generation, identity, PL.set_prepare_refs[base.index]);
++            if (identity) {
+                 GraphicsPoolRestore exact = {.ex = ex, .read = read, .kinds = kinds, .indices = indices, .aliases = &aliases};
+                 graphics_pool_restore = &exact;
+                 int members_current = pool_selected_members_current(indices, read);
+                 graphics_pool_restore = NULL;
+                 if (members_current) {
+                     *out = pool_hold_grant_locked(base, indices, read);
++                    if (trace) rt_log("vk: finite pool held installed set %u generation %llu",
++                                      base.index, (unsigned long long)base.generation);
+                     plat_mutex_unlock(&pool_mt);
+                     return VK_EXEC_GRAPHICS_READY;
+                 }
+@@ -12550,6 +12631,13 @@
+                 for (int i = 0; i < PL.nsets; i++)
+                     if (!PL.set_prepare_refs[i] && PL.set_fence[i] == ex->fence) useful = 1;
+             }
++            if (trace) {
++                rt_log("vk: finite pool ring next %d stay %d sealed %d bound %d useful %d prior %llu",
++                       next, stay, PL.sealed, PL.registration_bound, useful, (unsigned long long)prior);
++                vk_texture_lock();
++                finite_pool_census_members_locked(indices, read, "ring", 0, POOL_EXACT_READ, UINT32_MAX);
++                vk_texture_unlock();
++            }
+             plat_mutex_unlock(&pool_mt);
+             if (!useful) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+             VkSyncProgressResult progress = vk_exec_graphics_pool_progress(ex, prior);
+@@ -12593,8 +12681,23 @@
+                 }
+             }
+         }
+-        int ready=!request.restore && !missing && eligible && !vk_texture_deferred() &&
+-            (indices ? pool_selected_members_current(indices,read) : pool_order_current());
++        int can_validate = !request.restore && !missing && eligible && !vk_texture_deferred();
++        int ready = can_validate && (indices ? pool_selected_members_current(indices, read) : pool_order_current());
++        if (trace) {
++            rt_log("vk: finite pool assembly read %llu/%llu set %u generation %llu eligible %d gone-slot-plus-one %u "
++                   "reason %u restore %d deferred %d alias-count %u alias-refused %d validate %d ready %d "
++                   "sequence %llu/%llu desired-kinds %#x synced-kinds %#x rebuild %d reconcile %d queued %u",
++                   (unsigned long long)read.scene, (unsigned long long)read.ordinal, request.base.index,
++                   (unsigned long long)request.base.generation, eligible, missing, reason, request.restore != NULL,
++                   vk_texture_deferred(), aliases.count, aliases.refused, can_validate, ready,
++                   (unsigned long long)PL.set_synced[PL.cur], (unsigned long long)PL.logn, kinds, PL.kinds,
++                   PL.set_rebuild[PL.cur], PL.wanted_reconcile, pool_nw);
++            if (!can_validate) {
++                vk_texture_lock();
++                finite_pool_census_members_locked(indices, read, "assembly", 0, POOL_EXACT_READ, UINT32_MAX);
++                vk_texture_unlock();
++            }
++        }
+         graphics_pool_restore = NULL;
+         if (aliases.refused) graphics_pool_census_locked(&request);
+         if (ready && !aliases.refused && !graphics_pool_alias_pending(&aliases))
+@@ -12747,9 +12850,16 @@
+     if (finite_only && !finite) return vk_exec_graphics_trace_result("graphics_pool_prepare_selected", 12498, (VK_EXEC_GRAPHICS_COMPAT), VK_EXEC_GRAPHICS_READY);
+     VkExecGraphicsResult result = pool_prepare_indices(ex, kinds, &draw->pool_grant, ordered, allow_prefix,
+         attempted, pending, draw->pass, finite ? &draw->pool_indices : NULL);
+-    if (finite && (result == VK_EXEC_GRAPHICS_UNAVAILABLE ||
+-        (result == VK_EXEC_GRAPHICS_READY && draw->pool_grant->finite &&
+-         !vk_exec_pool_index_inputs_current(ex, draw)))) {
++    int revalidate_failed = finite && result == VK_EXEC_GRAPHICS_READY && draw->pool_grant->finite &&
++        !vk_exec_pool_index_inputs_current(ex, draw);
++    int broad_fallback = finite && (result == VK_EXEC_GRAPHICS_UNAVAILABLE || revalidate_failed);
++    if (finite && finite_pool_census_enabled(ex))
++        rt_log("vk: finite pool outcome compat %d finite-only %d ordered %d read %llu/%llu requested %#x members %u "
++               "issue %d grant %d grant-finite %d revalidate-failed %d broad-fallback %d",
++               draw->compatibility, finite_only, ordered, (unsigned long long)draw->read_position.scene,
++               (unsigned long long)draw->read_position.ordinal, kinds, draw->pool_indices.count,
++               result, draw->pool_grant != NULL, draw->pool_grant && draw->pool_grant->finite, revalidate_failed, broad_fallback);
++    if (broad_fallback) {
+         // The original whole publication must establish its own complete authority. A tentative narrow
+         // refill or its captured shader descriptors grants no permission to that path.
+         vk_exec_pool_index_inputs_commit(draw, 0);
+@@ -12757,6 +12867,10 @@
+             pending, draw->pass, NULL);
+     }
+     int consumed = result == VK_EXEC_GRAPHICS_READY && draw->pool_grant && draw->pool_grant->finite;
++    if (finite && finite_pool_census_enabled(ex))
++        rt_log("vk: finite pool commit read %llu/%llu final %d retained %d grant %d",
++               (unsigned long long)draw->read_position.scene, (unsigned long long)draw->read_position.ordinal,
++               result, consumed, draw->pool_grant != NULL);
+     vk_exec_pool_index_inputs_commit(draw, consumed);
+     return vk_exec_graphics_trace_result("graphics_pool_prepare_selected", 12512, (result), VK_EXEC_GRAPHICS_READY);
+ }
+@@ -20872,6 +20986,7 @@
+     if(d) {
+         RWT_CHAIN(work_effect,RWT_REGION_EFFECT_RECORDED);
+         storage_phase_cancel_unissued_effects(d->storage_phase, d->commands);
++        resource_effects_lineage_origin(d->commands, d->opcode, d->program_serial);
+         resource_effects_recorded(d->commands,emitted);
+     }
+ }
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -69,6 +69,67 @@
+     probe_pass_context = context;
+     __atomic_store_n(&probe_pass_record, record, __ATOMIC_RELEASE);
+ }
++
++typedef struct {
++    const VkExec *exec;
++    uint64_t scene, serial;
++    VkRenderingAttachmentInfo attachment[9];
++    VkImage image[9];
++} TraceImagePass;
++
++static _Thread_local TraceImagePass trace_image_pass;
++
++static int trace_image_target_on(void) {
++    const char *enabled = cfg_get("NX2NAVI_IMAGE_PRODUCER_LINEAGE");
++    return enabled && *enabled && strcmp(enabled, "0");
++}
++
++static void trace_image_pass_begin(const VkExec *ex, const VkRenderingInfo *render) {
++    if (!trace_image_target_on()) return;
++    trace_image_pass = (TraceImagePass){.exec = ex, .scene = ex->fence, .serial = ex->pass_serial};
++    for (uint32_t slot = 0; slot < render->colorAttachmentCount && slot < 8; ++slot) {
++        trace_image_pass.attachment[slot] = render->pColorAttachments[slot];
++        trace_image_pass.image[slot] = ex->color[slot].image;
++    }
++    const VkRenderingAttachmentInfo *depth = render->pDepthAttachment;
++    if (!depth) depth = render->pStencilAttachment;
++    if (depth) {
++        trace_image_pass.attachment[8] = *depth;
++        trace_image_pass.image[8] = ex->depth.image;
++    }
++}
++
++static void trace_image_attachment(const VkExec *ex, unsigned slot, const VkExecTarget *target,
++                                  const VkRect2D *box, VkImageAspectFlags aspect, int pass,
++                                  int pinned, int complete_load) {
++    if (!trace_image_target_on() || !ex->resource_op || !target || !target->image) return;
++    ResourceImageLineageTarget observation = {
++        .image = (uint64_t)(uintptr_t)target->image, .address = target->img ? target->img->addr : 0,
++        .serial = target->tex ? target->tex->serial : 0,
++        .slot = slot, .native_format = target->format, .guest_format = (uint32_t)target->nvn_format,
++        .aspect = aspect ? aspect : target->aspect,
++        .level = target->level, .layer = target->base_layer, .layers = target->layers,
++        .samples = target->samples, .layout = pass ? UINT32_MAX : VK_IMAGE_LAYOUT_GENERAL,
++        .load = UINT32_MAX, .store = UINT32_MAX, .width = target->width, .height = target->height,
++        .pinned = pinned != 0, .complete_load = complete_load != 0,
++        .bc = target->blocks || target->bc_backing != VK_NULL_HANDLE,
++    };
++    if (pass && slot < 9 && trace_image_pass.exec == ex && trace_image_pass.scene == ex->fence &&
++        trace_image_pass.serial == ex->pass_serial && trace_image_pass.image[slot] == target->image) {
++        const VkRenderingAttachmentInfo *attachment = &trace_image_pass.attachment[slot];
++        observation.view = (uint64_t)(uintptr_t)attachment->imageView;
++        observation.layout = attachment->imageLayout;
++        observation.load = attachment->loadOp;
++        observation.store = attachment->storeOp;
++    }
++    VkRect2D active = box ? *box : pass ? vk_exec_scissor(ex) : (VkRect2D){{0, 0}, {target->width, target->height}};
++    observation.x = active.offset.x;
++    observation.y = active.offset.y;
++    observation.rect_width = active.extent.width;
++    observation.rect_height = active.extent.height;
++    resource_effects_lineage_target((RcRegistryPosition){ex->fence, ex->resource_op * 2 + 1}, &observation);
++}
++
+ 
+ static void resource_target_prepare(const VkExecTarget *t) {
+     if (t->image && t->img && t->tex)
+@@ -158,11 +219,13 @@
+     for (uint32_t bits = ex->target_binding_mask; bits; bits &= bits - 1) {
+         unsigned slot = (unsigned)__builtin_ctz(bits);
+         VkPinnedTextureWrite *capture = resource_target_pinned(ex, slot);
++        const VkExecTargetBinding *t = &ex->target_bindings[slot];
++        trace_image_attachment(ex, slot, slot == 8 ? &ex->depth : &ex->color[slot], NULL, 0,
++                               1, capture != NULL, t->complete_load);
+         if (capture) {
+             vk_texture_pinned_write_recorded(capture);
+             continue;
+         }
+-        const VkExecTargetBinding *t = &ex->target_bindings[slot];
+         if (vk_texture_alias_target_replacement(t->load_seed)) {
+             vk_texture_alias_target_record_replacement(t->load_seed);
+             continue;
+@@ -1739,6 +1802,7 @@
+         resource_target_pin(ex, 8, &ex->depth);
+     }
+     vkCmdBeginRendering(ex->cb, &ri);
++    trace_image_pass_begin(ex, &ri);
+     if (!admitted && !tonemap) {
+         for (uint32_t i = 0; i < ex->pass_ncolor; i++) {
+             const VkExecTarget *t = &ex->color[i];
+@@ -1922,6 +1986,8 @@
+     if (capture) vk_texture_pinned_write_prepare(capture);
+     else if (target) resource_target_prepare(target);
+     vkCmdClearAttachments(ex->cb, 1, a, 1, &cr);
++    trace_image_attachment(ex, slot, slot == 8 ? &ex->depth : &ex->color[slot], &cr.rect, a->aspectMask,
++                           1, capture != NULL, 0);
+     ex->bc_written_mask |= ex->bc_target_mask & bit;
+     if (capture) vk_texture_pinned_write_recorded(capture);
+     else if (target) resource_target_written(target);
+@@ -1998,6 +2064,7 @@
+         vk_gpu_gap_note(VK_GAP_CLEAR_TARGET, (uint64_t)t->width * t->height);
+         VkPinnedTextureWrite capture = clear_target_prepare(t);
+         vkCmdClearColorImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &r);
++        trace_image_attachment(ex, (unsigned)i, t, NULL, VK_IMAGE_ASPECT_COLOR_BIT, 0, capture.pin != NULL, 0);
+         ex->recorded++;
+         clear_target_written(t, &capture);
+         clear_color_fragment(t, (VkRect2D){{0, 0}, {t->width, t->height}}, t->layers);
+@@ -2033,6 +2100,7 @@
+         vk_gpu_gap_note(VK_GAP_CLEAR_TARGET, (uint64_t)t->width * t->height);
+         VkPinnedTextureWrite capture = clear_target_prepare(t);
+         vkCmdClearDepthStencilImage(ex->cb, t->image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
++        trace_image_attachment(ex, 8, t, NULL, asp, 0, capture.pin != NULL, 0);
+         ex->recorded++;
+         clear_target_written(t, &capture);
+         return;

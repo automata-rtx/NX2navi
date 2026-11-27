@@ -1,0 +1,573 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -784,6 +784,9 @@
+ void vk_texture_alias_read_record(VkTextureAliasRead *, VkCommandBuffer, uint64_t);
+ const VkTexImage *vk_texture_alias_read_upload(VkTextureAliasRead *, VkCommandBuffer, uint64_t);
+ void vk_texture_alias_read_cancel(VkTextureAliasRead *);
++int vk_texture_alias_target_capture(const tex_t *, const view_t *, VkTextureAliasRead **, int ordered);
++int vk_texture_alias_target_current(VkTextureAliasRead *, VkImage);
++void vk_texture_alias_target_cancel(VkTextureAliasRead *);
+ VkTextureAliasRead *vk_texture_alias_read_retain(VkTextureAliasRead *);
+ void vk_texture_alias_read_use(VkTextureAliasRead *, uint64_t fence);
+ VkImageView vk_texture_alias_read_view_locked(VkTextureAliasRead *, const VkImageViewCreateInfo *);
+@@ -1047,7 +1050,7 @@
+ void vk_texture_storage_written(VkImage image, uint64_t addr); // successful command emission only
+ int vk_texture_render_target_written(VkImage image, uint64_t addr);
+ int vk_texture_render_target_load_current(VkImage, uint64_t);
+-int vk_texture_render_target_loaded_written(VkImage, uint64_t); // direct native attachment actually changed
++int vk_texture_render_target_loaded_written(VkImage, uint64_t, VkTextureAliasRead *seed); // direct native attachment actually changed
+ // Copy the selected image's existing range owners and native extents. The caller owns the extent vector.
+ // Typed reuse still depends on live registry proof; never allocate or rebind a hold here.
+ int vk_texture_image_binding(VkImage image, uint64_t addr, uint64_t size, RcRegistryImageBinding *out,
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -114,6 +114,7 @@
+     for (uint32_t bits = ex->target_binding_mask | ex->bc_target_mask; bits; bits &= bits - 1) {
+         VkExecTargetBinding *target = &ex->target_bindings[__builtin_ctz(bits)];
+         vk_texture_pinned_write_release(&target->pinned);
++        vk_texture_alias_read_cancel(target->load_seed);
+         free(target->extents);
+         *target = (VkExecTargetBinding){0};
+     }
+@@ -137,7 +138,8 @@
+             t->complete_load = slot < 8 && selected->image == image && !ex->tonemap_extent.width &&
+                 !selected->blocks && !selected->bc_backing && !selected->level && !selected->base_layer &&
+                 selected->layers == 1 && selected->img && selected->format == selected->img->format &&
+-                vk_texture_render_target_load_current(image, t->range.offset);
++                (vk_texture_alias_target_current(t->load_seed, image) ||
++                 vk_texture_render_target_load_current(image, t->range.offset));
+             vk_texture_image_write_prepare(image, t->range.offset, t->range.size);
+         }
+     }
+@@ -157,7 +159,7 @@
+         }
+         const VkExecTargetBinding *t = &ex->target_bindings[slot];
+         VkImage image = (VkImage)(uintptr_t)t->binding.image;
+-        int written = t->complete_load ? vk_texture_render_target_loaded_written(image, t->range.offset) :
++        int written = t->complete_load ? vk_texture_render_target_loaded_written(image, t->range.offset, t->load_seed) :
+                                         vk_texture_render_target_written(image, t->range.offset);
+         if (!written) {
+             // A recorded old native image can still lose its address projection. Report the selected image
+@@ -958,6 +960,7 @@
+     for (unsigned i = 0; i < 9; ++i) {
+         vk_texture_target_loan_release(pass->loan[i]);
+         if (i < 8) vk_mem_image_release(pass->standin[i]);
++        vk_texture_alias_read_cancel(pass->bindings[i].load_seed);
+         free(pass->bindings[i].extents);
+     }
+     free(pass);
+@@ -965,7 +968,7 @@
+ }
+ 
+ static VkExecGraphicsPassResult graphics_pass_capture(VkExec *ex, int allow_ordered, int after_barrier,
+-                                                       VkExecGraphicsPass **out) {
++                                                       VkTextureAliasRead *const *seeds, VkExecGraphicsPass **out) {
+     *out = NULL;
+     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_PASS_STOPPED;
+     if (vk_exec_turn_due()) return allow_ordered ? VK_EXEC_GRAPHICS_PASS_UNAVAILABLE : VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED;
+@@ -1037,6 +1040,10 @@
+         if (!target->image || (materialized && !target_same(target, open))) goto compatibility;
+         target->exact_snapshot = 1;
+         VkExecTargetBinding *binding = &pass->bindings[i];
++        if (seeds && i < 8 && seeds[i]) {
++            if (!vk_texture_alias_target_current(seeds[i], image->image)) goto compatibility;
++            binding->load_seed = vk_texture_alias_read_retain(seeds[i]);
++        }
+         binding->range = (RcSourceRange){1, image->addr, tex->L.size};
+         if (!vk_texture_image_binding(image->image, image->addr, tex->L.size, &binding->binding,
+                                       &binding->extents, &binding->extent_count))
+@@ -1062,11 +1069,49 @@
+ }
+ 
+ VkExecGraphicsPassResult vk_exec_graphics_pass_capture(VkExec *ex, int allow_ordered, VkExecGraphicsPass **out) {
+-    return graphics_pass_capture(ex, allow_ordered, 0, out);
++    return graphics_pass_capture(ex, allow_ordered, 0, NULL, out);
++}
++
++typedef struct { const VkExec *ex; p_set_rt rt; VkTextureAliasRead *seed[8]; } AttachmentSeedScope;
++
++static int graphics_attachment_seeds_current(void *opaque) {
++    const AttachmentSeedScope *scope = opaque;
++    if (memcmp(&scope->rt, &scope->ex->rt, sizeof scope->rt)) return 0;
++    for (unsigned i = 0; i < 8; ++i)
++        if (scope->seed[i] && !vk_texture_alias_read_current(scope->seed[i])) return 0;
++    return 1;
++}
++
++VkExecGraphicsPassResult vk_exec_graphics_pass_capture_seeded(VkExec *ex, int allow_ordered,
++    VkTextureAliasRead *seeds[8], VkExecGraphicsPass **out) {
++    *out = NULL;
++    AttachmentSeedScope scope = {.ex = ex, .rt = ex->rt};
++    const VkTexImage *images[8];
++    uint32_t count = 0;
++    for (unsigned i = 0; i < rt_color_count(&scope.rt); ++i) {
++        if (seeds[i]) {
++            if (!vk_texture_alias_read_current(seeds[i])) return VK_EXEC_GRAPHICS_PASS_UNAVAILABLE;
++            continue;
++        }
++        int captured = vk_texture_alias_target_capture(scope.rt.color[i], scope.rt.has_cview[i] ? &scope.rt.cview[i] : NULL,
++                                                       &seeds[i], allow_ordered);
++        if (captured == 2) return VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED;
++        if (captured < 0) return VK_EXEC_GRAPHICS_PASS_UNAVAILABLE;
++        if (captured == 1) scope.seed[count++] = seeds[i];
++    }
++    if (count) {
++        if (graphics_pass_hooks_active()) return VK_EXEC_GRAPHICS_PASS_UNAVAILABLE;
++        VkExecRestoreResult result = vk_exec_prepare_alias_texture_read(ex, scope.seed, count, graphics_attachment_seeds_current,
++                                                                       &scope, images);
++        if (result == VK_EXEC_RESTORE_STOPPED) return VK_EXEC_GRAPHICS_PASS_STOPPED;
++        if (result != VK_EXEC_RESTORE_READY) return VK_EXEC_GRAPHICS_PASS_UNAVAILABLE;
++        ex->rt_resolved = 0;
++    }
++    return graphics_pass_capture(ex, allow_ordered, 0, seeds, out);
+ }
+ 
+ VkExecGraphicsPassResult vk_exec_graphics_pass_capture_reopen(VkExec *ex, int allow_ordered, VkExecGraphicsPass **out) {
+-    return graphics_pass_capture(ex, allow_ordered, 1, out);
++    return graphics_pass_capture(ex, allow_ordered, 1, NULL, out);
+ }
+ 
+ const VkExecGraphicsPassShape *vk_exec_graphics_pass_shape(const VkExecGraphicsPass *pass) {
+@@ -1103,6 +1148,8 @@
+     }
+     for (unsigned i = 0; i < 9; ++i) {
+         const VkTextureTargetLoan *loan = pass->loan[i];
++        VkTextureAliasRead *seed = pass->bindings[i].load_seed;
++        if (seed && !vk_texture_alias_target_current(seed, (VkImage)(uintptr_t)pass->bindings[i].binding.image)) return 0;
+         if (!loan || vk_texture_target_loan_current(loan)) continue;
+         if (i == 8 || !shape->color[i].bc_backing || !vk_texture_target_loan_private(loan)) return 0;
+     }
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -55,6 +55,7 @@
+     VkPinnedTextureWrite pinned;
+     int private_detached;                 // a retained BC backing lost projection before this pass wrote
+     int complete_load;
++    VkTextureAliasRead *load_seed;
+ } VkExecTargetBinding;
+ 
+ // Native compute replacement may also fill the captured scene color/depth borders. These exact physical owners
+@@ -311,6 +312,8 @@
+ } VkExecGraphicsPassShape;
+ 
+ VkExecGraphicsPassResult vk_exec_graphics_pass_capture(VkExec *ex, int allow_ordered, VkExecGraphicsPass **out);
++VkExecGraphicsPassResult vk_exec_graphics_pass_capture_seeded(VkExec *, int allow_ordered, VkTextureAliasRead *seeds[8],
++                                                             VkExecGraphicsPass **);
+ // The transformed mesh operation closes any active pass before its compute phases. Capture its future
+ // pass without running hooks or recording. Activate only after the caller has closed the prior pass.
+ VkExecGraphicsPassResult vk_exec_graphics_pass_capture_reopen(VkExec *ex, int allow_ordered, VkExecGraphicsPass **out);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -9092,6 +9092,7 @@
+     const dpool_t *sampler_pool;
+     const void *payload;
+     VkExecGraphicsPass *pass;
++    VkTextureAliasRead *attachment_seeds[8];
+     MfbDraw *fallback;
+     VkExecStoragePhase *storage;
+     DeviceStoragePointer *pointer_sources;
+@@ -10245,6 +10246,10 @@
+     vk_pipeline_graphics_cancel(&draw->wait);
+     vk_pipeline_graphics_release(&draw->use);
+     vk_exec_graphics_pass_cancel(&draw->pass);
++    for (unsigned i = 0; i < 8; ++i) {
++        vk_texture_alias_target_cancel(draw->attachment_seeds[i]);
++        draw->attachment_seeds[i] = NULL;
++    }
+     vk_texture_restore_cancel(draw->sample_restore);
+     draw->sample_restore = NULL;
+     vk_mem_span_capture_release(&draw->index_hold);
+@@ -11328,7 +11333,7 @@
+     }
+     int retained_pass = draw->pass != NULL;
+     if (!retained_pass) {
+-        switch (vk_exec_graphics_pass_capture(ex, ordered, &draw->pass)) {
++        switch (vk_exec_graphics_pass_capture_seeded(ex, ordered, draw->attachment_seeds, &draw->pass)) {
+         case VK_EXEC_GRAPHICS_PASS_NEEDS_ORDERED: return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+         case VK_EXEC_GRAPHICS_PASS_COMPAT: return VK_EXEC_GRAPHICS_COMPAT;
+         case VK_EXEC_GRAPHICS_PASS_STOPPED: return VK_EXEC_GRAPHICS_STOPPED;
+@@ -11515,6 +11520,8 @@
+     VkExecGraphicsResult result = graphics_draw_select(ex, draw, ordered, attempted, pending);
+     if (result == VK_EXEC_GRAPHICS_COMPAT) {
+         if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        for (unsigned i = 0; i < 8; ++i)
++            if (draw->attachment_seeds[i]) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+         VkMemSpanCapture *byte_input = NULL;
+         if (draw->opcode == OP_DRAW_IDX && ((const p_draw_idx *)draw->payload)->itype == NVN_INDEX_TYPE_UNSIGNED_BYTE &&
+             !draw->index.alloc) {
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2545,8 +2545,11 @@
+ }
+ 
+ static int test_current_image_alias(const GfxBackend *b, uint8_t *guest, int mode) {
+-    int partial = mode == 2, rendered = mode == 6 || mode == 7, raster = mode == 7;
+-    enum { DRAW_X = 65, DRAW_Y = 32, DRAW_W = 31, DRAW_H = 19, DRAW_VALUE = 83 };
++    int mixed_load = mode == 8;
++    int partial = mode == 2 || mixed_load, rendered = mode == 6 || mode == 7, raster = mode == 7;
++    enum { DRAW_X = 65, DRAW_Y = 32, DRAW_W = 31, DRAW_H = 19, DRAW_VALUE = 83,
++           LOAD_WIDTH = 64, LOAD_HEIGHT = 64, LOAD_BYTES = LOAD_WIDTH * LOAD_HEIGHT,
++           LOAD_X = 29, LOAD_Y = 22, LOAD_W = 19, LOAD_H = 13 };
+     enum { OLD_WIDTH = 128, OLD_HEIGHT = 64, OLD_BYTES = OLD_WIDTH * OLD_HEIGHT,
+            NEW_WIDTH = 16, NEW_HEIGHT = 8, NEW_BYTES = NEW_WIDTH * NEW_HEIGHT * 4 };
+     pool_t physical = {.magic = NVN_POOL_MAGIC, .flags = 0x189,
+@@ -2581,6 +2584,19 @@
+     CHECK(!nvn_texels_box(&newer.d, 0, 0, new_extent.xoffset * 4, new_extent.yoffset, 0, NEW_WIDTH * 4,
+                          NEW_HEIGHT, guest_bytes, patch, NEW_WIDTH * 4, 0), "pack later box in the same guest bytes");
+     CHECK(!nvn_deswizzle(&old.d, 0, 0, guest_bytes, expected, OLD_WIDTH), "recover expected original-layout pixels");
++    tex_t load = {0};
++    uint8_t load_expected[LOAD_BYTES];
++    if (mixed_load) {
++        init_tex(&load, &physical, 0, NVN_FORMAT_R8);
++        load.serial = nvn_new_serial();
++        load.d.width = LOAD_WIDTH, load.d.height = LOAD_HEIGHT;
++        nvn_tex_layout(&load.d, &load.L);
++        CHECK(load.L.size <= old.L.size, "receiver layout is fully covered by two retained older placements");
++        CHECK(!nvn_deswizzle(&load.d, 0, 0, guest_bytes, load_expected, LOAD_WIDTH),
++              "known exact region contents in the freshly loaded native shape");
++        for (unsigned y = LOAD_Y; y < LOAD_Y + LOAD_H; ++y)
++            memset(load_expected + y * LOAD_WIDTH + LOAD_X, DRAW_VALUE, LOAD_W);
++    }
+     free(guest_bytes);
+     b->guest_written((uintptr_t)previous, OLD_BYTES);
+     b->guest_written((uintptr_t)patch, NEW_BYTES);
+@@ -2590,12 +2606,14 @@
+     const p_copy_b2t older_write = {.src = (uintptr_t)previous, .tex = &old, .r = old_extent};
+     const p_copy_b2t original = {.src = (uintptr_t)before, .tex = &old, .r = old_extent};
+     const p_copy_b2t newer_write = {.src = (uintptr_t)patch, .tex = &newer, .r = new_extent};
+-    const p_copy_b2t assembled = {.src = (uintptr_t)after, .tex = &old, .r = old_extent};
++    const NVNcopyRegion load_extent = {0, 0, 0, LOAD_WIDTH, LOAD_HEIGHT, 1};
++    const p_copy_b2t assembled = {.src = (uintptr_t)after, .tex = mixed_load ? &load : &old,
++                                  .r = mixed_load ? load_extent : old_extent};
+     uint64_t writes, combined;
+     vk_texture_alias_probe_counts(&writes, &combined);
+     tex_t paint = {0};
+     ProbeSampleProgram pipeline = {0};
+-    if (raster) {
++    if (raster || mixed_load) {
+         init_tex(&paint, &imported, 0x90000, NVN_FORMAT_R8);
+         paint.serial = nvn_new_serial();
+         paint.d.width = paint.d.height = 8;
+@@ -2652,17 +2670,35 @@
+         next = put(next, OP_SET_RT, &target, sizeof target);
+         next = put(next, OP_CLEAR_COLOR, &clear, sizeof clear);
+     } else next = put(next, OP_COPY_B2T, &newer_write, sizeof newer_write);
++    if (mixed_load) {
++        const p_set_rt selected = {.n = 1, .color = {&load}};
++        next = put(next, OP_SET_RT, &selected, sizeof selected);
++        p_viewports viewport = {.n = 1};
++        viewport.v[0][2] = LOAD_WIDTH;
++        viewport.v[0][3] = LOAD_HEIGHT;
++        viewport.v[0][5] = 1.0f;
++        next = put(next, OP_VIEWPORTS, &viewport, sizeof viewport);
++        const p_scissor scissor = {LOAD_X, LOAD_Y, LOAD_W, LOAD_H};
++        next = put(next, OP_SCISSOR, &scissor, sizeof scissor);
++        const p_bind_program bind = {&pipeline.program, 3};
++        next = put(next, OP_BIND_PROGRAM, &bind, sizeof bind);
++        const p_bind_handles texture = {.stage = NVN_STAGE_FS, .n = 1, .h = {(UINT64_C(3) << 20) | 17}};
++        next = put(next, OP_BIND_TEX, &texture, sizeof texture);
++        const p_draw draw = {NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 0, 0};
++        next = put(next, OP_DRAW, &draw, sizeof draw);
++    }
+     next = put(next, OP_COPY_T2B, &assembled, sizeof assembled);
+     CHECK(xf_submit(b, stream, next), "ordered native current-byte alias copy completed");
+     uint64_t written_after, combined_after;
+     vk_texture_alias_probe_counts(&written_after, &combined_after);
+-    CHECK(written_after == writes + 2 + (unsigned)raster && combined_after == combined + 1,
++    CHECK(written_after == writes + 2 + (unsigned)(raster || mixed_load) && combined_after == combined + 1,
+           "actual staged renderer producers and one real composed output (actual %llu / %llu)",
+           (unsigned long long)(written_after - writes), (unsigned long long)(combined_after - combined));
+     b->guest_read((uintptr_t)before, OLD_BYTES);
+-    b->guest_read((uintptr_t)after, OLD_BYTES);
++    b->guest_read((uintptr_t)after, mixed_load ? LOAD_BYTES : OLD_BYTES);
+     CHECK(!memcmp(before, previous, OLD_BYTES), "original native producer survived independently");
+-    CHECK(!memcmp(after, expected, OLD_BYTES), "all current receiver pixels match the two guest byte contributions");
++    CHECK(!memcmp(after, mixed_load ? load_expected : expected, mixed_load ? LOAD_BYTES : OLD_BYTES),
++          "all current receiver pixels match exact retained bytes and actual raster");
+     unsigned changed = 0;
+     for (unsigned i = 0; i < OLD_BYTES; i++) changed += expected[i] != previous[i];
+     CHECK(changed == NEW_BYTES, "only the strict known later byte subset changed (%u bytes)", changed);
+@@ -2673,12 +2709,21 @@
+         int bad = test_current_alias_sample(b, &imported, &old, expected, mode);
+         if (bad) return bad;
+     }
+-    if (raster) b->texture_release(&paint);
++    if (raster || mixed_load) b->texture_release(&paint);
++    if (mixed_load) {
++        const VkTexImage *new_target = vk_texture_get(&load);
++        CHECK(new_target && new_target->image && new_target->image != a->image && new_target->image != c->image &&
++              !new_target->bound, "actual new attachment received its independently placed native LOAD contents");
++        printf("probe-vkexec: current image alias mode 8 seed from two native writers into %dx%d new LOAD, "
++               "%d scissored native draw pixels, %d exact readback pixels\n",
++               LOAD_WIDTH, LOAD_HEIGHT, LOAD_W * LOAD_H, LOAD_BYTES);
++        b->texture_release(&load);
++    }
+     b->texture_release(&old);
+     b->texture_release(&newer);
+     b->pool_fini(&physical);
+     b->pool_fini(&imported);
+-    printf("probe-vkexec: current image alias mode %d, later box %d,%d %dx%d in %dx%d, actual %s: "
++    if (!mixed_load) printf("probe-vkexec: current image alias mode %d, later box %d,%d %dx%d in %dx%d, actual %s: "
+            "preserved %u earlier bytes, applied %u later bytes, and matched %u native receiver pixels\n",
+            mode, new_extent.xoffset, new_extent.yoffset, new_extent.width, new_extent.height, newer.d.width, newer.d.height,
+            raster ? "render clears and 589 partial LOAD draw pixels" : rendered ? "render clears" : "transfer writes",
+@@ -2728,7 +2773,7 @@
+     const char *alias_setting = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS");
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+-    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 7);
++    const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 8);
+     if (current_alias_only) {
+         bad = test_current_image_alias(b, guest, (int)current_alias);
+     } else if (segmented_only) {
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -7628,6 +7628,8 @@
+     uint32_t mapping_count, demand_count, fragment_count, source_count, owners;
+     uint64_t stage_bytes, upload_offset, workspace_bytes, guest_bytes;
+     ImageAliasSource sources[IMAGE_ALIAS_MAX_SOURCES];
++    VkMemoryImageHold *target_hold;
++    uint8_t target_created, uploaded;
+     VkPreparedStaging staging;
+     VmaAllocation allocation;
+     RcBudgetTicket workspace_ticket;
+@@ -7653,10 +7655,14 @@
+     return exact;
+ }
+ 
+-static int image_alias_source_current(const Tex *e) {
+-    return e && e->alias_fragment_owner && e->pub.image && !e->pub.gone && e->alloc && !e->bound_to &&
++static int image_alias_placement_current(const Tex *e) {
++    return e && e->pub.image && !e->pub.gone && e->alloc && !e->bound_to &&
+         e->image_private_mapping_count && image_alias_guest_mapping_current(e->pub.addr, e->t.L.size,
+             e->image_private_mapping, e->image_private_mapping_count);
++}
++
++static int image_alias_source_current(const Tex *e) {
++    return e && e->alias_fragment_owner && image_alias_placement_current(e);
+ }
+ 
+ static void image_alias_stage_release(VkTextureAliasRead *alias) {
+@@ -7674,8 +7680,8 @@
+     if (__atomic_sub_fetch(&alias->owners, 1, __ATOMIC_ACQ_REL)) return;
+     for (uint32_t i = 0; i < alias->source_count; i++) vk_mem_image_release(alias->sources[i].hold);
+     for (uint32_t i = 0; i < alias->view_count; i++) vkDestroyImageView(vk_ctx()->device, alias->views[i].view, NULL);
+-    if (alias->result.image)
+-        resource_core_vma_destroy_image(vk_ctx()->vma, alias->result.image, alias->allocation);
++    if (alias->allocation) resource_core_vma_destroy_image(vk_ctx()->vma, alias->result.image, alias->allocation);
++    if (alias->target_hold) vk_mem_image_release(alias->target_hold);
+     image_alias_stage_release(alias);
+     free(alias->demands);
+     free(alias->receiver_mapping);
+@@ -7764,8 +7770,8 @@
+ }
+ 
+ static int image_alias_read_capture_locked(const tex_t *t, const Tex *e, VkTextureAliasRead **out,
+-                                           VkTexImage *shape, int force) {
+-    if (!e || !e->alias_fragment_owner) return 0;
++                                           VkTexImage *shape, int force, int target) {
++    if (!e || (!target && !e->alias_fragment_owner)) return 0;
+     RcRegistryPosition read = vk_exec_resource_position();
+     if (!rc_registry_position_valid(read)) return -1;
+     VkTextureAliasRead *alias = calloc(1, sizeof *alias);
+@@ -7775,7 +7781,8 @@
+     alias->key = e->key;
+     alias->receiver = nvn_texture_pin_acquire(t);
+     alias->result = e->pub;
+-    alias->result.image = VK_NULL_HANDLE;
++    if (target) alias->target_hold = vk_mem_image_hold(e->pub.image);
++    else alias->result.image = VK_NULL_HANDLE;
+     alias->result.bound = 0;
+     alias->placement = e->ik;
+     alias->guest_bytes = e->t.L.size;
+@@ -7786,7 +7793,7 @@
+     alias->fragments = malloc(IMAGE_ALIAS_MAX_WRITE_FRAGMENTS * sizeof *alias->fragments);
+     alias->current = malloc(IMAGE_ALIAS_MAX_WRITE_FRAGMENTS * sizeof *alias->current);
+     alias->slices = malloc(IMAGE_ALIAS_MAX_WRITE_FRAGMENTS * sizeof *alias->slices);
+-    int current = image_alias_source_current(e) && alias->receiver && alias->receiver_mapping && alias->demands &&
++    int current = image_alias_placement_current(e) && alias->receiver && alias->receiver_mapping && alias->demands &&
+         alias->fragments && alias->current && alias->slices && image_alias_material_layout(e, &alias->receiver_layout);
+     if (current) {
+         memcpy(alias->receiver_mapping, e->image_private_mapping, alias->mapping_count * sizeof *alias->receiver_mapping);
+@@ -7822,7 +7829,7 @@
+     make_key(t, &key);
+     lock();
+     const Tex *e = nvn_hm_get(&by_key, &key);
+-    int captured = e && e->t.serial == t->serial ? image_alias_read_capture_locked(t, e, out, shape, 0) : 0;
++    int captured = e && e->t.serial == t->serial ? image_alias_read_capture_locked(t, e, out, shape, 0, 0) : 0;
+     unlock();
+     return captured;
+ }
+@@ -7832,6 +7839,8 @@
+     const Tex *destination = nvn_hm_get(&by_key, &alias->key);
+     int exact = destination && destination->t.serial == alias->receiver->serial &&
+         image_alias_guest_mapping_current(alias->result.addr, alias->guest_bytes, alias->receiver_mapping, alias->mapping_count);
++    if (exact && alias->target_hold)
++        exact = destination->pub.image == alias->result.image && !vk_mem_image_hold_retired(alias->target_hold);
+     for (uint32_t i = 0; exact && i < alias->source_count; i++) {
+         const ImageAliasSource *source = &alias->sources[i];
+         const Tex *e = nvn_hm_get(&alias_fragment_owners, &source->image.image);
+@@ -7864,9 +7873,12 @@
+         .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = key->usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+     RcVmaRequest request = {.producer = RC_BUDGET_TEXTURE, .required = 1, .dependency = dependency};
+     VmaAllocationCreateInfo preferred = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE}, placement;
+-    RcAdmissionVector image_peak, stage_peak;
+-    VkResult result = resource_core_vma_image_peak(&request, &image, &preferred, &placement, &image_peak);
+-    if (result != VK_SUCCESS) return result;
++    RcAdmissionVector image_peak = {0}, stage_peak;
++    VkResult result = VK_SUCCESS;
++    if (!alias->target_hold) {
++        result = resource_core_vma_image_peak(&request, &image, &preferred, &placement, &image_peak);
++        if (result != VK_SUCCESS) return result;
++    }
+     result = vk_staging_prepare_plan(alias->stage_bytes, &alias->staging, &stage_peak);
+     if (result != VK_SUCCESS) return result;
+     RcAdmissionVector workspace = {{0}};
+@@ -7886,8 +7898,9 @@
+     }
+     request.dependency = NULL;
+     request.peak_ticket = &peak;
+-    result = resource_core_vma_create_image(&request, vk_ctx()->vma, &image, &placement, &alias->result.image,
+-                                            &alias->allocation, NULL, NULL);
++    if (!alias->target_hold)
++        result = resource_core_vma_create_image(&request, vk_ctx()->vma, &image, &placement, &alias->result.image,
++                                                &alias->allocation, NULL, NULL);
+     if (result == VK_SUCCESS) result = vk_staging_prepare_allocate(&alias->staging, &peak, 1);
+     if (result == VK_SUCCESS) {
+         if (resource_core_budget_split(&peak, &workspace, RC_BUDGET_TEXTURE, &alias->workspace_ticket) != RC_ADMISSION_OK)
+@@ -7904,7 +7917,7 @@
+     if (peak.token.ledger) resource_core_budget_cancel(&peak);
+     if (result == VK_SUCCESS) return VK_SUCCESS;
+ failed:
+-    if (alias->result.image) {
++    if (alias->allocation) {
+         resource_core_vma_destroy_image(vk_ctx()->vma, alias->result.image, alias->allocation);
+         alias->result.image = VK_NULL_HANDLE;
+         alias->allocation = NULL;
+@@ -7953,8 +7966,10 @@
+     __atomic_add_fetch(&alias->owners, 1, __ATOMIC_RELAXED);
+     vk_completion_add_owned(fence, image_alias_upload_completed, image_alias_upload_canceled, alias);
+     VkImageMemoryBarrier2 initialize = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+-        .srcStageMask = VK_PIPELINE_STAGE_2_NONE, .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+-        .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++        .srcStageMask = alias->target_hold ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_NONE,
++        .srcAccessMask = alias->target_hold ? (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) : 0, .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
++        .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
++        .oldLayout = alias->target_hold ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = alias->result.image,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+@@ -7969,8 +7984,63 @@
+     vkCmdCopyBufferToImage(cb, alias->staging.buffer, alias->result.image, VK_IMAGE_LAYOUT_GENERAL,
+                            alias->receiver_layout.count, regions);
+     barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
++    alias->uploaded = 1;
+     __atomic_fetch_add(&alias_native_reconstructions, 1, __ATOMIC_RELAXED);
+     return &alias->result;
++}
++
++int vk_texture_alias_target_capture(const tex_t *t, const view_t *view, VkTextureAliasRead **out, int ordered) {
++    if (!t || view) return 0;
++    NVNcopyRegion full = {0, 0, 0, t->d.width, t->d.height, 1};
++    if (!vk_texture_alias_region_transfer(t, NULL, &full)) return 0;
++    RcRegistryPosition read = vk_exec_resource_position();
++    if (!rc_registry_position_valid(read)) return 0;
++    lock();
++    TexKey key;
++    make_key(t, &key);
++    Tex *e = nvn_hm_get(&by_key, &key);
++    if (e && e->t.serial == t->serial && e->alias_full_count && image_alias_source_current(e) &&
++        rc_registry_native_image_covers(rc_registry_runtime(), (uint64_t)(uintptr_t)e->pub.image,
++                                       e->alias_full_demand, e->alias_full_count, read)) { unlock(); return 0; }
++    VkMemSpan span;
++    RcInterval *intervals = NULL;
++    uint32_t count = vk_mem_lookup((uintptr_t)t->mem, t->L.size, &span) ?
++        vk_mem_device_intervals(&span, (uintptr_t)t->mem, t->L.size, &intervals) : 0;
++    int relevant = count && rc_registry_native_image_has_prior_projection(rc_registry_runtime(), intervals, count, read);
++    free(intervals);
++    if (!relevant) { unlock(); return 0; }
++    if (!ordered) { unlock(); return 2; }
++    // A fresh attachment has no older native pixels or issued readers. Its own stable placement can
++    // receive the seed before rendering. Existing ordered images need a separate writable version.
++    if (e && (e->t.serial != t->serial || e->bound_to || e->pub.gpu_owned || e->pin_owned ||
++              e->alias_fragment_owner || vk_mem_image_held(e->pub.image))) { unlock(); return -1; }
++    int created = !e;
++    e = entry_of_mode(t, 1);
++    VkTexImage shape;
++    int captured = e && e->pub.image && (e->pub.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
++        (e->pub.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) && image_alias_placement_current(e) ?
++        image_alias_read_capture_locked(t, e, out, &shape, 1, 1) : -1;
++    if (captured == 1) (*out)->target_created = (uint8_t)created;
++    else if (created && e) drop_tex(e, DROP_REPLACED);
++    unlock();
++    return captured;
++}
++
++void vk_texture_alias_target_cancel(VkTextureAliasRead *alias) {
++    if (!alias) return;
++    if (alias->target_created) {
++        lock();
++        Tex *e = nvn_hm_get(&by_key, &alias->key);
++        if (e && e->t.serial == alias->receiver->serial && e->pub.image == alias->result.image &&
++            !e->pub.gpu_owned && !e->alias_fragment_owner) drop_tex(e, DROP_REPLACED);
++        unlock();
++    }
++    image_alias_release(alias);
++}
++
++int vk_texture_alias_target_current(VkTextureAliasRead *alias, VkImage image) {
++    return alias && alias->target_hold && alias->uploaded && alias->result.image == image &&
++        vk_texture_alias_read_current(alias);
+ }
+ 
+ int vk_texture_render_target_load_current(VkImage image, uint64_t addr) {
+@@ -7988,14 +8058,21 @@
+     return current;
+ }
+ 
+-static int render_target_written(VkImage image, uint64_t addr, int loaded) {
++static int render_target_written(VkImage image, uint64_t addr, int loaded, VkTextureAliasRead *seed) {
+     if (!image) return 0;
+     lock();
+     for (Tex *e = nvn_hm_get(&by_addr, &addr); e; e = e->next_at) {
+         if (e->pub.image != image) continue;
+         vk_dlaa_hud_write(image);
+         gpu_written_prepared(e);
+-        if (loaded && e->alias_full_count && image_alias_source_current(e)) {
++        if (seed && loaded && !e->alias_full_demand && seed->result.image == image && seed->receiver->serial == e->t.serial) {
++            e->alias_full_demand = malloc(seed->demand_count * sizeof *e->alias_full_demand);
++            if (e->alias_full_demand) {
++                memcpy(e->alias_full_demand, seed->demands, seed->demand_count * sizeof *seed->demands);
++                e->alias_full_count = seed->demand_count;
++            }
++        }
++        if (loaded && e->alias_full_count && image_alias_placement_current(e)) {
+             RcRegistryPosition output = vk_exec_resource_position();
+             if (rc_registry_position_valid(output) && output.ordinal < UINT64_MAX) {
+                 output.ordinal |= 1;
+@@ -8010,11 +8087,11 @@
+ }
+ 
+ int vk_texture_render_target_written(VkImage image, uint64_t addr) {
+-    return render_target_written(image, addr, 0);
+-}
+-
+-int vk_texture_render_target_loaded_written(VkImage image, uint64_t addr) {
+-    return render_target_written(image, addr, 1);
++    return render_target_written(image, addr, 0, NULL);
++}
++
++int vk_texture_render_target_loaded_written(VkImage image, uint64_t addr, VkTextureAliasRead *seed) {
++    return render_target_written(image, addr, 1, seed);
+ }
+ 
+ static int finalize_slot(int id, const TexKey *key, uint64_t serial) {
+@@ -9125,7 +9202,7 @@
+     if (!force && entry->alias_full_count && image_alias_source_current(entry) &&
+         rc_registry_native_image_covers(rc_registry_runtime(), (uint64_t)(uintptr_t)entry->pub.image,
+                                        entry->alias_full_demand, entry->alias_full_count, read)) return 0;
+-    int status = image_alias_read_capture_locked(&entry->t, entry, alias, shape, force);
++    int status = image_alias_read_capture_locked(&entry->t, entry, alias, shape, force, 0);
+     if (status <= 0) return status;
+     (*alias)->receiver_registration = record->handle.id;
+     *sample = (VkTextureSample){.registration = record->handle.id, .native_slot = native};

@@ -1,0 +1,90 @@
+--- a/tests/ordered_dispatch_preparation_check.py
++++ b/tests/ordered_dispatch_preparation_check.py
+@@ -313,7 +313,14 @@
+ #define parked recorder_parked
+ static VkExecDispatchEffectResult effect_answer;
+ typedef struct { unsigned count; } VkTextureWritePlan;
+-struct VkExecDispatchImages { int owned; VkTextureWritePlan write_plan; };
++typedef struct { struct { VkMemSpanCapture *native; VkMemSpan span; } output; } DeviceStoragePointer;
++static int device_storage_pointer_current(const DeviceStoragePointer *pointer) { (void)pointer; abort(); }
++struct VkExecDispatchImages {
++    int owned;
++    VkTextureWritePlan write_plan;
++    DeviceStoragePointer *pointer_sources;
++    uint32_t pointer_count;
++};
+ static VkExecDispatchImages selection;
+ static int vk_aa_mode(void) { return VK_AA_GAME; }
+ static int vk_aa_role(uint64_t hash) { (void)hash; abort(); }
+--- a/tests/resource_effect_storage_check.py
++++ b/tests/resource_effect_storage_check.py
+@@ -66,6 +66,8 @@
+ #define VK_GPA_CB_SLOT 64
+ #define MESHFB_CB_TASK 70
+ #define MESHFB_CB_LIST 73
++typedef enum { VK_MEM_MIRROR_EXISTING, VK_MEM_MIRROR_IMPORT } VkMemMirrorInputPolicy;
++static unsigned mirror_policy;
+ static unsigned selections,notes,writes,drops,resolves,native_captures,native_adoptions,native_checks,failed;
+ static unsigned normalized_receipts,raw_receipts,legacy_receipts,opaque_receipts;
+ static RcRegistryPosition position={3,8};
+@@ -85,13 +87,19 @@
+     assert(st==2);*uniform=0;return r->cbuf_slot==0?0:-1;
+ }
+ static RcRegistryResult vk_mem_span_native_input(uint64_t a,uint64_t size,int clamp,VkMemSpan *span,VkMemSpanCapture **p){
+-    assert(a==0x1000&&clamp&&!*p&&(size==43||size==48));
++    assert(a==0x1000&&clamp&&!*p&&(size==43||size==48||size==65536));
+     if (!native_supported)return RC_REGISTRY_UNSUPPORTED;
+-    *span=(VkMemSpan){selected,32,size,(void*)1};
++    *span=(VkMemSpan){selected,32,size>48?48:size,(void*)1};
+     *p=malloc(sizeof **p);assert(*p);
+     **p=(VkMemSpanCapture){*span,live_mapping};
+     native_captures++;
+     return RC_REGISTRY_OK;
++}
++static RcRegistryResult vk_mem_span_prepare_native_input(uint64_t a,uint64_t size,int clamp,
++                                                  VkMemMirrorInputPolicy policy,VkMemSpan *span,VkMemSpanCapture **p){
++    assert(policy == VK_MEM_MIRROR_IMPORT);
++    mirror_policy++;
++    return vk_mem_span_native_input(a,size,clamp,span,p);
+ }
+ static uint32_t vk_mem_span_input_intervals(const VkMemSpanCapture *p,uint64_t a,uint64_t size,RcInterval **out){
+     assert(p&&p->span.avail==size&&a==0x1000);
+@@ -162,7 +170,8 @@
+ '''
+ body = host_write[slice_at:slice_end] + "\n" + "\n".join(extract(name) for name in (
+     "device_storage_pointer", "device_storage_pointer_current",
+-    "effect_storage_find", "effect_storage_fixed", "effect_storage_new", "effect_storage_native",
++    "effect_storage_find", "effect_storage_fixed", "effect_storage_new",
++    "effect_storage_capture_span", "effect_storage_move", "effect_storage_native",
+     "effect_storage_bind", "effect_storage_descriptor", "effect_storage_whole", "effect_output_ranges_valid",
+     "effect_declare_storage_host", "effect_declare_storage_output"))
+ tests = r'''
+@@ -243,7 +252,27 @@
+  r.ptr=0;ex.ssbo[2][0].size=0;assert(!effect_storage_native(&c,&r));
+  ex.ssbo[2][0].size=40;native_supported=0;assert(!effect_storage_native(&c,&r));
+  assert(!c.storage&&resolves==old_resolves);
+- puts("effect storage: exact native descriptor, finite robust output and actual mapping, read-only and legacy paths passed");
++ native_supported=1;live_mapping=17;selected=333;expected_buffer=333;
++ r.ptr=1;
++ EffectStorageCapture pointed={0};
++ vk_caps.storage_write_alignment=0;
++ assert(!effect_storage_capture_span(&r,pointer.value,0,VK_MEM_MIRROR_IMPORT,&pointed));
++ assert(!mirror_policy && !pointed.native);
++ vk_caps.storage_write_alignment=16;
++ assert(effect_storage_capture_span(&r,pointer.value,0,VK_MEM_MIRROR_IMPORT,&pointed));
++ assert(mirror_policy==1&&pointed.mapped_count==2&&pointed.descriptor.buffer==333);
++ assert(pointed.descriptor.range==48&&pointed.authority_size==48);
++ c.pointer_sources=&pointer;c.pointer_count=1;
++ v=effect_storage_move(&c,&pointed);
++ assert(v&&c.native_storage==1&&!pointed.native&&!pointed.mapped);
++ assert(effect_storage_bind(&c,&r)==v);
++ effect_declare_storage_output(&effect,v,v->addr,v->authority_size);
++ assert(raw_receipts==3&&normalized_receipts==3&&!opaque_receipts);
++ selected=999; // Changed legacy resolver would find another provider; the actual binding cannot consult it.
++ assert(effect_storage_descriptor(&ex,2,&r,1,&actual)&&actual.buffer==333&&actual.range==48);
++ assert(native_adoptions==3&&resolves==old_resolves);
++ free(v->mapped);free(c.storage);
++ puts("effect storage: exact native descriptor, finite robust output, retained device-pointer target, read-only and legacy paths passed");
+ }
+ '''
+ env = dict(os.environ, PATH=str(CC.parent) + os.pathsep + os.environ.get("PATH", ""))

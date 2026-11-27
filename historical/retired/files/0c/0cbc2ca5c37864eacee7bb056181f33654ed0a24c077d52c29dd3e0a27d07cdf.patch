@@ -1,0 +1,175 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8096,7 +8096,8 @@
+     uint64_t receiver_registration;
+     uint64_t receiver_pool;
+     int receiver_logical, receiver_native;
+-    uint8_t registration_only;
++    uint8_t registration_only, raw_output;
++    VkMemSpan raw_source;
+     VkTexImage result;
+     ImgKey placement;
+     VkTextureAliasLayout receiver_layout;
+@@ -8500,6 +8501,77 @@
+     return 1;
+ }
+ 
++RcRegistryResult vk_texture_alias_buffer_capture(const VkMemSpan *selected, uint64_t address, uint64_t bytes,
++    VkTextureAliasRead **out, VkTextureAliasFailure *failure) {
++    if (!selected || !out || *out || !bytes || bytes > selected->avail || bytes > UINT64_MAX - address)
++        return RC_REGISTRY_INVALID;
++    if (selected->cls != VK_MCLS_DEVICE) return RC_REGISTRY_OK;
++    const RcRegistryPosition read = vk_exec_resource_position();
++    if (!rc_registry_position_open(rc_registry_runtime(), read)) return RC_REGISTRY_STALE;
++    RcInterval *mapping;
++    uint32_t count = vk_mem_device_intervals(selected, address, bytes, &mapping);
++    if (!count) return RC_REGISTRY_STALE;
++    if (!rc_registry_native_image_buffer_requires_coverage(rc_registry_runtime(), mapping, count, read)) {
++        free(mapping);
++        return RC_REGISTRY_OK;
++    }
++    if (count > IMAGE_ALIAS_MAX_WRITE_FRAGMENTS || bytes > VK_TEXTURE_ALIAS_MAX_BYTES) {
++        free(mapping);
++        return RC_REGISTRY_CAPACITY;
++    }
++    VkTextureAliasRead *alias = calloc(1, sizeof *alias);
++    if (!alias) { free(mapping); return RC_REGISTRY_CAPACITY; }
++    alias->owners = 1;
++    alias->read = read;
++    alias->result.addr = address;
++    alias->guest_bytes = alias->workspace_bytes = bytes;
++    alias->raw_source = *selected;
++    alias->raw_output = 1;
++    alias->receiver_mapping = mapping;
++    alias->mapping_count = alias->demand_count = count;
++    alias->demands = malloc((size_t)count * sizeof *alias->demands);
++    alias->fragments = malloc(IMAGE_ALIAS_MAX_WRITE_FRAGMENTS * sizeof *alias->fragments);
++    alias->current = malloc(IMAGE_ALIAS_MAX_WRITE_FRAGMENTS * sizeof *alias->current);
++    alias->slices = malloc(IMAGE_ALIAS_MAX_WRITE_FRAGMENTS * sizeof *alias->slices);
++    RcRegistryResult status = RC_REGISTRY_CAPACITY;
++    if (!alias->demands || !alias->fragments || !alias->current || !alias->slices) goto fail;
++    memcpy(alias->demands, mapping, (size_t)count * sizeof *mapping);
++    RcRegistryNativeImageFailure *detail = failure ? &failure->coverage : NULL;
++    lock();
++    status = rc_registry_native_image_snapshot_mixed(rc_registry_runtime(), alias->demands, count,
++        NULL, 0, read, alias->fragments, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->fragment_count, detail);
++    if (status == RC_REGISTRY_BLOCKED) {
++        RcRegistryResult captured = vk_mem_image_alias_baseline_capture(address, bytes, mapping, count, read,
++                                                                        &alias->baseline);
++        if (captured == RC_REGISTRY_OK && alias->baseline) {
++            uint32_t spans_count;
++            const RcRegistryBufferSpan *spans = vk_mem_image_alias_baseline_spans(alias->baseline, &spans_count);
++            status = rc_registry_native_image_snapshot_mixed(rc_registry_runtime(), alias->demands, count,
++                spans, spans_count, read, alias->fragments, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->fragment_count,
++                detail);
++        } else if (captured != RC_REGISTRY_OK) status = captured;
++    }
++    int selected_image = 0;
++    if (status == RC_REGISTRY_OK) {
++        for (uint32_t i = 0; i < alias->fragment_count; i++)
++            selected_image |= alias->fragments[i].fragment.binding.image != 0;
++        if (selected_image) status = image_alias_capture_sources(alias, 1, failure);
++    }
++    unlock();
++    if (!selected_image || status != RC_REGISTRY_OK) goto fail;
++    alias->upload_offset = (alias->stage_bytes + 15) & ~UINT64_C(15);
++    if (alias->upload_offset > VK_TEXTURE_ALIAS_MAX_BYTES || bytes > VK_TEXTURE_ALIAS_MAX_BYTES - alias->upload_offset) {
++        status = RC_REGISTRY_CAPACITY;
++        goto fail;
++    }
++    alias->stage_bytes = alias->upload_offset + bytes;
++    *out = alias;
++    return RC_REGISTRY_OK;
++fail:
++    image_alias_release(alias);
++    return status;
++}
++
+ static int image_alias_read_capture_locked(const tex_t *t, const Tex *e, VkTextureAliasRead **out,
+     VkTexImage *shape, int force, int target, VkMemImageAliasBaseline **baseline, VkTextureAliasFailure *failure) {
+     if (!e || (!target && !e->alias_fragment_owner && !e->pub.preserve_pool_bytes)) return 0;
+@@ -8546,12 +8618,24 @@
+ static int image_alias_read_current_with(const VkTextureAliasRead *alias, RcRegistryPosition read,
+                                          RcRegistryNativeImageSnapshotFragment *scratch, uint32_t capacity) {
+     lock();
+-    const Tex *destination = alias->registration_only ? NULL : nvn_hm_get(&by_key, &alias->key);
+-    const uint64_t expected_serial = alias->predecessor ? alias->predecessor_serial : alias->receiver->serial;
+-    int exact = alias->registration_only ? image_alias_sample_receiver_locked(alias->receiver_logical, alias) :
+-        destination && destination->t.serial == expected_serial;
+-    if (exact) exact = image_alias_guest_mapping_current(alias->result.addr, alias->guest_bytes, alias->receiver_mapping,
+-                                                          alias->mapping_count);
++    const Tex *destination = alias->raw_output || alias->registration_only ? NULL : nvn_hm_get(&by_key, &alias->key);
++    int exact;
++    if (alias->raw_output) {
++        RcInterval *mapping;
++        uint32_t count = vk_mem_device_intervals(&alias->raw_source, alias->result.addr, alias->guest_bytes, &mapping);
++        exact = count && count == alias->mapping_count;
++        for (uint32_t i = 0; exact && i < count; i++)
++            exact = mapping[i].address == alias->receiver_mapping[i].address &&
++                mapping[i].mapping == alias->receiver_mapping[i].mapping &&
++                rc_range_equal(mapping[i].range, alias->receiver_mapping[i].range);
++        free(mapping);
++    } else {
++        const uint64_t expected_serial = alias->predecessor ? alias->predecessor_serial : alias->receiver->serial;
++        exact = alias->registration_only ? image_alias_sample_receiver_locked(alias->receiver_logical, alias) :
++            destination && destination->t.serial == expected_serial;
++        if (exact) exact = image_alias_guest_mapping_current(alias->result.addr, alias->guest_bytes,
++                                                             alias->receiver_mapping, alias->mapping_count);
++    }
+     if (exact && alias->target_hold)
+         exact = destination->pub.image == alias->result.image && !vk_mem_image_hold_retired(alias->target_hold);
+     if (exact && alias->predecessor)
+@@ -8594,8 +8678,9 @@
+     RcVmaRequest request = {.producer = RC_BUDGET_TEXTURE, .required = 1, .dependency = dependency};
+     VmaAllocationCreateInfo preferred = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE}, placement;
+     RcAdmissionVector image_peak = {0}, stage_peak;
++    const int create_image = !alias->raw_output && !alias->target_hold;
+     VkResult result = VK_SUCCESS;
+-    if (!alias->target_hold) {
++    if (create_image) {
+         result = resource_core_vma_image_peak(&request, &image, &preferred, &placement, &image_peak);
+         if (result != VK_SUCCESS) return result;
+     }
+@@ -8618,7 +8703,7 @@
+     }
+     request.dependency = NULL;
+     request.peak_ticket = &peak;
+-    if (!alias->target_hold) {
++    if (create_image) {
+         VmaAllocationInfo actual;
+         result = resource_core_vma_create_image(&request, vk_ctx()->vma, &image, &placement, &alias->result.image,
+                                                 &alias->allocation, &actual, NULL);
+@@ -8702,6 +8787,18 @@
+     }
+     return texture_alias_compose(sources, source_count, alias->workspace, alias->result.addr, alias->guest_bytes,
+             alias->demands, alias->demand_count, alias->slices, alias->fragment_count);
++}
++
++int vk_texture_alias_buffer_source(VkTextureAliasRead *alias, VkBuffer *buffer, VkDeviceSize *offset) {
++    if (!alias || !alias->raw_output || !buffer || !offset || !vk_texture_alias_read_current(alias) ||
++        vmaInvalidateAllocation(vk_ctx()->vma, alias->staging.allocation, 0, alias->upload_offset) != VK_SUCCESS ||
++        !image_alias_compose_guest(alias)) return 0;
++    memcpy(alias->staging.map + alias->upload_offset, alias->workspace, alias->guest_bytes);
++    if (vmaFlushAllocation(vk_ctx()->vma, alias->staging.allocation, alias->upload_offset, alias->guest_bytes) != VK_SUCCESS ||
++        !vk_texture_alias_read_current(alias)) return 0;
++    *buffer = alias->staging.buffer;
++    *offset = alias->upload_offset;
++    return 1;
+ }
+ 
+ const VkTexImage *vk_texture_alias_read_upload(VkTextureAliasRead *alias, VkCommandBuffer cb, uint64_t fence) {
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -884,6 +884,12 @@
+ } VkTextureAliasFailure;
+ int vk_texture_alias_read_capture(const tex_t *, VkTextureAliasRead **, VkTexImage *, VkTextureAliasFailure *);
+ int vk_texture_alias_read_current(VkTextureAliasRead *);
++// A winning image producer can supply a B2B source. OK with no receipt keeps the selected raw buffer.
++RcRegistryResult vk_texture_alias_buffer_capture(const VkMemSpan *, uint64_t address, uint64_t size,
++    VkTextureAliasRead **, VkTextureAliasFailure *);
++// Only after the prefix containing vk_texture_alias_read_record actually completed.
++int vk_texture_alias_buffer_source(VkTextureAliasRead *, VkBuffer *, VkDeviceSize *);
++
+ struct RcVmaDependency;
+ VkResult vk_texture_alias_read_allocate(VkTextureAliasRead *, struct RcVmaDependency *);
+ void vk_texture_alias_read_record(VkTextureAliasRead *, VkCommandBuffer, uint64_t);

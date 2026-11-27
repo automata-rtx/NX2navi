@@ -1,0 +1,7 @@
+resource-core-hybrid-kokiri-target-output-template/check.c	files/b9/b9cfabea58149318d6946e5cbfd8ac4f9d54b2bd4935d04c71542346802a5c02.c
+resource-core-hybrid-kokiri-target-output-template/check.ps1	files/ab/ab92e4602d8d1a4c214fa4ea5a24266d373968df5f4b8a42fc63ab05ce508f83.ps1
+resource-core-hybrid-kokiri-target-output-template/lane/runtime/resource_command_effects.c	files/22/22dab096d7aea8452aa5deea43c5eb42b153313c790579f0cb0a190e573d7261.c
+resource-core-hybrid-kokiri-target-output-template/lane/runtime/vk_exec_draw.c	files/37/3767590a05c990077d922afd7d696954141f9309770306e2a025733e6f5b29c7.c
+resource-core-hybrid-kokiri-target-output-template/lane/runtime/vk_memory.c	files/21/21d6cea602725702bea072dc5e1678ca162f183ea6c74267e31156a543fed253.c
+resource-core-hybrid-kokiri-target-output-template/lane/runtime/vk_native_effects.h	files/98/980a08912fcdc40fdd685fec87e950b872749624422eaf7f6772b8b6e19dd7e6.h
+resource-core-hybrid-kokiri-target-output-template/projection-under-test.inc	files/24/24a308a1cbf94aae3a72d0e6aa6fff4cc48ab12bd0340cd34afbcaf7e00f5127.inc

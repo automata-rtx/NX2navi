@@ -1,0 +1,487 @@
+diff --git a/runtime/vk_exec_draw.c b/runtime/vk_exec_draw.c
+index 459e9e7..cbe6c83 100644
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -173,6 +173,13 @@ typedef struct {
+     GraphicsUboFragment fragments[GRAPHICS_UBO_FRAGMENT_LIMIT];
+     VkUsnapLease gaps[GRAPHICS_UBO_FRAGMENT_LIMIT + 1];
+ } GraphicsUboMerge;
++
++typedef struct {
++    uint32_t count;
++    GraphicsUboMerge *entries;
++    RcBudgetTicket budget;
++} UboMergePlan;
++
+ typedef struct {
+     VkDeviceSize alignment, bytes, offsets[GRAPHICS_PAYLOAD_SLOTS];
+     uint32_t slots;
+@@ -194,7 +201,8 @@ struct VkExecBufferScratchReceipt {
+     uint64_t program_serial;
+     uint32_t opcode, indirect_offset;
+     float support_input[3];
+-    int exposed, support_ready;
++    int exposed, support_ready, ubo_materialized;
++    UboMergePlan ubo;
+ };
+ 
+ struct VkExecGraphicsScratch {
+@@ -222,6 +230,9 @@ static GraphicsUboMerge *graphics_ubo_merge_find(VkExecGraphicsScratch *, unsign
+ static int graphics_ubo_merge_current(const VkExec *, const GraphicsUboMerge *);
+ static void graphics_ubo_merge_release(GraphicsUboMerge *);
+ static void graphics_ubo_merges_release(VkExecGraphicsScratch *);
++static void ubo_merges_release(UboMergePlan *);
++static int ubo_merges_initialize(VkExec *, const UboMergePlan *, uint8_t *map);
++static int ubo_merges_record_native(VkExec *, const UboMergePlan *, VkBuffer, VkDeviceSize, int *recorded);
+ static int graphics_ubo_merge_record_native(VkExec *, VkExecGraphicsScratch *);
+ static struct { uint64_t ubo_max, ubo_align, sbo_max, sbo_align; } LIM;
+ static void limits_init(void);
+@@ -1231,6 +1242,7 @@ static void buffer_scratch_cancel(VkExecBufferScratchReceipt **scratch_receipt)
+         if (!borrowed) scratch_return_chunk(vk_ctx()->vma, &receipt->chunk);
+         else if (borrowed->used == receipt->start + receipt->demand.bytes) borrowed->used = receipt->prior;
+     }
++    ubo_merges_release(&receipt->ubo);
+     RcBudgetTicket host = receipt->host;
+     if (resource_core_budget_retire(&host) != RC_ADMISSION_OK)
+         rt_fatal("vk: compute scratch lost its retained host charge");
+@@ -2626,35 +2638,45 @@ static int graphics_payload_demand(const VkPipeInfo *info, VkDeviceSize alignmen
+     return graphics_payload_demand_at(info, alignment, c0_enabled, 0, out);
+ }
+ 
+-static GraphicsUboMerge *graphics_ubo_merge_find(VkExecGraphicsScratch *grant, unsigned stage,
++static GraphicsUboMerge *ubo_merge_find(GraphicsUboMerge *entries, uint32_t count, unsigned stage,
+                                                    unsigned slot, uint64_t address, uint64_t bytes) {
+-    if (!grant || !grant->ubo_merges) return NULL;
+-    for (uint32_t i = 0; i < grant->ubo_merge_count; ++i) {
+-        GraphicsUboMerge *merge = &grant->ubo_merges[i];
++    for (uint32_t i = 0; i < count; ++i) {
++        GraphicsUboMerge *merge = &entries[i];
+         if (merge->stage == stage && merge->slot == slot && merge->address == address && merge->bytes == bytes)
+             return merge;
+     }
+     return NULL;
+ }
+ 
++static GraphicsUboMerge *graphics_ubo_merge_find(VkExecGraphicsScratch *grant, unsigned stage,
++                                                  unsigned slot, uint64_t addr, uint64_t size) {
++    return grant ? ubo_merge_find(grant->ubo_merges, grant->ubo_merge_count, stage, slot, addr, size) : NULL;
++}
++
+ static void graphics_ubo_merge_release(GraphicsUboMerge *merge) {
+     if (!merge) return;
+     vk_mem_span_capture_release(&merge->hold);
+     memset(merge, 0, sizeof *merge);
+ }
+ 
++static void ubo_merges_release(UboMergePlan *plan) {
++    for (uint32_t i = 0; i < plan->count; ++i) graphics_ubo_merge_release(&plan->entries[i]);
++    RcBudgetTicket metadata = plan->budget;
++    if (metadata.token.ledger && resource_core_budget_retire(&metadata) != RC_ADMISSION_OK)
++        rt_fatal("vk: UBO merge metadata ticket lost before retirement");
++    free(plan->entries);
++    *plan = (UboMergePlan){0};
++    if (metadata.token.ledger && resource_core_budget_destroyed(&metadata) != RC_ADMISSION_OK)
++        rt_fatal("vk: UBO merge metadata ticket lost after destruction");
++}
++
+ static void graphics_ubo_merges_release(VkExecGraphicsScratch *grant) {
+     if (!grant) return;
+-    for (uint32_t i = 0; i < grant->ubo_merge_count; ++i) graphics_ubo_merge_release(&grant->ubo_merges[i]);
+-    RcBudgetTicket metadata = grant->merge_budget;
+-    if (metadata.token.ledger && resource_core_budget_retire(&metadata) != RC_ADMISSION_OK)
+-        rt_fatal("vk: graphics UBO merge metadata ticket lost before retirement");
+-    free(grant->ubo_merges);
+-    grant->ubo_merges = NULL;
++    UboMergePlan plan = {grant->ubo_merge_count, grant->ubo_merges, grant->merge_budget};
++    ubo_merges_release(&plan);
+     grant->ubo_merge_count = 0;
+-    memset(&grant->merge_budget, 0, sizeof grant->merge_budget);
+-    if (metadata.token.ledger && resource_core_budget_destroyed(&metadata) != RC_ADMISSION_OK)
+-        rt_fatal("vk: graphics UBO merge metadata ticket lost after destruction");
++    grant->ubo_merges = NULL;
++    grant->merge_budget = (RcBudgetTicket){0};
+ }
+ 
+ static RcRegistryResult graphics_ubo_fragments_collect(const VkExec *ex, const GraphicsUboMerge *merge,
+@@ -2836,13 +2858,13 @@ static int graphics_ubo_merge_current(const VkExec *ex, const GraphicsUboMerge *
+         vk_mem_span_capture_current(merge->hold, &merge->span);
+ }
+ 
+-static int graphics_ubo_merge_plan(VkExec *ex, const VkPipeInfo *info, VkExecGraphicsScratch *plan,
+-                                   RcVmaDependency *dependency) {
++static int ubo_merge_plan(VkExec *ex, const VkPipeInfo *info, uint64_t ordinal, GraphicsPayloadDemand *demand,
++                          UboMergePlan *plan, RcVmaDependency *dependency) {
+     if (!__atomic_load_n(&LIM.ubo_max, __ATOMIC_ACQUIRE)) limits_init();
+     if (!ex || !info || !plan || !LIM.ubo_max) return 1;
+     const RcRegistryPosition read = vk_exec_resource_position();
+     if (!rc_registry_position_valid(read) || read.scene != ex->fence ||
+-        plan->ordinal > UINT64_MAX / 2 || read.ordinal != plan->ordinal * 2) return 1;
++        ordinal > UINT64_MAX / 2 || read.ordinal != ordinal * 2) return 1;
+     for (uint32_t i = 0; i < info->n_bindings; ++i) {
+         const VkPipeBinding *binding = &info->bindings[i];
+         if (binding->kind != GFX_RES_UBO || !binding->res || binding->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) continue;
+@@ -2851,7 +2873,7 @@ static int graphics_ubo_merge_plan(VkExec *ex, const VkPipeInfo *info, VkExecGra
+         const unsigned count = binding->count ? binding->count : 1;
+         for (unsigned j = 0; j < count; ++j) {
+             const unsigned slot = first + j;
+-            if (slot < 3 || slot - 3 >= 18 || stage >= 8 || plan->ubo_merge_count == GRAPHICS_UBO_MERGE_LIMIT) continue;
++            if (slot < 3 || slot - 3 >= 18 || stage >= 8 || plan->count == GRAPHICS_UBO_MERGE_LIMIT) continue;
+             const p_bind_buf *source = &ex->ubo[stage][slot - 3];
+             uint64_t bytes = source->size < LIM.ubo_max ? source->size : LIM.ubo_max;
+             if (!source->addr || !bytes || bytes > UINT64_MAX - source->addr) continue;
+@@ -2859,11 +2881,11 @@ static int graphics_ubo_merge_plan(VkExec *ex, const VkPipeInfo *info, VkExecGra
+             VkUsnapLease whole;
+             VkUsnapResolveResult status = vk_usnap_resolve_at(source->addr, bytes, LIM.ubo_align, read, &desc, &whole);
+             if (status != VK_USNAP_RESOLVE_ORDERED_PRODUCER && status != VK_USNAP_RESOLVE_SOURCE_ADVANCED) continue;
+-            if (!plan->ubo_merges) {
++            if (!plan->entries) {
+                 RcAdmissionVector metadata_cost = {0};
+                 metadata_cost.amount[RC_BUDGET_RAM] = sizeof(GraphicsUboMerge) * GRAPHICS_UBO_MERGE_LIMIT;
+                 metadata_cost.amount[RC_BUDGET_COMMIT] = metadata_cost.amount[RC_BUDGET_RAM];
+-                if (resource_core_budget_reserve(RC_BUDGET_BUFFER, 1, &metadata_cost, &plan->merge_budget) != RC_ADMISSION_OK) {
++                if (resource_core_budget_reserve(RC_BUDGET_BUFFER, 1, &metadata_cost, &plan->budget) != RC_ADMISSION_OK) {
+                     if (dependency) {
+                         resource_core_budget_readiness(1, &dependency->before);
+                         dependency->peak = metadata_cost;
+@@ -2871,15 +2893,15 @@ static int graphics_ubo_merge_plan(VkExec *ex, const VkPipeInfo *info, VkExecGra
+                     }
+                     return 0;
+                 }
+-                plan->ubo_merges = calloc(GRAPHICS_UBO_MERGE_LIMIT, sizeof *plan->ubo_merges);
+-                if (!plan->ubo_merges || resource_core_budget_materialize(&plan->merge_budget, &metadata_cost) != RC_ADMISSION_OK) {
+-                    free(plan->ubo_merges);
+-                    plan->ubo_merges = NULL;
+-                    resource_core_budget_cancel(&plan->merge_budget);
++                plan->entries = calloc(GRAPHICS_UBO_MERGE_LIMIT, sizeof *plan->entries);
++                if (!plan->entries || resource_core_budget_materialize(&plan->budget, &metadata_cost) != RC_ADMISSION_OK) {
++                    free(plan->entries);
++                    plan->entries = NULL;
++                    resource_core_budget_cancel(&plan->budget);
+                     continue;
+                 }
+             }
+-            GraphicsUboMerge *merge = &plan->ubo_merges[plan->ubo_merge_count];
++            GraphicsUboMerge *merge = &plan->entries[plan->count];
+             VkMemSpan span = {0};
+             VkMemSpanCapture *hold = NULL;
+             if (vk_mem_span_native_input(source->addr, bytes, 0, &span, &hold) != RC_REGISTRY_OK ||
+@@ -2920,19 +2942,29 @@ static int graphics_ubo_merge_plan(VkExec *ex, const VkPipeInfo *info, VkExecGra
+                 }
+             }
+             VkDeviceSize offset, padded;
+-            if (valid && (!graphics_payload_align(plan->demand.bytes, plan->demand.alignment, &offset) ||
+-                !graphics_payload_align(bytes, plan->demand.alignment, &padded) || padded > UINT64_MAX - offset)) valid = 0;
++            if (valid && (!graphics_payload_align(demand->bytes, demand->alignment, &offset) ||
++                !graphics_payload_align(bytes, demand->alignment, &padded) || padded > UINT64_MAX - offset)) valid = 0;
+             if (valid) valid = graphics_ubo_merge_current(ex, merge);
+             if (!valid) { graphics_ubo_merge_release(merge); continue; }
+             merge->offset = offset;
+-            plan->demand.bytes = offset + padded;
+-            plan->ubo_merge_count++;
++            demand->bytes = offset + padded;
++            plan->count++;
+         }
+     }
+-    if (!plan->ubo_merge_count && plan->ubo_merges) graphics_ubo_merges_release(plan);
++    if (!plan->count && plan->entries) ubo_merges_release(plan);
+     return 1;
+ }
+ 
++static int graphics_ubo_merge_plan(VkExec *ex, const VkPipeInfo *info, VkExecGraphicsScratch *scratch,
++                                   RcVmaDependency *dependency) {
++    UboMergePlan plan = {0};
++    int ready = ubo_merge_plan(ex, info, scratch->ordinal, &scratch->demand, &plan, dependency);
++    scratch->ubo_merge_count = plan.count;
++    scratch->ubo_merges = plan.entries;
++    scratch->merge_budget = plan.budget;
++    return ready;
++}
++
+ static int graphics_payload_fit(const GraphicsPayloadDemand *demand, const Chunk *chunk, VkDeviceSize *start) {
+     VkDeviceSize aligned;
+     if (!graphics_payload_align(chunk->used, demand->alignment, &aligned) || aligned > chunk->size ||
+@@ -3193,6 +3225,18 @@ static void uniform_input_refused(VkExec *ex, int required, VkUsnapResolveResult
+     vk_exec_required_graphics_unavailable(ex, 0, "required uniform input has no usable capture or native provider");
+ }
+ 
++static int compute_ubo_merges_current(const VkExec *ex, const VkExecBufferScratchReceipt *receipt) {
++    if (!receipt) return 1;
++    for (uint32_t i = 0; i < receipt->ubo.count; ++i) {
++        const GraphicsUboMerge *merge = &receipt->ubo.entries[i];
++        const p_bind_buf *binding = &ex->ubo[NVN_STAGE_CS][merge->slot - 3];
++        uint64_t size = binding->size < LIM.ubo_max ? binding->size : LIM.ubo_max;
++        if (binding->addr != merge->address || size != merge->bytes ||
++            !graphics_ubo_merge_current(ex, merge)) return 0;
++    }
++    return 1;
++}
++
+ static int uniform_buffer_descriptor(VkExec *ex, unsigned stage, unsigned slot, uint64_t addr, uint64_t size, uint64_t alignment,
+                                      int required, int use, VkDescriptorBufferInfo *out, const uint8_t **bytes) {
+     DrawCtx *const cx = ex->dc;
+@@ -3206,6 +3250,24 @@ static int uniform_buffer_descriptor(VkExec *ex, unsigned stage, unsigned slot,
+         uniform_input_refused(ex, required, VK_USNAP_RESOLVE_UNAVAILABLE);
+         return 0;
+     }
++    if (stage == NVN_STAGE_CS && use == VK_MUSE_UBO) {
++        VkExecBufferScratchReceipt *receipt = buffer_scratch_recording(ex);
++        GraphicsUboMerge *merge = receipt ? ubo_merge_find(receipt->ubo.entries, receipt->ubo.count,
++                                                           stage, slot, addr, size) : NULL;
++        if (merge) {
++            cx->pb_spoiled = 1;
++            VkDeviceSize offset = receipt->start + merge->offset;
++            if (offset % alignment || !receipt->ubo_materialized || !graphics_ubo_merge_current(ex, merge)) {
++                uniform_input_refused(ex, required, VK_USNAP_RESOLVE_MAPPING_STALE);
++                return 0;
++            }
++            buffer_scratch_expose(ex, receipt);
++            *out = (VkDescriptorBufferInfo){receipt->chunk.buf, offset, merge->bytes};
++            if (bytes && !merge->native_count) *bytes = receipt->chunk.map + offset;
++            count_use(cx, VK_MCLS_SCRATCH, use, size);
++            return 1;
++        }
++    }
+     RcRegistryPosition read = vk_exec_resource_position();
+     VkUsnapLease lease;
+     VkDescriptorBufferInfo captured;
+@@ -3545,6 +3607,20 @@ static int effect_capture_uniform(EffectInputCapture *capture,int slot) {
+         const p_bind_buf *b=&ex->ubo[capture->stage][slot-3];
+         uint64_t n=b->size<LIM.ubo_max?b->size:LIM.ubo_max;
+         if(!b->addr || !n) return 0;
++        if (capture->stage == NVN_STAGE_CS && capture->buffer_scratch) {
++            VkExecBufferScratchReceipt *scratch = capture->buffer_scratch;
++            GraphicsUboMerge *merge = ubo_merge_find(scratch->ubo.entries, scratch->ubo.count, NVN_STAGE_CS,
++                                                      (unsigned)slot, b->addr, n);
++            if (merge) {
++                if (merge->native_count || rc_registry_position_compare(merge->read, capture->read_position) ||
++                    !graphics_ubo_merge_current(ex, merge)) return 0;
++                capture->merged[slot] = merge;
++                capture->uniform[slot] = (VkDescriptorBufferInfo){scratch->chunk.buf, scratch->start + merge->offset, n};
++                capture->uniform_bytes[slot] = scratch->chunk.map + capture->uniform[slot].offset;
++                capture->uniforms |= 1u << slot;
++                return 1;
++            }
++        }
+         VkExecGraphicsScratch *owner = graphics_payload_current ? graphics_payload_current : graphics_payload_bound;
+         GraphicsUboMerge *merge = graphics_ubo_merge_find(owner, (unsigned)capture->stage, (unsigned)slot, b->addr, n);
+         if (merge) {
+@@ -3572,8 +3648,8 @@ static int effect_capture_uniform(EffectInputCapture *capture,int slot) {
+ static int effect_input_current(const EffectInputCapture *capture) {
+     for (uint32_t bits = capture->uniforms; bits; bits &= bits - 1) {
+         unsigned slot = (unsigned)__builtin_ctz(bits);
+-        if (capture->merged[slot] &&
+-            (!capture->merged_owner[slot] || !graphics_ubo_merge_current(capture->ex, capture->merged[slot]))) return 0;
++        if (capture->merged[slot] && ((capture->stage != NVN_STAGE_CS && !capture->merged_owner[slot]) ||
++            !graphics_ubo_merge_current(capture->ex, capture->merged[slot]))) return 0;
+     }
+     for (uint32_t bits = capture->leased; bits; bits &= bits - 1)
+         if (!vk_usnap_lease_valid_at(&capture->lease[(unsigned)__builtin_ctz(bits)],capture->read_position)) return 0;
+@@ -4683,6 +4759,8 @@ static const GfxShader *effect_selected_shader(VkExec *ex,int st) {
+ static int effect_uniform_descriptor(VkExec *ex,int st,int slot,VkDescriptorBufferInfo *out) {
+     EffectInputCapture *c=effect_active_capture(ex,st);
+     if(!c || slot<0 || slot>=32 || !(c->uniforms&(1u<<slot))) return 0;
++    // A compute merge is exposed by the live descriptor path after recording its native fragments.
++    if (st == NVN_STAGE_CS && c->merged[slot]) return 0;
+     if ((c->leased & (1u << slot)) && !vk_usnap_lease_valid_at(&c->lease[slot], vk_exec_resource_position())) {
+         uniform_input_refused(ex, 1, VK_USNAP_RESOLVE_MAPPING_STALE);
+         *out = (VkDescriptorBufferInfo){0};
+@@ -16706,9 +16784,29 @@ static void dispatch_log_compute(VkExec *ex, const p_dispatch *d, const GfxShade
+ }
+ 
+ 
++static int dispatch_materialize_ubo_merges(VkExec *ex, const VkPipeInfo *info) {
++    VkExecBufferScratchReceipt *scratch = buffer_scratch_recording(ex);
++    if (!scratch || !scratch->ubo.count) return 1;
++    if (scratch->info != info || !compute_ubo_merges_current(ex, scratch)) return 0;
++    if (scratch->ubo_materialized) return 1;
++    int copied = 0;
++    if (!ubo_merges_record_native(ex, &scratch->ubo, scratch->chunk.buf, scratch->start, &copied)) return 0;
++    if (copied) {
++        buffer_scratch_expose(ex, scratch);
++        ex->recorded++;
++    }
++    scratch->ubo_materialized = 1;
++    return 1;
++}
++
+ static int dispatch_bind_selected_resources(VkExec *ex, uint32_t opcode, const GfxShader *shader,
+                                               const VkPipeInfo *info) {
+     VkExecDispatch *dispatch = dispatch_current;
++    if (dispatch && !dispatch_materialize_ubo_merges(ex, info)) {
++        if (!vk_sync_stopping() && !vk_device_is_lost() && !vk_exec_recording_failed())
++            vk_exec_required_graphics_unavailable(ex, opcode, "retained compute uniform fragments changed");
++        return 0;
++    }
+     VkExecPoolGrant *local_pool = NULL;
+     if (!dispatch) {
+         VkExecGraphicsResult ready = VK_EXEC_GRAPHICS_READY;
+@@ -17140,8 +17238,7 @@ VkExecBufferScratchResult vk_exec_draw_buffer_scratch_prepare(VkExec *ex, VkExec
+     *wait = (VkExecBufferScratchWait){0};
+     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_SCRATCH_STOPPED;
+     uint32_t opcode = dispatch->opcode;
+-    if ((opcode != OP_DISPATCH && opcode != OP_DISPATCH_IND) || !dispatch->selection ||
+-        (opcode == OP_DISPATCH_IND && !dispatch->indirect_native) || !buffer_scratch_fixed_dispatch(dispatch->info))
++    if ((opcode != OP_DISPATCH && opcode != OP_DISPATCH_IND) || !dispatch->selection || !dispatch->info)
+         return VK_EXEC_SCRATCH_PASS;
+     if (dispatch->scratch || !dispatch_read_current(ex, dispatch) ||
+         !selected_storage_writers_current(ex, dispatch->selection->selected_writers, dispatch->info, dispatch->read_position))
+@@ -17152,7 +17249,19 @@ VkExecBufferScratchResult vk_exec_draw_buffer_scratch_prepare(VkExec *ex, VkExec
+         .shader = dispatch->shader, .program = ex->prog, .program_serial = ex->prog->serial,
+         .payload = dispatch->payload, .opcode = opcode};
+     if (!graphics_payload_demand_at(dispatch->info, vk_ctx()->props.limits.minUniformBufferOffsetAlignment,
+-                                    c0_on(), NVN_STAGE_CS, &plan.demand) || !plan.demand.bytes)
++                                    c0_on(), NVN_STAGE_CS, &plan.demand)) return VK_EXEC_SCRATCH_PASS;
++
++    RcVmaDependency merge_wait = {0};
++    if (!ubo_merge_plan(ex, dispatch->info, ex->resource_op, &plan.demand, &plan.ubo, &merge_wait)) {
++        ubo_merges_release(&plan.ubo);
++        if (!merge_wait.selected) return VK_EXEC_SCRATCH_UNAVAILABLE;
++        wait->host_before = merge_wait.before;
++        wait->host_peak = merge_wait.peak;
++        wait->host_only = 1;
++        return VK_EXEC_SCRATCH_NEED_CAPACITY;
++    }
++    if (!plan.ubo.count && (!plan.demand.bytes ||
++        (opcode == OP_DISPATCH_IND && !dispatch->indirect_native) || !buffer_scratch_fixed_dispatch(dispatch->info)))
+         return VK_EXEC_SCRATCH_PASS;
+ 
+     VkResult result = buffer_scratch_allocate(ex, &plan, wait);
+@@ -17161,6 +17270,7 @@ VkExecBufferScratchResult vk_exec_draw_buffer_scratch_prepare(VkExec *ex, VkExec
+             resource_core_vma_destroy_buffer(vk_ctx()->vma, plan.chunk.buf, plan.chunk.alloc);
+         if (plan.host.token.ledger && resource_core_budget_cancel(&plan.host) != RC_ADMISSION_OK)
+             rt_fatal("vk: compute scratch lost its reserved host charge");
++        ubo_merges_release(&plan.ubo);
+         vk_device_lost_check(result, "preparing compute buffer scratch");
+         if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_SCRATCH_STOPPED;
+         return result == VK_NOT_READY ? VK_EXEC_SCRATCH_NEED_CAPACITY : VK_EXEC_SCRATCH_UNAVAILABLE;
+@@ -17170,6 +17280,7 @@ VkExecBufferScratchResult vk_exec_draw_buffer_scratch_prepare(VkExec *ex, VkExec
+         if (!plan.borrowed) scratch_return_chunk(vk_ctx()->vma, &plan.chunk);
+         if (resource_core_budget_cancel(&plan.host) != RC_ADMISSION_OK)
+             rt_fatal("vk: compute scratch lost its reserved metadata charge");
++        ubo_merges_release(&plan.ubo);
+         return VK_EXEC_SCRATCH_UNAVAILABLE;
+     }
+     if (!rc_admission_accounted(resource_core_budget_materialize(&plan.host, &wait->host_peak)))
+@@ -17179,7 +17290,11 @@ VkExecBufferScratchResult vk_exec_draw_buffer_scratch_prepare(VkExec *ex, VkExec
+     *receipt = plan;
+     dispatch->scratch = receipt;
+     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_SCRATCH_STOPPED;
+-    if (!dispatch_read_current(ex, dispatch)) return VK_EXEC_SCRATCH_INVALIDATED;
++    if (!dispatch_read_current(ex, dispatch) || !compute_ubo_merges_current(ex, receipt) ||
++        !ubo_merges_initialize(ex, &receipt->ubo, receipt->chunk.map + receipt->start)) {
++        buffer_scratch_cancel(&dispatch->scratch);
++        return VK_EXEC_SCRATCH_INVALIDATED;
++    }
+ 
+     VkDescriptorBufferInfo c0;
+     uint8_t *bank = buffer_scratch_view(receipt, NVN_STAGE_CS, &c0);
+@@ -17250,7 +17365,8 @@ VkExecGraphicsResult vk_exec_dispatch_prepare_native_inputs(VkExec *ex, VkExecDi
+ 
+ void vk_exec_dispatch_validate(const VkExec *ex, VkExecDispatch *dispatch, uint32_t opcode, const void *payload) {
+     if (!dispatch_inputs_match(ex, dispatch, opcode, payload) || !dispatch->selection || !dispatch->info ||
+-        !dispatch_device_pointers_current(dispatch->selection) || !rc_registry_position_valid(dispatch->read_position) || dispatch->read_position.scene != ex->fence ||
++        !dispatch_device_pointers_current(dispatch->selection) || !compute_ubo_merges_current(ex, dispatch->scratch) ||
++        !rc_registry_position_valid(dispatch->read_position) || dispatch->read_position.scene != ex->fence ||
+         dispatch->read_position.ordinal != (ex->resource_next + 1) * 2 ||
+         (!shader_skipped(dispatch->shader) && (!dispatch->info->pool || pool_on()) &&
+          (!draw_descriptor_grant_current(ex, dispatch->info, &dispatch->descriptors, dispatch->read_position.ordinal / 2) ||
+@@ -18345,15 +18461,9 @@ static void graphics_slab_adopt(CbRes *r, UpdateSlab *slab) {
+     plat_mutex_unlock(&spare_lock);
+ }
+ 
+-static int graphics_payload_initialize(VkExec *ex, VkExecGraphicsScratch *plan, uint32_t base_instance) {
+-    UpdateSlab *slab = plan->slab;
+-    uint8_t *map = slab->chunk.map + plan->start;
+-    const uint32_t dim[3] = {0};
+-    for (unsigned st = 0; st < GRAPHICS_PAYLOAD_SUPPORT; st++)
+-        if (plan->demand.slots & (1u << st))
+-            vk_c0_fill(map + plan->demand.offsets[st], (int)st, ex->ssbo[st], ex->ubo[st], dim, base_instance);
+-    for (uint32_t m = 0; m < plan->ubo_merge_count; ++m) {
+-        GraphicsUboMerge *merge = &plan->ubo_merges[m];
++static int ubo_merges_initialize(VkExec *ex, const UboMergePlan *plan, uint8_t *map) {
++    for (uint32_t m = 0; m < plan->count; ++m) {
++        GraphicsUboMerge *merge = &plan->entries[m];
+         if (!graphics_ubo_merge_current(ex, merge)) return 0;
+         const uint8_t *snapshot = vk_usnap_map();
+         if (!snapshot) return 0;
+@@ -18389,26 +18499,37 @@ static int graphics_payload_initialize(VkExec *ex, VkExecGraphicsScratch *plan,
+     return 1;
+ }
+ 
+-static int graphics_ubo_merge_record_native(VkExec *ex, VkExecGraphicsScratch *grant) {
+-    if (!grant || !grant->ubo_merge_count || grant->native_materialized) return 1;
++static int graphics_payload_initialize(VkExec *ex, VkExecGraphicsScratch *plan, uint32_t base_instance) {
++    UpdateSlab *slab = plan->slab;
++    uint8_t *map = slab->chunk.map + plan->start;
++    const uint32_t dim[3] = {0};
++    for (unsigned st = 0; st < GRAPHICS_PAYLOAD_SUPPORT; st++)
++        if (plan->demand.slots & (1u << st))
++            vk_c0_fill(map + plan->demand.offsets[st], (int)st, ex->ssbo[st], ex->ubo[st], dim, base_instance);
++    const UboMergePlan ubo = {.count = plan->ubo_merge_count, .entries = plan->ubo_merges};
++    return ubo_merges_initialize(ex, &ubo, map);
++}
++
++static int ubo_merges_record_native(VkExec *ex, const UboMergePlan *plan, VkBuffer buffer, VkDeviceSize start,
++                                    int *recorded) {
+     uint32_t copies = 0;
+-    for (uint32_t m = 0; m < grant->ubo_merge_count; ++m) {
+-        const GraphicsUboMerge *merge = &grant->ubo_merges[m];
++    for (uint32_t m = 0; m < plan->count; ++m) {
++        const GraphicsUboMerge *merge = &plan->entries[m];
+         if (!merge->native_count) continue;
+         if (!graphics_ubo_merge_current(ex, merge) || !merge->span.buffer ||
+-            merge->span.buffer == grant->slab->chunk.buf) return 0;
++            merge->span.buffer == buffer) return 0;
+         for (uint32_t f = 0; f < merge->fragment_count; ++f) {
+             const GraphicsUboFragment *fragment = &merge->fragments[f];
+-            VkDeviceSize destination = grant->start + merge->offset + fragment->offset;
++            VkDeviceSize destination = start + merge->offset + fragment->offset;
+             if (!fragment->native_copy) continue;
+             if ((fragment->source_offset | destination | fragment->bytes) & 3u) return 0;
+             copies++;
+         }
+     }
+-    if (!copies) { grant->native_materialized = 1; return 1; }
++    if (!copies) return 1;
+     if (ex->in_pass || !ex->cb || vk_exec_recording_failed() || vk_device_is_lost() || vk_sync_stopping()) return 0;
+-    for (uint32_t m = 0; m < grant->ubo_merge_count; ++m) {
+-        GraphicsUboMerge *merge = &grant->ubo_merges[m];
++    for (uint32_t m = 0; m < plan->count; ++m) {
++        GraphicsUboMerge *merge = &plan->entries[m];
+         if (!merge->native_count) continue;
+         if (!vk_mem_span_record_input(merge->hold, &merge->span) ||
+             !graphics_ubo_merge_current(ex, merge)) return 0;
+@@ -18420,21 +18541,28 @@ static int graphics_ubo_merge_record_native(VkExec *ex, VkExecGraphicsScratch *g
+         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+     vkCmdPipelineBarrier(ex->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 1, &before, 0, NULL, 0, NULL);
+-    for (uint32_t m = 0; m < grant->ubo_merge_count; ++m) {
+-        const GraphicsUboMerge *merge = &grant->ubo_merges[m];
++    for (uint32_t m = 0; m < plan->count; ++m) {
++        const GraphicsUboMerge *merge = &plan->entries[m];
+         for (uint32_t f = 0; f < merge->fragment_count; ++f) {
+             const GraphicsUboFragment *fragment = &merge->fragments[f];
+             if (!fragment->native_copy) continue;
+             VkBufferCopy region = {.srcOffset = fragment->source_offset,
+-                .dstOffset = grant->start + merge->offset + fragment->offset, .size = fragment->bytes};
+-            grant->exposed = 1; // The command now owns the scratch span through this scene's real retirement.
+-            vkCmdCopyBuffer(ex->cb, merge->span.buffer, grant->slab->chunk.buf, 1, &region);
++                .dstOffset = start + merge->offset + fragment->offset, .size = fragment->bytes};
++            *recorded = 1;
++            vkCmdCopyBuffer(ex->cb, merge->span.buffer, buffer, 1, &region);
+         }
+     }
+     VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT};
+     vkCmdPipelineBarrier(ex->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                          0, 1, &after, 0, NULL, 0, NULL);
++    return 1;
++}
++
++static int graphics_ubo_merge_record_native(VkExec *ex, VkExecGraphicsScratch *grant) {
++    if (!grant || !grant->ubo_merge_count || grant->native_materialized) return 1;
++    const UboMergePlan plan = {.count = grant->ubo_merge_count, .entries = grant->ubo_merges};
++    if (!ubo_merges_record_native(ex, &plan, grant->slab->chunk.buf, grant->start, &grant->exposed)) return 0;
+     grant->native_materialized = 1;
+     return 1;
+ }

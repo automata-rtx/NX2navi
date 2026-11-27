@@ -1,0 +1,175 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -3303,21 +3303,51 @@
+     VkGpaPrefixRequest request;
+ } GpaReadPreparation;
+ static _Thread_local GpaReadPreparation *gpa_read_preparation;
++typedef struct { uint32_t opcode, typed, ops; int scratch; } GpaProbeOperation;
++static _Thread_local GpaProbeOperation gpa_probe;
+ 
+ int vk_exec_request_gpa_prefix(VkExec *ex, RcRegistryWrite guard, RcRegistryPosition producer,
+                                RcRegistryPosition read, RcInterval source) {
+     GpaReadPreparation *prepare = gpa_read_preparation;
+-    if (!prepare || prepare->ex != ex || x_cur != ex || vk_exec_shared() || Q.drained != Q.out ||
+-        vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed() ||
+-        rc_registry_position_compare(read, vk_exec_resource_position()) || ex->resource_op != ex->resource_next ||
+-        !rc_registry_position_compare(read, prepare->attempted) ||
+-        ex->tonemap_extent.width || ex->hud_alpha_attachment || !vk_exec_effects_unrecorded(prepare->effect)) return 0;
++    const char *veto = NULL;
++    if (!prepare) veto = "no serial operation";
++    else if (prepare->ex != ex || x_cur != ex) veto = "different recorder";
++    else if (vk_exec_shared()) veto = "worker group";
++    else if (Q.drained != Q.out) veto = "earlier worker groups";
++    else if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) veto = "stopped";
++    else if (rc_registry_position_compare(read, vk_exec_resource_position())) veto = "different read position";
++    else if (ex->resource_op != ex->resource_next) veto = "following operations declared";
++    else if (!rc_registry_position_compare(read, prepare->attempted)) veto = "already retried";
++    else if (ex->tonemap_extent.width) veto = "reconstructed render target";
++    else if (ex->hud_alpha_attachment) veto = "HUD alpha target";
++    else if (!vk_exec_effects_unrecorded(prepare->effect)) veto = "current effect recorded";
++    if (veto) {
++        rt_log("probe GPA recorder: %s at %llu/%llu, current op %llu next %llu current recorder %d prepare %d "
++               "group chunk %d guest opcode %u step opcode %u ops %u scratch %d",
++               veto, (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++               (unsigned long long)ex->resource_op, (unsigned long long)ex->resource_next, x_cur == ex, prepare != NULL,
++               rw_chunk != NULL, gpa_probe.opcode, gpa_probe.typed, gpa_probe.ops, gpa_probe.scratch);
++        return 0;
++    }
+     for (uint32_t i = 0; i < ex->pass_ncolor && i < 8; ++i) {
+         const VkExecTarget *target = &ex->color[i];
+-        if (target->image && target->img && target->image != target->img->image) return 0;
++        if (target->image && target->img && target->image != target->img->image) {
++            rt_log("probe GPA recorder: alternate render target at %llu/%llu attachment %u format %u",
++                   (unsigned long long)read.scene, (unsigned long long)read.ordinal, i, (unsigned)target->format);
++            return 0;
++        }
+     }
+     VkGpaPrefixRequest request = {.guard = guard, .producer = producer, .read = read, .source = source};
+-    if (!vk_gpa_write_prefix_ready(&request)) return 0;
++    if (!vk_gpa_write_prefix_ready(&request)) {
++        rt_log("probe GPA recorder: producer unavailable at %llu/%llu for %llu/%llu writer %llu/%u",
++               (unsigned long long)producer.scene, (unsigned long long)producer.ordinal,
++               (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++               (unsigned long long)guard.id, guard.index);
++        return 0;
++    }
++    rt_log("probe GPA recorder: accepted %llu/%llu for %llu/%llu",
++           (unsigned long long)producer.scene, (unsigned long long)producer.ordinal,
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal);
+     prepare->registration = vk_texture_registration_publication();
+     prepare->request = request;
+     return 1;
+@@ -3636,6 +3666,8 @@
+             GpaReadPreparation *previous_gpa = gpa_read_preparation;
+             int may_park = !scratch_grant && (!step || (step->ops == 1 && step->opcode == h->op)) &&
+                 (h->op == OP_DRAW || h->op == OP_DRAW_IDX || h->op == OP_DRAW_IDX_IND);
++            GpaProbeOperation previous_probe = gpa_probe;
++            gpa_probe = (GpaProbeOperation){h->op, step ? step->opcode : 0, step ? step->ops : 0, !!scratch_grant};
+             gpa_read_preparation = may_park ? &gpa_prepare : NULL;
+             if (exact_dispatch == VK_EXEC_DISPATCH_NOOP) {
+                 RWT_CHAIN(work_operation, RWT_REGION_OP_COMPUTE);
+@@ -3659,6 +3691,7 @@
+             } else if (step) exec_step_run(ex, &plan, step);
+             else op_one(ex, h);
+             gpa_read_preparation = previous_gpa;
++            gpa_probe = previous_probe;
+             if (gpa_prepare.request.guard.id && !vk_exec_effects_unrecorded(effect)) {
+                 rt_log("vk: an ordered GPA source request outlived its unrecorded operation");
+                 __atomic_store_n(&recording_failed, 1, __ATOMIC_RELEASE);
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -4559,6 +4559,28 @@
+     TextureSourceStamp cutoff = snapshot ? e->source_copy_stamp : observation.stamp;
+     uint8_t material_digest[32];
+     if (e->source_canonical && !snapshot) {
++        if (e->t.d.format == 0x87 && e->t.d.width == 1664 && e->t.d.height == 1280) {
++            const Tex *head = nvn_hm_get(&by_addr, &e->key.addr);
++            const MaterialCertificate *cert = &material_certificates[content_source_bucket(e->key.addr)];
++            int cert_key = cert->slot && !memcmp(&cert->source, &e->key, sizeof e->key) &&
++                !memcmp(&cert->intent, &e->material_intent, sizeof cert->intent);
++            const MaterialSlot *slot = cert_key ? &material_slots[cert->slot - 1] : NULL;
++            int cert_owner = slot && content_slot_matches(slot, e, NULL) && slot->material->id == cert->material_id;
++            rt_log("vk: ASTC snapshot trace eligible %d blocked %u mirrored %u gpu-only %d writable %u "
++                   "gpu-owned %u gpu-dirty %u bound %d fill %u flat %d superseded %u overwritten %u retiring %u "
++                   "gone %u skip %u released %u depth %u stencil %u span count %u mem %d pool flags %#x "
++                   "usage %#x by-address head %d next %d peer object %llu material %d provider %d "
++                   "certificate owner %d resident %d provider %d native format %u stamp %d stage %u deferred %d",
++                   content_image_eligible(e), e->source_blocked, e->pub.mirrored, nvn_gpu_only(e->key.addr),
++                   e->material_writable, e->pub.gpu_owned, e->gpu_dirty, e->bound_to != NULL, e->sfill,
++                   e->flat3d != NULL, e->superseded, e->overwritten, e->retiring, e->pub.gone, e->pub.skip,
++                   e->released, e->f.depth, e->f.stencil, e->source_count, e->t.mem != NULL,
++                   (unsigned)e->t.pool_flags, (unsigned)e->pub.usage, head != NULL && head != e,
++                   e->next_at != NULL, (unsigned long long)(head && head != e ? head->t.serial : 0),
++                   e->material != NULL, e->material && e->material->provider, cert_owner,
++                   cert_owner && slot->material->resident.image, cert_owner && slot->material->provider,
++                   (unsigned)e->pub.format, texture_source_stamp_valid(&cutoff), e->source_refusal, tex_deferred);
++        }
+         source_note_refusal(e, SOURCE_REFUSAL_SNAPSHOT_MISSING, RC_REGISTRY_UNSUPPORTED);
+         e->source_blocked=1;
+         return;
+@@ -7501,27 +7523,57 @@
+ }
+ 
+ int vk_texture_sample_wait_gpa_locked(VkExec *ex, int logical) {
+-    if (tex_deferred) return 0;
++    if (tex_deferred) {
++        rt_log("probe GPA selection: preexisting defer for slot %d", logical);
++        return 0;
++    }
+     const TextureRegistration *history;
+     int native;
+-    if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT) return 0;
++    int registration_state = texture_registration_resolve(logical, &history, &native);
++    if (registration_state != VK_TEXTURE_REGISTRATION_CURRENT) {
++        rt_log("probe GPA selection: registration state %d for slot %d native %d", registration_state, logical, native);
++        return 0;
++    }
+     const Tex *e = texture_source_entry_locked(native);
+-    if (!e || !tslots[native].registration || e->source_refusal != SOURCE_REFUSAL_AUTHORITY ||
+-        e->source_refusal_result != RC_REGISTRY_BLOCKED || !source_private_sample(e) ||
+-        !source_mapping_domain_current(e) || !mem_backing_current(e->source_mapping->lease)) return 0;
++    const char *veto = NULL;
++    if (!e) veto = "source association absent";
++    else if (!tslots[native].registration) veto = "native registration absent";
++    else if (e->source_refusal != SOURCE_REFUSAL_AUTHORITY || e->source_refusal_result != RC_REGISTRY_BLOCKED)
++        veto = "different source refusal";
++    else if (!source_private_sample(e)) veto = "mutable source";
++    else if (!source_mapping_domain_current(e)) veto = "changed source domain";
++    else if (!mem_backing_current(e->source_mapping->lease)) veto = "changed source mapping";
++    if (veto) {
++        rt_log("probe GPA selection: %s for slot %d native %d stage %u result %u mirrored %d GPU owned %d "
++               "gone %d dirty %d bound %d split fill %d material writable %d",
++               veto, logical, native, e ? e->source_refusal : 0, e ? e->source_refusal_result : 0,
++               e && e->pub.mirrored, e && e->pub.gpu_owned, e && e->pub.gone, e && e->gpu_dirty,
++               e && e->bound_to, e && e->sfill, e && e->material_writable);
++        return 0;
++    }
+     RcRegistryPosition read = vk_exec_resource_position();
+-    if (!rc_registry_position_valid(read) || rc_registry_position_compare(read, e->source_refusal_position)) return 0;
++    if (!rc_registry_position_valid(read) || rc_registry_position_compare(read, e->source_refusal_position)) {
++        rt_log("probe GPA selection: different observed position for slot %d at %llu/%llu vs %llu/%llu", logical,
++               (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++               (unsigned long long)e->source_refusal_position.scene, (unsigned long long)e->source_refusal_position.ordinal);
++        return 0;
++    }
+     const TextureSourceMapping *mapped = e->source_mapping;
+     for (uint32_t i = 0; i < mapped->count; i++) {
+         RcRegistryReadBlocker blocker;
+         const RcInterval *interval = &mapped->intervals[i];
+         if (!rc_registry_diagnose_read_blocker(rc_registry_runtime(), interval->range, read, &blocker)) continue;
+         if (blocker.guard_reason != RC_REGISTRY_GUARD_GPA_PROJECTION ||
+-            blocker.reason != RC_REGISTRY_DIAG_SOURCE_PENDING_BUFFER ||
+-            !vk_exec_request_gpa_prefix(ex, blocker.sample.writer, blocker.sample.position, read, *interval)) return 0;
++            blocker.reason != RC_REGISTRY_DIAG_SOURCE_PENDING_BUFFER) {
++            rt_log("probe GPA selection: distinct blocker reason %u guard reason %u for slot %d", blocker.reason,
++                   blocker.guard_reason, logical);
++            return 0;
++        }
++        if (!vk_exec_request_gpa_prefix(ex, blocker.sample.writer, blocker.sample.position, read, *interval)) return 0;
+         tex_deferred = 1;
+         return 1;
+     }
++    rt_log("probe GPA selection: no current blocker for slot %d", logical);
+     return 0;
+ }
+ 

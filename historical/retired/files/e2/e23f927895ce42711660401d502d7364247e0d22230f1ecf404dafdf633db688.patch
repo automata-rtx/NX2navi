@@ -1,0 +1,26 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -493,6 +493,24 @@
+ VkMemSpanCapture *vk_mem_span_capture(uint64_t address, uint64_t size, const VkMemSpan *selected);
+ int vk_mem_span_capture_current(const VkMemSpanCapture *, const VkMemSpan *selected);
+ void vk_mem_span_capture_release(VkMemSpanCapture **);
++typedef enum {
++    VK_EXEC_HOST_INPUT_READY,
++    VK_EXEC_HOST_INPUT_UNSUPPORTED,
++    VK_EXEC_HOST_INPUT_BLOCKED,
++    VK_EXEC_HOST_INPUT_STALE,
++    VK_EXEC_HOST_INPUT_STOPPED,
++    VK_EXEC_HOST_INPUT_CAPACITY,
++} VkExecHostInputResult;
++typedef struct {
++    const uint8_t *bytes;
++    void *opaque;
++} VkExecHostInputRead;
++// At the input phase of an ordered operation, borrow readable bytes from the exact retained provider.
++// The caller retains span ownership through finish/cancel and consumes CPU results only after successful finish.
++VkExecHostInputResult vk_exec_host_input_begin(const VkMemSpanCapture *, const VkMemSpan *, uint64_t address,
++                                              uint64_t size, RcRegistryPosition, VkExecHostInputRead *);
++VkExecHostInputResult vk_exec_host_input_finish(VkExecHostInputRead *);
++void vk_exec_host_input_cancel(VkExecHostInputRead *);
+ // Texture lock held. Bind and retain the exact physical pool provider selected by the span.
+ VkResult vk_mem_bind_image_alias(VkImage image, uint64_t addr, uint64_t size, const VkMemSpan *selected);

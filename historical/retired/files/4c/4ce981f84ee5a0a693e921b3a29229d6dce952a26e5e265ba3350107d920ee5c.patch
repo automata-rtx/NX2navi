@@ -1,0 +1,152 @@
+--- a/runtime/mesh_fb_probe.c
++++ b/runtime/mesh_fb_probe.c
+@@ -35,6 +35,8 @@
+ #include "meshfb_storage_probe_f_spv.h"
+ #include "meshfb_storage_probe_t_spv.h"
+ #include "meshfb_storage_probe_tm_spv.h"
++#include "meshfb_task_pointer_probe_task_spv.h"
++#include "meshfb_task_pointer_probe_mesh_spv.h"
+ 
+ #define TEX_W 256
+ #define TEX_H 144
+@@ -250,10 +252,19 @@
+ }
+ 
+ typedef struct { prog_t *prog; uint32_t count; int indirect; uint32_t grid[2]; float tint[4]; } MeshDraw;
+-typedef struct { uint64_t task, mesh, final; int skip_final; } MeshStorageProbe;
++typedef struct {
++    uint64_t table, selected, verify;
++    p_copy_b2b seed[3];
++} MeshPointerProbe;
++typedef struct {
++    uint64_t task, mesh, final;
++    int skip_final;
++    const MeshPointerProbe *pointer;
++} MeshStorageProbe;
+ 
+ void vk_exec_probe_mfb_storage_cancel_final(const void *);
+ uint32_t vk_exec_probe_mfb_storage_canceled(void);
++uint32_t vk_exec_probe_mfb_pointer_phases(void);
+ 
+ static void cancel_mesh_picture(VkExec *ex, void *opaque) {
+     (void)ex;
+@@ -271,6 +282,8 @@
+     const void *partial_payload = NULL, *storage_payload = NULL;
+     static _Alignas(8) uint8_t stream[16384];
+     uint8_t *q = put(stream, OP_BEGIN, NULL, 0);
++    const MeshPointerProbe *pointer = storage ? storage->pointer : NULL;
++    if (pointer) for (unsigned i=0;i<3;++i) q=put(q,OP_COPY_B2B,&pointer->seed[i],sizeof pointer->seed[i]);
+     p_set_rt rt;
+     memset(&rt, 0, sizeof rt);
+     rt.n = 1, rt.color[0] = color;
+@@ -287,14 +300,27 @@
+         uint8_t *mu = pool->mem + 0x90000 + 0x1000 * i, *tu = pool->mem + 0x98000 + 0x1000 * i;
+         uint32_t *rec = (uint32_t *)(pool->mem + 0xa0000 + 0x100 * i);
+         uint32_t grid[4] = {d[i].grid[0], d[i].grid[1], 0, 0}, shift[4] = {1, 0, 0, 0};
++        if (pointer) {
++            shift[1]=(uint32_t)pointer->selected;
++            shift[2]=(uint32_t)(pointer->selected>>32);
++        }
+         memcpy(mu, d[i].tint, 16), memcpy(mu + 16, grid, 16), memcpy(tu, shift, 16);
++        if (pointer) {
++            b->guest_written((uintptr_t)mu,32);
++            b->guest_written((uintptr_t)tu,16);
++        }
+         rec[0] = d[i].count, rec[1] = 0, rec[2] = 0;
+         const p_bind_program bp = {d[i].prog, 0xc2};
+         q = put(q, OP_BIND_PROGRAM, &bp, sizeof bp);
+         const p_bind_buf bm = {7, 0, (uint64_t)(uintptr_t)mu, 256}, bt = {6, 0, (uint64_t)(uintptr_t)tu, 256};
+         q = put(q, OP_BIND_UBO, &bm, sizeof bm);
+         q = put(q, OP_BIND_UBO, &bt, sizeof bt);
+-        if (storage) {
++        if (pointer) {
++            const p_bind_buf writer={6,1,pointer->table,16}; // NVN task stage
++            const p_bind_buf reader={7,1,pointer->table,16}; // NVN mesh stage
++            q=put(q,OP_BIND_SSBO,&writer,sizeof writer);
++            q=put(q,OP_BIND_SSBO,&reader,sizeof reader);
++        } else if (storage) {
+             const p_bind_handles task_image = {.stage = 6, .n = 1, .h = {storage->task}};
+             const p_bind_handles mesh_images = {.stage = 7, .n = 2, .h = {storage->task, storage->mesh}};
+             const p_bind_handles final_image = {.stage = NVN_STAGE_FS, .n = 1, .h = {storage->final}};
+@@ -311,6 +337,10 @@
+             const p_draw_mesh dm = {0, d[i].count, 0};
+             q = put(q, OP_DRAW_MESH, &dm, sizeof dm);
+         }
++    }
++    if (pointer) {
++        const p_copy_b2b verify={pointer->table,pointer->verify,8};
++        q=put(q,OP_COPY_B2B,&verify,sizeof verify);
+     }
+     q = put(q, OP_END, NULL, 0);
+     CHECK(q <= stream + sizeof stream, "op stream overflow");
+@@ -458,6 +488,57 @@
+     return 0;
+ }
+ 
++static int task_pointer_draw_part(const GfxBackend *b, uint8_t *guest, pool_t *pool, tex_t *color) {
++    const GfxShader *ts=gfx_shader_own(meshfb_task_pointer_probe_task_spv,sizeof meshfb_task_pointer_probe_task_spv/4,
++        "{\"key\":\"probe-task-pointer-write\",\"stage\":\"ts\",\"cbufs\":[{\"binding\":1,\"slot\":3}],"
++        "\"sbufs\":[{\"binding\":2,\"slot\":0,\"cb_slot\":0,\"cb_offset\":416,\"flags\":1}]}");
++    const GfxShader *ms=gfx_shader_own(meshfb_task_pointer_probe_mesh_spv,sizeof meshfb_task_pointer_probe_mesh_spv/4,
++        "{\"key\":\"probe-task-pointer-read\",\"stage\":\"ms\",\"cbufs\":[{\"binding\":1,\"slot\":3}],"
++        "\"sbufs\":[{\"binding\":2,\"slot\":0,\"cb_slot\":0,\"cb_offset\":480,\"flags\":0,\"ptr\":0}]}");
++    const GfxShader *fs=gfx_shader_own(meshfb_probe_f_spv,sizeof meshfb_probe_f_spv/4,RES_FS);
++    CHECK(ts && ms && fs && gfx_shader_write_inventory_complete(ts) && gfx_shader_write_inventory_complete(ms),
++          "own actual transformed pointer writer and reader shaders");
++    const MeshDraw draw={make_prog(ms,ts,fs),10,0,{8,5},{1,1,1,1}};
++    pool_t device={.magic=NVN_POOL_MAGIC,.flags=0x189,.mem=(uint8_t *)(uintptr_t)RT_GPU_VA_BASE,
++                   .game_mem=guest+0xa00000,.size=0x30000};
++    CHECK(b->pool_init(&device,&device),"create device pointer table and two device color sources");
++    const uint64_t table=(uintptr_t)device.mem, target[2]={table+0x10000,table+0x20000};
++    const uint32_t expected[2]={0xff0000ff,0xff00ff00};
++    uint8_t *stage=pool->mem+0xb0000;
++    uint64_t address=(uintptr_t)stage;
++    uint32_t colors[2][4]={{expected[0],0,0,0},{expected[1],0,0,0}};
++    memcpy(stage+0x10,colors,sizeof colors);
++    b->guest_written(address+0x10,sizeof colors);
++    static uint32_t picture[TEX_W*TEX_H];
++    const uint32_t before=vk_exec_probe_mfb_pointer_phases();
++    uint32_t rendered=0;
++    for (unsigned i=0;i<2;++i) {
++        uint64_t seed[2]={target[1-i],0};
++        memcpy(stage,seed,sizeof seed);
++        b->guest_written(address,sizeof seed);
++        const MeshPointerProbe pointer={.table=table,.selected=target[i],.verify=address+0x40,
++            .seed={{address,table,sizeof seed},{address+0x10,target[0],16},{address+0x20,target[1],16}}};
++        const MeshStorageProbe inputs={.pointer=&pointer};
++        if (draw_picture(b,pool,color,&draw,1,picture,0,&inputs)) return 1;
++        uint64_t actual;
++        memcpy(&actual,stage+0x40,sizeof actual);
++        CHECK(actual==target[i],"round %u transformed task wrote device table %#llx expected %#llx",i,
++              (unsigned long long)actual,(unsigned long long)target[i]);
++        CHECK(vk_exec_probe_mfb_pointer_phases()==before+i+1,"round %u used one actual task-prefix pointer readback",i);
++        unsigned pixels=0;
++        for (unsigned j=0;j<TEX_W*TEX_H;++j) if (picture[j]!=picture[0]) {
++            CHECK(picture[j]==expected[i],"round %u transformed mesh pixel %u is %08x, expected %08x",i,j,picture[j],expected[i]);
++            ++pixels;
++        }
++        CHECK(pixels>TEX_W*TEX_H/20,"round %u drew only %u pixels",i,pixels);
++        rendered+=pixels;
++    }
++    printf("probe-meshfb: two actual task-written device pointers selected %u exact mesh pixels through two completed private phases\n",rendered);
++    b->pool_fini(&device);
++    return 0;
++}
++
++
+ static int draw_part(const GfxBackend *b, uint8_t *guest) {
+     const int storage_only = rt_knob("PROBE_MFB_STORAGE_PHASES", "0") == 1;
+     pool_t pool = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0x100000,
+@@ -473,10 +554,10 @@
+     nvn_tex_layout(&color.d, &color.L);
+     CHECK(color.L.size <= 0x80000, "the target exceeds its pool slot");
+     color.pool = &pool, color.pool_flags = (uint16_t)pool.flags, color.off = 0, color.mem = pool.mem, color.serial = 4000;
+-    if (storage_only) {
++    if (storage_only || rt_knob("PROBE_MFB_TASK_POINTER", "0") == 1) {
+         int saved = c->mesh_fallback;
+         c->mesh_fallback = 1;
+-        int failed = storage_draw_part(b, &pool, &color);
++        int failed = storage_only ? storage_draw_part(b, &pool, &color) : task_pointer_draw_part(b, guest, &pool, &color);
+         c->mesh_fallback = saved;
+         b->texture_release(&color);
+         b->pool_fini(&pool);

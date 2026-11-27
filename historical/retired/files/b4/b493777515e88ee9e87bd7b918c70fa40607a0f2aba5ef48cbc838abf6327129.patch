@@ -1,0 +1,111 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -8405,6 +8405,26 @@
+ static _Thread_local VkExecGraphicsDraw *graphics_current;
+ static _Thread_local VkExecPoolBindScope pool_binding;
+ 
++static void pool_index_trace(RcRegistryPosition read, const char *phase, int result,
++                             const PoolIndexInput *input, uint64_t value) {
++    const char *enabled = cfg_get("NX2NAVI_POOL_INDEX_INPUT_TRACE");
++    if (!enabled || strcmp(enabled, "1")) return;
++    if (read.ordinal != 1376 && read.ordinal != 2082 && read.ordinal != 11546 &&
++        __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) < 1900) return;
++    static volatile int32_t logged;
++    if (plat_inc32(&logged) > 400) return;
++    rt_log("vk: pool index provider %llu/%llu %s result %d stage %d binding %u kind %d "
++           "guest %#llx+%#llx native %p offset %#llx cls %d descriptor %p range %#llx detail %#llx",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal, phase, result,
++           input ? input->stage : -1, input && input->resource ? input->resource->binding : UINT32_MAX,
++           input ? (int)input->kind : -1, input ? (unsigned long long)input->bound.addr : 0,
++           input ? (unsigned long long)input->bound.size : 0, input ? (void *)input->span.buffer : NULL,
++           input ? (unsigned long long)input->span.offset : 0, input ? input->span.cls : 0,
++           input ? (void *)input->descriptor.buffer : NULL,
++           input ? (unsigned long long)input->descriptor.range : 0,
++           (unsigned long long)value);
++}
++
+ static void pool_index_snapshot_release(void *arg) {
+     PoolIndexSnapshot *snapshot = arg;
+     if (!snapshot || __atomic_sub_fetch(&snapshot->refs, 1, __ATOMIC_ACQ_REL)) return;
+@@ -8421,6 +8441,7 @@
+ void vk_exec_pool_index_inputs_commit(VkExecGraphicsDraw *draw, int finite) {
+     PoolIndexInputs *inputs = draw->pool_index_inputs;
+     if (!inputs) return;
++    pool_index_trace(draw->read_position, finite ? "grant" : "abandon", finite, NULL, inputs->count);
+     if (finite) {
+         inputs->finite = 1;
+         return;
+@@ -8474,7 +8495,10 @@
+     input->bound = ex->ubo[input->stage][input->slot - 3];
+     uint64_t size = input->bound.size < LIM.ubo_max ? input->bound.size : LIM.ubo_max;
+     if (!input->bound.addr || !size) return 0;
+-    if (!vk_usnap_find_lease_at(input->bound.addr, size, LIM.ubo_align, read, &input->descriptor, &input->lease)) return 0;
++    if (!vk_usnap_find_lease_at(input->bound.addr, size, LIM.ubo_align, read, &input->descriptor, &input->lease)) {
++        pool_index_trace(read, "uniform-lease", 0, input, size);
++        return 0;
++    }
+     const uint8_t *map = vk_usnap_map();
+     if (!map) return 0;
+     input->kind = POOL_INDEX_UNIFORM;
+@@ -8512,14 +8536,17 @@
+     if (!address || bound->size > UINT64_MAX - lead) return 0;
+     uint64_t size = bound->size + lead;
+     if (size > LIM.sbo_max) size = LIM.sbo_max;
+-    if (vk_mem_span_prepare_native_input(address, size, 1, vk_exec_mirror_input_policy(ex, 1),
+-                                        &input->span, &input->native) != RC_REGISTRY_OK ||
+-        input->span.offset % LIM.sbo_align) return 0;
++    RcRegistryResult selected = vk_mem_span_prepare_native_input(address, size, 1, vk_exec_mirror_input_policy(ex, 1),
++                                                                  &input->span, &input->native);
++    pool_index_trace(read, "selected-native", selected, input, size);
++    if (selected != RC_REGISTRY_OK || input->span.offset % LIM.sbo_align) return 0;
+     if (size > input->span.avail) size = input->span.avail;
+     input->range_count = vk_mem_span_input_intervals(input->native, address, size, &input->ranges);
+     if (!input->range_count) return 0;
+     input->descriptor.range = size;
+-    if (!vk_mem_span_input_cpu_visible(input->native)) return 1;
++    int cpu_visible = vk_mem_span_input_cpu_visible(input->native);
++    pool_index_trace(read, "native-cpu-visible", cpu_visible, input, input->range_count);
++    if (!cpu_visible) return 1;
+ 
+     VmaAllocationInfo mapped;
+     PoolIndexSnapshot *snapshot = pool_index_snapshot_create(size, 1, &mapped);
+@@ -8577,6 +8604,12 @@
+                                  words, input->word_count, pool_index_snapshot_record, snapshot};
+     VkSyncProgressResult progress = vk_exec_copy_native_input(ex, &input->span, input->native, input->ranges,
+                                                                input->range_count, draw->read_position, &copy);
++    pool_index_trace(draw->read_position, "native-copy", progress, input, input->word_count);
++    if (progress == VK_SYNC_PROGRESS_UNAVAILABLE && input->range_count) {
++        RcRegistryReadBlocker blocker;
++        if (rc_registry_diagnose_read_blocker(rc_registry_runtime(), input->ranges[0].range, draw->read_position, &blocker))
++            pool_index_trace(draw->read_position, "overlap-kind", blocker.reason, input, blocker.guard_reason);
++    }
+     if (progress == VK_SYNC_PROGRESS_COMPLETE) {
+         result = vmaInvalidateAllocation(vk_ctx()->vma, snapshot->readback.allocation, 0, bytes);
+         if (result == VK_SUCCESS) memcpy(input->words, snapshot->readback.map, (size_t)bytes);
+@@ -8648,6 +8681,7 @@
+     }
+     if (input->gpu_words_ready || input->word_count == sizeof input->offsets / sizeof input->offsets[0]) return 0;
+     input->offsets[input->word_count++] = byte_offset;
++    pool_index_trace(draw->read_position, "ordered-word", 2, input, byte_offset);
+     return 2;
+ }
+ 
+@@ -10021,8 +10055,9 @@
+ }
+ 
+ static int graphics_pool_capture_indices(VkExec *ex,VkExecGraphicsDraw *draw,const GfxShader *const shaders[3]) {
++    RcRegistryPosition read=vk_exec_resource_position();
++    pool_index_trace(read, "evaluator-enter", PL.partially_bound, NULL, draw->program_serial);
+     if (!PL.partially_bound) return 0;
+-    RcRegistryPosition read=vk_exec_resource_position();
+     if (draw->pool_indices.count && !rc_registry_position_compare(draw->pool_index_read,read) &&
+         !memcmp(draw->pool_index_shaders,shaders,sizeof draw->pool_index_shaders)) return 1;
+     vk_exec_pool_index_inputs_commit(draw,0);
+@@ -10042,6 +10077,7 @@
+         rt_log("vk: final index slice %llu/%llu program %llu state %d members %u",
+                (unsigned long long)read.scene,(unsigned long long)read.ordinal,
+                (unsigned long long)draw->program_serial,available,draw->pool_indices.count);
++    pool_index_trace(read, "evaluator-exit", available, NULL, draw->pool_indices.count);
+     if (available!=1) {
+         draw->pool_indices.count=0;
+         vk_exec_pool_index_inputs_commit(draw,0);

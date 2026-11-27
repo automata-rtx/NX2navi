@@ -1,0 +1,404 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4790,6 +4790,15 @@
+     return image;
+ }
+ 
++static uint64_t pool_probe_exact_dispatches;
++uint64_t vk_exec_pool_probe_generation(uint64_t *exact_dispatches) {
++    plat_mutex_lock(&pool_mt);
++    uint64_t generation = PL.completed_generation;
++    plat_mutex_unlock(&pool_mt);
++    *exact_dispatches = __atomic_load_n(&pool_probe_exact_dispatches, __ATOMIC_RELAXED);
++    return generation;
++}
++
+ static int pool_need_restore(uint32_t id, uint32_t mask) {
+     GraphicsPoolRestore *request = graphics_pool_restore;
+     uint32_t kinds = request ? request->kinds & mask : 0;
+@@ -11497,6 +11506,8 @@
+     }
+     VkPassMark *m = dispatch_mark(ex, cs, 0, 0, 0);
+     vkCmdDispatchIndirect(ex->cb, ip.buffer, ip.offset);
++    if (n_probe_sh && info->pool && dispatch_current && dispatch_current->pool_grant)
++        __atomic_fetch_add(&pool_probe_exact_dispatches, 1, __ATOMIC_RELAXED);
+     storage_images_written(ex);
+     vk_pass_mark_end(ex->cb, m);
+     ex->recorded++;
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -22,6 +22,7 @@
+ #include "hdr_fullscreen_spv.h"
+ #include "sample_restore_probe_spv.h"
+ #include "pool_restore_probe_spv.h"
++#include "pool_dispatch_probe_spv.h"
+ 
+ #define SUBMITS 100
+ #define TAIL 10
+@@ -1489,6 +1490,7 @@
+ }
+ 
+ VkImage vk_exec_pool_probe_member(uint32_t kind, uint32_t logical, int release_activity);
++uint64_t vk_exec_pool_probe_generation(uint64_t *exact_dispatches);
+ 
+ typedef struct {
+     uint8_t control[2][0x880], code[2][0x80];
+@@ -1613,6 +1615,77 @@
+     return 0;
+ }
+ 
++static int test_pool_dispatch(const GfxBackend *b, uint8_t *guest) {
++    enum { SIDE = 32, LEFT_SLOT = 17, RIGHT_SLOT = 18, SAMP_SLOT = 3, COMPUTE = 5, SAMPLES = 32 };
++    const GfxShader *cs = gfx_shader_own(pool_dispatch_probe_spv, sizeof pool_dispatch_probe_spv / sizeof *pool_dispatch_probe_spv,
++        "{\"key\":\"pool-dispatch-cs\",\"stage\":\"cs\",\"cbufs\":[],\"images\":[],"
++        "\"sbufs\":[{\"binding\":3,\"slot\":0,\"flags\":1}],\"textures\":["
++        "{\"binding\":1,\"type\":3,\"array\":32768,\"pool\":1,\"separate\":true},"
++        "{\"binding\":2,\"array\":4096,\"pool\":2,\"separate\":true}]}");
++    CHECK(cs, "owned pooled compute and reflected writable storage binding");
++    ProbeSampleProgram definition = {0};
++    definition.program = (prog_t){.magic = NVN_PROG_MAGIC, .serial = nvn_new_serial(), .nstage = 1};
++    const uint32_t stage = COMPUTE, size = sizeof definition.code[0];
++    memcpy(definition.control[0] + 0x704, &size, sizeof size);
++    memcpy(definition.control[0] + 0x714, &stage, sizeof stage);
++    definition.program.sd[0] = (NVNshaderData){.data = (uintptr_t)definition.code[0], .control = definition.control[0]};
++    vk_exec_probe_shader(definition.control[0], cs);
++
++    pool_t pool = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0xC00000,
++                   .size = 0x100000, .game_mem = guest + 0xC00000};
++    CHECK(b->pool_init(&pool, &pool), "imported texture, indirect-argument and output backing");
++    tex_t texture[2];
++    uint32_t texels[SIDE * SIDE];
++    for (unsigned i = 0; i < 2; i++) {
++        init_tex(&texture[i], &pool, i * 0x10000, NVN_FORMAT_RGBA8);
++        texture[i].serial = nvn_new_serial();
++        texture[i].d.width = texture[i].d.height = SIDE;
++        nvn_tex_layout(&texture[i].d, &texture[i].L);
++        for (unsigned j = 0; j < SIDE * SIDE; j++) texels[j] = i ? 0xff00ff00 : 0xff0000ff;
++        CHECK(!nvn_swizzle(&texture[i].d, 0, 0, texels, SIDE * 4, texture[i].mem), "compute source %u swizzled", i);
++        b->guest_written((uintptr_t)texture[i].mem, texture[i].L.size);
++        vk_texture_register(LEFT_SLOT + i, &texture[i], NULL);
++    }
++    const samp_par sampler = {.minf = NVN_MIN_FILTER_NEAREST, .magf = NVN_MAG_FILTER_NEAREST,
++        .ws = NVN_WRAP_MODE_REPEAT, .wt = NVN_WRAP_MODE_REPEAT, .wr = NVN_WRAP_MODE_REPEAT, .lod_max = 1};
++    vk_sampler_register(SAMP_SLOT, &sampler);
++    const VkDispatchIndirectCommand groups = {2, 1, 1};
++    uint8_t *argument = pool.mem + 0x20000, *destination = pool.mem + 0x30000;
++    memcpy(argument, &groups, sizeof groups);
++    b->guest_written((uintptr_t)argument, sizeof groups);
++    float samples[SAMPLES][4];
++    memset(destination, 0xa5, sizeof samples);
++    b->guest_written((uintptr_t)destination, sizeof samples);
++
++    _Alignas(8) uint8_t stream[4096];
++    uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
++    const p_bind_program bind = {&definition.program, 1 << COMPUTE};
++    next = put(next, OP_BIND_PROGRAM, &bind, sizeof bind);
++    const p_bind_buf output = {.stage = COMPUTE, .index = 0, .addr = (uintptr_t)destination, .size = sizeof samples};
++    next = put(next, OP_BIND_SSBO, &output, sizeof output);
++    const p_dispatch_ind indirect = {.ind = (uintptr_t)argument};
++    next = put(next, OP_DISPATCH_IND, &indirect, sizeof indirect);
++    put(next, OP_END, NULL, 0);
++    uint64_t handle = (uint64_t)(uintptr_t)stream;
++    uint64_t exact_before, exact_after;
++    uint64_t before = vk_exec_pool_probe_generation(&exact_before);
++    CHECK(b->fence_wait(b->submit(&handle, 1), UINT64_C(5000000000)), "ordered pooled indirect compute completed");
++    b->guest_read((uintptr_t)destination, sizeof samples);
++    memcpy(samples, destination, sizeof samples);
++    for (unsigned i = 0; i < SAMPLES; i++) {
++        int red = i < SAMPLES / 2;
++        CHECK(samples[i][0] == red && samples[i][1] == !red && samples[i][2] == 0 && samples[i][3] == 1,
++              "compute sample %u read %.3f/%.3f/%.3f/%.3f", i, samples[i][0], samples[i][1], samples[i][2], samples[i][3]);
++    }
++    uint64_t after = vk_exec_pool_probe_generation(&exact_after);
++    CHECK(exact_after == exact_before + 1, "the real selected indirect dispatch emitted with its prepared grant");
++    CHECK(after == before + 1, "the exact indirect dispatch bound its prepared set with one publication");
++    for (unsigned i = 0; i < 2; i++) b->texture_release(&texture[i]);
++    b->pool_fini(&pool);
++    printf("probe-vkexec: ordered pooled DispatchIndirect wrote %u exact RGBA values through one native set publication\n", SAMPLES);
++    return 0;
++}
++
+ int probe_vkexec(void) {
+     vk_hdr_off();   // the present checks read 8-bit swapchain pixels
+     layouts_equal = 0;
+@@ -1629,11 +1702,15 @@
+     int sample_only = sample_probe && !strcmp(sample_probe, "1");
+     const char *pool_probe = cfg_get("NX2NAVI_PROBE_POOL_RESTORE");
+     int pool_only = pool_probe && !strcmp(pool_probe, "1");
++    const char *dispatch_probe = cfg_get("NX2NAVI_PROBE_POOL_DISPATCH");
++    int dispatch_only = dispatch_probe && !strcmp(dispatch_probe, "1");
+     uint64_t first = 0, last = 0;
+     int w = 0, h = 0, inside = 0, xfer_bytes = 0;
+     int bad, sync_bad = 0, draw_bad = 0, drawn = 0, tries = 0, dispatched = 0;
+     int zero_bytes = 0, nvnx_bytes = 0, mirror_bytes = 0;
+-    if (pool_only) {
++    if (dispatch_only) {
++        bad = test_pool_dispatch(b, guest);
++    } else if (pool_only) {
+         bad = test_pool_restore(b, guest);
+     } else if (sample_only) {
+         bad = test_sample_restore(b, guest);
+@@ -1660,6 +1737,10 @@
+     vk_exec_xfer_shutdown();
+     vk_backend_shutdown();
+     long errors = vk_validation_errors_total();
++    if (dispatch_only) {
++        printf("probe-vkexec: ordered pooled compute %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
++        return bad || errors;
++    }
+     if (pool_only) {
+         printf("probe-vkexec: ordered pool restore %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
+--- /dev/null
++++ b/runtime/pool_dispatch_probe_spv.h
+@@ -0,0 +1,42 @@
++// Generated by tools/make_pool_dispatch_probe.py. Do not edit.
++#pragma once
++#include <stdint.h>
++static const uint32_t pool_dispatch_probe_spv[] = {
++    0x07230203, 0x00010000, 0x00000000, 0x00000032, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
++    0x000014b5, 0x00020011, 0x000014bb, 0x0008000a, 0x5f565053, 0x5f545845, 0x63736564, 0x74706972,
++    0x695f726f, 0x7865646e, 0x00676e69, 0x0003000e, 0x00000000, 0x00000001, 0x0006000f, 0x00000005,
++    0x00000001, 0x6e69616d, 0x00000000, 0x0000001a, 0x00060010, 0x00000001, 0x00000011, 0x00000010,
++    0x00000001, 0x00000001, 0x00040047, 0x0000001a, 0x0000000b, 0x0000001c, 0x00040047, 0x0000002a,
++    0x00000006, 0x00000010, 0x00030047, 0x0000002b, 0x00000003, 0x00050048, 0x0000002b, 0x00000000,
++    0x00000023, 0x00000000, 0x00040047, 0x0000001b, 0x00000022, 0x00000000, 0x00040047, 0x0000001b,
++    0x00000021, 0x00000003, 0x00040047, 0x0000001c, 0x00000022, 0x00000000, 0x00040047, 0x0000001c,
++    0x00000021, 0x00000001, 0x00040047, 0x0000001d, 0x00000022, 0x00000000, 0x00040047, 0x0000001d,
++    0x00000021, 0x00000002, 0x00030047, 0x00000022, 0x000014b4, 0x00030047, 0x00000023, 0x000014b4,
++    0x00030047, 0x00000024, 0x000014b4, 0x00030047, 0x00000027, 0x000014b4, 0x00020013, 0x00000002,
++    0x00030021, 0x00000003, 0x00000002, 0x00020014, 0x00000004, 0x00040015, 0x00000005, 0x00000020,
++    0x00000000, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000002,
++    0x00040017, 0x00000008, 0x00000006, 0x00000004, 0x00090019, 0x00000009, 0x00000006, 0x00000001,
++    0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0002001a, 0x0000000a, 0x0003001b,
++    0x0000000b, 0x00000009, 0x0004002b, 0x00000005, 0x0000000c, 0x00008000, 0x0004002b, 0x00000005,
++    0x0000000d, 0x00001000, 0x0004002b, 0x00000005, 0x0000000e, 0x00000011, 0x0004002b, 0x00000005,
++    0x0000000f, 0x00000012, 0x0004002b, 0x00000005, 0x00000010, 0x00000003, 0x0004002b, 0x00000005,
++    0x00000011, 0x00000010, 0x0004002b, 0x00000006, 0x0000002e, 0x00000000, 0x0004002b, 0x00000005,
++    0x0000002f, 0x00000000, 0x0005002c, 0x00000007, 0x00000030, 0x0000002e, 0x0000002e, 0x0004001c,
++    0x00000012, 0x00000009, 0x0000000c, 0x0004001c, 0x00000013, 0x0000000a, 0x0000000d, 0x00040020,
++    0x00000014, 0x00000000, 0x00000012, 0x00040020, 0x00000015, 0x00000000, 0x00000013, 0x00040020,
++    0x00000016, 0x00000000, 0x00000009, 0x00040020, 0x00000017, 0x00000000, 0x0000000a, 0x00040017,
++    0x00000029, 0x00000005, 0x00000003, 0x00040020, 0x00000018, 0x00000001, 0x00000029, 0x0003001d,
++    0x0000002a, 0x00000008, 0x0003001e, 0x0000002b, 0x0000002a, 0x00040020, 0x0000002c, 0x00000002,
++    0x0000002b, 0x00040020, 0x0000002d, 0x00000002, 0x00000008, 0x0004003b, 0x00000014, 0x0000001c,
++    0x00000000, 0x0004003b, 0x00000015, 0x0000001d, 0x00000000, 0x0004003b, 0x00000018, 0x0000001a,
++    0x00000001, 0x0004003b, 0x0000002c, 0x0000001b, 0x00000002, 0x00050036, 0x00000002, 0x00000001,
++    0x00000000, 0x00000003, 0x000200f8, 0x0000001e, 0x0004003d, 0x00000029, 0x0000001f, 0x0000001a,
++    0x00050051, 0x00000005, 0x00000020, 0x0000001f, 0x00000000, 0x000500b0, 0x00000004, 0x00000021,
++    0x00000020, 0x00000011, 0x000600a9, 0x00000005, 0x00000022, 0x00000021, 0x0000000e, 0x0000000f,
++    0x00050041, 0x00000016, 0x00000023, 0x0000001c, 0x00000022, 0x0004003d, 0x00000009, 0x00000024,
++    0x00000023, 0x00050041, 0x00000017, 0x00000025, 0x0000001d, 0x00000010, 0x0004003d, 0x0000000a,
++    0x00000026, 0x00000025, 0x00050056, 0x0000000b, 0x00000027, 0x00000024, 0x00000026, 0x00070058,
++    0x00000008, 0x00000028, 0x00000027, 0x00000030, 0x00000002, 0x0000002e, 0x00060041, 0x0000002d,
++    0x00000031, 0x0000001b, 0x0000002f, 0x00000020, 0x0003003e, 0x00000031, 0x00000028, 0x000100fd,
++    0x00010038,
++};
+--- a/tools/build_shaders.py
++++ b/tools/build_shaders.py
+@@ -41,7 +41,8 @@
+ ASM_TARGET = 'vulkan1.3'
+ # header name -> the script beside this one that assembles it; the script's HEADER is the header's text
+ ASSEMBLED = {'dlaa_mask': 'make_dlaa_mask.py', 'mvobj_fs': 'make_mvobj_fs.py',
+-             'sample_restore_probe': 'make_sample_restore_probe.py', 'pool_restore_probe': 'make_pool_restore_probe.py'}
++             'sample_restore_probe': 'make_sample_restore_probe.py', 'pool_restore_probe': 'make_pool_restore_probe.py',
++             'pool_dispatch_probe': 'make_pool_dispatch_probe.py'}
+ # a file below runtime/ the runtime embeds -> the header of its bytes, below runtime/ too (git ignores it)
+ EMBEDDED = {'ui/fonts/Roboto-Medium.ttf': 'ui/roboto_ttf.h',
+             'third_party/smaa/AreaTex.bin': 'smaa_area_tex.h', 'third_party/smaa/SearchTex.bin': 'smaa_search_tex.h'}
+--- a/tools/make_pool_restore_probe.py
++++ b/tools/make_pool_restore_probe.py
+@@ -2,73 +2,119 @@
+ from make_dlaa_mask import Asm, string
+ 
+ 
+-a = Asm()
+-main = a.id()
+-void, fn, boolean, u32, f32, vec2, vec4 = (a.id() for _ in range(7))
+-image, sampler, sampled = (a.id() for _ in range(3))
+-image_count, sampler_count, left, right, sample_slot, half = (a.id() for _ in range(6))
+-image_array, sampler_array, image_array_ptr, sampler_array_ptr, image_ptr, sampler_ptr = (a.id() for _ in range(6))
+-input_uv, output_color, uv, color, textures, samplers = (a.id() for _ in range(6))
+-start, coord, x, is_left, index, tex_address, selected_image = (a.id() for _ in range(7))
+-samp_address, selected_sampler, combined, texel = (a.id() for _ in range(4))
++def build_module(compute=False):
++    a = Asm()
++    main = a.id()
++    void, fn, boolean, u32, f32, vec2, vec4 = (a.id() for _ in range(7))
++    image, sampler, sampled = (a.id() for _ in range(3))
++    image_count, sampler_count, left, right, sample_slot, half = (a.id() for _ in range(6))
++    image_array, sampler_array, image_array_ptr, sampler_array_ptr, image_ptr, sampler_ptr = (a.id() for _ in range(6))
++    input_uv, output_color, uv, color, textures, samplers = (a.id() for _ in range(6))
++    start, coord, x, is_left, index, tex_address, selected_image = (a.id() for _ in range(7))
++    samp_address, selected_sampler, combined, texel = (a.id() for _ in range(4))
++    if compute:
++        uvec3, array, output_struct, output_ptr, output_element = (a.id() for _ in range(5))
++        zero, zero_index, sample_coord, target = (a.id() for _ in range(4))
+ 
+-for capability in (1, 5301, 5307):  # Shader, ShaderNonUniform, SampledImageArrayNonUniformIndexing
+-    a.op('cap', 17, capability)
+-a.op('cap', 10, *string('SPV_EXT_descriptor_indexing'))
+-a.op('mem', 14, 0, 1)  # Logical GLSL450
+-a.op('entry', 15, 4, main, *string('main'), uv, color)
+-a.op('exec', 16, main, 7)  # OriginUpperLeft
+-for variable in (uv, color):
+-    a.op('dec', 71, variable, 30, 0)  # Location 0
+-for binding, variable in enumerate((textures, samplers), 1):
+-    a.op('dec', 71, variable, 34, 0)  # DescriptorSet, rewritten by spirv_pool_rebind
+-    a.op('dec', 71, variable, 33, binding)  # Binding
+-for varied in (index, tex_address, selected_image, combined):
+-    a.op('dec', 71, varied, 5300)  # NonUniform
++    for capability in (1, 5301, 5307):  # Shader, ShaderNonUniform, SampledImageArrayNonUniformIndexing
++        a.op('cap', 17, capability)
++    a.op('cap', 10, *string('SPV_EXT_descriptor_indexing'))
++    a.op('mem', 14, 0, 1)  # Logical GLSL450
++    if compute:
++        a.op('entry', 15, 5, main, *string('main'), uv)  # GLCompute
++        a.op('exec', 16, main, 17, 16, 1, 1)  # LocalSize
++        a.op('dec', 71, uv, 11, 28)  # GlobalInvocationId
++        a.op('dec', 71, array, 6, 16)  # ArrayStride for vec4
++        a.op('dec', 71, output_struct, 3)  # BufferBlock
++        a.op('dec', 72, output_struct, 0, 35, 0)  # Offset of its only member
++        a.op('dec', 71, color, 34, 0)
++        a.op('dec', 71, color, 33, 3)
++    else:
++        a.op('entry', 15, 4, main, *string('main'), uv, color)
++        a.op('exec', 16, main, 7)  # OriginUpperLeft
++        for variable in (uv, color):
++            a.op('dec', 71, variable, 30, 0)  # Location 0
++    for binding, variable in enumerate((textures, samplers), 1):
++        a.op('dec', 71, variable, 34, 0)  # DescriptorSet, rewritten by spirv_pool_rebind
++        a.op('dec', 71, variable, 33, binding)  # Binding
++    for varied in (index, tex_address, selected_image, combined):
++        a.op('dec', 71, varied, 5300)  # NonUniform
+ 
+-a.op('types', 19, void)
+-a.op('types', 33, fn, void)
+-a.op('types', 20, boolean)
+-a.op('types', 21, u32, 32, 0)
+-a.op('types', 22, f32, 32)
+-a.op('types', 23, vec2, f32, 2)
+-a.op('types', 23, vec4, f32, 4)
+-a.op('types', 25, image, f32, 1, 0, 0, 0, 1, 0)  # 2D sampled image
+-a.op('types', 26, sampler)
+-a.op('types', 27, sampled, image)
+-# Mirror the translator's pool lengths and the registration slots used by the native probe.
+-for ident, value in ((image_count, 32768), (sampler_count, 4096), (left, 17), (right, 18), (sample_slot, 3)):
+-    a.op('types', 43, u32, ident, value)
+-a.op('types', 43, f32, half, 0x3f000000)
+-a.op('types', 28, image_array, image, image_count)
+-a.op('types', 28, sampler_array, sampler, sampler_count)
+-for ident, item, storage in ((image_array_ptr, image_array, 0), (sampler_array_ptr, sampler_array, 0),
+-                            (image_ptr, image, 0), (sampler_ptr, sampler, 0),
+-                            (input_uv, vec2, 1), (output_color, vec4, 3)):
+-    a.op('types', 32, ident, storage, item)
+-for typ, ident, storage in ((image_array_ptr, textures, 0), (sampler_array_ptr, samplers, 0),
+-                            (input_uv, uv, 1), (output_color, color, 3)):
+-    a.op('types', 59, typ, ident, storage)
++    a.op('types', 19, void)
++    a.op('types', 33, fn, void)
++    a.op('types', 20, boolean)
++    a.op('types', 21, u32, 32, 0)
++    a.op('types', 22, f32, 32)
++    a.op('types', 23, vec2, f32, 2)
++    a.op('types', 23, vec4, f32, 4)
++    a.op('types', 25, image, f32, 1, 0, 0, 0, 1, 0)  # 2D sampled image
++    a.op('types', 26, sampler)
++    a.op('types', 27, sampled, image)
++    # Mirror the translator's pool lengths and the registration slots used by the native probe.
++    for ident, value in ((image_count, 32768), (sampler_count, 4096), (left, 17), (right, 18), (sample_slot, 3)):
++        a.op('types', 43, u32, ident, value)
++    if compute:
++        a.op('types', 43, u32, half, 16)
++        a.op('types', 43, f32, zero, 0)
++        a.op('types', 43, u32, zero_index, 0)
++        a.op('types', 44, vec2, sample_coord, zero, zero)  # Constant texture coordinate
++    else:
++        a.op('types', 43, f32, half, 0x3f000000)
++    a.op('types', 28, image_array, image, image_count)
++    a.op('types', 28, sampler_array, sampler, sampler_count)
++    common_pointers = ((image_array_ptr, image_array, 0), (sampler_array_ptr, sampler_array, 0),
++                       (image_ptr, image, 0), (sampler_ptr, sampler, 0))
++    for ident, item, storage in common_pointers:
++        a.op('types', 32, ident, storage, item)
++    if compute:
++        a.op('types', 23, uvec3, u32, 3)
++        a.op('types', 32, input_uv, 1, uvec3)
++        a.op('types', 29, array, vec4)  # RuntimeArray
++        a.op('types', 30, output_struct, array)
++        a.op('types', 32, output_ptr, 2, output_struct)
++        a.op('types', 32, output_element, 2, vec4)
++    else:
++        a.op('types', 32, input_uv, 1, vec2)
++        a.op('types', 32, output_color, 3, vec4)
++    for typ, ident, storage in ((image_array_ptr, textures, 0), (sampler_array_ptr, samplers, 0),
++                                (input_uv, uv, 1), (output_ptr, color, 2) if compute else (output_color, color, 3)):
++        a.op('types', 59, typ, ident, storage)
+ 
+-a.op('func', 54, void, main, 0, fn)
+-a.op('func', 248, start)
+-a.op('func', 61, vec2, coord, uv)
+-a.op('func', 81, f32, x, coord, 0)  # OpCompositeExtract
+-a.op('func', 184, boolean, is_left, x, half)  # OpFOrdLessThan
+-a.op('func', 169, u32, index, is_left, left, right)  # OpSelect
+-a.op('func', 65, image_ptr, tex_address, textures, index)
+-a.op('func', 61, image, selected_image, tex_address)
+-a.op('func', 65, sampler_ptr, samp_address, samplers, sample_slot)
+-a.op('func', 61, sampler, selected_sampler, samp_address)
+-a.op('func', 86, sampled, combined, selected_image, selected_sampler)
+-a.op('func', 87, vec4, texel, combined, coord)  # OpImageSampleImplicitLod
+-a.op('func', 62, color, texel)
+-a.op('func', 253)
+-a.op('func', 56)
++    a.op('func', 54, void, main, 0, fn)
++    a.op('func', 248, start)
++    if compute:
++        a.op('func', 61, uvec3, coord, uv)
++        a.op('func', 81, u32, x, coord, 0)  # OpCompositeExtract
++        a.op('func', 176, boolean, is_left, x, half)  # OpULessThan
++    else:
++        a.op('func', 61, vec2, coord, uv)
++        a.op('func', 81, f32, x, coord, 0)  # OpCompositeExtract
++        a.op('func', 184, boolean, is_left, x, half)  # OpFOrdLessThan
++    a.op('func', 169, u32, index, is_left, left, right)  # OpSelect
++    a.op('func', 65, image_ptr, tex_address, textures, index)
++    a.op('func', 61, image, selected_image, tex_address)
++    a.op('func', 65, sampler_ptr, samp_address, samplers, sample_slot)
++    a.op('func', 61, sampler, selected_sampler, samp_address)
++    a.op('func', 86, sampled, combined, selected_image, selected_sampler)
++    if compute:
++        a.op('func', 88, vec4, texel, combined, sample_coord, 2, zero)  # OpImageSampleExplicitLod
++        a.op('func', 65, output_element, target, color, zero_index, x)
++        a.op('func', 62, target, texel)
++    else:
++        a.op('func', 87, vec4, texel, combined, coord)  # OpImageSampleImplicitLod
++        a.op('func', 62, color, texel)
++    a.op('func', 253)
++    a.op('func', 56)
+ 
+-words = a.words()
+-lines = ['// Generated by tools/make_pool_restore_probe.py. Do not edit.', '#pragma once', '#include <stdint.h>',
+-         'static const uint32_t pool_restore_probe_spv[] = {']
+-for index in range(0, len(words), 8):
+-    lines.append('    ' + ', '.join(f'0x{word:08x}' for word in words[index:index + 8]) + ',')
+-HEADER = '\n'.join([*lines, '};', ''])
++    return a.words()
++
++
++def header(words, name, script):
++    lines = [f'// Generated by tools/{script}. Do not edit.', '#pragma once', '#include <stdint.h>',
++             f'static const uint32_t {name}_spv[] = {{']
++    for index in range(0, len(words), 8):
++        lines.append('    ' + ', '.join(f'0x{word:08x}' for word in words[index:index + 8]) + ',')
++    return '\n'.join([*lines, '};', ''])
++
++
++HEADER = header(build_module(), 'pool_restore_probe', 'make_pool_restore_probe.py')
+--- /dev/null
++++ b/tools/make_pool_dispatch_probe.py
+@@ -0,0 +1,5 @@
++"""Emit the compute stage used by the ordered pooled DispatchIndirect probe."""
++from make_pool_restore_probe import build_module, header
++
++
++HEADER = header(build_module(compute=True), 'pool_dispatch_probe', 'make_pool_dispatch_probe.py')

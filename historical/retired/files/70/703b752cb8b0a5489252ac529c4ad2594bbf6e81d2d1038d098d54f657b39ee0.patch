@@ -1,0 +1,499 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -1012,6 +1012,7 @@
+ // Texture pool marks (vk_pipeline.c spirv_pool_mark, vk_exec_draw.c "pool marks"): set 2, this binding, a uint per pool
+ // slot that shaders set to 1 when they index the slot.
+ #define VK_POOL_MARK_BINDING (VK_POOL_KINDS + 1)
++void vk_pool_marks_decline(void);                    // optional resources refused before the first pool layout
+ int vk_pool_marks_enabled(void);                     // NX2NAVI_TEX_DISUSE: modules get the marks
+ extern volatile int32_t vk_pool_marks_missed;        // modules indexing the pool that could not be marked
+ void vk_pool_marks_read(const uint32_t *marks, uint32_t n);   // vk_texture.c: slots marked since the last read
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -224,6 +224,7 @@
+ // Release reusable mapped draw scratch after replay and completion drain, before VMA teardown.
+ void vk_exec_draw_scratch_shutdown(void);
+ void vk_exec_draw_descriptor_shutdown(void);
++void vk_exec_draw_bindless_shutdown(void); // After queue/recorder drain and pipeline layout destruction.
+ 
+ typedef struct VkExecDispatchImages VkExecDispatchImages;
+ typedef struct VkExecBufferScratchReceipt VkExecBufferScratchReceipt;
+--- a/runtime/vk_pipeline.c
++++ b/runtime/vk_pipeline.c
+@@ -2405,6 +2405,9 @@
+ // texture the marks call unused. make_module logs the first few by stage, version, size, hash and reason.
+ volatile int32_t vk_pool_marks_missed;
+ static int marks_on = -1, marks_vs_ok, marks_fs_ok;
++static int marks_declined;
++
++void vk_pool_marks_decline(void) { __atomic_store_n(&marks_declined, 1, __ATOMIC_RELEASE); }
+ 
+ int vk_pool_marks_enabled(void) {
+     if (marks_on < 0) {
+@@ -2416,7 +2419,7 @@
+             marks_vs_ok = f.vertexPipelineStoresAndAtomics, marks_fs_ok = f.fragmentStoresAndAtomics;
+         }
+     }
+-    return marks_on;
++    return marks_on && !__atomic_load_n(&marks_declined, __ATOMIC_ACQUIRE);
+ }
+ 
+ // A fragment shader that stores to memory runs before the depth test unless it declares EarlyFragmentTests: the GPU
+--- a/runtime/vk_backend.c
++++ b/runtime/vk_backend.c
+@@ -1149,6 +1149,7 @@
+     vk_usnap_shutdown();
+     vk_exec_draw_scratch_shutdown();
+     vk_exec_draw_descriptor_shutdown();
++    vk_exec_draw_bindless_shutdown();
+     vk_exec_draw_fallback_shutdown();
+     vk_exec_draw_fixed_shutdown();
+     vk_mem_shutdown();
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -302,6 +302,12 @@
+ 
+ static _Thread_local DrawDescriptorGrant *descriptor_binding_grant;
+ static void draw_descriptor_pools_complete(CbRes *);
++
++// Vulkan does not report the bytes owned by a descriptor pool. Use the same bounded
++// RAM/commit estimate for persistent bindless and command-buffer pools.
++static uint64_t descriptor_pool_opaque_bytes(uint64_t descriptors) {
++    return 128 * descriptors + (64u << 10);
++}
+ 
+ struct CbRes {
+     Chunk *chunks;
+@@ -1900,14 +1906,13 @@
+ 
+ // The draw-local resources are released after an idle probe. Fixed stand-ins belong to the device shutdown.
+ static void mesh_ring_release(VkCtx *c);
+-static void pool_marks_release(VkCtx *c);
+ static void pool_requirement_reset(void);
+ void vk_exec_texture_publications_clear(void);
+ 
+ static void player_mesh_shutdown(void);
+ 
+ void vk_exec_draw_shutdown(void) {
+-    vk_exec_texture_publications_clear();
++    vk_exec_draw_bindless_shutdown();
+     player_mesh_shutdown();
+     // Shutdown already requires that no context is recording. The worker shells persist, but no prepared entry
+     // may retain a recipe or a CbRes association after their backing tables are destroyed below.
+@@ -1924,7 +1929,7 @@
+     }
+     plat_mutex_unlock(&prepared_context_lock);
+     vk_gpu_passes_stop_capture();
+-    if (vk_ctx()) mesh_ring_release(vk_ctx()), pool_marks_release(vk_ctx());   // made without the stand-ins below too
++    if (vk_ctx()) mesh_ring_release(vk_ctx());
+     VkCtx *c = vk_ctx();
+     if (!c) return;
+     vk_exec_draw_fallback_shutdown();
+@@ -5617,9 +5622,26 @@
+ 
+ #define POOL_SETS VK_POOL_SETS
+ #define POOL_LOG (1u << 20)   // entries of the change log: binding * VK_POOL_TEX + id, one per write
++#define MARKS_RB 4
++
++typedef struct {
++    uint32_t log[POOL_LOG];
++    uint64_t last[VK_POOL_KINDS * VK_POOL_TEX + VK_POOL_SAMP];
++    uint64_t token[VK_POOL_TEX];
++    VkImageView view[VK_POOL_KINDS * VK_POOL_TEX];
++    VkImage image[VK_POOL_KINDS * VK_POOL_TEX];
++    VkSampler sampler[VK_POOL_SAMP];
++    PoolSlot slots[VK_POOL_TEX];
++    uint8_t unres_on[VK_POOL_TEX], unres_in[VK_POOL_TEX];
++    uint32_t entries[VK_POOL_TEX];
++    int unres[VK_POOL_TEX]; // unres_in permits at most one queued entry for each slot
++} PoolTables;
++
+ static struct {
+     VkDescriptorSetLayout layout, empty;
+     VkDescriptorPool dpool;
++    RcBudgetTicket budget;
++    PoolTables *tables;
+     VkDescriptorSet set;               // the current submission's (sets[cur])
+     VkDescriptorSet sets[POOL_SETS];
+     TextureImagePublication *publication[POOL_SETS];
+@@ -5667,7 +5689,7 @@
+     PoolSlot *ps;                      // [id]
+     uint8_t *unres_on;                 // [id]: its last fill resolved to no entry (POOL_FAST: retried each submission)
+     uint8_t *unres_in;                 // [id]: the slot is in unres (once: pool_unres never lists it a second time)
+-    int *unres, nunres, cunres;        // those slots (some may have left: unres_on clear, dropped by the next walk)
++    int *unres, nunres;        // those slots (some may have left: unres_on clear, dropped by the next walk)
+     uint32_t *ent;                     // [id]: the entry its last fill resolved to, held there (pool_hold); 0: none
+     uint64_t dirty_pos;                // vk_texture_dirty_slots_locked position (0: the next sync walks every slot)
+     int ready, uab, sealed, partially_bound, finite_reconcile;            // sealed: a part of the current submission already reads sets[cur]
+@@ -5683,7 +5705,7 @@
+     // pool marks (vk_exec_pool_marks): the device buffer the marked shaders write, read-back copies in a ring
+     VkBuffer marks;
+     VmaAllocation marks_alloc;
+-    struct { VkBuffer buf; VmaAllocation alloc; const uint32_t *p; uint64_t fence; } rb[4];
++    struct { VkBuffer buf; VmaAllocation alloc; const uint32_t *p; uint64_t fence; } rb[MARKS_RB];
+     int rb_head, rb_n, marks_ready;
+     uint64_t marks_owner;
+     int marks_owner_valid, marks_mixed;
+@@ -5710,28 +5732,28 @@
+     return count > VK_POOL_TEX ? VK_POOL_TEX : count;
+ }
+ 
+-static void pool_marks_make(void);
+-
+-static VkDescriptorSetLayout pool_layout_make(void) {
+-    VkCtx *c = vk_ctx();
++static VkResult pool_marks_allocate(VkCtx *);
++static void pool_marks_release(VkCtx *);
++static void pool_marks_publish(VkCtx *);
++
++static VkResult pool_create_layout(VkCtx *c, int marks, VkDescriptorSetLayout *layout) {
+     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+     VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12};
+     vkGetPhysicalDeviceFeatures2(c->phys, &f2);   // create_device enables every supported feature
+-    PL.partially_bound=f12.descriptorBindingPartiallyBound;
++    PL.partially_bound = f12.descriptorBindingPartiallyBound;
+     PL.uab = f12.descriptorBindingSampledImageUpdateAfterBind && f12.descriptorBindingPartiallyBound &&
+              f12.descriptorBindingUpdateUnusedWhilePending;
+-    int marks = vk_pool_marks_enabled();
+-    uint32_t nb = VK_POOL_KINDS + 1 + (marks ? 1u : 0u);   // the marks buffer at VK_POOL_MARK_BINDING, last
++    uint32_t nb = VK_POOL_KINDS + 1 + (marks ? 1u : 0u);
+     VkDescriptorSetLayoutBinding b[VK_POOL_KINDS + 2];
+     VkDescriptorBindingFlags fl[VK_POOL_KINDS + 2];
+-    VkDescriptorBindingFlags f = (f12.descriptorBindingPartiallyBound ? VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT : 0) |
++    VkDescriptorBindingFlags f = (PL.partially_bound ? VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT : 0) |
+         (PL.uab ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT : 0);
+     for (uint32_t k = 0; k <= VK_POOL_KINDS; k++) {
+         b[k] = (VkDescriptorSetLayoutBinding){k, k < VK_POOL_KINDS ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER,
+                                               k < VK_POOL_KINDS ? VK_POOL_TEX : VK_POOL_SAMP, VK_SHADER_STAGE_ALL, NULL};
+         fl[k] = f;
+     }
+-    if (marks) {   // written once, before any set is bound: no update-after-bind
++    if (marks) {
+         b[VK_POOL_MARK_BINDING] = (VkDescriptorSetLayoutBinding){VK_POOL_MARK_BINDING, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                                                  VK_SHADER_STAGE_ALL, NULL};
+         fl[VK_POOL_MARK_BINDING] = 0;
+@@ -5741,46 +5763,121 @@
+     VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .pNext = &bf,
+                                           .flags = PL.uab ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0,
+                                           .bindingCount = nb, .pBindings = b};
+-    VkDescriptorSetLayout l;
+-    if (vkCreateDescriptorSetLayout(c->device, &li, NULL, &l) != VK_SUCCESS) rt_fatal("vk: the texture pool layout failed");
+-    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_POOL_KINDS * VK_POOL_TEX},
+-                                  {VK_DESCRIPTOR_TYPE_SAMPLER, VK_POOL_SAMP}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+-    uint32_t nps = marks ? 3 : 2;
+-    // POOL_SETS sets, fewer where the device has no room for them (one at the least, as before)
+-    for (int n = POOL_SETS; n >= 1 && !PL.nsets; n--) {
+-        VkDescriptorPoolSize psn[3];
+-        for (uint32_t i = 0; i < nps; i++) psn[i] = (VkDescriptorPoolSize){ps[i].type, ps[i].descriptorCount * (uint32_t)n};
+-        VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+-                                         .flags = PL.uab ? VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT : 0,
+-                                         .maxSets = (uint32_t)n, .poolSizeCount = nps, .pPoolSizes = psn};
+-        if (vkCreateDescriptorPool(c->device, &pi, NULL, &PL.dpool) != VK_SUCCESS) continue;
+-        VkDescriptorSetLayout ls[POOL_SETS];
+-        for (int i = 0; i < n; i++) ls[i] = l;
+-        VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = PL.dpool,
+-                                          .descriptorSetCount = (uint32_t)n, .pSetLayouts = ls};
+-        if (vkAllocateDescriptorSets(c->device, &ai, PL.sets) == VK_SUCCESS) PL.nsets = n;
+-        else vkDestroyDescriptorPool(c->device, PL.dpool, NULL), PL.dpool = VK_NULL_HANDLE;
+-    }
+-    if (!PL.nsets) rt_fatal("vk: the texture pool set failed");
+-    if (marks) pool_marks_make();
+-    PL.set = PL.sets[0];
+-    PL.log = malloc(sizeof *PL.log * POOL_LOG);
+-    PL.last = calloc((size_t)VK_POOL_KINDS * VK_POOL_TEX + VK_POOL_SAMP, sizeof *PL.last);
+-    if (!PL.log || !PL.last) rt_fatal("vk: out of memory");
+-    PL.tok = calloc(VK_POOL_TEX, sizeof *PL.tok);
+-    PL.view = calloc((size_t)VK_POOL_KINDS * VK_POOL_TEX, sizeof *PL.view);
+-    PL.image = calloc((size_t)VK_POOL_KINDS * VK_POOL_TEX, sizeof *PL.image);
+-    PL.samp = calloc(VK_POOL_SAMP, sizeof *PL.samp);
+-    PL.ps = calloc(VK_POOL_TEX, sizeof *PL.ps);
+-    PL.unres_on = calloc(VK_POOL_TEX, 1);
+-    PL.unres_in = calloc(VK_POOL_TEX, 1);
+-    PL.ent = calloc(VK_POOL_TEX, sizeof *PL.ent);
+-    if (!PL.tok || !PL.view || !PL.image || !PL.samp || !PL.ps || !PL.unres_on || !PL.unres_in || !PL.ent) rt_fatal("vk: out of memory");
+-    rt_log("vk: bindless texture pools: %d kinds x %d textures, %d samplers, %s, %d sets (one per submission in turn)%s",
+-           VK_POOL_KINDS, VK_POOL_TEX, VK_POOL_SAMP,
+-           PL.uab ? "update after bind" : "no update-after-bind on this GPU (entries written while bound are undefined)", PL.nsets,
+-           marks ? "; shaders mark the slots they sample (NX2NAVI_TEX_DISUSE)" : "");
+-    return l;
++    return vkCreateDescriptorSetLayout(c->device, &li, NULL, layout);
++}
++
++static VkResult pool_alloc_sets(VkCtx *c, VkDescriptorSetLayout layout, uint32_t n, int marks,
++                                VkDescriptorPool *pool, VkDescriptorSet *sets) {
++    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_POOL_KINDS * VK_POOL_TEX * n},
++                                  {VK_DESCRIPTOR_TYPE_SAMPLER, VK_POOL_SAMP * n}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n}};
++    VkDescriptorPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++                                     .flags = PL.uab ? VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT : 0,
++                                     .maxSets = n, .poolSizeCount = marks ? 3u : 2u, .pPoolSizes = ps};
++    VkResult result = vkCreateDescriptorPool(c->device, &pi, NULL, pool);
++    if (result != VK_SUCCESS) return result;
++    VkDescriptorSetLayout ls[POOL_SETS];
++    for (uint32_t i = 0; i < n; i++) ls[i] = layout;
++    VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = *pool,
++                                      .descriptorSetCount = n, .pSetLayouts = ls};
++    result = vkAllocateDescriptorSets(c->device, &ai, sets);
++    if (result != VK_SUCCESS) {
++        vkDestroyDescriptorPool(c->device, *pool, NULL);
++        *pool = VK_NULL_HANDLE;
++    }
++    return result;
++}
++
++static RcAdmissionVector pool_bootstrap_peak(uint32_t n, int marks) {
++    const uint64_t descriptors = (uint64_t)n * (VK_POOL_KINDS * VK_POOL_TEX + VK_POOL_SAMP + marks);
++    const uint64_t bytes = sizeof(PoolTables) + descriptor_pool_opaque_bytes(descriptors);
++    return (RcAdmissionVector){.amount = {[RC_BUDGET_RAM] = bytes, [RC_BUDGET_COMMIT] = bytes}};
++}
++
++static void pool_publish_tables(PoolTables *tables) {
++    PL.tables = tables;
++    PL.log = tables->log;
++    PL.last = tables->last;
++    PL.tok = tables->token;
++    PL.view = tables->view;
++    PL.image = tables->image;
++    PL.samp = tables->sampler;
++    PL.ps = tables->slots;
++    PL.unres_on = tables->unres_on;
++    PL.unres_in = tables->unres_in;
++    PL.unres = tables->unres;
++    PL.ent = tables->entries;
++}
++
++static VkResult pool_layout_make(VkDescriptorSetLayout *out) {
++    VkCtx *c = vk_ctx();
++    int marks = vk_pool_marks_enabled(), marks_selected = !marks;
++    VkResult result = VK_NOT_READY;
++    // First charge the required ring, including its CPU tables. A smaller ring uses the same
++    // actual completion/catch-up rules on devices with fewer admissible sets.
++    for (uint32_t n = POOL_SETS; n; n--) {
++        RcBudgetTicket ticket = {0};
++        RcAdmissionVector peak = pool_bootstrap_peak(n, marks);
++        if (resource_core_budget_reserve(RC_BUDGET_BUFFER, 1, &peak, &ticket) != RC_ADMISSION_OK) continue;
++        if (!marks_selected) {
++            VkResult marked = pool_marks_allocate(c);
++            if (marked != VK_SUCCESS && marked != VK_ERROR_DEVICE_LOST) {
++                marks = 0;
++                vk_pool_marks_decline();
++                rt_log("vk: bindless marks unavailable (%d), retain all reachable publications", (int)marked);
++            } else if (marked == VK_ERROR_DEVICE_LOST) {
++                if (resource_core_budget_cancel(&ticket) != RC_ADMISSION_OK)
++                    rt_fatal("vk: bindless descriptor reservation lost on device loss");
++                result = marked;
++                break;
++            }
++            marks_selected = 1;
++        }
++        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
++        result = pool_create_layout(c, marks, &layout);
++        if (result != VK_SUCCESS) {
++            if (resource_core_budget_cancel(&ticket) != RC_ADMISSION_OK)
++                rt_fatal("vk: bindless descriptor layout reservation lost on rollback");
++            break;
++        }
++        VkDescriptorPool pool = VK_NULL_HANDLE;
++        VkDescriptorSet sets[POOL_SETS] = {0};
++        result = pool_alloc_sets(c, layout, n, marks, &pool, sets);
++        if (result != VK_SUCCESS) {
++            vkDestroyDescriptorSetLayout(c->device, layout, NULL);
++            if (resource_core_budget_cancel(&ticket) != RC_ADMISSION_OK)
++                rt_fatal("vk: bindless descriptor reservation lost on rollback");
++            if (result == VK_ERROR_DEVICE_LOST) break;
++            continue;
++        }
++        PoolTables *tables = calloc(1, sizeof *tables);
++        if (!tables) {
++            vkDestroyDescriptorPool(c->device, pool, NULL);
++            vkDestroyDescriptorSetLayout(c->device, layout, NULL);
++            if (resource_core_budget_cancel(&ticket) != RC_ADMISSION_OK)
++                rt_fatal("vk: bindless host table reservation lost on rollback");
++            result = VK_ERROR_OUT_OF_HOST_MEMORY;
++            break;
++        }
++        RcAdmissionVector actual = pool_bootstrap_peak(n, marks);
++        if (!rc_admission_accounted(resource_core_budget_materialize(&ticket, &actual)))
++            rt_fatal("vk: bindless ring allocation lost its budget owner");
++
++        PL.budget = ticket;
++        PL.dpool = pool;
++        PL.nsets = (int)n;
++        memcpy(PL.sets, sets, sizeof sets);
++        PL.set = PL.sets[0];
++        pool_publish_tables(tables);
++        if (marks) pool_marks_publish(c);
++        *out = layout;
++        rt_log("vk: bindless texture pools: %d kinds x %d textures, %d samplers, %s, %d sets (one per submission in turn)%s",
++               VK_POOL_KINDS, VK_POOL_TEX, VK_POOL_SAMP,
++               PL.uab ? "update after bind" : "no update-after-bind on this GPU (entries written while bound are undefined)",
++               PL.nsets, marks ? "; shaders mark the slots they sample (NX2NAVI_TEX_DISUSE)" : "");
++        return VK_SUCCESS;
++    }
++    pool_marks_release(c);
++    return result;
+ }
+ 
+ // ---- pool marks (NX2NAVI_TEX_DISUSE; vk_pipeline.c spirv_pool_mark writes them, vk_texture.c "disuse" reads them)
+@@ -5792,25 +5889,60 @@
+ // and the next submission tries. The buffer starts with whatever the memory held: a stray mark only keeps a texture
+ // one read longer, and vk_texture.c waits for two reads before it evicts by disuse.
+ #define MARKS_EVERY 4
+-#define MARKS_RB 4
+-
+-static void pool_marks_make(void) {
+-    VkCtx *c = vk_ctx();
+-    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)VK_POOL_TEX * 4,
+-                             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+-                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+-    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+-    if (vmaCreateBuffer(c->vma, &bi, &ai, &PL.marks, &PL.marks_alloc, NULL) != VK_SUCCESS)
+-        rt_fatal("vk: the texture pool marks buffer failed");
+-    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+-    VmaAllocationCreateInfo hi = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+-                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+-    for (int i = 0; i < MARKS_RB; i++) {
++
++static void pool_marks_release(VkCtx *c) {
++    __atomic_store_n(&PL.marks_ready, 0, __ATOMIC_RELEASE);
++    for (int i = MARKS_RB - 1; i >= 0; --i) {
++        if (PL.rb[i].alloc)
++            resource_core_vma_destroy_buffer(c->vma, PL.rb[i].buf, PL.rb[i].alloc);
++        memset(&PL.rb[i], 0, sizeof PL.rb[i]);
++    }
++    if (PL.marks_alloc) resource_core_vma_destroy_buffer(c->vma, PL.marks, PL.marks_alloc);
++    PL.marks = VK_NULL_HANDLE;
++    PL.marks_alloc = NULL;
++}
++
++static VkResult pool_marks_allocate(VkCtx *c) {
++    const VkDeviceSize bytes = (VkDeviceSize)VK_POOL_TEX * sizeof(uint32_t);
++    const VkBufferCreateInfo mark = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
++        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
++    const VkBufferCreateInfo readback = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
++        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
++    const VmaAllocationCreateInfo device = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
++        .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT};
++    const VmaAllocationCreateInfo host = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
++        .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT |
++                 VMA_ALLOCATION_CREATE_MAPPED_BIT};
++    RcVmaRequest request = {.producer = RC_BUDGET_BUFFER, .required = 0};
++    VmaAllocationCreateInfo mark_placement, readback_placement;
++    RcAdmissionVector peak, one;
++    VkResult result = resource_core_vma_buffer_peak(&request, &mark, &device, &mark_placement, &peak);
++    if (result != VK_SUCCESS) return result;
++    result = resource_core_vma_buffer_peak(&request, &readback, &host, &readback_placement, &one);
++    if (result != VK_SUCCESS) return result;
++    for (uint32_t d = 0; d < RC_ADMISSION_MAX_DOMAINS; d++) {
++        if (one.amount[d] > (UINT64_MAX - peak.amount[d]) / MARKS_RB) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++        peak.amount[d] += MARKS_RB * one.amount[d];
++    }
++    RcBudgetTicket joint = {0};
++    if (resource_core_budget_reserve(request.producer, request.required, &peak, &joint) != RC_ADMISSION_OK)
++        return VK_NOT_READY;
++    request.peak_ticket = &joint;
++    result = resource_core_vma_create_buffer(&request, c->vma, &mark, &mark_placement, &PL.marks, &PL.marks_alloc, NULL, NULL);
++    for (int i = 0; i < MARKS_RB && result == VK_SUCCESS; i++) {
+         VmaAllocationInfo info;
+-        if (vmaCreateBuffer(c->vma, &bi, &hi, &PL.rb[i].buf, &PL.rb[i].alloc, &info) != VK_SUCCESS || !info.pMappedData)
+-            rt_fatal("vk: the texture pool marks read-back buffer failed");
+-        PL.rb[i].p = info.pMappedData;
+-    }
++        result = resource_core_vma_create_buffer(&request, c->vma, &readback, &readback_placement,
++                                                  &PL.rb[i].buf, &PL.rb[i].alloc, &info, NULL);
++        if (result == VK_SUCCESS && !info.pMappedData) result = VK_ERROR_MEMORY_MAP_FAILED;
++        if (result == VK_SUCCESS) PL.rb[i].p = info.pMappedData;
++    }
++    if (resource_core_budget_cancel(&joint) != RC_ADMISSION_OK)
++        rt_fatal("vk: bindless marks lost their joint reservation");
++    if (result != VK_SUCCESS) pool_marks_release(c);
++    return result;
++}
++
++static void pool_marks_publish(VkCtx *c) {
+     VkDescriptorBufferInfo di = {PL.marks, 0, VK_WHOLE_SIZE};
+     for (int i = 0; i < PL.nsets; i++) {
+         VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = PL.sets[i],
+@@ -5818,16 +5950,7 @@
+                                   .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &di};
+         vkUpdateDescriptorSets(c->device, 1, &w, 0, NULL);
+     }
+-    __atomic_store_n(&PL.marks_ready, 1, __ATOMIC_RELEASE);   // the recording thread reads the rest after this
+-}
+-
+-static void pool_marks_release(VkCtx *c) {   // vk_exec_draw_shutdown: a probe ends with the device idle
+-    if (!PL.marks) return;
+-    __atomic_store_n(&PL.marks_ready, 0, __ATOMIC_RELEASE);
+-    vmaDestroyBuffer(c->vma, PL.marks, PL.marks_alloc);
+-    for (int i = 0; i < MARKS_RB; i++)
+-        if (PL.rb[i].buf) vmaDestroyBuffer(c->vma, PL.rb[i].buf, PL.rb[i].alloc), PL.rb[i].buf = VK_NULL_HANDLE;
+-    PL.marks = VK_NULL_HANDLE;
++    __atomic_store_n(&PL.marks_ready, 1, __ATOMIC_RELEASE);
+ }
+ 
+ void vk_exec_pool_marks(VkExec *ex) {
+@@ -5877,9 +6000,14 @@
+ 
+ VkDescriptorSetLayout vk_pool_set_layout(void) {
+     plat_mutex_lock(&pool_lock_);
+-    if (!PL.layout) PL.layout = pool_layout_make();
++    VkResult result = PL.layout ? VK_SUCCESS : pool_layout_make(&PL.layout);
++    VkDescriptorSetLayout layout = PL.layout;
+     plat_mutex_unlock(&pool_lock_);
+-    return PL.layout;
++    if (result != VK_SUCCESS) {
++        vk_device_lost_check(result, "creating the required bindless descriptor ring");
++        rt_fatal("vk: required bindless descriptor ring unavailable (%d)", (int)result);
++    }
++    return layout;
+ }
+ 
+ VkDescriptorSetLayout vk_empty_set_layout(void) {
+@@ -6603,6 +6731,25 @@
+ static VkWriteDescriptorSet pool_w[POOL_WBATCH];
+ static VkDescriptorImageInfo pool_ii[POOL_WBATCH];
+ static uint32_t pool_nw;
++
++void vk_exec_draw_bindless_shutdown(void) {
++    VkCtx *c = vk_ctx();
++    if (!c || vk_device_is_lost()) return;
++    vk_exec_texture_publications_clear();
++    pool_nw = 0;
++    if (PL.dpool) {
++        if (resource_core_budget_retire(&PL.budget) != RC_ADMISSION_OK)
++            rt_fatal("vk: bindless descriptor ring retirement lost its charge");
++        vkDestroyDescriptorPool(c->device, PL.dpool, NULL);
++    }
++    pool_marks_release(c);
++    if (PL.layout) vkDestroyDescriptorSetLayout(c->device, PL.layout, NULL);
++    if (PL.empty) vkDestroyDescriptorSetLayout(c->device, PL.empty, NULL);
++    free(PL.tables);
++    if (PL.dpool && resource_core_budget_destroyed(&PL.budget) != RC_ADMISSION_OK)
++        rt_fatal("vk: bindless descriptor ring destruction lost its charge");
++    memset(&PL, 0, sizeof PL);
++}
+ 
+ static void pool_flush(void) {
+     if (pool_nw) vkUpdateDescriptorSets(vk_ctx()->device, pool_nw, pool_w, 0, NULL);
+@@ -6915,12 +7062,7 @@
+     PL.unres_on[id] = 1;
+     if (PL.unres_in[id]) return;
+     PL.unres_in[id] = 1;
+-    if (PL.nunres == PL.cunres) {
+-        int n = PL.cunres ? PL.cunres * 2 : 1024;
+-        int *p = realloc(PL.unres, sizeof *p * (size_t)n);
+-        if (!p) rt_fatal("vk: out of memory");
+-        PL.unres = p, PL.cunres = n;
+-    }
++    if (PL.nunres == VK_POOL_TEX) rt_fatal("vk: bindless unresolved slot ownership mismatch");
+     PL.unres[PL.nunres++] = (int)id;
+ }
+ 
+@@ -8544,7 +8686,7 @@
+     uint64_t count = 0;
+     for (size_t i = 0; i < sizeof draw_descriptor_sizes / sizeof *draw_descriptor_sizes; ++i)
+         count += draw_descriptor_sizes[i].descriptorCount;
+-    uint64_t bytes = sizeof(DrawDescriptorPool) + 128 * count + (64u << 10);
++    uint64_t bytes = sizeof(DrawDescriptorPool) + descriptor_pool_opaque_bytes(count);
+     RcAdmissionVector peak = {{0}};
+     peak.amount[RC_BUDGET_RAM] = peak.amount[RC_BUDGET_COMMIT] = bytes;
+     return peak;

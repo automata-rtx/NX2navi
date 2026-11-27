@@ -1,0 +1,154 @@
+diff --git a/runtime/debug_tools.c b/runtime/debug_tools.c
+index 725911b..226b66e 100644
+--- a/runtime/debug_tools.c
++++ b/runtime/debug_tools.c
+@@ -46,6 +46,10 @@
+ #include "host.h"
+ #include "layout.h"
+ #include "platform/platform.h"
++#include "area_diagnostic.h"
++#ifdef AREA_HISTORY_DIAGNOSTIC
++static void area_diag_tick(void);
++#endif
+ 
+ int dbg_supported(void) { return RT_V111; }
+ 
+@@ -1128,6 +1132,9 @@ void dbg_tick(Cpu *c) {
+     tick++;
+     test_script(tick);
+     warp_tick(c, tick);
++#ifdef AREA_HISTORY_DIAGNOSTIC
++    area_diag_tick();
++#endif
+     static Req todo[Q_MAX];
+     int n;
+     plat_mutex_lock(&q_lock);
+@@ -1148,3 +1155,7 @@ void dbg_tick(Cpu *c) {
+         }
+     }
+ }
++
++#ifdef AREA_HISTORY_DIAGNOSTIC
++#include "area_diagnostic.inc"
++#endif
+diff --git a/runtime/flight.c b/runtime/flight.c
+index e316af0..73706f0 100644
+--- a/runtime/flight.c
++++ b/runtime/flight.c
+@@ -405,6 +405,11 @@ static void start_dump(void) {
+     if (!plat_thread_spawn(dump_main, j, "flight dump", 0)) rt_log("flight: cannot start the dump thread"), free(j->ev), free(j);
+ }
+ 
++#ifdef AREA_HISTORY_DIAGNOSTIC
++static int ad_flight_request;
++void area_diag_flight_trigger(void) { __atomic_store_n(&ad_flight_request, 1, __ATOMIC_RELEASE); }
++#endif
++
+ static void trigger(uint64_t frame, uint64_t interval_ns, const char *why) {
+     if (dump_at) return;   // one dump pending at a time; its window covers this frame
+     trig_frame = frame;
+@@ -449,6 +454,9 @@ void flight_frame(uint64_t frame, uint64_t now_ns, uint64_t interval_ns, const u
+     static int key_was;
+     int key = input_flight_key();
+     if (key && !key_was) trigger(frame, interval_ns, "F8");
++#ifdef AREA_HISTORY_DIAGNOSTIC
++    if (__atomic_exchange_n(&ad_flight_request, 0, __ATOMIC_ACQ_REL)) trigger(frame, interval_ns, "area-diag-route-end");
++#endif
+     key_was = key;
+     for (int i = 0; i < n_at; i++)
+         if (at_frames[i] == frame) trigger(frame, interval_ns, "NX2NAVI_FLIGHT_AT");
+diff --git a/runtime/frame_rate.c b/runtime/frame_rate.c
+index a4bf5e2..5049db2 100644
+--- a/runtime/frame_rate.c
++++ b/runtime/frame_rate.c
+@@ -515,6 +515,10 @@ static uint32_t whole_frames(uint64_t at, float amount) {
+ // the whole ones, the counter being the seconds of the day at +0x3c of the object in x19.
+ // NX2NAVI_TRACE=perf: every 10 s, the game seconds the day was given beside those the cut alone would have given.
+ void frame_rate_day_host(Cpu *c) {
++#ifdef AREA_HISTORY_DIAGNOSTIC
++    extern void area_diag_day(Cpu *c);
++    area_diag_day(c);
++#endif
+     uint32_t bits = (uint32_t)c->v[0];
+     float secs;
+     memcpy(&secs, &bits, 4);
+diff --git a/runtime/ov_input.c b/runtime/ov_input.c
+index 76cf70b..e8606d6 100644
+--- a/runtime/ov_input.c
++++ b/runtime/ov_input.c
+@@ -11,6 +11,7 @@
+ #include <string.h>
+ 
+ #include "debug_tools.h"
++#include "area_diagnostic.h"
+ #include "cfg.h"
+ #include "host.h"
+ #include "input.h"
+@@ -96,6 +97,9 @@ static void npad_states(Cpu *c, uint32_t want) {
+     }
+     dbg_tick(c);   // the debug menu's changes to the game, between two of its frames (debug_tools.c)
+     if (live) dbg_pad(&s.buttons, &s.lx, &s.ly, &s.rx, &s.ry);   // its free camera takes the sticks while it flies
++#ifdef AREA_HISTORY_DIAGNOSTIC
++    if (live) area_diag_pad(&s.buttons, &s.lx, &s.ly, &s.rx, &s.ry);
++#endif
+     *out = s;
+     ret_x(c, 1);
+ }
+diff --git a/runtime/vk_dlaa.c b/runtime/vk_dlaa.c
+index a9d1a35..1bd9aec 100644
+--- a/runtime/vk_dlaa.c
++++ b/runtime/vk_dlaa.c
+@@ -1097,6 +1097,10 @@ static void fg_camera(const float *v, const double m[16]) {
+     if (!(c->znear > 0)) c->znear = 0.1f, c->zfar = VK_DLAA_FAR_INFINITE, c->infinite = 1;   // until a projection gives them
+     proj_planes(P, c);
+     D.fg_cam_ok = 1;
++#ifdef AREA_HISTORY_DIAGNOSTIC
++    extern void area_diag_camera(const float pos[3], const float forward[3]);
++    area_diag_camera(c->pos, c->fwd);
++#endif
+     // NX2NAVI_MOUSE_TRACE=1 (test runs, mouse_direct.c): the camera's direction each frame
+     static int trace = -1;
+     if (trace < 0) {
+diff --git a/runtime/vk_texture.c b/runtime/vk_texture.c
+index 3795570..4f67a35 100644
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -1976,6 +1976,9 @@ const VkTexImage *vk_texture_flat3d_locked(const VkTexImage *img, uint32_t layer
+ typedef struct { uint64_t kh, addr, frame; uint32_t format, flags, w, h; uint8_t why, mirrored, released; } DropRec;
+ static DropRec drops[DROPS_N];
+ static uint64_t ndrops;
++#ifdef AREA_HISTORY_DIAGNOSTIC
++static uint64_t ad_drop_total; // Independent of the optional verbose origin-history ring.
++#endif
+ static uint64_t n_drop_by[DROP_N];   // entries destroyed since the last perf line, by reason
+ static const char *const drop_names[DROP_N] = {
+     "", "past RELEASED_MAX released entries", "past the released entries' size cap", "under commit pressure",
+@@ -2092,6 +2095,9 @@ static void drop_tex(Tex *e, int why) {
+         else if (wb_wanted(e)) write_back_n(&e, 1), n_drop_wb++;
+     }
+     n_drop_by[why]++;
++#ifdef AREA_HISTORY_DIAGNOSTIC
++    ad_drop_total++;
++#endif
+     if (rt_trace & RT_TRACE_PERF)
+         drops[ndrops++ % DROPS_N] = (DropRec){key_hash(&e->key), e->key.addr, frames_now(), (uint32_t)e->t.d.format,
+                                               (uint32_t)e->t.d.flags, e->t.d.width, e->t.d.height, (uint8_t)why,
+@@ -5652,6 +5658,18 @@ void vk_texture_stats(uint64_t *images, uint64_t *uploads, uint64_t *reuploads)
+     unlock();
+ }
+ 
++#ifdef AREA_HISTORY_DIAGNOSTIC
++// Only sampled at unscored phase boundaries. No census walk or GPU synchronization.
++void area_diag_texture_counts(uint64_t out[12]) {
++    lock();
++    uint64_t v[12] = {by_key.n, (uint64_t)nreleased, rel_bytes, (uint64_t)nretiring,
++                     retiring_bytes, n_uploads, n_reuploads, ad_drop_total, holds.n, reuse.n,
++                     (uint64_t)pool_slots, (uint64_t)submit_epoch};
++    memcpy(out, v, sizeof v);
++    unlock();
++}
++#endif
++
+ void vk_texture_census(VkTexCensus *s) {
+     VkCtx *c = vk_ctx();
+     memset(s, 0, sizeof *s);

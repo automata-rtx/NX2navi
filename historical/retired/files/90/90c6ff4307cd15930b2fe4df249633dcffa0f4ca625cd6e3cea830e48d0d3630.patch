@@ -1,0 +1,43 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2510,12 +2510,14 @@
+     vk_texture_alias_probe_counts(&confirmed_writes, &confirmed_composed);
+     CHECK(confirmed_writes == writes && confirmed_composed > composed,
+           "drawing composed exact reads created no fabricated image writer");
+-    CHECK(vk_exec_pool_probe_finite_bindings() == finite_binds + (unsigned)finite, "actual scoped native bound set");
++    const uint64_t observed_finite = vk_exec_pool_probe_finite_bindings() - finite_binds;
++    CHECK(observed_finite == (unsigned)finite, "actual scoped native bound set");
++    VkImage used = VK_NULL_HANDLE, other = VK_NULL_HANDLE;
+     if (finite || dynamic) {
+-        VkImage used = vk_exec_pool_probe_member(KIND, LEFT, 0);
++        used = vk_exec_pool_probe_member(KIND, LEFT, 0);
+         CHECK(used && used != old_image, "actual indexed Vulkan image is the reconstruction");
+         if (dynamic) {
+-            VkImage other = vk_exec_pool_probe_member(KIND, RIGHT, 0);
++            other = vk_exec_pool_probe_member(KIND, RIGHT, 0);
+             CHECK(other && other != old_image, "all per-invocation selected members use reconstructed bytes");
+         }
+     }
+@@ -2524,7 +2526,10 @@
+     CHECK(pixels, "alias sample readback pixels");
+     b->read_texels(&output, NULL, &full, (uint8_t *)pixels, source_width * 4, count * sizeof *pixels);
+     for (size_t i = 0; i < count; ++i) {
+-        uint32_t target = UINT32_C(0xff000000) | ((uint32_t)expected[i] << 16) | ((uint32_t)expected[i] << 8);
++        // The authored fullscreen VS maps UV to ndc=uv*2-1. The guest graphics viewport has negative height.
++        const size_t x = i % source_width, y = i / source_width;
++        const uint8_t source_pixel = expected[(source_height - 1 - y) * source_width + x];
++        uint32_t target = UINT32_C(0xff000000) | ((uint32_t)source_pixel << 16) | ((uint32_t)source_pixel << 8);
+         CHECK(pixels[i] == target, "current alias sample pixel %llu was %08x, expected %08x",
+               (unsigned long long)i, pixels[i], target);
+     }
+@@ -2532,6 +2537,10 @@
+     b->texture_release(&output);
+     printf("probe-vkexec: exact current alias %s sampled %llu correctly swizzled native pixels\n",
+         finite ? "finite pool" : dynamic ? "per-invocation pool" : "direct", (unsigned long long)count);
++    printf("probe-vkexec: current alias sample mode %d native writes %llu->%llu compositions %llu->%llu finite binds +%llu physical old %p/slot17 %p/slot18 %p\n",
++        mode, (unsigned long long)writes, (unsigned long long)confirmed_writes, (unsigned long long)composed,
++        (unsigned long long)confirmed_composed, (unsigned long long)observed_finite, (void *)old_image,
++        (void *)used, (void *)other);
+     return 0;
+ }
+ 

@@ -1,0 +1,218 @@
+               OpCapability Shader
+               OpCapability Int64
+               OpCapability PhysicalStorageBufferAddresses
+               OpExtension "SPV_KHR_physical_storage_buffer"
+               OpMemoryModel PhysicalStorageBuffer64 GLSL450
+               OpEntryPoint GLCompute %main "main" %table %params
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %record_array ArrayStride 4
+               OpMemberDecorate %table_type 0 Offset 0
+               OpMemberDecorate %table_type 0 NonWritable
+               OpDecorate %table_type Block
+               OpDecorate %table DescriptorSet 0
+               OpDecorate %table Binding 2
+               OpMemberDecorate %param_type 0 Offset 0
+               OpMemberDecorate %param_type 1 Offset 4
+               OpDecorate %param_type Block
+               OpDecorate %params DescriptorSet 0
+               OpDecorate %params Binding 1
+       %void = OpTypeVoid
+       %bool = OpTypeBool
+       %uint = OpTypeInt 32 0
+      %ulong = OpTypeInt 64 0
+     %v4uint = OpTypeVector %uint 4
+  %main_type = OpTypeFunction %void
+%record_array = OpTypeRuntimeArray %uint
+ %table_type = OpTypeStruct %record_array
+ %param_type = OpTypeStruct %uint %uint
+  %ptr_table = OpTypePointer StorageBuffer %table_type
+   %ptr_word = OpTypePointer StorageBuffer %uint
+ %ptr_params = OpTypePointer Uniform %param_type
+ %ptr_param_word = OpTypePointer Uniform %uint
+    %ptr_gpa = OpTypePointer PhysicalStorageBuffer %uint
+      %table = OpVariable %ptr_table StorageBuffer
+     %params = OpVariable %ptr_params Uniform
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %uint 2
+%three = OpConstant %uint 3
+%four = OpConstant %uint 4
+%eight = OpConstant %uint 8
+%twelve = OpConstant %uint 12
+%sixteen = OpConstant %uint 16
+%shift_lo = OpConstant %uint 24
+%shift_wide = OpConstant %uint 32
+%second = OpConstant %uint 68
+%high_max = OpConstant %uint 256
+%page_mask = OpConstant %uint 4095
+%page_count = OpConstant %uint 4096
+%l2_start = OpConstant %uint 65552
+%word_low_mask = OpConstant %uint 4294967292
+%dummy_mask = OpConstant %uint 4092
+%first = OpConstant %uint 36
+%first_value = OpConstant %uint 950654066
+%second_value = OpConstant %uint 3805484907
+%main = OpFunction %void None %main_type
+%entry = OpLabel
+%address_low_ptr = OpAccessChain %ptr_param_word %params %zero
+%address_high_ptr = OpAccessChain %ptr_param_word %params %one
+%base_low = OpLoad %uint %address_low_ptr
+%high = OpLoad %uint %address_high_ptr
+%first_low = OpIAdd %uint %base_low %first
+%first_range = OpULessThan %bool %high %high_max
+%first_high_l1 = OpShiftLeftLogical %uint %high %eight
+%first_low_l1 = OpShiftRightLogical %uint %first_low %shift_lo
+%first_l1_raw = OpBitwiseOr %uint %first_high_l1 %first_low_l1
+%first_l1 = OpSelect %uint %first_range %first_l1_raw %zero
+%first_l1_index = OpIAdd %uint %first_l1 %sixteen
+%first_block_ptr = OpAccessChain %ptr_word %table %zero %first_l1_index
+%first_block = OpLoad %uint %first_block_ptr
+%first_page_low = OpShiftRightLogical %uint %first_low %twelve
+%first_page = OpBitwiseAnd %uint %first_page_low %page_mask
+%first_block_mul = OpIMul %uint %first_block %page_count
+%first_l2 = OpIAdd %uint %first_block_mul %l2_start
+%first_page_idx = OpIAdd %uint %first_l2 %first_page
+%first_record_ptr = OpAccessChain %ptr_word %table %zero %first_page_idx
+%first_record = OpLoad %uint %first_record_ptr
+%first_mapped = OpINotEqual %bool %first_record %zero
+%first_records_ptr = OpAccessChain %ptr_word %table %zero %two
+%first_records = OpLoad %uint %first_records_ptr
+%first_stride = OpIMul %uint %first_record %four
+%first_rec = OpIAdd %uint %first_records %first_stride
+%first_dl_ptr = OpAccessChain %ptr_word %table %zero %first_rec
+%first_dl = OpLoad %uint %first_dl_ptr
+%first_hidx = OpIAdd %uint %first_rec %one
+%first_dh_ptr = OpAccessChain %ptr_word %table %zero %first_hidx
+%first_dh = OpLoad %uint %first_dh_ptr
+%first_tlidx = OpIAdd %uint %first_rec %two
+%first_tl_ptr = OpAccessChain %ptr_word %table %zero %first_tlidx
+%first_tl = OpLoad %uint %first_tl_ptr
+%first_thidx = OpIAdd %uint %first_rec %three
+%first_th_ptr = OpAccessChain %ptr_word %table %zero %first_thidx
+%first_th = OpLoad %uint %first_th_ptr
+%first_word_low = OpBitwiseAnd %uint %first_low %word_low_mask
+%first_guest_lo = OpUConvert %ulong %first_word_low
+%first_guest_hi = OpUConvert %ulong %high
+%first_guest_shift = OpShiftLeftLogical %ulong %first_guest_hi %shift_wide
+%first_guest = OpBitwiseOr %ulong %first_guest_lo %first_guest_shift
+%first_delta_lo = OpUConvert %ulong %first_dl
+%first_delta_hi = OpUConvert %ulong %first_dh
+%first_delta_shift = OpShiftLeftLogical %ulong %first_delta_hi %shift_wide
+%first_delta = OpBitwiseOr %ulong %first_delta_lo %first_delta_shift
+%first_device = OpIAdd %ulong %first_guest %first_delta
+%first_dummy_offset = OpBitwiseAnd %uint %first_low %dummy_mask
+%first_intra = OpUConvert %ulong %first_dummy_offset
+%first_zerol_ptr = OpAccessChain %ptr_word %table %zero %zero
+%first_zerol = OpLoad %uint %first_zerol_ptr
+%first_zeroh_ptr = OpAccessChain %ptr_word %table %zero %one
+%first_zeroh = OpLoad %uint %first_zeroh_ptr
+%first_zero_base_lo = OpUConvert %ulong %first_zerol
+%first_zero_base_hi = OpUConvert %ulong %first_zeroh
+%first_zero_base_shift = OpShiftLeftLogical %ulong %first_zero_base_hi %shift_wide
+%first_zero_base = OpBitwiseOr %ulong %first_zero_base_lo %first_zero_base_shift
+%first_dummy = OpIAdd %ulong %first_zero_base %first_intra
+%first_native = OpSelect %ulong %first_mapped %first_device %first_dummy
+%first_pointer = OpConvertUToPtr %ptr_gpa %first_native
+%first_el = OpIEqual %bool %first_tl %first_dl
+%first_eh = OpIEqual %bool %first_th %first_dh
+%first_same = OpLogicalAnd %bool %first_el %first_eh
+%first_different = OpLogicalNot %bool %first_same
+%first_has_twin = OpLogicalAnd %bool %first_mapped %first_different
+%first_twin_delta_lo = OpUConvert %ulong %first_tl
+%first_twin_delta_hi = OpUConvert %ulong %first_th
+%first_twin_delta_shift = OpShiftLeftLogical %ulong %first_twin_delta_hi %shift_wide
+%first_twin_delta = OpBitwiseOr %ulong %first_twin_delta_lo %first_twin_delta_shift
+%first_twin = OpIAdd %ulong %first_guest %first_twin_delta
+%first_sink_lo_ptr = OpAccessChain %ptr_word %table %zero %three
+%first_sink_lo = OpLoad %uint %first_sink_lo_ptr
+%first_sink_hi_ptr = OpAccessChain %ptr_word %table %zero %four
+%first_sink_hi = OpLoad %uint %first_sink_hi_ptr
+%first_sink_base_lo = OpUConvert %ulong %first_sink_lo
+%first_sink_base_hi = OpUConvert %ulong %first_sink_hi
+%first_sink_base_shift = OpShiftLeftLogical %ulong %first_sink_base_hi %shift_wide
+%first_sink_base = OpBitwiseOr %ulong %first_sink_base_lo %first_sink_base_shift
+%first_sink = OpIAdd %ulong %first_sink_base %first_intra
+%first_twin_addr = OpSelect %ulong %first_has_twin %first_twin %first_sink
+%first_twin_ptr = OpConvertUToPtr %ptr_gpa %first_twin_addr
+OpStore %first_pointer %first_value Aligned 4
+OpStore %first_twin_ptr %first_value Aligned 4
+%second_low = OpIAdd %uint %base_low %second
+%second_range = OpULessThan %bool %high %high_max
+%second_high_l1 = OpShiftLeftLogical %uint %high %eight
+%second_low_l1 = OpShiftRightLogical %uint %second_low %shift_lo
+%second_l1_raw = OpBitwiseOr %uint %second_high_l1 %second_low_l1
+%second_l1 = OpSelect %uint %second_range %second_l1_raw %zero
+%second_l1_index = OpIAdd %uint %second_l1 %sixteen
+%second_block_ptr = OpAccessChain %ptr_word %table %zero %second_l1_index
+%second_block = OpLoad %uint %second_block_ptr
+%second_page_low = OpShiftRightLogical %uint %second_low %twelve
+%second_page = OpBitwiseAnd %uint %second_page_low %page_mask
+%second_block_mul = OpIMul %uint %second_block %page_count
+%second_l2 = OpIAdd %uint %second_block_mul %l2_start
+%second_page_idx = OpIAdd %uint %second_l2 %second_page
+%second_record_ptr = OpAccessChain %ptr_word %table %zero %second_page_idx
+%second_record = OpLoad %uint %second_record_ptr
+%second_mapped = OpINotEqual %bool %second_record %zero
+%second_records_ptr = OpAccessChain %ptr_word %table %zero %two
+%second_records = OpLoad %uint %second_records_ptr
+%second_stride = OpIMul %uint %second_record %four
+%second_rec = OpIAdd %uint %second_records %second_stride
+%second_dl_ptr = OpAccessChain %ptr_word %table %zero %second_rec
+%second_dl = OpLoad %uint %second_dl_ptr
+%second_hidx = OpIAdd %uint %second_rec %one
+%second_dh_ptr = OpAccessChain %ptr_word %table %zero %second_hidx
+%second_dh = OpLoad %uint %second_dh_ptr
+%second_tlidx = OpIAdd %uint %second_rec %two
+%second_tl_ptr = OpAccessChain %ptr_word %table %zero %second_tlidx
+%second_tl = OpLoad %uint %second_tl_ptr
+%second_thidx = OpIAdd %uint %second_rec %three
+%second_th_ptr = OpAccessChain %ptr_word %table %zero %second_thidx
+%second_th = OpLoad %uint %second_th_ptr
+%second_word_low = OpBitwiseAnd %uint %second_low %word_low_mask
+%second_guest_lo = OpUConvert %ulong %second_word_low
+%second_guest_hi = OpUConvert %ulong %high
+%second_guest_shift = OpShiftLeftLogical %ulong %second_guest_hi %shift_wide
+%second_guest = OpBitwiseOr %ulong %second_guest_lo %second_guest_shift
+%second_delta_lo = OpUConvert %ulong %second_dl
+%second_delta_hi = OpUConvert %ulong %second_dh
+%second_delta_shift = OpShiftLeftLogical %ulong %second_delta_hi %shift_wide
+%second_delta = OpBitwiseOr %ulong %second_delta_lo %second_delta_shift
+%second_device = OpIAdd %ulong %second_guest %second_delta
+%second_dummy_offset = OpBitwiseAnd %uint %second_low %dummy_mask
+%second_intra = OpUConvert %ulong %second_dummy_offset
+%second_zerol_ptr = OpAccessChain %ptr_word %table %zero %zero
+%second_zerol = OpLoad %uint %second_zerol_ptr
+%second_zeroh_ptr = OpAccessChain %ptr_word %table %zero %one
+%second_zeroh = OpLoad %uint %second_zeroh_ptr
+%second_zero_base_lo = OpUConvert %ulong %second_zerol
+%second_zero_base_hi = OpUConvert %ulong %second_zeroh
+%second_zero_base_shift = OpShiftLeftLogical %ulong %second_zero_base_hi %shift_wide
+%second_zero_base = OpBitwiseOr %ulong %second_zero_base_lo %second_zero_base_shift
+%second_dummy = OpIAdd %ulong %second_zero_base %second_intra
+%second_native = OpSelect %ulong %second_mapped %second_device %second_dummy
+%second_pointer = OpConvertUToPtr %ptr_gpa %second_native
+%second_el = OpIEqual %bool %second_tl %second_dl
+%second_eh = OpIEqual %bool %second_th %second_dh
+%second_same = OpLogicalAnd %bool %second_el %second_eh
+%second_different = OpLogicalNot %bool %second_same
+%second_has_twin = OpLogicalAnd %bool %second_mapped %second_different
+%second_twin_delta_lo = OpUConvert %ulong %second_tl
+%second_twin_delta_hi = OpUConvert %ulong %second_th
+%second_twin_delta_shift = OpShiftLeftLogical %ulong %second_twin_delta_hi %shift_wide
+%second_twin_delta = OpBitwiseOr %ulong %second_twin_delta_lo %second_twin_delta_shift
+%second_twin = OpIAdd %ulong %second_guest %second_twin_delta
+%second_sink_lo_ptr = OpAccessChain %ptr_word %table %zero %three
+%second_sink_lo = OpLoad %uint %second_sink_lo_ptr
+%second_sink_hi_ptr = OpAccessChain %ptr_word %table %zero %four
+%second_sink_hi = OpLoad %uint %second_sink_hi_ptr
+%second_sink_base_lo = OpUConvert %ulong %second_sink_lo
+%second_sink_base_hi = OpUConvert %ulong %second_sink_hi
+%second_sink_base_shift = OpShiftLeftLogical %ulong %second_sink_base_hi %shift_wide
+%second_sink_base = OpBitwiseOr %ulong %second_sink_base_lo %second_sink_base_shift
+%second_sink = OpIAdd %ulong %second_sink_base %second_intra
+%second_twin_addr = OpSelect %ulong %second_has_twin %second_twin %second_sink
+%second_twin_ptr = OpConvertUToPtr %ptr_gpa %second_twin_addr
+OpStore %second_pointer %second_value Aligned 4
+OpStore %second_twin_ptr %second_value Aligned 4
+OpReturn
+OpFunctionEnd

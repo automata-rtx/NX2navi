@@ -1,0 +1,193 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -13996,7 +13996,140 @@
+     return 1;
+ }
+ 
++int vk_sampler_probe_slot_locked(uint32_t id, uint32_t *registration, samp_par *params,
++                                 VkSampler *plain, VkSampler *compare);
++
++static void graphics_probe_finite_dref_sampler(VkExec *ex, VkExecGraphicsDraw *draw,
++    const GfxShader *const shaders[3], VkExecGraphicsResult result) {
++    static const uint8_t kokiri_sha256[32] = {
++        0x80, 0x99, 0xfd, 0xf9, 0xd8, 0x04, 0x27, 0x90, 0x27, 0xc3, 0x8a, 0x43, 0x78, 0x46, 0xea, 0x8d,
++        0xdf, 0xb5, 0x61, 0x91, 0x0a, 0x73, 0x23, 0x1e, 0xe4, 0x80, 0x86, 0x97, 0xab, 0x8b, 0x58, 0xf8};
++    static unsigned emitted;
++    const char *enabled = getenv("NX2NAVI_DIAG_FINITE_DREF_SAMPLER");
++    if (!enabled || strcmp(enabled, "1") || !shaders[1] || !draw->pool_indices.domain ||
++        !graphics_pool_retained_indices_current(ex, draw, shaders) ||
++        result == VK_EXEC_GRAPHICS_STOPPED) return;
++    uint64_t words = 0;
++    const uint32_t *spirv = gfx_shader_spirv(shaders[1], &words);
++    if (!spirv || words > SIZE_MAX / sizeof *spirv) return;
++    uint8_t digest[32];
++    rt_sha256(spirv, words * sizeof *spirv, digest);
++    if (memcmp(digest, kokiri_sha256, sizeof digest)) return;
++
++    // The attested fragment shifts the handle from set 0 binding 21 by 20 for each of its nine sampler accesses.
++    // Reconfirm singleton zero from this draw's existing retained snapshot. Skipped/OOB reads add only zero.
++    const PoolIndexInputs *inputs = draw->pool_index_inputs;
++    const PoolIndexInput *selector = NULL;
++    for (uint32_t i = 0; i < inputs->count; ++i) {
++        const PoolIndexInput *input = &inputs->values[i];
++        if (!input->resource || input->kind != POOL_INDEX_STORAGE || input->stage != NVN_STAGE_FS ||
++            input->resource->set || input->resource->binding != 21) continue;
++        if (selector) return;
++        selector = input->source ? input->source : input;
++    }
++    if (!selector || !selector->whole_range || !selector->bytes || selector->descriptor.range != 0x18040u) return;
++    for (VkDeviceSize offset = 0; offset < selector->descriptor.range; offset += sizeof(uint32_t)) {
++        uint32_t word;
++        memcpy(&word, selector->bytes + offset, sizeof word);
++        if (word >> 20) return;
++    }
++
++    const VkExecPoolGrant *grant = draw->pool_grant;
++    const RcRegistryPosition read = draw->pool_index_read;
++    plat_mutex_lock(&pool_mt);
++    int identity = grant && grant->held && grant->finite && graphics_pool_identity_locked(ex, grant);
++    vk_texture_lock();
++    const uint32_t sampler_gen = vk_sampler_gen(), published_gen = PL.sgen;
++    const VkSampler selected = identity && sampler_gen == published_gen ? PL.samp[0] : VK_NULL_HANDLE;
++    uint32_t registration = 0;
++    samp_par params = {0};
++    VkSampler plain = VK_NULL_HANDLE, compare = VK_NULL_HANDLE;
++    const int registered = vk_sampler_probe_slot_locked(0, &registration, &params, &plain, &compare);
++    const char *origin = !selected ? "no-current-grant" : selected == Z.samp ? "plain-stand-in" :
++        selected == Z.samp_shadow ? "compare-stand-in-always" : selected == plain ? "registered" :
++        selected == compare ? "cached-compare" : "unrecognized";
++    const unsigned bit = selected ? 2u : 1u;
++    int report = !(emitted & bit);
++    emitted |= bit;
++    vk_texture_unlock();
++    plat_mutex_unlock(&pool_mt);
++    if (!report) return;
++
++    rt_log("vk: finite Dref sampler read=%llu/%llu result=%u sampler-slot=0 possible-only=1 "
++           "pool=%p set=%p grant-generation=%llu sampler-generation=%u published-sampler-generation=%u "
++           "registered=%d registration-generation=%u cmp-mode=%u cmp-func=%u "
++           "registered-handle=%p cached-compare=%p selected=%p provenance=%s",
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned)result, (void *)ex->samp_pool,
++           (void *)(identity ? grant->set : VK_NULL_HANDLE), (unsigned long long)(identity ? grant->generation : 0),
++           sampler_gen, published_gen, registered, registration, (unsigned)params.cmp_mode, (unsigned)params.cmp_func,
++           (void *)plain, (void *)compare, (void *)selected, origin);
++}
++
+ // The actual shader tuple and its retained input bytes belong to this draw and its original read.
++
++static void pool_probe_domain_residue(VkExec *ex, const VkExecGraphicsDraw *draw,
++    const GfxShader *const shaders[3], const VkExecPreparationFailure *failure, VkExecGraphicsResult result) {
++    static int observed;
++    if (observed || result != VK_EXEC_GRAPHICS_UNAVAILABLE || !draw->pool_indices.domain ||
++        !failure->stage || strcmp(failure->stage, "comparison-provider") || failure->slot >= VK_POOL_TEX ||
++        !vk_exec_pool_index_inputs_current(ex, draw)) return;
++    observed = 1;
++    const RcRegistryPosition read = draw->read_position;
++    const int stage_ids[] = {draw->mesh ? NVN_STAGE_MESH : NVN_STAGE_VS, NVN_STAGE_FS, NVN_STAGE_TASK};
++    for (uint32_t stage = 0; stage < 3; ++stage) {
++        if (!gfx_shader_has_pool_index_domain(shaders[stage])) continue;
++        uint64_t word_count = 0;
++        const uint32_t *code = gfx_shader_spirv(shaders[stage], &word_count);
++        if (!code || word_count > SIZE_MAX / sizeof *code) continue;
++        uint8_t digest[32];
++        char sha[65];
++        rt_sha256(code, word_count * sizeof *code, digest);
++        for (unsigned i = 0; i < sizeof digest; ++i) snprintf(sha + i * 2, 3, "%02x", digest[i]);
++        const int kokiri = !strcmp(sha, "8099fdf9d804279027c38a437846ea8ddfb561910a73231ee4808697ab8b58f8");
++        const int field = !strcmp(sha, "322df7431a3a462c5c73723cfbda4f30a1addd1a21f1f02c8f2d5256e42447e4");
++        const int proof = kokiri || field;
++        const uint16_t expected_binding = kokiri ? 21 : field ? 17 : UINT16_MAX;
++        const PoolIndexInputs *inputs = draw->pool_index_inputs;
++        for (uint32_t i = 0; i < inputs->count; ++i) {
++            const PoolIndexInput *input = &inputs->values[i];
++            if (input->stage != stage_ids[stage] || input->kind != POOL_INDEX_STORAGE) continue;
++            const GfxShaderRes *resource = input->resource;
++            if (input->source) input = input->source;
++            if (!input->whole_range || !input->bytes || !pool_index_input_current(ex, read, input)) continue;
++            const int address_attested = proof && resource->binding == expected_binding && resource->handle == 328;
++            const uint32_t c0_byte = 82 * 16; // The attested C0 access uses an array of vec4.
++            uint32_t c0 = 0;
++            const int c0_current = address_attested && pool_index_c0_word(ex, stage_ids[stage], c0_byte, &c0);
++            const uint32_t residue = (c0 & 15) >> 2;
++            uint32_t count = 0, in_class = 0, classes = 0;
++            uint64_t first = UINT64_MAX, last = 0;
++            for (uint64_t offset = 0; offset < input->descriptor.range; offset += 4) {
++                uint32_t word;
++                memcpy(&word, input->bytes + offset, sizeof word);
++                uint32_t index = word & UINT32_C(0xfffff);
++                if (index >= VK_POOL_TEX) index = VK_POOL_TEX - 1;
++                if (index != failure->slot) continue;
++                if (!count) first = offset;
++                ++count;
++                last = offset;
++                const uint32_t word_residue = (uint32_t)(offset >> 2) & 7;
++                classes |= 1u << word_residue;
++                in_class += c0_current && word_residue == residue;
++            }
++            const RcInterval interval = input->ranges[0];
++            rt_log("vk: comparison domain residue read=%llu/%llu shader=%s stage=%d binding=%u "
++                   "bytes=%#llx original-buffer=%p snapshot=%p mapping=%llu backing=%llu "
++                   "slot=%u aligned-hits=%u word-classes=%#x first-byte=%#llx last-byte=%#llx "
++                   "address-attested=%d c0-offset=%u c0-current=%d c0-word=%#x modulus=8 required=%u class-hits=%u",
++                (unsigned long long)read.scene, (unsigned long long)read.ordinal, sha, stage_ids[stage], resource->binding,
++                (unsigned long long)input->descriptor.range, (void *)input->span.buffer,
++                (void *)input->descriptor.buffer, (unsigned long long)interval.mapping, (unsigned long long)interval.range.backing,
++                failure->slot, count, classes, (unsigned long long)first, (unsigned long long)last,
++                address_attested, c0_byte, c0_current, c0, residue, in_class);
++        }
++    }
++}
++
+ static VkExecGraphicsResult graphics_pool_prepare_selected(
+     VkExec *ex, VkExecGraphicsDraw *draw, const GfxShader *const shaders[3], uint32_t kinds, int ordered,
+     int allow_prefix, RcRegistryPosition attempted, VkExecGpaSampleScope **pending, int finite_only) {
+@@ -14051,8 +14184,10 @@
+             result = VK_EXEC_GRAPHICS_STOPPED;
+         }
+     }
++    pool_probe_domain_residue(ex, draw, shaders, &failure, result);
+     if (failure.owner) vk_exec_graphics_failure_set(draw, &failure);
+     int consumed = result == VK_EXEC_GRAPHICS_READY && draw->pool_grant && draw->pool_grant->finite;
++    graphics_probe_finite_dref_sampler(ex, draw, shaders, result);
+     vk_exec_pool_index_inputs_commit(draw, consumed);
+     return result;
+ }
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -268,7 +268,7 @@
+     view_t v;
+     tex_t t;
+ } TexSlot;
+-typedef struct { samp_par p; VkSampler s, sp, sc, sd[2]; uint8_t used; } SampSlot;   // s: vk_sampler_for(&p) once looked up; sp:
++typedef struct { samp_par p; VkSampler s, sp, sc, sd[2]; uint32_t probe_registration; uint8_t used; } SampSlot;   // s: vk_sampler_for(&p) once looked up; sp:
+                                                                                // its point-sampled form (vk_sampler_point_by_id_locked),
+                                                                                // sc its comparing form (vk_sampler_compare_by_id_locked),
+                                                                                // sd[n - 1] its form for a texture made without n
+@@ -14558,7 +14558,7 @@
+     sslots[id].p = *s;
+     sslots[id].s = sslots[id].sp = sslots[id].sc = sslots[id].sd[0] = sslots[id].sd[1] = VK_NULL_HANDLE;
+     sslots[id].used = 1;
+-    samp_gen++;
++    sslots[id].probe_registration = ++samp_gen;
+     unlock();
+ }
+ 
+@@ -14643,6 +14643,18 @@
+         v = s->s;
+     }
+     return v;
++}
++
++// Private diagnostic. The caller holds the texture lock. Read cached handles without creating a sampler.
++int vk_sampler_probe_slot_locked(uint32_t id, uint32_t *registration, samp_par *params,
++                                 VkSampler *plain, VkSampler *compare) {
++    if (id >= (uint32_t)nsslots || !sslots[id].used) return 0;
++    const SampSlot *slot = &sslots[id];
++    *registration = slot->probe_registration;
++    *params = slot->p;
++    *plain = slot->s;
++    *compare = slot->sc;
++    return 1;
+ }
+ 
+ VkSampler vk_sampler_point_by_id_locked(int id) {

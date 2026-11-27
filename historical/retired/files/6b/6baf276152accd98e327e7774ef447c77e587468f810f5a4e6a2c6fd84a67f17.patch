@@ -1,0 +1,217 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -3152,6 +3152,157 @@
+ 
+ #include "vk_exec_sparse_buffer_probe.inc"
+ 
++enum { ORIGINAL_COPY_W = 128, ORIGINAL_COPY_H = 64, ORIGINAL_COPY_TEXELS = 8192,
++       ORIGINAL_COPY_PITCH = 144, ORIGINAL_COPY_GUARD = 16, ORIGINAL_COPY_CAPACITY = 144 * 64 + 32 };
++
++void vk_texture_probe_transfer_input_uses(uint64_t *resident, uint64_t *composed);
++
++static int probe_transfer_output(const GfxBackend *b, tex_t *tex, uint8_t *buffer,
++                                 const uint8_t *expected, uint64_t resident_use, uint64_t composed_use) {
++    memset(buffer, 0xa7, ORIGINAL_COPY_CAPACITY);
++    b->guest_written((uintptr_t)buffer, ORIGINAL_COPY_CAPACITY);
++    uint64_t resident_before, composed_before;
++    vk_texture_probe_transfer_input_uses(&resident_before, &composed_before);
++    const p_copy_stride stride = {ORIGINAL_COPY_PITCH};
++    const p_copy_b2t copy = {.src=(uintptr_t)(buffer+ORIGINAL_COPY_GUARD),.tex=tex,
++        .r={0,0,0,ORIGINAL_COPY_W,ORIGINAL_COPY_H,1}};
++    _Alignas(8) uint8_t commands[1024];
++    uint8_t *next=put(commands,OP_BEGIN,NULL,0);
++    next=put(next,OP_COPY_STRIDE,&stride,sizeof stride);
++    next=put(next,OP_COPY_T2B,&copy,sizeof copy);
++    CHECK(xf_submit(b,commands,next),"ordinary pitched texture-to-buffer command completed");
++    uint64_t resident_after, composed_after;
++    vk_texture_probe_transfer_input_uses(&resident_after, &composed_after);
++    CHECK(resident_after-resident_before==resident_use && composed_after-composed_before==composed_use,
++          "actual T2B source use expected %llu resident/%llu composed, got %llu/%llu",
++          (unsigned long long)resident_use,(unsigned long long)composed_use,
++          (unsigned long long)(resident_after-resident_before),(unsigned long long)(composed_after-composed_before));
++    b->guest_read((uintptr_t)buffer, ORIGINAL_COPY_CAPACITY);
++    for (unsigned i=0;i<ORIGINAL_COPY_CAPACITY;i++) {
++        unsigned relative=i-ORIGINAL_COPY_GUARD;
++        if (i<ORIGINAL_COPY_GUARD || relative>=ORIGINAL_COPY_PITCH*ORIGINAL_COPY_H ||
++            relative%ORIGINAL_COPY_PITCH>=ORIGINAL_COPY_W) {
++            CHECK(buffer[i]==0xa7,"pitched transfer guard at %u was written",i);
++        } else {
++            uint8_t value=expected[(relative/ORIGINAL_COPY_PITCH)*ORIGINAL_COPY_W+relative%ORIGINAL_COPY_PITCH];
++            CHECK(buffer[i]==value,"pitched transfer byte %u expected %u actual %u",i,value,buffer[i]);
++        }
++    }
++    return 0;
++}
++
++static int probe_original_upload(const GfxBackend *b, tex_t *destination, uint8_t *data, const NVNcopyRegion *region) {
++    const p_copy_stride stride={0};
++    const p_copy_b2t upload={.src=(uintptr_t)data,.tex=destination,.r=*region};
++    _Alignas(8) uint8_t commands[1024];
++    uint8_t *next=put(commands,OP_BEGIN,NULL,0);
++    next=put(next,OP_COPY_STRIDE,&stride,sizeof stride);
++    next=put(next,OP_COPY_B2T,&upload,sizeof upload);
++    return xf_submit(b,commands,next);
++}
++
++static int probe_original_t2t(const GfxBackend *b,tex_t *source,tex_t *destination) {
++    uint64_t resident_before,composed_before,resident_after,composed_after;
++    vk_texture_probe_transfer_input_uses(&resident_before,&composed_before);
++    const NVNcopyRegion full={0,0,0,ORIGINAL_COPY_W,ORIGINAL_COPY_H,1};
++    const p_copy_t2t copy={.src=source,.dst=destination,.sr=full,.dr=full};
++    _Alignas(8) uint8_t commands[1024];
++    uint8_t *next=put(commands,OP_BEGIN,NULL,0);
++    next=put(next,OP_COPY_T2T,&copy,sizeof copy);
++    CHECK(xf_submit(b,commands,next),"ordinary texture-to-texture command completed");
++    vk_texture_probe_transfer_input_uses(&resident_after,&composed_after);
++    CHECK(resident_after==resident_before && composed_after==composed_before+1,
++          "actual T2T binder must use exactly one composed source loan after same-address replacement");
++    return 0;
++}
++
++static int test_original_transfer_inputs(const GfxBackend *b,uint8_t *guest) {
++    enum { PART_X=5, PART_Y=3, PART_W=16, PART_H=8, PART_BYTES=PART_W*PART_H*4 };
++    pool_t physical={.magic=NVN_POOL_MAGIC,.flags=0x189,.mem=(void *)(uintptr_t)RT_GPU_VA_BASE,
++        .size=0x100000,.game_mem=guest+0xa00000};
++    pool_t imported={.magic=NVN_POOL_MAGIC,.flags=0x22,.mem=guest+0x800000,
++        .size=0x100000,.game_mem=guest+0x800000};
++    CHECK(b->pool_init(&physical,&physical) && b->pool_init(&imported,&imported),"original transfer pools");
++    tex_t old, partial, newer, result;
++    init_tex(&old,&physical,0,NVN_FORMAT_R8);
++    init_tex(&partial,&physical,0,NVN_FORMAT_R32UI);
++    init_tex(&newer,&physical,0,NVN_FORMAT_R8);
++    init_tex(&result,&imported,0x60000,NVN_FORMAT_R8);
++    tex_t *all[]={&old,&partial,&newer,&result};
++    for(unsigned i=0;i<sizeof all/sizeof *all;i++) all[i]->serial=nvn_new_serial();
++    old.d.width=result.d.width=ORIGINAL_COPY_W;
++    old.d.height=result.d.height=ORIGINAL_COPY_H;
++    partial.d.width=32, partial.d.height=16;
++    newer.d.width=64, newer.d.height=128;
++    for(unsigned i=0;i<sizeof all/sizeof *all;i++) nvn_tex_layout(&all[i]->d,&all[i]->L);
++    CHECK(old.mem==partial.mem && partial.mem==newer.mem && partial.L.size<old.L.size &&
++          old.L.size==newer.L.size,"two independent cross-layout sources share the original guest address");
++
++    uint8_t *seed=imported.mem+0x20000, *patch=imported.mem+0x30000, *whole=imported.mem+0x40000;
++    uint8_t *out=imported.mem+0x70000, *old_saved=imported.mem+0x80000;
++    uint8_t *layout=calloc(1,old.L.size);
++    uint8_t expected[ORIGINAL_COPY_TEXELS], previous_pitched[ORIGINAL_COPY_CAPACITY];
++    CHECK(layout,"real NVN texel layout reference storage");
++    for(unsigned i=0;i<ORIGINAL_COPY_TEXELS;i++) {
++        seed[i]=(uint8_t)(1+(i*13)%95);
++        whole[i]=(uint8_t)(97+(i*31)%29);
++    }
++    for(unsigned i=0;i<PART_BYTES;i++) patch[i]=(uint8_t)(151+(i*17)%64);
++    b->guest_written((uintptr_t)seed,ORIGINAL_COPY_TEXELS);
++    b->guest_written((uintptr_t)whole,ORIGINAL_COPY_TEXELS);
++    b->guest_written((uintptr_t)patch,PART_BYTES);
++    const NVNcopyRegion full={0,0,0,ORIGINAL_COPY_W,ORIGINAL_COPY_H,1},
++        modified={PART_X,PART_Y,0,PART_W,PART_H,1}, supersede={0,0,0,64,128,1};
++    CHECK(!nvn_swizzle(&result.d,0,0,seed,ORIGINAL_COPY_W,result.mem),"seed ordinary imported copy destination");
++    b->guest_written((uintptr_t)result.mem,result.L.size);
++
++    // Unprojected ordinary CPU/import read. This should not allocate or consume an original-contents loan.
++    CHECK(!probe_transfer_output(b,&result,out,seed,0,0),"ordinary direct texture fast path");
++    CHECK(probe_original_upload(b,&old,seed,&full),"older full native image producer completed");
++    const VkTexImage *old_owner=vk_texture_get(&old);
++    CHECK(old_owner && old_owner->image && old_owner->gpu_owned && !old_owner->bound,"actual old independent image");
++    const VkImage original_image=old_owner->image;
++    CHECK(!probe_transfer_output(b,&old,old_saved,seed,1,0),"original full image before address reuse");
++    memcpy(previous_pitched,old_saved,sizeof previous_pitched);
++
++    CHECK(!nvn_swizzle(&old.d,0,0,seed,ORIGINAL_COPY_W,layout),"pack older full reference");
++    CHECK(!nvn_texels_box(&partial.d,0,0,PART_X*4,PART_Y,0,PART_W*4,PART_H,layout,patch,PART_W*4,0),
++          "overlay exact newer region in its actual NVN tiling");
++    CHECK(!nvn_deswizzle(&old.d,0,0,layout,expected,ORIGINAL_COPY_W),"recover exact original-layout partial version");
++    unsigned changed=0;
++    for(unsigned i=0;i<ORIGINAL_COPY_TEXELS;i++) changed+=expected[i]!=seed[i];
++    CHECK(changed==PART_BYTES,"fixture covers the precise newer %u-byte box, observed %u",PART_BYTES,changed);
++    CHECK(probe_original_upload(b,&partial,patch,&modified),"newer partial native image completed at the same address");
++    const VkTexImage *partial_owner=vk_texture_get(&partial);
++    CHECK(partial_owner && partial_owner->image && partial_owner->image!=original_image &&
++          partial_owner->addr==(uintptr_t)old.mem && partial_owner->gpu_owned && !partial_owner->bound,
++          "same guest VA has a distinct independently placed later VkImage");
++    CHECK(!probe_transfer_output(b,&old,out,expected,0,1),"ordinary T2B resolves actual partial overwrite");
++    CHECK(!probe_original_t2t(b,&old,&result),"ordinary T2T resolves actual partial overwrite");
++    CHECK(!probe_transfer_output(b,&result,out,expected,0,0),"ordinary T2T result bytes and pitch guards");
++
++    memset(layout,0,old.L.size);
++    CHECK(!nvn_swizzle(&newer.d,0,0,whole,64,layout),"pack later complete distinct-layout reference");
++    CHECK(!nvn_deswizzle(&old.d,0,0,layout,expected,ORIGINAL_COPY_W),"recover exact original-layout full replacement");
++    CHECK(probe_original_upload(b,&newer,whole,&supersede),"full superseding native image completed at same address");
++    const VkTexImage *full_owner=vk_texture_get(&newer);
++    CHECK(full_owner && full_owner->image && full_owner->image!=original_image &&
++          full_owner->addr==(uintptr_t)old.mem && full_owner->gpu_owned && !full_owner->bound,
++          "full supersession still uses a real independent native image");
++    CHECK(!probe_transfer_output(b,&old,out,expected,0,1),"ordinary T2B resolves full replacement");
++    CHECK(!probe_original_t2t(b,&old,&result),"ordinary T2T resolves full replacement");
++    CHECK(!probe_transfer_output(b,&result,out,expected,0,0),"ordinary T2T fully replaced data with guards intact");
++    b->guest_read((uintptr_t)old_saved,sizeof previous_pitched);
++    CHECK(!memcmp(old_saved,previous_pitched,sizeof previous_pitched),"completed original pitched read remains unchanged after reuse");
++
++    free(layout);
++    for(unsigned i=0;i<sizeof all/sizeof *all;i++) b->texture_release(all[i]);
++    b->pool_fini(&imported);
++    b->pool_fini(&physical);
++    printf("probe-vkexec: original transfer native witnesses: 49152 pixels and 6336 pitch/outer guard bytes; distinct same-address images, mixed and fully superseded sources\n");
++    return 0;
++}
++
+ int probe_vkexec(void) {
+     vk_hdr_off();   // the present checks read 8-bit swapchain pixels
+     layouts_equal = 0;
+@@ -3160,6 +3311,8 @@
+     uint64_t heap = 0;
+     CHECK(mem_set_heap_size(16ull << 20, &heap) == 0 && heap, "SetHeapSize 16 MiB");
+     uint8_t *guest = (uint8_t *)(uintptr_t)heap;
++    const char *original_transfer = cfg_get("NX2NAVI_PROBE_ORIGINAL_TRANSFER_INPUTS");
++    const int original_transfer_only = original_transfer && !strcmp(original_transfer,"1");
+     const char *fallback_probe = cfg_get("NX2NAVI_PROBE_REQUIRED_FALLBACKS");
+     int fallback_only = fallback_probe && !strcmp(fallback_probe, "1");
+     const char *sparse_buffer_probe = cfg_get("NX2NAVI_PROBE_SPARSE_BUFFER");
+@@ -3199,7 +3352,9 @@
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+     const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 22);
+-    if (current_alias_only && current_alias == 20) {
++    if (original_transfer_only) {
++        bad = test_original_transfer_inputs(b,guest);
++    } else if (current_alias_only && current_alias == 20) {
+         bad = test_current_bound_d32_alias(b, guest);
+     } else if (current_alias_only) {
+         bad = current_alias == 17 ? test_current_image_ordered_prior_writer(b, guest) :
+@@ -3252,6 +3407,11 @@
+     vk_exec_xfer_shutdown();
+     vk_backend_shutdown();
+     long errors = vk_validation_errors_total();
++    if (original_transfer_only) {
++        printf("probe-vkexec: original transfer input witness %s (%ld validation errors)\n",
++               bad || errors ? "FAILED" : "passed",errors);
++        return bad || errors;
++    }
+     if (sparse_buffer_only) {
+         printf("probe-vkexec: sparse buffer producer %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -9856,11 +9856,22 @@
+             (uintptr_t)input->image.image, input->demand, input->demand_count, input->read);
+ }
+ 
++// Probe-only counters following real, validated recording use of the selected provider.
++static uint64_t probe_original_transfer_resident, probe_original_transfer_composed;
++
++void vk_texture_probe_transfer_input_uses(uint64_t *resident, uint64_t *composed) {
++    *resident = __atomic_load_n(&probe_original_transfer_resident, __ATOMIC_ACQUIRE);
++    *composed = __atomic_load_n(&probe_original_transfer_composed, __ATOMIC_ACQUIRE);
++}
++
+ int vk_texture_transfer_input_use(const VkTextureTransferInput *input) {
+     if (!input->texture) return 1;
+     lock();
+     const int ready = vk_texture_transfer_input_current(input) &&
+         (input->alias || vk_texture_record_selected_sample_locked(input->resident, input->image.image));
++    if (ready)
++        __atomic_add_fetch(input->alias ? &probe_original_transfer_composed : &probe_original_transfer_resident,
++                           1,__ATOMIC_RELEASE);
+     unlock();
+     return ready;
+ }

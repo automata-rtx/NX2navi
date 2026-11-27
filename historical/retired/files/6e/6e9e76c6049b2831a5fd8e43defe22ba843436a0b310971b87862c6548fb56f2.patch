@@ -1,0 +1,123 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -19632,14 +19632,15 @@
+     return (image && image->sampled) || compute_sample_receipt(selection->samples, member, resource, handle);
+ }
+ 
+-static int dispatch_storage_planes(const EffectImageCapture *capture, VkImageSubresourceRange *range,
+-                                   uint32_t extent[2]) {
++static int dispatch_storage_planes_observed(const EffectImageCapture *capture, VkImageSubresourceRange *range,
++    uint32_t extent[2], ViewKey *observed) {
+     const VkTexImage *image = &capture->image;
+     ViewKey key;
+     if (!image->image || image->bound || image->skip || image->block_views || image->samples != 1 ||
+         !image->width || !image->height || image->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+-        !texture_view_key(image, &capture->view, capture->has_view, capture->resource->type, 1, &key) ||
+-        key.type != VK_IMAGE_VIEW_TYPE_2D || key.format != image->format || key.aspect != image->aspect ||
++        !texture_view_key(image, &capture->view, capture->has_view, capture->resource->type, 1, &key)) return 0;
++    if (observed) *observed = key;
++    if (key.type != VK_IMAGE_VIEW_TYPE_2D || key.format != image->format || key.aspect != image->aspect ||
+         key.levels != 1 || key.layers != 1 || key.level0 >= 32) return 0;
+     *range = (VkImageSubresourceRange){key.aspect, key.level0, key.levels, key.layer0, key.layers};
+     extent[0] = image->width >> key.level0;
+@@ -19647,6 +19648,11 @@
+     if (!extent[0]) extent[0] = 1;
+     if (!extent[1]) extent[1] = 1;
+     return 1;
++}
++
++static int dispatch_storage_planes(const EffectImageCapture *capture, VkImageSubresourceRange *range,
++                                   uint32_t extent[2]) {
++    return dispatch_storage_planes_observed(capture, range, extent, NULL);
+ }
+ 
+ static int dispatch_storage_store_format(const RcNativeImageStore *proof, VkFormat format) {
+@@ -19783,6 +19789,44 @@
+     return VK_EXEC_GRAPHICS_UNAVAILABLE;
+ }
+ 
++void vk_texture_storage_access_probe_target(const VkTextureStorageTarget *, uint64_t program);
++
++static void dispatch_storage_access_probe(const VkExecDispatch *dispatch, const EffectImageCapture *capture,
++    const VkPipeBinding *binding, const ViewKey *view, int plane_ok, int format_ok, const uint32_t extent[2]) {
++    if (!rt_knob("COMPUTE_STORAGE_PROOF_TRACE", "0")) return;
++    const RcRegistryPosition read = dispatch->read_position;
++    const VkPipeInfo *info = dispatch->info;
++    const RcNativeImageStore *store = &info->native_image_store;
++    const VkTexImage *image = &capture->image;
++    const VkFormat format = image->format;
++    const uint8_t support = (unsigned)format < sizeof vk_caps.storage_image_format_support ?
++        __atomic_load_n(&vk_caps.storage_image_format_support[format], __ATOMIC_ACQUIRE) : 0;
++    VkFormatProperties3 physical = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
++    VkFormatProperties2 props = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &physical};
++    vkGetPhysicalDeviceFormatProperties2(vk_ctx()->phys, format, &props);
++    const VkFormatFeatureFlags2 base_flags = physical.optimalTilingFeatures;
++    if (view->image && view->format != format)
++        vkGetPhysicalDeviceFormatProperties2(vk_ctx()->phys, view->format, &props);
++    const VkFormatFeatureFlags2 view_flags = view->image ? physical.optimalTilingFeatures : 0;
++    rt_log("vk: compute storage proof read=%llu/%llu program=%llu op=%u slot=%d set=%u binding=%u "
++           "shader-image-format=%u shader-scalar=%u reads=%d writes=%d local=%u/%u/%u "
++           "same-module-effects=%d pipeline=%p selected-image=%p retained-view=%p "
++           "guest-view=%d guest-view-format=%d image-type=%u base-format=%u view-format=%u view-type=%u "
++           "view-aspect=%x mips=%u/%u layers=%u/%u native=%u/%u/%u plane=%u/%u plane-ok=%d "
++           "format-ok=%d cached-support=%x base-features=%llx view-features=%llx address=%llx bytes=%llx",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)dispatch->program_serial,
++        dispatch->opcode, capture->slot, binding->set, binding->binding, store->image_format, (unsigned)store->scalar,
++        store->reads_storage, !!store->scalar, store->local[0], store->local[1], store->local[2],
++        info->compute_effect_shader != NULL && info->compute_effect_shader == dispatch->shader, (void *)dispatch->pipeline,
++        (void *)image->image, (void *)capture->descriptor.imageView, capture->has_view,
++        capture->has_view && capture->view.set_format ? (int)capture->view.format : -1, (unsigned)image->type,
++        (unsigned)format, (unsigned)view->format, (unsigned)view->type, (unsigned)view->aspect,
++        view->level0, view->levels, view->layer0, view->layers, image->width, image->height, image->depth,
++        extent[0], extent[1], plane_ok, format_ok, (unsigned)support, (unsigned long long)base_flags,
++        (unsigned long long)view_flags, (unsigned long long)image->addr, (unsigned long long)capture->size);
++    vk_texture_storage_access_probe_target(capture->independent, dispatch->program_serial);
++}
++
+ static VkExecGraphicsResult dispatch_storage_overwrite_select(VkExecDispatch *dispatch) {
+     const VkPipeInfo *info = dispatch->info;
+     const RcNativeImageStore *store = &info->native_image_store;
+@@ -19811,9 +19855,14 @@
+             capture->resource != b->res || capture->stage != NVN_STAGE_CS || capture->slot != b->res->slot)
+             return dispatch_storage_access_refused(dispatch, capture, "final module binding differs from the retained descriptor");
+         VkImageSubresourceRange range;
+-        uint32_t extent[2];
+-        if (!dispatch_storage_planes(capture, &range, extent) || !dispatch_storage_store_format(store, capture->image.format))
++        uint32_t extent[2] = {0};
++        ViewKey view = {0};
++        const int plane_ok = dispatch_storage_planes_observed(capture, &range, extent, &view);
++        const int format_ok = plane_ok && dispatch_storage_store_format(store, capture->image.format);
++        if (!format_ok) {
++            dispatch_storage_access_probe(dispatch, capture, b, &view, plane_ok, format_ok, extent);
+             return dispatch_storage_access_refused(dispatch, capture, "final module image type or format differs from the native view");
++        }
+         const uint32_t groups[3] = {(uint32_t)cmd->x, (uint32_t)cmd->y, (uint32_t)cmd->z};
+         const uint32_t *limit = vk_ctx()->props.limits.maxComputeWorkGroupCount;
+         if (groups[0] > limit[0] || groups[1] > limit[1] || groups[2] > limit[2])
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -12702,6 +12702,24 @@
+     uint32_t mapping_count;
+     RcInterval mapping[];
+ };
++
++void vk_texture_storage_access_probe_target(const VkTextureStorageTarget *target, uint64_t program) {
++    if (!target) return;
++    const uint32_t shown = target->mapping_count < 8 ? target->mapping_count : 8;
++    for (uint32_t i = 0; i < shown; ++i) {
++        const RcInterval interval = target->mapping[i];
++        rt_log("vk: compute storage proof target read=%llu/%llu program=%llu image=%p hold=%d "
++               "logical=%d native=%d registration=%llu material=%llu revision=%llu map=%u/%u "
++               "guest=%llx backing=%llu mapping=%llu offset=%llx size=%llx",
++            (unsigned long long)target->read.scene, (unsigned long long)target->read.ordinal,
++            (unsigned long long)program, (void *)target->image, target->hold != NULL, target->logical, target->native,
++            (unsigned long long)target->registration, (unsigned long long)target->serial,
++            (unsigned long long)target->revision, i, target->mapping_count,
++            (unsigned long long)interval.address, (unsigned long long)interval.range.backing,
++            (unsigned long long)interval.mapping, (unsigned long long)interval.range.offset,
++            (unsigned long long)interval.range.size);
++    }
++}
+ 
+ static int storage_target_shape(const Tex *e) {
+     const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;

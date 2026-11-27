@@ -1,0 +1,92 @@
+"""Compile the dirty resource-path checkout and verify build input identity."""
+from pathlib import Path
+import hashlib
+import importlib.util
+import json
+import subprocess
+import sys
+
+repo = Path.cwd().resolve()
+out = Path(__file__).resolve().parent
+project = repo.parents[1]
+support = project / 'build/resource-path-validation'
+base = '3404fc6d636fdbdc60a8e93f49a6b3bcd1f284c6'
+prior = support / 'next7-workflow/ownership-34/candidate/manifest.json'
+
+def sha(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+def git(*args):
+    return subprocess.check_output(['git', *args], cwd=repo)
+
+def worktree_inputs():
+    names = git('ls-files', '-z', '--cached', '--others', '--exclude-standard').split(b'\0')
+    paths = {name.decode('utf-8') for name in names if name}
+    paths.update(path.relative_to(repo).as_posix() for path in (repo/'runtime').rglob('*')
+                 if path.is_file() and path.suffix in {'.h','.inc'})
+    return {name: sha(repo/name) if (repo/name).is_file() else None for name in sorted(paths)}
+
+def require_same(before, after, label):
+    changed = sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
+    if changed:
+        raise RuntimeError(f'{label} changed: {changed}')
+
+sys.path.insert(0, str(repo/'tools'))
+import build_shaders
+
+spec = importlib.util.spec_from_file_location('build', support/'next-build.py')
+builder = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = builder
+spec.loader.exec_module(builder)
+builder.ROOT, builder.PROJECT, builder.BASE = out, project, base
+
+if git('rev-parse', 'HEAD').decode().strip() != base:
+    raise RuntimeError('Unexpected worktree base')
+before = worktree_inputs()
+status = git('status', '--porcelain=v1', '-z', '--untracked-files=all')
+prior_manifest = json.loads(prior.read_text())
+generated = {name: sha(Path(name)) for name in prior_manifest['generated_objects']}
+require_same(prior_manifest['generated_objects'], generated, 'Previously verified generated objects')
+
+def external_files():
+    cache = Path('F:/Games/2X2Navi/build-cache')
+    shader_dir = project/'build/save-thumbnail-test'
+    shaders = [shader_dir/header.relative_to(repo/'runtime') for _, header in build_shaders.sources(repo/'runtime')]
+    compiler = Path(prior_manifest['compiler'])
+    external = shaders + [p for folder in ('lift', 'gen') for p in (cache/folder).glob('*') if p.is_file()]
+    external += [prior, support/'next-build.py', project/'build/wip11-play/link.rsp',
+                 compiler, compiler.with_name('clang++.exe'), compiler.with_name('ld.exe'), compiler.with_name('libclang-cpp.dll')]
+    return {str(path): sha(path) for path in sorted(external)}
+
+external = external_files()
+log = {
+    'head': base,
+    'version': (repo/'VERSION').read_text().strip(),
+    'worktree': str(repo),
+    'worktree_status': status.decode().split('\0')[:-1],
+    'worktree_paths': before,
+    'external_inputs': external,
+    'generated_objects': generated,
+    'compiler_version': subprocess.check_output([prior_manifest['compiler'], '--version'], text=True).splitlines(),
+}
+(out/'inputs-before.json').write_text(json.dumps(log, indent=2))
+print(f"Verified {len(before)} worktree paths, {len(external)} external inputs and {len(generated)} matching lifted objects before compilation.", flush=True)
+sys.argv = ['next-build.py','candidate','--jobs','4']
+builder.main()
+require_same(before, worktree_inputs(), 'Worktree sources')
+require_same(external, external_files(), 'External build inputs')
+fresh_generated = {name: sha(Path(name)) for name in generated}
+require_same(generated, fresh_generated, 'Generated game objects')
+if status != git('status', '--porcelain=v1', '-z', '--untracked-files=all'):
+    raise RuntimeError('Worktree staged/unstaged status changed during the build')
+manifest = json.loads((out/'candidate/manifest.json').read_text())
+require_same(generated, manifest['generated_objects'], 'Linked generated game objects')
+if manifest['sha256'] != sha(Path(manifest['exe'])):
+    raise RuntimeError('Linked executable hash changed')
+summary = {k: v for k, v in manifest.items() if k in ('variant', 'version', 'base', 'exe', 'sha256', 'runtime_objects', 'compiler')}
+summary.update(source_verification='All worktree and identified external build inputs matched before and after compilation and linking.',
+               worktree_paths=len(before), lifted_game_objects=len(generated), external_inputs=len(external),
+               compiler_version=log['compiler_version'], diagnostic_overlay=False, runtime_launched=False)
+(out/'verified-build.json').write_text(json.dumps(summary, indent=2) + '\n')
+print(json.dumps(summary, indent=2), flush=True)

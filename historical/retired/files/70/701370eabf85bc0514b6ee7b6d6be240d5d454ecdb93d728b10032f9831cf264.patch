@@ -1,0 +1,96 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -3384,7 +3384,8 @@
+     const DeviceStoragePointer *pointer_sources;
+     uint32_t pointer_count;
+     RcRegistryPosition read_position;
+-    int narrowed;
++    int narrowed, mirrored_gpa;
++    uint32_t gpa_set, gpa_binding;
+     uint32_t vertex_lo,vertex_hi,instance_lo,instance_hi;
+     int vertices_known,direct_dispatch,read_proof_active,native_bindings;
+     SelectedStorageWriters *selected_writers;
+@@ -3606,6 +3607,33 @@
+     return result;
+ }
+ 
++static int effect_mirrored_gpa(EffectInputCapture *capture, const RcEffectProgram *program,
++                               const RcEffectInputs *inputs, const RcEffectRange *ranges, size_t count) {
++    if (capture->stage != NVN_STAGE_CS || !count || count > 16 || !rc_effect_has_mirrored_gpa_store_plan(program))
++        return 0;
++    RcEffectRange exact[32];
++    size_t definite = 0;
++    if (rc_effect_evaluate_definite_stores(program, inputs, exact, 32, &definite) != RC_EFFECT_COMPLETE ||
++        definite != count * 2) return 0;
++    uint32_t set = ranges[0].set, binding = ranges[0].binding;
++    for (size_t i = 0; i < count; i++) {
++        const RcEffectRange range = ranges[i];
++        if (range.kind != RC_EFFECT_GPA || range.set != set || range.binding != binding) return 0;
++        unsigned routes = 0;
++        for (size_t j = 0; j < definite; j++) {
++            const RcEffectRange proof = exact[j];
++            if (proof.set != set || proof.binding != binding || proof.begin != range.begin || proof.size != range.size)
++                continue;
++            if (proof.kind == RC_EFFECT_GPA) routes |= 1;
++            else if (proof.kind == RC_EFFECT_GPA_TWIN) routes |= 2;
++        }
++        if (routes != 3) return 0;
++    }
++    capture->gpa_set = set;
++    capture->gpa_binding = binding;
++    return 1;
++}
++
+ static RcEffectResult effect_shader_ranges(EffectInputCapture *capture, int direct_dispatch,
+                                            RcEffectRange *ranges, size_t capacity, size_t *count) {
+     const RcEffectProgram *program = gfx_shader_effects(capture->shader);
+@@ -3629,6 +3657,8 @@
+     RcEffectResult result = memo ? rc_effect_evaluate_memo(program, &inputs, memo, ranges, capacity, count, &reused) :
+         rc_effect_evaluate(program, &inputs, ranges, capacity, count);
+     if(reused)effect_stats.memo_hits++;else effect_stats.memo_misses++;
++    if (result == RC_EFFECT_COMPLETE && direct_dispatch)
++        capture->mirrored_gpa = effect_mirrored_gpa(capture, program, &inputs, ranges, *count);
+     // A memo replays exact read/builtin dependencies through this command's bound-input capture callbacks.
+     // Dependency equality never bypasses the current leases or command-wide input/output alias validation.
+     if (!effect_input_current(capture)) { *count = 0; return RC_EFFECT_UNKNOWN; }
+@@ -4724,6 +4754,32 @@
+         }
+     }
+     vk_gpa_write_note_recorded(d->gpa, &origin);
++}
++
++static void dispatch_gpa_definite_written(const p_dispatch *payload, const GfxShader *shader,
++                                            VkPipeline pipeline, const VkPipeInfo *info) {
++    const VkExecDispatch *dispatch = dispatch_current;
++    EffectDeclaration *d = effect_current;
++    if (!d || !d->gpa_prepared || d->gpa_stage != NVN_STAGE_CS || d->gpa_unknown || !d->gpa_count ||
++        !dispatch || dispatch->opcode != OP_DISPATCH || dispatch->payload != payload ||
++        dispatch->shader != shader || dispatch->pipeline != pipeline || dispatch->info != info ||
++        info->pipeline != pipeline || info->bind_point != VK_PIPELINE_BIND_POINT_COMPUTE ||
++        info->compute_effect_shader != shader) return;
++    const EffectInputCapture *capture = d->capture[NVN_STAGE_CS];
++    const GfxShaderRes *binding = d->gpa_binding;
++    if (!capture || !capture->narrowed || !capture->mirrored_gpa || capture->shader != shader ||
++        binding->cbuf_slot != VK_GPA_CB_SLOT || binding->set != capture->gpa_set || binding->binding != capture->gpa_binding ||
++        rc_registry_position_compare(dispatch->read_position, capture->read_position) ||
++        !effect_input_current(capture)) return;
++    for (uint32_t i = 0; i < info->n_bindings; ++i) {
++        const VkPipeBinding *selected = &info->bindings[i];
++        if (selected->res == binding && selected->stage == NVN_STAGE_CS && selected->kind == GFX_RES_SSBO &&
++            selected->count == 1 && selected->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
++            selected->set == binding->set && selected->binding == binding->binding) {
++            vk_gpa_write_record_definite(d->gpa, d->gpa_effects, d->gpa_count);
++            return;
++        }
++    }
+ }
+ 
+ static int mfb_device_pointer_descriptor(VkExec *ex, int stage, const GfxShaderRes *resource,
+@@ -16791,6 +16847,7 @@
+     dispatch_log_compute(ex, d, cs);
+     VkPassMark *m = dispatch_mark(ex, cs, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
+     vkCmdDispatch(ex->cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
++    dispatch_gpa_definite_written(d, cs, p, info);
+     storage_images_written(ex);
+     dispatch_first_write_recorded();
+     vk_pass_mark_end(ex->cb, m);

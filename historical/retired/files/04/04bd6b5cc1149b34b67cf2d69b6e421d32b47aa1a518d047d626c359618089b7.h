@@ -1,0 +1,26 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    size_t atomic_word;
+    uint32_t execution_model;
+    uint32_t entry;
+    uint32_t storage_set;
+    uint32_t storage_binding;
+    uint32_t c0_set;
+    uint32_t c0_binding;
+    uint32_t c0_byte;
+    uint32_t add;
+    uint32_t align_mask;
+} RcNativeRmwWord;
+
+// Match the only storage access to this descriptor and require complete output coverage of the selected module.
+// The input is already-validated SPIR-V from the actual selected stage. This never proves execution.
+int rc_native_rmw_word(const uint32_t *, size_t count, RcNativeRmwWord *);
+
+// c0_value is from the guarded, actual C0 bound at the original read position.
+// Return the exact guest word only if it is aligned and entirely inside the descriptor.
+int rc_native_rmw_word_address(const RcNativeRmwWord *, uint32_t c0_value, uint64_t descriptor_address,
+                               uint64_t descriptor_size, uint64_t *word);

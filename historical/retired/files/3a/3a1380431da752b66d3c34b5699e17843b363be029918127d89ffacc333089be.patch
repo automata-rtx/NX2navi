@@ -1,0 +1,57 @@
+--- a/tests/ordered_sample_restore_check.py
++++ b/tests/ordered_sample_restore_check.py
+@@ -45,6 +45,7 @@
+ typedef struct { unsigned id; } VkExecGpaSampleScope;
+ typedef struct { int live; } VkExecGraphicsPass, VkExecGraphicsScratch, VkGraphicsPipelineWait;
+ typedef struct { int revision; } VkGraphicsPipelineUse;
++typedef struct { int current; } VkExecPoolGrant;
+ typedef struct { int input; } VkMemSpan, VkMemSpanCapture;
+ typedef struct { unsigned image; } VkTexturePresentSource;
+ typedef struct { unsigned logical; } VkTextureRestore;
+@@ -98,6 +99,7 @@
+     VkExecGraphicsScratch *scratch;
+     VkGraphicsPipelineWait *wait;
+     VkGraphicsPipelineUse use;
++    VkExecPoolGrant *pool_grant;
+     VkMemSpan index, indirect;
+     VkMemSpanCapture *index_hold, *indirect_hold;
+     VkPipeState state;
+@@ -128,6 +130,12 @@
+ static int vk_exec_graphics_pass_current(const VkExec *ex, const VkExecGraphicsPass *pass) {
+     assert(ex); return pass->live;
+ }
++#if POOL_REPLAN
++static int vk_exec_pool_grant_current(const VkExec *ex, const VkExecPoolGrant *grant) {
++    assert(ex && grant); return grant->current;
++}
++static void vk_exec_pool_grant_release(VkExecPoolGrant **grant) { assert(*grant); *grant = NULL; }
++#endif
+ static void vk_exec_graphics_pass_cancel(VkExecGraphicsPass **pass) { assert(*pass); *pass = NULL; pass_finished++; }
+ static void vk_exec_draw_graphics_scratch_finish(VkExecGraphicsScratch **scratch) {
+     if (*scratch) { scratch_finished++; *scratch = NULL; }
+@@ -308,6 +316,14 @@
+         draw.scratch=&scratch; draw.use.revision=2;
+         assert(vk_exec_graphics_draw_replan(&ex,draw.opcode,&ex,&draw));
+         assert(draw.scratch==&scratch && draw.use.revision==2 && scratch_finished==1 && pipeline_released==1);
++#if POOL_REPLAN
++        VkExecPoolGrant grant={1};draw.pool_grant=&grant;
++        assert(vk_exec_graphics_draw_replan(&ex,draw.opcode,&ex,&draw));
++        assert(draw.pool_grant==&grant && draw.sample_count==4);
++        grant.current=0;
++        assert(vk_exec_graphics_draw_replan(&ex,draw.opcode,&ex,&draw));
++        assert(!draw.pool_grant && draw.sample_count==4 && draw.use.revision==2);
++#endif
+         VkMemSpanCapture invalid_span={2};
+         draw.index_hold=&invalid_span;
+         pass.live=0;
+@@ -379,7 +395,9 @@
+ if real_replan:
+     names += ["graphics_retained_sample", "graphics_sample_wait"]
+ names += ["graphics_stage_samples", "graphics_feedback_select"]
+-source = f"#define REAL_REPLAN {int(real_replan)}\n" + PREFIX + "\n".join(function(DRAW, name) for name in names) + CASES
++pool_replan = real_replan and 'vk_exec_pool_grant_current' in function(DRAW, 'vk_exec_graphics_draw_replan')
++source = (f"#define REAL_REPLAN {int(real_replan)}\n#define POOL_REPLAN {int(pool_replan)}\n" + PREFIX +
++          "\n".join(function(DRAW, name) for name in names) + CASES)
+ cc = Path(os.environ["CC"])
+ env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))
+ with tempfile.TemporaryDirectory(prefix="ordered-sample-restore-") as directory:

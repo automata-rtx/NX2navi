@@ -1,0 +1,109 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -522,6 +522,9 @@
+ } VkMemMirrorInputPolicy;
+ RcRegistryResult vk_mem_span_prepare_native_input(uint64_t address, uint64_t size, int clamp, VkMemMirrorInputPolicy,
+                                                   VkMemSpan *, VkMemSpanCapture **);
++// Retain the actual buffer already selected by a compatibility binder before parking its operation.
++RcRegistryResult vk_mem_span_capture_bound_input(uint64_t address, uint64_t size, const VkMemSpan *selected,
++                                                  VkMemSpanCapture **);
+ int vk_mem_span_record_input(VkMemSpanCapture *, const VkMemSpan *);
+ // Copy a subrange of the prepared provider's mapping. No current address rediscovery.
+ uint32_t vk_mem_span_input_intervals(const VkMemSpanCapture *, uint64_t address, uint64_t size, RcInterval **);
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -881,6 +881,20 @@
+ VkMemSpanCapture *vk_mem_span_capture(uint64_t address, uint64_t size, const VkMemSpan *selected) {
+     RcRegistryResult result;
+     return span_capture_create(address, size, selected, 0, &result);
++}
++
++RcRegistryResult vk_mem_span_capture_bound_input(uint64_t address, uint64_t size, const VkMemSpan *selected,
++                                                  VkMemSpanCapture **out) {
++    if (!out || *out) return RC_REGISTRY_INVALID;
++    RcRegistryResult result;
++    VkMemSpanCapture *capture = span_capture_create(address, size, selected, 1, &result);
++    if (!capture) return result;
++    if (capture->selected.buffer != selected->buffer) {
++        vk_mem_span_capture_release(&capture);
++        return RC_REGISTRY_STALE;
++    }
++    *out = capture;
++    return RC_REGISTRY_OK;
+ }
+ 
+ static int mirror_prepare_input(const VkMemSpanCapture *, const VkMemSpan *, VkMemMirrorInputPolicy);
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -4058,8 +4058,14 @@
+             if (vk_mem_span_capture_current(prepare->borrowed_argument, argument_span))
+                 prepare->dispatch.argument = vk_mem_span_capture_retain(prepare->borrowed_argument);
+         } else {
+-            prepare->dispatch.argument = vk_mem_span_capture(prepare->indirect_address, sizeof(VkDispatchIndirectCommand),
+-                                                             argument_span);
++            RcRegistryResult retained = RC_REGISTRY_UNSUPPORTED;
++            uint64_t size = sizeof(VkDispatchIndirectCommand);
++            if (prepare->dispatch.selected)
++                retained = vk_mem_span_capture_bound_input(prepare->indirect_address, size, argument_span,
++                                                          &prepare->dispatch.argument);
++            if (retained == RC_REGISTRY_OK) prepare->dispatch.native_argument = 1;
++            else if (retained == RC_REGISTRY_UNSUPPORTED)
++                prepare->dispatch.argument = vk_mem_span_capture(prepare->indirect_address, size, argument_span);
+         }
+         if (!prepare->dispatch.argument) {
+             rt_log("vk: ordered GPA read %llu/%llu could not retain its native indirect argument",
+--- a/tests/ordered_gpa_preparation_check.py
++++ b/tests/ordered_gpa_preparation_check.py
+@@ -62,11 +62,20 @@
+ static VkMemSpanCapture argument, promoted;
+ static uint64_t argument_mapping=215;
+ static unsigned argument_holds;
++static int bound_available;
++static unsigned bound_captures;
+ static int provisional_current, defer_consumed;
+ static int vk_texture_deferred_take(void){defer_consumed++;return 1;}
+ static VkMemSpanCapture *vk_mem_span_capture(uint64_t address,uint64_t size,const VkMemSpan *selected){
+     assert(address==0x3000&&size==sizeof(VkDispatchIndirectCommand)&&!argument_holds);
+     argument=(VkMemSpanCapture){*selected,argument_mapping};argument_holds++;return &argument;
++}
++static RcRegistryResult vk_mem_span_capture_bound_input(uint64_t address,uint64_t size,const VkMemSpan *selected,
++                                                        VkMemSpanCapture **out){
++    assert(!*out);
++    if(!bound_available)return RC_REGISTRY_UNSUPPORTED;
++    *out=vk_mem_span_capture(address,size,selected);
++    bound_captures++;return RC_REGISTRY_OK;
+ }
+ static int vk_mem_span_capture_current(const VkMemSpanCapture *capture,const VkMemSpan *selected){
+     assert((capture==&argument||capture==&promoted)&&argument_holds>0);
+@@ -233,6 +242,17 @@
+     assert(!vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,&promoted,1,1));
+     assert(recording_failed); // An earlier exact promise still requires the same retained receipt.
+     gpa_dispatch_release(&exact.dispatch);assert(!argument_holds);
++    recording_failed=0;bound_available=1;
++    GpaReadPreparation cold={.ex=&ex,.effect=&ex,.compute=1};gpa_read_preparation=&cold;
++    assert(vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,NULL,1,1));
++    assert(vk_exec_request_gpa_prefix(&ex,guard,producer,read,range) && cold.dispatch.native_argument);
++    assert(bound_captures==1 && cold.dispatch.argument==&argument && argument_holds==1);
++    assert(prepare_ordered_gpa_source(&ex,&cold));
++    ex.resource_next=67;
++    GpaReadPreparation resumed={.ex=&ex,.effect=&ex,.compute=1,.attempted=read,.prior_dispatch=&cold.dispatch};
++    gpa_read_preparation=&resumed;
++    assert(vk_exec_gpa_dispatch_binding(&ex,&shader,pipeline,&pipeline_info,0x3000,&indirect,cold.dispatch.argument,1,1));
++    gpa_dispatch_release(&cold.dispatch);assert(!argument_holds);
+     puts("ordered GPA source: actual prefix, same-position indirect retry, helper refusal, stop and mapping reuse passed");
+     return 0;
+ }
+--- a/tests/indirect_span_capture_check.py
++++ b/tests/indirect_span_capture_check.py
+@@ -604,6 +604,11 @@
+     ++msub;optional_ready=1;
+     assert(vk_mem_span_prepare_native_input(args,size,1,VK_MEM_MIRROR_PREPARE,&exact,&direct)==RC_REGISTRY_OK);
+     assert(exact.buffer==imported.mbuf&&optional_attempts==2&&optional_installs==1&&imported.mirror_input_refs==1);
++    vk_mem_span_capture_release(&direct);
++    VkMemSpan raw_import=exact;raw_import.buffer=imported.buf;
++    assert(vk_mem_span_capture_bound_input(args,size,&raw_import,&direct)==RC_REGISTRY_STALE && !direct);
++    assert(!imported.mirror_input_refs && imported.refs==1);
++    assert(vk_mem_span_capture_bound_input(args,size,&exact,&direct)==RC_REGISTRY_OK);
+     VkMemSpanCapture *parked=vk_mem_span_capture_retain(direct);
+     assert(parked==direct && imported.mirror_input_refs==1 && imported.refs==2);
+     shared=1;

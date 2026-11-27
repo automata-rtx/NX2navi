@@ -1,0 +1,116 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -8139,7 +8139,7 @@
+     VkMemSpan index, indirect;
+     VkMemSpanCapture *index_hold, *indirect_hold;
+     GraphicsVertices vertices;
+-    int exact_index;
++    int exact_index, exact_indirect;
+     VkDeviceSize mesh_ring_offset;
+     int mesh, direct_mesh, prim, restart, feedback_selected, hud_incomplete, compatibility, activated;
+     int byte_index_compat, byte_index_qualified;
+@@ -8242,6 +8242,25 @@
+     if (!vk_mem_lookup(address, size, span) || span->offset % alignment) return 0;
+     *hold = vk_mem_span_capture(address, size, span);
+     return *hold != NULL;
++}
++
++static VkExecGraphicsResult graphics_indirect_select(VkExecGraphicsDraw *draw, uint64_t address, uint64_t size) {
++    if (draw->indirect_hold)
++        return vk_mem_span_capture_current(draw->indirect_hold, &draw->indirect) ?
++               VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_INVALIDATED;
++    if (!address) return VK_EXEC_GRAPHICS_COMPAT;
++    RcRegistryResult retained = vk_mem_span_native_input(address, size, 0, &draw->indirect, &draw->indirect_hold);
++    if (retained == RC_REGISTRY_UNSUPPORTED)
++        return graphics_argument_span(address, size, 4, &draw->indirect, &draw->indirect_hold) ?
++               VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_COMPAT;
++    if (retained != RC_REGISTRY_OK)
++        return retained == RC_REGISTRY_STALE ? VK_EXEC_GRAPHICS_INVALIDATED : VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (draw->indirect.offset % 4) {
++        vk_mem_span_capture_release(&draw->indirect_hold);
++        return VK_EXEC_GRAPHICS_COMPAT;
++    }
++    draw->exact_indirect = 1;
++    return VK_EXEC_GRAPHICS_READY;
+ }
+ 
+ static void graphics_argument_release(void *opaque) {
+@@ -8340,9 +8359,10 @@
+         const p_draw_idx_ind *d = payload;
+         if (d->itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && d->itype != NVN_INDEX_TYPE_UNSIGNED_INT)
+             return VK_EXEC_GRAPHICS_COMPAT;
+-        if (!graphics_argument_span(d->ibuf, 1, 1u << d->itype, &draw->index, &draw->index_hold) ||
+-            !graphics_argument_span(d->ind, sizeof(VkDrawIndexedIndirectCommand), 4, &draw->indirect, &draw->indirect_hold))
++        if (!graphics_argument_span(d->ibuf, 1, 1u << d->itype, &draw->index, &draw->index_hold))
+             return VK_EXEC_GRAPHICS_COMPAT;
++        VkExecGraphicsResult args = graphics_indirect_select(draw, d->ind, sizeof(VkDrawIndexedIndirectCommand));
++        if (args != VK_EXEC_GRAPHICS_READY) return args;
+         draw->prim = d->prim;
+         draw->restart = restart_for(ex, d->prim, d->itype);
+         return VK_EXEC_GRAPHICS_READY;
+@@ -8359,9 +8379,8 @@
+         if (draw->direct_mesh)
+             return draw_mesh_fn() ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_COMPAT;
+         const p_draw_mesh_ind *d = payload;
+-        if (!draw_mesh_ind_fn() || !graphics_argument_span(d->ind, 12, 4, &draw->indirect, &draw->indirect_hold))
+-            return VK_EXEC_GRAPHICS_COMPAT;
+-        return VK_EXEC_GRAPHICS_READY;
++        return draw_mesh_ind_fn() ? graphics_indirect_select(draw, d->ind, sizeof(VkDrawMeshTasksIndirectCommandEXT)) :
++               VK_EXEC_GRAPHICS_COMPAT;
+     }
+     default:
+         rt_fatal("vk: unexpected graphics opcode %u", draw->opcode);
+@@ -9504,12 +9523,22 @@
+         }
+         vk_exec_record_native_input_provider(ex, &draw->index_hold);
+     }
++    if (draw->exact_indirect) {
++        if (!vk_mem_span_record_input(draw->indirect_hold, &draw->indirect)) {
++            vk_exec_required_graphics_unavailable(ex, draw->opcode, "retained draw argument mapping changed");
++            return 0;
++        }
++        vk_exec_record_native_input_provider(ex, &draw->indirect_hold);
++    }
+     draw->activated = 1;
+     if (draw->opcode == OP_DRAW_MESH_IND) {
+-        const p_draw_mesh_ind *indirect = draw->payload;
+-        if (!graphics_argument_use(ex, draw->opcode, indirect->ind, 12, &draw->indirect, &draw->indirect_hold))
+-            return 0;
+-        VK_MEM_USE(draw->indirect);
++        if (!draw->exact_indirect) {
++            const p_draw_mesh_ind *indirect = draw->payload;
++            if (!graphics_argument_use(ex, draw->opcode, indirect->ind, sizeof(VkDrawMeshTasksIndirectCommandEXT),
++                                        &draw->indirect, &draw->indirect_hold))
++                return 0;
++            VK_MEM_USE(draw->indirect);
++        }
+         if (!mesh_ring_entry(ex, draw->payload, &draw->indirect, &draw->mesh_ring_offset)) {
+             vk_exec_required_graphics_unavailable(ex, draw->opcode, "indirect mesh arguments could not be prepared");
+             return 0;
+@@ -12280,10 +12309,13 @@
+     if (d->itype != NVN_INDEX_TYPE_UNSIGNED_SHORT && d->itype != NVN_INDEX_TYPE_UNSIGNED_INT)
+         return warn_once(W_INDEX, "indirect draw with index type %d: skipped", d->itype);
+     VkMemSpan ib, ip;
+-    if (graphics_current && !graphics_current->compatibility) {
+-        if (!graphics_argument_use(ex, OP_DRAW_IDX_IND, d->ibuf, 1, &ib, &graphics_current->index_hold) ||
+-            !graphics_argument_use(ex, OP_DRAW_IDX_IND, d->ind, sizeof(VkDrawIndexedIndirectCommand),
+-                                   &ip, &graphics_current->indirect_hold)) return;
++    VkExecGraphicsDraw *draw = graphics_current;
++    int exact = draw && !draw->compatibility && draw->exact_indirect;
++    if (draw && !draw->compatibility) {
++        if (!graphics_argument_use(ex, OP_DRAW_IDX_IND, d->ibuf, 1, &ib, &draw->index_hold)) return;
++        if (exact) ip = draw->indirect;
++        else if (!graphics_argument_use(ex, OP_DRAW_IDX_IND, d->ind, sizeof(VkDrawIndexedIndirectCommand),
++                                         &ip, &draw->indirect_hold)) return;
+     } else {
+         if (!vk_mem_resolve(d->ind, sizeof(VkDrawIndexedIndirectCommand), &ip) || ip.offset % 4)
+             return warn_once(W_INDIRECT, "indirect draw arguments at %#llx are not backed or not aligned: draws skipped", (unsigned long long)d->ind);
+@@ -12292,7 +12324,7 @@
+     }
+     if (!prepare_draw(ex, d->prim, 0x7fffffff, restart_for(ex, d->prim, d->itype))) return;
+     vk_exec_frame.draws++;
+-    VK_MEM_USE(ip);
++    if (!exact) VK_MEM_USE(ip);
+     VK_MEM_USE(ib);
+     vkCmdBindIndexBuffer(ex->cb, ib.buffer, ib.offset, d->itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+     vkCmdDrawIndexedIndirect(ex->cb, ip.buffer, ip.offset, 1, sizeof(VkDrawIndexedIndirectCommand));

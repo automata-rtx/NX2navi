@@ -1,0 +1,338 @@
+--- 29/runtime/vk_texture.c
+
++++ current/runtime/vk_texture.c
+
+@@ -97,6 +97,9 @@
+
+     RcRegistryWrite image_authority;
+     TextureSourceAuthority source_authority;
+     TextureSourceAuthority source_committed_authority;
++    // Byte provenance above is independent of permission to consume it at a particular recording position.
++    // Keep this interval's original read position; later consumers must not move its lower bound forward.
++    RcRegistryReadObservation source_read_permission;
+     TextureSourceStamp source_authority_stamp;
+     uint8_t source_blocked;       // Mixed/unknown GPU authority uses the compatibility renderer, never a CPU proof.
+     TextureSourceSpan *source_spans;
+@@ -287,6 +290,10 @@
+
+     uint64_t calls, absent, direct_gpu, finalized, ordinary, compatibility, same_operation;
+     uint64_t invalid_slot, stale_slot, image_mismatch, not_ready, ordinary_refused, compatibility_refused;
+ } binding_path;
++static struct {
++    uint64_t unordered, position, unchecked, stamp, feedback, material, mapping, protection;
++    uint64_t registry, backwards, scope, race;
++} ordinary_path;
+ // One first outcome per preparation/revalidation stage. These expose missing compatibility coverage without
+ // another range walk; a ready registry begin alone says nothing about committing or later consuming its receipt.
+ static struct {
+@@ -538,18 +545,18 @@
+
+     bucket_head[b] = id;
+ }
+ 
+-// Finalization changes selector behavior even when descriptor bytes match. Keep finalized registrations on the
+-// individual path; their still-installed descriptors retain their independent native publication lifetime.
++// Finalization changes selector behavior even when descriptor bytes match. Rekey those registrations together;
++// only a subsequently resolved live DIRECT selection can acquire a group association. Existing native descriptor
++// publications keep their independent image lifetime while the old association is invalidated by the address token.
+ static void group_finalize_slot(int id) {
+     if (slot_grp && slot_grp[id] >= 0) {
+-        tslots[id].khash = 0;
+-        slot_place(id, agen_idx((uintptr_t)tslots[id].t.mem), 0);
++        slot_place(id, agen_idx((uintptr_t)tslots[id].t.mem), tslots[id].khash);
+     }
+ }
+ VkSlotGroup *vk_texture_group_locked(int g) { return &grp[g].pub; }
+ int vk_texture_group_member_locked(int g, uint64_t incarnation, int id) {
+     if(g<0 || g>=ngrp || !incarnation || grp[g].pub.incarnation!=incarnation ||
+-       id<0 || id>=ntslots || !tslots[id].used || tslots[id].finalized || slot_grp[id]!=g)return 0;
++       id<0 || id>=ntslots || !tslots[id].used || slot_grp[id]!=g)return 0;
+     GrpKey key=group_key(&tslots[id]);
+     return !memcmp(&key,&grp[g].key,sizeof key);
+ }
+@@ -827,7 +834,8 @@
+
+ static int source_spans_init(Tex *e);
+ static void source_registration_release(Tex *e);
+ static int source_observe(Tex *e, const TextureSourceStamp *prior, TextureSourceObservation *out);
+-static void source_commit(Tex *e, const TextureSourceStamp *stamp);
++static void source_commit(Tex *e, const TextureSourceStamp *stamp, int same_contents);
++static int source_permission_at(Tex *e, RcRegistryPosition position, RcRegistryReadObservation *out);
+ static uint64_t texture_owned_bytes(const Tex *e) { return e->material ? e->material->resident.bytes : e->bytes; }
+ static void image_owner_replaced(Tex *e, VkImage next) {
+     // Range authority can outlive a particular allocation. Revoke its typed association before replacement,
+@@ -1754,7 +1762,7 @@
+
+             for (Tex *e = nvn_hm_get(&by_addr, &change->range.offset); e; e = e->next_at) {
+                 if (e->source_handle.id != change->handle.id || e->source_handle.index != change->handle.index ||
+                     e->t.serial != change->object_serial || e->t.L.size != change->range.size ||
+-                    texture_authority_current(r, &e->source_committed_authority, vk_exec_resource_position())) continue;
++                    source_permission_at(e, vk_exec_resource_position(), NULL)) continue;
+                 e->checked = 0;
+                 e->checked_authority = 0;
+                 if (e->pidx) {
+@@ -1875,7 +1883,7 @@
+
+ 
+ static int pool_deps_certificate(Tex *e) {   // called only at the ordinary binding's existing freshness boundary
+     if (e->source_handle.id &&
+-        !texture_authority_current(rc_registry_runtime(), &e->source_committed_authority, vk_exec_resource_position())) return 0;
++        !source_permission_at(e, vk_exec_resource_position(), NULL)) return 0;
+     int mode = pool_deps_mode();
+     if (mode < 3) return 0;
+     PD.attempts++;
+@@ -3903,6 +3911,8 @@
+
+     e->source_authority_stamp = (TextureSourceStamp){0};
+     e->source_authority = (TextureSourceAuthority){0};
+     e->source_committed_authority = (TextureSourceAuthority){0};
++    e->source_read_permission = (RcRegistryReadObservation){0};
++    e->binding_proof = e->pool_binding_proof = (TextureBindingProof){0};
+     e->compatibility_receipt = (RcRegistryBindingReceipt){0};
+     e->compatibility_position = (RcRegistryPosition){0};
+     e->checked = 0;
+@@ -3987,7 +3997,42 @@
+
+     return state;
+ }
+ 
+-static void source_commit(Tex *e, const TextureSourceStamp *stamp) {
++static int source_permission_at(Tex *e, RcRegistryPosition position, RcRegistryReadObservation *out) {
++    RcRegistry *r = rc_registry_runtime();
++    RcRegistryReadObservation prior = e->source_read_permission, fresh;
++    TextureSourceAuthority identity = {.ordered = prior};
++    if (!rc_registry_position_valid(position)) return 0;
++    int paired = texture_authority_same(&identity, &e->source_committed_authority);
++    if (paired && rc_registry_read_revalidate(r, &prior, submit_epoch, position, &fresh) == RC_REGISTRY_OK) {
++        if (out) *out = fresh;
++        return 1;
++    }
++    // Extend the original interval by querying its original position. A proof queried after a producer cannot
++    // be backdated to certify consumers before that producer, even when it has since completed or cancelled.
++    if (paired && prior.scope == submit_epoch && prior.position.scene == position.scene &&
++        rc_registry_position_compare(position, prior.position) >= 0 &&
++        rc_registry_read_renew(r, &prior, submit_epoch, prior.position, &fresh) == RC_REGISTRY_OK) {
++        RcRegistryReadObservation query;
++        if (rc_registry_read_revalidate(r, &fresh, submit_epoch, position, &query) == RC_REGISTRY_OK) {
++            e->source_read_permission = fresh;
++            if (out) *out = query;
++            return 1;
++        }
++    }
++    // A different submit or an earlier worker needs its own permission, not a new copy of identical bytes.
++    // This observation still refuses unresolved producers. Callers separately prove CPU memory freshness.
++    const TextureSourceAuthority *content = &e->source_committed_authority;
++    RcRegistryHandle handle = rc_registry_position_valid(content->ordered.position) ?
++        content->ordered.handle : content->legacy.handle;
++    if (rc_registry_observe_at(r, handle, submit_epoch, position, &fresh) != RC_REGISTRY_OK) return 0;
++    identity = (TextureSourceAuthority){.ordered = fresh};
++    if (!texture_authority_same(content, &identity)) return 0;
++    e->source_read_permission = fresh;
++    if (out) *out = fresh;
++    return 1;
++}
++
++static void source_commit(Tex *e, const TextureSourceStamp *stamp, int same_contents) {
+     TextureSourceStamp saved = *stamp;
+     stamp = &saved;
+     TextureSourceAuthority authority = e->source_authority;
+@@ -3996,6 +4041,8 @@
+
+         authority = e->source_copy_authority;
+         paired = 1;
+     }
++    int retained = same_contents && texture_source_stamp_valid(&e->source_stamp) &&
++        texture_authority_same(&authority, &e->source_committed_authority);
+     e->source_stamp = (TextureSourceStamp){0};
+     if (!texture_source_stamp_valid(stamp) ||
+         !paired || (!texture_authority_current(rc_registry_runtime(), &authority, vk_exec_resource_position()) &&
+@@ -4006,7 +4053,12 @@
+
+     // cutoff in that case; binding/publication still validate permission, and the next observation obtains a
+     // fresh authority proof before comparing this retained provenance. Real writes or remapping still discard it.
+     e->source_stamp = *stamp;
+-    e->source_committed_authority = authority;
++    if (!retained) {
++        e->source_committed_authority = authority;
++        e->source_read_permission = authority.ordered;
++        e->material_version = (RcRegistryReadVersion){0};
++    }
++    e->binding_proof = e->pool_binding_proof = (TextureBindingProof){0};
+     e->wgen = stamp->generation;
+ }
+ 
+@@ -4380,7 +4432,7 @@
+
+         e->up_retry = 0;
+     }
+     if (e->uploaded && !no_mem && source_complete) {
+-        source_commit(e, &cutoff);
++        source_commit(e, &cutoff, 0);
+         if (material_ready) content_image_publish(e, material_digest, t->L.size);
+     }
+     content_source_discard(e);
+@@ -4536,7 +4588,7 @@
+
+     n_checks++;
+     e->last_ch = changed;
+     if (e->uploaded && changed == TEX_SOURCE_CLEAN) {
+-        source_commit(e, &observed.stamp);
++        source_commit(e, &observed.stamp, 1);
+         if (e->material) content_version(e, e->material);
+         else if (content_recovery_due(e) && content_image_eligible(e) && !vk_exec_turn_due())
+             content_recover(e, &observed);
+@@ -5334,8 +5386,8 @@
+
+         for (int id = bucket_head[bucket], next; id >= 0; id = next) {
+             next = slot_next[id]; changed |= finalize_slot(id, &k, t->serial);
+         }
+-        // Grouped aliases are registrations too. Save both links before detaching: the last member recycles its
+-        // group, and a finalized slot moves into the individual bucket list already visited above.
++        // Grouped aliases are registrations too. Save both links before rekeying: the last member can recycle its
++        // group. New groups are inserted at the head; members moved to an existing group are already finalized.
+         for (int g = bucket_ghead[bucket], next_group; g >= 0; g = next_group) {
+             next_group = grp[g].gnext;
+             for (int id = grp[g].pub.head, next; id >= 0; id = next) {
+@@ -5688,14 +5740,15 @@
+
+ // Ordinary bindings use the source's own authority revision, not every unrelated writer in the scene. The memory
+ // observation still refreshes once per submit, and a newly overlapping producer or crossed write boundary refuses.
+ static int source_binding_ordered(const Tex *e) {
+-    return !e->source_blocked && rc_registry_position_valid(e->source_committed_authority.ordered.position);
++    return !e->source_blocked && (e->source_committed_authority.ordered.handle.id ||
++        e->source_committed_authority.legacy.handle.id);
+ }
+ static TextureBindingProof source_binding_proof(Tex *e, RcRegistryPosition position, int kind) {
+     TextureBindingProof key = {.position = position, .kind = (uint8_t)kind, .image = e->pub.image,
+         .wgen = e->wgen, .writes = e->wt_n, .authority = rc_registry_ordered_epoch(rc_registry_runtime()),
+         .mapping = mem_mapping_serial(), .protection = mem_protection_serial()};
+     if (kind == 1 || kind == 3) {
+-        const RcRegistryReadObservation *o = &e->source_committed_authority.ordered;
++        const RcRegistryReadObservation *o = &e->source_read_permission;
+         key.handle = o->handle; key.range = o->range; key.revision = o->revision;
+         key.content_revision = o->content_revision; key.guard = o->guard; key.scope = o->scope;
+         key.origin = o->position; key.edge = o->next_write; key.stamp = e->source_stamp;
+@@ -5739,29 +5792,29 @@
+
+ }
+ static int source_binding_current(Tex *e) {
+     RcRegistryPosition position = vk_exec_resource_position();
+-    if (!source_binding_ordered(e) || !rc_registry_position_valid(position) || e->checked != submit_epoch ||
+-        !texture_source_stamp_valid(&e->source_stamp) || !vk_exec_effects_read_allowed(e->pub.addr, e->t.L.size)) return 0;
++    if (!source_binding_ordered(e)) { ordinary_path.unordered++; return 0; }
++    if (!rc_registry_position_valid(position)) { ordinary_path.position++; return 0; }
++    if (e->checked != submit_epoch) { ordinary_path.unchecked++; return 0; }
++    if (!texture_source_stamp_valid(&e->source_stamp)) { ordinary_path.stamp++; return 0; }
++    if (!vk_exec_effects_read_allowed(e->pub.addr, e->t.L.size)) { ordinary_path.feedback++; return 0; }
+     if (e->material && (!e->material->ready || e->material->resident.image != e->pub.image ||
+         (rc_input_exact(&e->material->input) && (!e->material_version.id ||
+-        !rc_input_equal(&e->material_version.input, &e->material->input))))) return 0;
++        !rc_input_equal(&e->material_version.input, &e->material->input))))) { ordinary_path.material++; return 0; }
+     TextureBindingProof key = source_binding_proof(e, position, 1);
+     if (key.scope == submit_epoch && source_binding_proof_same(&key, &e->binding_proof) &&
+         source_binding_proof_stable(&key)) return 1;
+-    if (!mem_mapping_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.mapping) ||
+-        !mem_protection_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.protection)) return 0;
+-    RcRegistryReadObservation fresh;
+-    const RcRegistryReadObservation *prior = &e->source_committed_authority.ordered;
+-    // Reaching the known command prefix expires permission, not the uploaded bytes. Renew against the newly
+-    // declared producers before escalating to texture resolution; reusing the expired proof would retry forever.
+-    int renew = rc_registry_position_valid(prior->sealed_through) &&
+-        rc_registry_position_compare(position, prior->sealed_through) > 0;
+-    RcRegistryResult result = renew ? rc_registry_read_renew(rc_registry_runtime(), prior, submit_epoch, position, &fresh) :
+-        rc_registry_read_revalidate(rc_registry_runtime(), prior, submit_epoch, position, &fresh);
+-    if (result != RC_REGISTRY_OK) return 0;
+-    if (!source_binding_proof_stable(&key)) return 0;
+-    e->source_committed_authority.ordered = fresh;
++    if (!mem_mapping_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.mapping)) { ordinary_path.mapping++; return 0; }
++    if (!mem_protection_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.protection)) { ordinary_path.protection++; return 0; }
++    RcRegistryReadObservation prior = e->source_read_permission;
++    if (!source_permission_at(e, position, NULL)) {
++        if (prior.scope != submit_epoch) ordinary_path.scope++;
++        else if (rc_registry_position_compare(position, prior.position) < 0) ordinary_path.backwards++;
++        else ordinary_path.registry++;
++        return 0;
++    }
++    if (!source_binding_proof_stable(&key)) { ordinary_path.race++; return 0; }
+     TextureBindingProof renewed = source_binding_proof(e, position, 1);
+-    if (!source_binding_proof_stable(&key)) return 0;
++    if (!source_binding_proof_stable(&key)) { ordinary_path.race++; return 0; }
+     e->binding_proof = renewed;
+     return 1;
+ }
+@@ -5870,14 +5923,14 @@
+
+     if (!e->uploaded) { binding_path.not_ready++; return 0; }
+     if (source_binding_ordered(e)) {
+         if (!source_binding_current(e)) { binding_path.ordinary_refused++; return 0; }
+-        RcRegistryPosition edge = e->source_committed_authority.ordered.next_write;
++        RcRegistryPosition edge = e->source_read_permission.next_write;
+         // Ordinary sampled inputs exclude their command's writable aliases. Stop an aggregate at the producer's
+         // read phase, before its write phase; otherwise reuse would skip source_binding_current's alias guard.
+         if (rc_registry_position_valid(edge)) {
+             if (edge.ordinal <= 1) { binding_path.ordinary_refused++; return 0; }
+             edge.ordinal--;
+         }
+-        RcRegistryPosition sealed = rc_registry_sealed_deadline(e->source_committed_authority.ordered.sealed_through);
++        RcRegistryPosition sealed = rc_registry_sealed_deadline(e->source_read_permission.sealed_through);
+         if (!rc_registry_position_valid(sealed)) { binding_path.ordinary_refused++; return 0; }
+         if (!rc_registry_position_valid(edge) || rc_registry_position_compare(sealed, edge) < 0) edge = sealed;
+         if (next_write) *next_write = edge;
+@@ -5923,9 +5976,9 @@
+
+         uint64_t epoch;
+         if (kind == 3) {
+             RcRegistryReadSchedule schedule;
+-            if (rc_registry_read_schedule(rc_registry_runtime(), &e->source_committed_authority.ordered,
++            if (rc_registry_read_schedule(rc_registry_runtime(), &e->source_read_permission,
+                 submit_epoch, position, &schedule) != RC_REGISTRY_OK) return 0;
+-            e->source_committed_authority.ordered = schedule.observation;
++            // Schedule discovery is a consumer query; retain the independently anchored finite permission.
+             edge = schedule.next_read; epoch = schedule.epoch;
+         } else {
+             RcRegistryBindingSchedule schedule;
+@@ -6486,6 +6539,15 @@
+
+                (unsigned long long)binding_path.not_ready, (unsigned long long)binding_path.ordinary_refused,
+                (unsigned long long)binding_path.compatibility_refused);
+         memset(&binding_path, 0, sizeof binding_path);
++        rt_log("resource-core ordinary refusals: unordered %llu position %llu unchecked %llu stamp %llu feedback %llu material %llu "
++               "mapping %llu protection %llu registry %llu backwards %llu scope %llu race %llu",
++               (unsigned long long)ordinary_path.unordered, (unsigned long long)ordinary_path.position,
++               (unsigned long long)ordinary_path.unchecked, (unsigned long long)ordinary_path.stamp,
++               (unsigned long long)ordinary_path.feedback, (unsigned long long)ordinary_path.material,
++               (unsigned long long)ordinary_path.mapping, (unsigned long long)ordinary_path.protection,
++               (unsigned long long)ordinary_path.registry, (unsigned long long)ordinary_path.backwards,
++               (unsigned long long)ordinary_path.scope, (unsigned long long)ordinary_path.race);
++        memset(&ordinary_path, 0, sizeof ordinary_path);
+         rt_log("resource-core compatibility preparation: begin %llu ready %llu new leases %llu; refused position %llu "
+                "physical/virtual source %llu other invalid source %llu registration %llu feedback %llu serial %llu registry %llu; "
+                "source path handled %llu without ordered proof %llu",
+@@ -7114,6 +7176,26 @@
+
+     unlock();
+ }
+ 
++int vk_texture_image_effect(VkImage image, uint64_t addr, RcSourceRange *range, RcRegistryImageBinding *owner) {
++    if (!range || !owner) return 0;
++    *range = (RcSourceRange){0}; *owner = (RcRegistryImageBinding){0};
++    if (!image) return 0;
++    lock();
++    for (Tex *e = nvn_hm_get(&by_addr, &addr); e; e = e->next_at) {
++        if (e->pub.image != image || e->pub.gone || e->pub.addr != addr) continue;
++        RcSourceRange exact = {1, addr, e->t.L.size};
++        if (!rc_range_valid(exact)) break;
++        *range = exact;
++        if (e->image_authority.id && rc_registry_image_hold_covers(rc_registry_runtime(), e->image_authority, exact))
++            *owner = (RcRegistryImageBinding){(uint64_t)(uintptr_t)image, e->image_authority};
++        touch(e);
++        vk_texture_use_images(&image, 1);
++        break;
++    }
++    unlock();
++    return range->size != 0;
++}
++
+ int vk_texture_image_binding(VkImage image, uint64_t addr, uint64_t size, RcRegistryImageBinding *out) {
+     if (!out) return 0;
+     *out = (RcRegistryImageBinding){0};

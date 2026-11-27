@@ -1,0 +1,163 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2583,8 +2583,7 @@
+     const int mrt_load = mode == 15;
+     int replacement_load = mode == 12 || mode == 13 || mrt_load || dormant_load, fresh_load = mode == 8 || mode == 9;
+     int padded_bound = mode == 14;
+-    int existing_depth = mode == 20;
+-    int depth_alias = mode == 18 || mode == 19 || existing_depth;
++    int depth_alias = mode == 18 || mode == 19;
+     int clear_texture = mode >= 11 && mode <= 16, migrate = mode >= 10 && mode <= 16;
+     int mixed_load = fresh_load || replacement_load;
+     int partial = mode == 2 || fresh_load, rendered = mode == 6 || mode == 7 || depth_alias, raster = mode == 7;
+@@ -2612,13 +2611,6 @@
+     CHECK(old.mem == newer.mem && newer.L.size < old.L.size && old.L.size <= 0x10000,
+           "different real native formats share guest bytes with a strict partial overwrite");
+     if (padded_bound) CHECK(old.L.size > old_pixels, "padded bound witness must have physical bytes outside its texels");
+-    VkImage bound_depth = VK_NULL_HANDLE;
+-    if (existing_depth) {
+-        const VkTexImage *warm = vk_texture_get(&newer);
+-        CHECK(warm && warm->image && warm->bound && warm->format == VK_FORMAT_D32_SFLOAT,
+-              "depth version already has an actual bound native image before its clear");
+-        bound_depth = warm->image;
+-    }
+     const uint64_t prior_moves = vk_texture_alias_probe_relocations();
+     VkImage original_bound = VK_NULL_HANDLE;
+     VkTexturePresentSource *retained_bound = NULL;
+@@ -2840,9 +2832,8 @@
+     for (unsigned i = 0; i < old_pixels; i++) changed += expected[i] != previous[i];
+     CHECK(changed == written_bytes, "only the strict known later byte subset changed (%u bytes)", changed);
+     const VkTexImage *a = vk_texture_get(receiver), *c = vk_texture_get(&newer);
+-    CHECK(a && c && a->image && c->image && a->image != c->image && !a->bound &&
+-          (existing_depth ? c->bound && c->image == bound_depth : !c->bound),
+-          "distinct real color/depth native placements as expected for this selected route");
++    CHECK(a && c && a->image && c->image && a->image != c->image && !a->bound && !c->bound,
++          "two actually separate native image placements at the same guest address");
+     if (migrate) {
+         CHECK(a->image != original_bound && vk_texture_alias_probe_relocations() == prior_moves + 1,
+               "actual earlier compatible pool image was cloned and re-owned without a guest write");
+@@ -2863,10 +2854,7 @@
+                mode, c->width, c->height, (void *)c->image, written_bytes, (unsigned long long)newer.L.size,
+                old_pixels, old_pixels);
+     }
+-    if (existing_depth)
+-        printf("probe-vkexec: actual existing physically bound D32 producer VkImage %p retained for ordered snapshot\n",
+-               (void *)bound_depth);
+-    if ((mode >= 3 && mode <= 5) || mode == 19 || mode == 20) {
++    if ((mode >= 3 && mode <= 5) || mode == 19) {
+         int bad = test_current_alias_sample(b, &imported, &old, expected, mode);
+         if (bad) return bad;
+     }
+@@ -2935,6 +2923,101 @@
+            old_pixels - changed, changed, old_pixels);
+     return 0;
+ }
++
++static int test_current_bound_d32_alias(const GfxBackend *b, uint8_t *guest) {
++    enum { COLOR_W = 512, COLOR_H = 1024, PIXELS = COLOR_W * COLOR_H, DEPTH_W = 256, DEPTH_H = 144 };
++    pool_t physical = {.magic = NVN_POOL_MAGIC, .flags = 0x189, .mem = (uint8_t *)(uintptr_t)RT_GPU_VA_BASE,
++        .size = 0x100000, .game_mem = guest + 0xc00000};
++    pool_t imported = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0x800000,
++        .size = 0x400000, .game_mem = guest + 0x800000};
++    CHECK(b->pool_init(&physical, &physical) && b->pool_init(&imported, &imported), "bound D32 alias pools");
++    tex_t color, depth;
++    init_tex(&color, &physical, 0, NVN_FORMAT_R8);
++    init_tex(&depth, &physical, 0, NVN_FORMAT_DEPTH32F);
++    color.serial = nvn_new_serial(), depth.serial = nvn_new_serial();
++    color.d.width = COLOR_W, color.d.height = COLOR_H;
++    depth.d.width = DEPTH_W, depth.d.height = DEPTH_H;
++    nvn_tex_layout(&color.d, &color.L);
++    nvn_tex_layout(&depth.d, &depth.L);
++    const unsigned useful_depth = DEPTH_W * DEPTH_H * sizeof(float);
++    CHECK(color.mem == depth.mem && color.L.size == PIXELS && depth.L.size == 0x40000 && depth.L.size > useful_depth,
++          "stock-sized depth is a padded strict overlay of larger color");
++    const VkTexImage *p = vk_texture_get(&depth);
++    CHECK(p && p->image && p->bound && p->format == VK_FORMAT_D32_SFLOAT,
++          "stock-sized depth actually begins physically bound");
++    const VkImage original_depth = p->image;
++    p = vk_texture_get(&color);
++    CHECK(p && p->image && p->bound && p->image != original_depth, "older color also uses the physical pool");
++    const VkImage original_color = p->image;
++    VkTexturePresentSource *prior = vk_texture_present_retain_image(p, original_color);
++    CHECK(prior, "real earlier color user retains original native image across depth clear");
++
++    const float value = 0.6875f;
++    uint8_t *bytes = malloc(color.L.size), *reference = malloc(PIXELS);
++    float *plane = malloc(useful_depth);
++    CHECK(bytes && reference && plane, "depth/color reference workspace");
++    memset(bytes, 37, color.L.size);
++    for (uint32_t i = 0; i < DEPTH_W * DEPTH_H; ++i) plane[i] = value;
++    CHECK(!nvn_swizzle(&depth.d, 0, 0, (const uint8_t *)plane, DEPTH_W * sizeof(float), bytes) &&
++          !nvn_deswizzle(&color.d, 0, 0, bytes, reference, COLOR_W), "map exact authored depth words into color layout");
++    free(plane);
++    free(bytes);
++
++    const NVNcopyRegion full = {0, 0, 0, COLOR_W, COLOR_H, 1};
++    const p_set_rt color_target = {.n = 1, .color = {&color}}, depth_target = {.depth = &depth};
++    const p_clear_color color_clear = {0, 0xf, {37.0f / 255.0f, 0, 0, 1}};
++    const p_clear_ds depth_clear = {.depth = value, .depth_mask = 1};
++    const p_scissor scissor = {0, 0, DEPTH_W, DEPTH_H};
++    uint8_t *before = imported.mem + 0x300000, *after = imported.mem + 0x380000;
++    const p_copy_b2t early = {.src = (uintptr_t)before, .tex = &color, .r = full};
++    const p_copy_b2t late = {.src = (uintptr_t)after, .tex = &color, .r = full};
++    uint64_t writers, composed;
++    const uint64_t moved = vk_texture_alias_probe_relocations();
++    vk_texture_alias_probe_counts(&writers, &composed);
++    _Alignas(8) uint8_t stream[4096];
++    uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
++    next = put(next, OP_SET_RT, &color_target, sizeof color_target);
++    next = put(next, OP_CLEAR_COLOR, &color_clear, sizeof color_clear);
++    next = put(next, OP_COPY_T2B, &early, sizeof early);
++    next = put(next, OP_SET_RT, &depth_target, sizeof depth_target);
++    next = put(next, OP_SCISSOR, &scissor, sizeof scissor);
++    next = put(next, OP_CLEAR_DS, &depth_clear, sizeof depth_clear);
++    next = put(next, OP_COPY_T2B, &late, sizeof late);
++    CHECK(xf_submit(b, stream, next), "real physically aliased color and D32 clear completed");
++    uint64_t after_writers, after_composed;
++    vk_texture_alias_probe_counts(&after_writers, &after_composed);
++    CHECK(after_writers == writers && after_composed == composed + 1 &&
++          vk_texture_alias_probe_relocations() == moved + 1,
++          "one prior ownership-only relocation and one current mixed composition from actual bound writers");
++    p = vk_texture_get(&color);
++    CHECK(p && p->image && p->image != original_color && p->image != original_depth && !p->bound,
++          "earlier authoritative color clone placed independently before actual depth write");
++    const VkImage clone = p->image;
++    p = vk_texture_get(&depth);
++    CHECK(p && p->image == original_depth && p->bound && p->gpu_owned,
++          "actual D32 clear kept its existing native bound image");
++    b->guest_read((uintptr_t)before, PIXELS);
++    b->guest_read((uintptr_t)after, PIXELS);
++    size_t changed = 0;
++    for (size_t i = 0; i < PIXELS; ++i) {
++        CHECK(before[i] == 37 && after[i] == reference[i], "bound D32 color pixel %llu", (unsigned long long)i);
++        changed += before[i] != after[i];
++    }
++    CHECK(changed == useful_depth, "only %u meaningful depth bytes changed; physical padding preserved", useful_depth);
++    printf("probe-vkexec: mode 20 actual bound D32 %ux%u %p, prior bound color %p retained and clone %p; "
++           "%u meaningful of %llu held depth bytes, %u earlier/current pixels each\n",
++           DEPTH_W, DEPTH_H, (void *)original_depth, (void *)original_color, (void *)clone, useful_depth,
++           (unsigned long long)depth.L.size, PIXELS);
++    int sampled = test_current_alias_sample(b, &imported, &color, reference, 20);
++    free(reference);
++    vk_texture_present_release(prior);
++    b->texture_release(&depth);
++    b->texture_release(&color);
++    b->pool_fini(&imported);
++    b->pool_fini(&physical);
++    return sampled;
++}
++
+ 
+ int probe_vkexec(void) {
+     vk_hdr_off();   // the present checks read 8-bit swapchain pixels
+@@ -2981,7 +3064,9 @@
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+     const int current_alias_only = alias_end && !*alias_end && ((current_alias >= 1 && current_alias <= 16) || current_alias == 18 || current_alias == 19 || current_alias == 20);
+-    if (current_alias_only) {
++    if (current_alias_only && current_alias == 20) {
++        bad = test_current_bound_d32_alias(b, guest);
++    } else if (current_alias_only) {
+         bad = test_current_image_alias(b, guest, (int)current_alias);
+     } else if (segmented_only) {
+         bad = test_segmented_buffer_transfer(b, guest);

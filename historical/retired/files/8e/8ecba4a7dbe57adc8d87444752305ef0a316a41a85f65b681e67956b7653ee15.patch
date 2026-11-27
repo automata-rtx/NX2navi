@@ -1,0 +1,41 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -7252,6 +7252,14 @@
+         VK_TEXTURE_REGISTRATION_EXACT && exact == sample->image.image;
+ }
+ 
++static VkExecGraphicsResult graphics_sample_admit(const GraphicsSample *sample, int ordered) {
++    // A compatibility provider can return a native image for immediate binding without certifying a retained
++    // registration/read receipt. Keep that real provider on the ordered path until it can make that promise.
++    if (sample->sample.canonical || sample->sample.historical || graphics_sample_shape_current(sample))
++        return VK_EXEC_GRAPHICS_READY;
++    return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++}
++
+ static int graphics_sample_prefix_current(const VkExecGraphicsDraw *draw) {
+     for (uint32_t i = 0; i < draw->sample_count; ++i) {
+         const GraphicsSample *sample = &draw->samples[i];
+@@ -7374,6 +7382,10 @@
+                 outcome = ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+                 break;
+             }
++            GraphicsSample selected = {.resource = resource, .handle = handle, .sample = sample,
++                                       .token = token_of(handle), .image = *sample.image};
++            outcome = graphics_sample_admit(&selected, ordered);
++            if (outcome != VK_EXEC_GRAPHICS_READY) break;
+             ViewKey key;
+             if (texture_view_key(sample.image, &sample.view, sample.has_view, resource->type, 0, &key)) {
+                 SubRange range = {key.image, key.level0, key.level0 + key.levels, key.layer0, key.layer0 + key.layers};
+@@ -7389,9 +7401,9 @@
+             GraphicsSample *grown = realloc(draw->samples, ((size_t)i + 1) * sizeof *grown);
+             if (!grown) rt_fatal("vk: allocating graphics sample selection");
+             draw->samples = grown;
+-            grown[i] = (GraphicsSample){.resource = resource, .handle = handle, .sample = sample,
+-                                        .token = token_of(handle), .image = *sample.image, .hold = hold};
+-            grown[i].sample.image = NULL;
++            selected.hold = hold;
++            selected.sample.image = NULL;
++            grown[i] = selected;
+             draw->sample_count++;
+         }
+     }

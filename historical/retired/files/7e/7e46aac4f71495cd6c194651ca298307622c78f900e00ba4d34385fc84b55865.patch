@@ -1,0 +1,74 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -18158,10 +18158,37 @@
+         rt_fatal("vk: selected buffer transfer changed operation");
+     return d->buffer_transfer;
+ }
++static int storage_phase_output_entered(const VkExecStoragePhase *storage, VkImage image) {
++    for (uint32_t i = 0; i < storage->count; ++i) {
++        const StoragePhaseUse *phase = &storage->phases[i];
++        if (!phase->begun) continue;
++        for (uint32_t j = phase->first; j < phase->end; ++j) {
++            const EffectImageCapture *capture = &storage->bindings.images[j];
++            if (capture->written && capture->image.image == image) return 1;
++        }
++    }
++    return 0;
++}
++
++static void storage_phase_cancel_unissued_effects(const VkExecStoragePhase *storage, ResourceCommandEffects *effects) {
++    if (!storage) return;
++    for (uint32_t i = 0; i < storage->count; i++) {
++        const StoragePhaseUse *phase = &storage->phases[i];
++        if (phase->begun) continue;
++        for (uint32_t j = phase->first; j < phase->end; j++) {
++            const EffectImageCapture *capture = &storage->bindings.images[j];
++            if (capture->written && (capture->write_target || capture->pinned.pin) &&
++                !storage_phase_output_entered(storage, capture->image.image))
++                resource_effects_cancel_unissued_image(effects, (uint64_t)(uintptr_t)capture->image.image);
++        }
++    }
++}
++
+ void vk_exec_effects_recorded(void *declaration, int emitted) {
+     EffectDeclaration *d=declaration;
+     if(d) {
+         RWT_CHAIN(work_effect,RWT_REGION_EFFECT_RECORDED);
++        storage_phase_cancel_unissued_effects(d->storage_phase, d->commands);
+         resource_effects_recorded(d->commands,emitted);
+     }
+ }
+--- a/runtime/resource_command_effects.c
++++ b/runtime/resource_command_effects.c
+@@ -456,6 +456,20 @@
+         }
+     }
+ }
++void resource_effects_cancel_unissued_image(ResourceCommandEffects *e, uint64_t image) {
++    if (!e || !image) return;
++    for (EffectClaim *c = e->claims; c; c = c->next) {
++        if (c->kind != RC_REGISTRY_IMAGE || c->pinned_image != image || c->position_resolved) continue;
++        int recorded = 0;
++        for (const EffectActual *a = c->actual; a; a = a->next) recorded |= a->recorded;
++        if (recorded) continue; // An earlier issued phase can share this exact output.
++        RcRegistryWrite writer = image_ticket(c);
++        if (writer.id &&
++            rc_registry_image_producer_resolve(rc_registry_runtime(), writer, e->position, NULL, 1) == RC_REGISTRY_OK)
++            c->position_resolved = 1;
++    }
++}
++
+ void resource_effects_recorded(ResourceCommandEffects *e,int emitted) {
+     if(!e)return;
+     e->emitted |= emitted != 0;
+--- a/runtime/resource_command_effects.h
++++ b/runtime/resource_command_effects.h
+@@ -51,6 +51,8 @@
+ // claims may publish their exact representation; missing/prepared-only claims remain unresolved until disposal.
+ // emitted is persistent evidence that this operation recorded GPU work; missing image coverage then retains the
+ // declared output range through completion instead of treating absent callbacks as a skipped command.
++// The selected exact physical output's phase never began, even if other phases emitted commands.
++void resource_effects_cancel_unissued_image(ResourceCommandEffects *, uint64_t image);
+ void resource_effects_recorded(ResourceCommandEffects *, int emitted);
+ void resource_effects_release(ResourceCommandEffects *);
+ 

@@ -1,0 +1,254 @@
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -2048,6 +2048,9 @@
+ typedef struct {
+     RcRegistryPosition read;
+     int blocked, ordered, classify;
++    const RcSourceRange *demand;
++    uint32_t demand_index;
++    RcRegistryOrderedUniformWitness *witness;
+ } GpuCaptureBlocker;
+ 
+ static int gpu_capture_live_blocker(RcRegistry *r, uint32_t i, void *data) {
+@@ -2059,6 +2062,25 @@
+     blocker->blocked = 1;
+     blocker->ordered &= earlier && !writer->unordered && !writer->guard && writer->kind == RC_REGISTRY_BUFFER &&
+         (writer->state == WRITE_PENDING || writer->state == WRITE_SUBMITTED);
++    if (blocker->ordered && blocker->witness) {
++        RcRegistryOrderedUniformWitness *w = blocker->witness;
++        if (!w->matches++) {
++            w->writer = (RcRegistryWrite){writer->id, i};
++            w->output = writer->position;
++            w->declared = r->declared;
++            w->handed = r->handed;
++            w->demand = *blocker->demand;
++            w->written = writer->interval.range;
++            w->native = writer->native_buffer;
++            w->access = writer->native_access;
++            w->demand_index = blocker->demand_index;
++            w->state = writer->state;
++            w->phase = writer->buffer_phase;
++            w->access_recorded = writer->native_access_recorded;
++            w->conflict = writer->native_buffer_conflict || writer->native_access_conflict;
++            w->guard_reason = writer->diagnostic_guard_reason;
++        }
++    }
+     return !blocker->classify || !blocker->ordered;
+ }
+ 
+@@ -2315,9 +2337,10 @@
+     return result;
+ }
+ 
+-RcRegistryResult rc_registry_gpu_capture_read_evidence(RcRegistry *r, RcRegistryGpuCapture token,
+-                                                       const RcSourceRange *ranges, uint32_t count, RcRegistryPosition read,
+-                                                       RcRegistryGpuReadEvidence *evidence) {
++RcRegistryResult rc_registry_gpu_capture_read_evidence_observed(RcRegistry *r, RcRegistryGpuCapture token,
++    const RcSourceRange *ranges, uint32_t count, RcRegistryPosition read, RcRegistryGpuReadEvidence *evidence,
++    RcRegistryOrderedUniformWitness *witness) {
++    if (witness) *witness = (RcRegistryOrderedUniformWitness){0};
+     if (evidence) *evidence = RC_GPU_CAPTURE_NO_EVIDENCE;
+     if (!r || !count || !ranges || !rc_registry_position_valid(read)) return RC_REGISTRY_INVALID;
+     for (uint32_t i = 0; i < count; i++)
+@@ -2328,8 +2351,10 @@
+     if (!capture) result = RC_REGISTRY_STALE;
+     else if (!capture->active) result = RC_REGISTRY_INVALID;
+     else if (r->stats.fail_closed || !read_position_open(r, read)) result = RC_REGISTRY_BLOCKED;
+-    GpuCaptureBlocker blocker = {.read = read, .ordered = 1, .classify = evidence != NULL};
++    GpuCaptureBlocker blocker = {.read = read, .ordered = 1, .classify = evidence != NULL, .witness = witness};
+     for (uint32_t i = 0; i < count && result == RC_REGISTRY_OK; i++) {
++        blocker.demand = &ranges[i];
++        blocker.demand_index = i;
+         if (!gpu_capture_covers(capture, ranges[i])) result = RC_REGISTRY_INVALID;
+         else if (authority_overlaps(r, ranges[i], gpu_capture_live_blocker, &blocker)) result = RC_REGISTRY_BLOCKED;
+     }
+@@ -2354,8 +2379,15 @@
+             }
+         }
+     }
++    if (witness && (!evidence || *evidence != RC_GPU_CAPTURE_EARLIER_BUFFER))
++        *witness = (RcRegistryOrderedUniformWitness){0};
+     unlock_registry(r);
+     return result;
++}
++
++RcRegistryResult rc_registry_gpu_capture_read_evidence(RcRegistry *r, RcRegistryGpuCapture token,
++    const RcSourceRange *ranges, uint32_t count, RcRegistryPosition read, RcRegistryGpuReadEvidence *evidence) {
++    return rc_registry_gpu_capture_read_evidence_observed(r, token, ranges, count, read, evidence, NULL);
+ }
+ 
+ RcRegistryResult rc_registry_gpu_capture_read_at(RcRegistry *r, RcRegistryGpuCapture token,
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -374,6 +374,15 @@
+ // unique nonzero allocation publication and zero incarnation. A replaceable mirror has a nonzero incarnation.
+ // Both identity fields must match. Offset is affine at the beginning of the interval.
+ typedef struct { uint64_t allocation, incarnation, offset; } RcRegistryBufferLocation;
++typedef struct {
++    RcRegistryWrite writer;
++    RcRegistryPosition output, declared, handed;
++    RcSourceRange demand, written;
++    RcRegistryBufferLocation native, access;
++    uint32_t matches, demand_index, state, phase, access_recorded, conflict, guard_reason;
++} RcRegistryOrderedUniformWitness;
++RcRegistryResult rc_registry_gpu_capture_read_evidence_observed(RcRegistry *, RcRegistryGpuCapture,
++    const RcSourceRange *, uint32_t, RcRegistryPosition, RcRegistryGpuReadEvidence *, RcRegistryOrderedUniformWitness *);
+ typedef struct { RcInterval interval; RcRegistryBufferLocation native; } RcRegistryBufferSpan;
+ typedef struct {
+     RcInterval interval;
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -427,6 +427,13 @@
+     VK_USNAP_RESOLVE_SOURCE_ADVANCED, VK_USNAP_RESOLVE_UNAVAILABLE, VK_USNAP_RESOLVE_NO_CAPACITY,
+     VK_USNAP_RESOLVE_MAPPING_STALE, VK_USNAP_RESOLVE_ALIGNMENT
+ } VkUsnapResolveResult;
++typedef struct {
++    RcRegistryOrderedUniformWitness writer;
++    uint64_t capture, mapping;
++    uint32_t region;
++} VkUsnapOrderedWitness;
++VkUsnapResolveResult vk_usnap_resolve_at_observed(uint64_t addr, uint64_t n, uint64_t align, RcRegistryPosition,
++    VkDescriptorBufferInfo *, VkUsnapLease *, VkUsnapOrderedWitness *);
+ // Only READY supplies a descriptor. Producer evidence requires a separate proof of native input coverage.
+ VkUsnapResolveResult vk_usnap_resolve_at(uint64_t addr, uint64_t n, uint64_t align, RcRegistryPosition,
+                                          VkDescriptorBufferInfo *, VkUsnapLease *);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -3349,7 +3349,17 @@
+     RcRegistryPosition read = vk_exec_resource_position();
+     VkUsnapLease lease;
+     VkDescriptorBufferInfo captured;
+-    VkUsnapResolveResult status = vk_usnap_resolve_at(addr, size, alignment, read, &captured, &lease);
++    static int32_t probe_setting = -1;
++    int probe = __atomic_load_n(&probe_setting, __ATOMIC_RELAXED);
++    if (probe < 0) {
++        probe = rt_knob("UNIFORM_ORDERED_REFUSAL_PROBE", "0");
++        __atomic_store_n(&probe_setting, probe, __ATOMIC_RELAXED);
++    }
++    VkUsnapOrderedWitness witness;
++    const int inspect = required && probe;
++    VkUsnapResolveResult status = inspect ?
++        vk_usnap_resolve_at_observed(addr, size, alignment, read, &captured, &lease, &witness) :
++        vk_usnap_resolve_at(addr, size, alignment, read, &captured, &lease);
+     if (status == VK_USNAP_RESOLVE_READY) {
+         if (cx->prep_capture) *cx->prep_capture = lease;
+         else cx->pb_spoiled = 1; // Legacy per-binding memos cannot retain a finite snapshot lease.
+@@ -3362,10 +3372,14 @@
+     cx->pb_spoiled = 1;
+     if (status == VK_USNAP_RESOLVE_NATIVE_ONLY && uniform_native_descriptor(ex, addr, size, alignment, read, use, out))
+         return 1;
++    int graphics_merge_found = 0, graphics_merge_current = 0, graphics_merge_native = 0;
+     if ((status == VK_USNAP_RESOLVE_ORDERED_PRODUCER || status == VK_USNAP_RESOLVE_SOURCE_ADVANCED) &&
+         graphics_payload_bound) {
+         GraphicsUboMerge *merge = graphics_ubo_merge_find(graphics_payload_bound, stage, slot, addr, size);
+-        if (merge && graphics_ubo_merge_current(ex, merge) && (!merge->native_count || graphics_payload_bound->native_materialized)) {
++        graphics_merge_found = merge != NULL;
++        graphics_merge_current = merge && graphics_ubo_merge_current(ex, merge);
++        graphics_merge_native = merge ? merge->native_count : 0;
++        if (graphics_merge_current && (!graphics_merge_native || graphics_payload_bound->native_materialized)) {
+             *out = (VkDescriptorBufferInfo){graphics_payload_bound->slab->chunk.buf,
+                 graphics_payload_bound->start + merge->offset, merge->bytes};
+             if (bytes && !merge->native_count) *bytes = graphics_payload_bound->slab->chunk.map + out->offset;
+@@ -3376,6 +3390,29 @@
+     }
+     if ((status == VK_USNAP_RESOLVE_ORDERED_PRODUCER || status == VK_USNAP_RESOLVE_SOURCE_ADVANCED) &&
+         uniform_native_update_descriptor(ex, addr, size, alignment, read, use, out)) return 1;
++    if (inspect && status == VK_USNAP_RESOLVE_ORDERED_PRODUCER) {
++        const RcRegistryOrderedUniformWitness *w = &witness.writer;
++        rt_log("vk: ordered uniform refusal read=%llu/%llu prog=%llu stage=%u slot=%u use=%d address=%#llx bytes=%#llx "
++               "align=%llu capture=%llu region=%u mapping=%llu graphics=%d merge=%d current=%d fragments=%d materialized=%d",
++            (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++            (unsigned long long)(ex->prog ? ex->prog->serial : 0), stage, slot, use,
++            (unsigned long long)addr, (unsigned long long)size, (unsigned long long)alignment,
++            (unsigned long long)witness.capture, witness.region, (unsigned long long)witness.mapping,
++            graphics_payload_bound != NULL, graphics_merge_found, graphics_merge_current, graphics_merge_native,
++            graphics_payload_bound && graphics_payload_bound->native_materialized);
++        rt_log("vk: ordered uniform writer matches=%u writer=%llu/%u state=%u phase=%u reason=%u output=%llu/%llu "
++               "declared=%llu/%llu handed=%llu/%llu demand=%llu:%#llx+%#llx write=%llu:%#llx+%#llx "
++               "native=%llu/%llu+%#llx access=%d:%llu/%llu+%#llx conflict=%u",
++            w->matches, (unsigned long long)w->writer.id, w->writer.index, w->state, w->phase, w->guard_reason,
++            (unsigned long long)w->output.scene, (unsigned long long)w->output.ordinal,
++            (unsigned long long)w->declared.scene, (unsigned long long)w->declared.ordinal,
++            (unsigned long long)w->handed.scene, (unsigned long long)w->handed.ordinal,
++            (unsigned long long)w->demand.backing, (unsigned long long)w->demand.offset, (unsigned long long)w->demand.size,
++            (unsigned long long)w->written.backing, (unsigned long long)w->written.offset, (unsigned long long)w->written.size,
++            (unsigned long long)w->native.allocation, (unsigned long long)w->native.incarnation,
++            (unsigned long long)w->native.offset, (int)w->access_recorded, (unsigned long long)w->access.allocation,
++            (unsigned long long)w->access.incarnation, (unsigned long long)w->access.offset, w->conflict);
++    }
+     // An earlier producer classification does not prove this particular native provider has the whole input.
+     uniform_input_refused(ex, required, status);
+     return 0;
+--- a/runtime/vk_usnap.c
++++ b/runtime/vk_usnap.c
+@@ -1728,8 +1728,8 @@
+     return lo;
+ }
+ 
+-static RcRegistryResult region_permission(const Reg *r, uint64_t addr, uint64_t size, RcRegistryPosition read,
+-                                          RcRegistryGpuReadEvidence *evidence) {
++static RcRegistryResult region_permission_observed(const Reg *r, uint64_t addr, uint64_t size, RcRegistryPosition read,
++    RcRegistryGpuReadEvidence *evidence, VkUsnapOrderedWitness *witness) {
+     if (evidence) *evidence = RC_GPU_CAPTURE_NO_EVIDENCE;
+     if (!U.producer.read.id) return RC_REGISTRY_CAPACITY;
+     if (!rc_registry_position_valid(read)) return RC_REGISTRY_INVALID;
+@@ -1760,8 +1760,10 @@
+         covered = hi;
+     }
+     RcRegistryResult result = covered == end ?
+-        rc_registry_gpu_capture_read_evidence(rc_registry_runtime(), U.producer.read, ranges, n, read, evidence) :
+-        RC_REGISTRY_INVALID;
++        rc_registry_gpu_capture_read_evidence_observed(rc_registry_runtime(), U.producer.read, ranges, n,
++            read, evidence, witness ? &witness->writer : NULL) : RC_REGISTRY_INVALID;
++    if (witness && witness->writer.matches)
++        witness->mapping = map[first + witness->writer.demand_index].mapping;
+     if (ranges != local) plat_mutex_unlock(&permission_lock);
+     if (!mem_backing_current_range(r->mapping, addr, size)) {
+         if (evidence) *evidence = RC_GPU_CAPTURE_NO_EVIDENCE;
+@@ -1772,8 +1774,14 @@
+     return result;
+ }
+ 
+-VkUsnapResolveResult vk_usnap_resolve_at(uint64_t addr, uint64_t n, uint64_t align, RcRegistryPosition read,
+-                                         VkDescriptorBufferInfo *out, VkUsnapLease *lease) {
++static RcRegistryResult region_permission(const Reg *r, uint64_t addr, uint64_t size, RcRegistryPosition read,
++                                          RcRegistryGpuReadEvidence *evidence) {
++    return region_permission_observed(r, addr, size, read, evidence, NULL);
++}
++
++VkUsnapResolveResult vk_usnap_resolve_at_observed(uint64_t addr, uint64_t n, uint64_t align, RcRegistryPosition read,
++    VkDescriptorBufferInfo *out, VkUsnapLease *lease, VkUsnapOrderedWitness *witness) {
++    if (witness) *witness = (VkUsnapOrderedWitness){0};
+     if (lease) *lease = (VkUsnapLease){0};
+     if (!addr || !n || n > UINT64_MAX - addr) return VK_USNAP_RESOLVE_UNAVAILABLE;
+     if (!align) return VK_USNAP_RESOLVE_ALIGNMENT;
+@@ -1800,9 +1808,15 @@
+     uint64_t off = r->off + (addr - r->lo);
+     if (off % align) return VK_USNAP_RESOLVE_ALIGNMENT;
+     RcRegistryGpuReadEvidence evidence;
+-    RcRegistryResult result = region_permission(r, addr, n, read, &evidence);
++    RcRegistryResult result = region_permission_observed(r, addr, n, read, &evidence, witness);
+     if (result == RC_REGISTRY_CAPACITY) return VK_USNAP_RESOLVE_NO_CAPACITY;
+-    if (evidence == RC_GPU_CAPTURE_EARLIER_BUFFER) return VK_USNAP_RESOLVE_ORDERED_PRODUCER;
++    if (evidence == RC_GPU_CAPTURE_EARLIER_BUFFER) {
++        if (witness) {
++            witness->capture = U.capture;
++            witness->region = (uint32_t)i;
++        }
++        return VK_USNAP_RESOLVE_ORDERED_PRODUCER;
++    }
+     if (evidence == RC_GPU_CAPTURE_EARLIER_VISIBLE) return VK_USNAP_RESOLVE_SOURCE_ADVANCED;
+     if (result == RC_REGISTRY_STALE) return VK_USNAP_RESOLVE_MAPPING_STALE;
+     if (result != RC_REGISTRY_OK || !U.arena) return VK_USNAP_RESOLVE_UNAVAILABLE;
+@@ -1811,6 +1825,11 @@
+     __atomic_add_fetch(&U.hits, 1, __ATOMIC_RELAXED);
+     hint = i;
+     return VK_USNAP_RESOLVE_READY;
++}
++
++VkUsnapResolveResult vk_usnap_resolve_at(uint64_t addr, uint64_t n, uint64_t align, RcRegistryPosition read,
++    VkDescriptorBufferInfo *out, VkUsnapLease *lease) {
++    return vk_usnap_resolve_at_observed(addr, n, align, read, out, lease, NULL);
+ }
+ 
+ int vk_usnap_gpa_blocker(uint64_t address, uint64_t bytes, uint64_t align, RcRegistryPosition read,

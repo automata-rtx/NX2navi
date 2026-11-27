@@ -1,0 +1,300 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4434,7 +4434,22 @@
+         return VK_TEXTURE_BINDING_SOURCE;
+     // Before catch-up this validates only a currently resident exact image. Detached cached descriptors
+     // can renew their read permission only at their actual indexed native publication.
+-    return vk_texture_resolved_schedule_locked(slot->selected, image, next);
++    int proof = vk_texture_resolved_schedule_locked(slot->selected, image, next);
++    if (proof || slot->selected.canonical || !slot->selected.registration) return proof;
++    installed = pool_member_installed_images();
++    if (!installed || !view_of.klen) return 0;
++    const VkTexImage *source;
++    view_t view;
++    int has_view;
++    RcRegistryPosition until;
++    if (!vk_texture_published_alias_schedule_locked(installed, descriptor, descriptor % VK_POOL_TEX,
++            slot->selected, image, &source, &view, &has_view, &until)) return 0;
++    ViewKey key;
++    uint32_t kind = descriptor / VK_POOL_TEX;
++    if (!texture_view_key(source, &view, has_view, pool_kind_type(kind), 0, &key) ||
++        (VkImageView)nvn_hm_get(&view_of, &key) != PL.view[descriptor]) return 0;
++    if (next) *next = until;
++    return VK_TEXTURE_BINDING_SOURCE;
+ }
+ 
+ static int pool_slot_binding_receipt(uint32_t id,uint32_t kinds,RcRegistryPosition *next) {
+@@ -4684,6 +4699,43 @@
+     if(pool_legacy_count && legacy!=rc_registry_authority_epoch(rc_registry_runtime()))return 0;
+     return 1;
+ }
++// Some members can only renew their exact binding after the selected descriptor set has caught up.
++void vk_texture_pool_probe_member_locked(int logical, VkTextureReadKey key, VkImage expected);
++
++static void pool_order_renew_installed(RcRegistryPosition read) {
++    const TextureImagePublication *images = pool_member_installed_images();
++    if (!images) return;
++    // The synchronized native set owns its exact members. When a group shortcut remains unresolved
++    // after normal refresh, re-prove its members individually before granting this required read.
++    while (pool_association_frontier.count) {
++        uint32_t index = pool_association_frontier.ids[0];
++        vk_pool_frontier_remove(&pool_association_frontier, index);
++        pool_association_release(index + 1);
++    }
++    if (!pool_frontier.count || pool_frontier.deadline[pool_frontier.ids[0]] > read.ordinal) return;
++    unsigned pending = 0;
++    // This is a second proof pass at the same read, with the installed owner now known. A failed
++    // certificate stays due, and no validation result can enqueue itself into this bounded pass.
++    while (pool_frontier.count) {
++        uint32_t id = pool_frontier.ids[0];
++        if (pool_frontier.deadline[id] > read.ordinal) break;
++        pool_frontier_work[pending++] = id;
++        vk_pool_frontier_remove(&pool_frontier, id);
++    }
++    for (unsigned i = 0; i < pending; ++i) {
++        uint32_t id = pool_frontier_work[i];
++        uint64_t token = pool_slot_token(id);
++        int installed = token == PL.tok[id] && !PL.registration_gone[id];
++        for (uint32_t k = 0; installed && k < VK_POOL_KINDS; ++k) if (PL.kinds >> k & 1) {
++            uint32_t descriptor = k * VK_POOL_TEX + id;
++            VkImage image = PL.image[descriptor];
++            if (image && !vk_texture_publication_contains_image_locked(images, descriptor, image)) installed = 0;
++        }
++        if (installed && pool_slot_binding_receipt(id, PL.kinds, NULL)) pool_member_schedule(id);
++        else vk_pool_frontier_set(&pool_frontier, id, 0);
++    }
++}
++
+ static void pool_order_publish(void) {
+     RWT_REGION(work_publish, RWT_REGION_POOL_ORDER_PUBLISH);
+     RcRegistryPosition position=vk_exec_resource_position(),next={0};
+@@ -4696,6 +4748,7 @@
+     RWT_REGION_CALL(RWT_REGION_TEXTURE_LOCK, vk_texture_lock());
+     int count=pool_visible_slots();
+     if(valid)valid=pool_frontier_prepare(PL.kinds,count);
++    if (valid && graphics_pool_restore) pool_order_renew_installed(position);
+     if(valid && pool_frontier.count) {
+         uint64_t edge=pool_frontier.deadline[pool_frontier.ids[0]];
+         if(edge<=position.ordinal)valid=0;
+@@ -9191,6 +9244,27 @@
+             PL.set_prepare_refs[PL.cur]++;
+             *out = grant;
+         }
++        if (!*out && !request.restore && !missing && eligible && !vk_texture_deferred() && !pool_order_current()) {
++            static unsigned log_count;
++            if (log_count++ < 12) {
++                uint32_t id = pool_frontier.count ? pool_frontier.ids[0] : UINT32_MAX;
++                const PoolMemberReceipt *member = id < VK_POOL_TEX ? &pool_member[id] : NULL;
++                rt_log("vk: unified bindless refusal read %llu/%llu requested %#x publication %#x generation %llu "
++                       "origin %llu/%llu limit %llu/%llu member %u due %llu groups %u token %llu/%llu selected %llu "
++                       "source %u member origin %llu/%llu next %llu/%llu",
++                       (unsigned long long)read.scene, (unsigned long long)read.ordinal, kinds, PL.kinds,
++                       (unsigned long long)request.base.generation,
++                       (unsigned long long)pool_order.scene, (unsigned long long)pool_order.ordinal,
++                       (unsigned long long)pool_order.next_scene, (unsigned long long)pool_order.next_ordinal,
++                       id, (unsigned long long)(member ? pool_frontier.deadline[id] : 0), pool_association_frontier.count,
++                       (unsigned long long)(member ? member->token : 0), (unsigned long long)(member ? PL.tok[id] : 0),
++                       (unsigned long long)(member ? PL.ps[id].selected.registration : 0), member ? member->source : 0,
++                       (unsigned long long)(member ? member->origin.scene : 0),
++                       (unsigned long long)(member ? member->origin.ordinal : 0),
++                       (unsigned long long)(member ? member->next.scene : 0),
++                       (unsigned long long)(member ? member->next.ordinal : 0));
++            }
++        }
+         plat_mutex_unlock(&pool_mt);
+         if (*out) return VK_EXEC_GRAPHICS_READY;
+         if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) {
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -91,6 +91,7 @@
+     TextureSourceAuthority *observed, *next, *copied;
+     uint64_t native_generation;
+     uint32_t count, sample_count;
++    uint8_t native_check;
+ } TextureSourceMapping;
+ 
+ enum {
+@@ -134,6 +135,7 @@
+     TextureSourceStamp source_authority_stamp;
+     uint8_t source_blocked;       // Mixed/unknown GPU authority uses the compatibility renderer, never a CPU proof.
+     uint8_t source_refusal, source_refusal_result, source_snapshot_mismatch;
++    uint8_t source_observe_race;
+     RcRegistryPosition source_refusal_position;
+     TextureSourceSpan *source_spans;
+     uint32_t source_count;
+@@ -4360,8 +4362,9 @@
+     if (!mapped) return 0;
+     uint64_t generation = vk_mem_gen();
+     if (mapped->native_generation == generation) return 1;
+-    if (vk_mem_canonical_source_qualify(mapped->lease, e->pub.addr, e->t.L.size) != RC_REGISTRY_OK ||
+-        vk_mem_gen() != generation) return 0;
++    RcRegistryResult qualification = vk_mem_canonical_source_qualify(mapped->lease, e->pub.addr, e->t.L.size);
++    if (qualification != RC_REGISTRY_OK) { mapped->native_check = (uint8_t)qualification; return 0; }
++    if (vk_mem_gen() != generation) { mapped->native_check = UINT8_MAX; return 0; }
+     mapped->native_generation = generation;
+     return 1;
+ }
+@@ -4520,9 +4523,13 @@
+     }
+     int state = vk_mem_observe_subresources(e->pub.addr, e->t.L.size, prior, submit_epoch,
+                                             e->source_spans, e->source_count, out);
+-    int current=mapped?mem_backing_current(mapped->lease) && source_mapping_domain_current(e) &&
+-        rc_registry_source_proofs_current(r,mapped->next,mapped->count,position):texture_authority_current(r,&authority,position);
+-    if (!current) {
++    int race = 0;
++    if (mapped && !mem_backing_current(mapped->lease)) race = 1;
++    else if (mapped && !source_mapping_domain_current(e)) race = 2;
++    else if (mapped ? !rc_registry_source_proofs_current(r,mapped->next,mapped->count,position) :
++                      !texture_authority_current(r,&authority,position)) race = 3;
++    if (race) {
++        e->source_observe_race = (uint8_t)race;
+         source_note_refusal(e, SOURCE_REFUSAL_RACE, RC_REGISTRY_STALE);
+         resource_bridge.raced++;
+         e->source_blocked = 1;
+@@ -4629,6 +4636,17 @@
+         rt_log("vk: snapshot verification mismatch bits %#x (host/authority/mapping/protection/lineage/provider)",
+                e->source_snapshot_mismatch);
+     if (!mapping) return;
++    if (e->source_refusal == SOURCE_REFUSAL_RACE) {
++        const RcRegistryReadObservation *attempt = &mapping->next[0].ordered;
++        rt_log("vk: source observation cutoff miss phase %u (host mapping/native domain/registry), native check %u "
++               "(255 means unrelated or overlapping native generation change during qualification), "
++               "origin %llu/%llu seal %llu/%llu registry id %llu revision %llu content %llu guard %llu",
++               e->source_observe_race, e->source_observe_race == 2 ? mapping->native_check : 0,
++               (unsigned long long)attempt->position.scene, (unsigned long long)attempt->position.ordinal,
++               (unsigned long long)attempt->sealed_through.scene, (unsigned long long)attempt->sealed_through.ordinal,
++               (unsigned long long)attempt->handle.id, (unsigned long long)attempt->revision,
++               (unsigned long long)attempt->content_revision, (unsigned long long)attempt->guard);
++    }
+     RcRegistryPosition query = e->source_refusal == SOURCE_REFUSAL_EFFECTS ? (RcRegistryPosition){0} : position;
+     for (uint32_t i = 0; i < mapping->count; i++) {
+         const RcInterval *interval = &mapping->intervals[i];
+@@ -8406,6 +8424,43 @@
+     source_commit(e, &observation.stamp, 1);
+     if (!texture_source_stamp_valid(&e->source_stamp) || !source_permission_current(e)) return 0;
+     return texture_binding_schedule(e, expected, next_read, VK_TEXTURE_BINDING_SOURCE);
++}
++
++int vk_texture_published_alias_schedule_locked(const TextureImagePublication *images, uint32_t descriptor,
++    int logical, VkTextureReadKey receiver, VkImage expected, const VkTexImage **source, view_t *view,
++    int *has_view, RcRegistryPosition *next_read) {
++    RcRegistryPosition read = vk_exec_resource_position();
++    if (receiver.canonical || !rc_registry_position_valid(read) || read.ordinal == UINT64_MAX) return 0;
++    const TexSlot *slot = texture_read_key_slot(receiver);
++    if (!slot) return 0;
++    const TextureRegistration *history, *record = slot->registration;
++    int native;
++    if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT ||
++        native != receiver.native_slot || !texture_registration_ordinary(&record->descriptor)) return 0;
++    Tex *entry = texture_binding_entry(slot, native);
++    if (!entry || entry != slot->ce || !expected || entry->pub.image != expected || entry->released ||
++        entry->retiring || entry->superseded || !entry->source_canonical || !source_private_sample(entry) ||
++        !entry->uploaded || entry->up_retry || !texture_registration_ordinary(&entry->t) ||
++        entry->t.serial == record->descriptor.serial || entry->t.L.size != record->descriptor.L.size) return 0;
++    TexKey receiver_key;
++    make_key(&record->descriptor, &receiver_key);
++    if (!same_but_swizzle(&receiver_key, &entry->key)) return 0;
++    const TextureMaterialInstance *installed = texture_publication_image_locked(images, descriptor, expected);
++    const TextureMaterial *material = entry->material;
++    if (!installed || !material || installed != material->resident.instance || installed->material != material ||
++        !material->ready || material->retired || !material->provider || !rc_input_exact(&material->input)) return 0;
++
++    RcRegistryPosition edge = {0};
++    if (vk_texture_binding_receipt_locked(native, expected, &edge) != VK_TEXTURE_BINDING_SOURCE) return 0;
++    // Receiver membership does not subscribe to the supplying entry's future topology. This receipt authorizes
++    // only the current read. The source proof above can still end earlier or refuse for an overlapping writer.
++    RcRegistryPosition until = {read.scene, read.ordinal + 1};
++    if (edge.scene && rc_registry_position_compare(edge, until) < 0) until = edge;
++    if (rc_registry_position_compare(read, until) >= 0) return 0;
++    slot_result_view(slot, entry, view, has_view);
++    *source = &entry->pub;
++    *next_read = until;
++    return 1;
+ }
+ 
+ static int source_binding_ready(Tex *e) {
+--- a/runtime/texture_resource.h
++++ b/runtime/texture_resource.h
+@@ -127,5 +127,8 @@
+ // held by that descriptor can renew its scoped source permission after logical residency is detached.
+ int vk_texture_published_sample_schedule_locked(const TextureImagePublication *set_images, uint32_t descriptor,
+                                                VkTextureReadKey key, VkImage expected, RcRegistryPosition *next_read);
++int vk_texture_published_alias_schedule_locked(const TextureImagePublication *, uint32_t descriptor, int logical,
++    VkTextureReadKey receiver, VkImage expected, const VkTexImage **source, view_t *, int *has_view,
++    RcRegistryPosition *next_read);
+ // Indexed physical ownership only. The caller must still prove the selected source at its read position.
+ int vk_texture_publication_contains_image_locked(const TextureImagePublication *, uint32_t descriptor, VkImage expected);
+--- a/tools/make_mvobj_fs.py
++++ b/tools/make_mvobj_fs.py
+@@ -76,7 +76,7 @@
+ a.op('mem', OpMemoryModel, 0, 1)   # Logical GLSL450
+ main = a.id()
+ t_void, t_fn, t_f, t_v2, t_v4, t_u = a.id(), a.id(), a.id(), a.id(), a.id(), a.id()
+-t_bool = a.id()
++t_bool, t_bv4 = a.id(), a.id()
+ t_pin, t_pout, t_struct, t_pu, t_pf_u = a.id(), a.id(), a.id(), a.id(), a.id()
+ v_prev, v_frag, v_out, v_p = a.id(), a.id(), a.id(), a.id()
+ c_half, c_zero, c_eps, c_u0, c_vzero = a.id(), a.id(), a.id(), a.id(), a.id()
+@@ -97,6 +97,7 @@
+ a.op('types', OpTypeVector, t_v4, t_f, 4)
+ a.op('types', OpTypeInt, t_u, 32, 0)
+ a.op('types', OpTypeBool, t_bool)
++a.op('types', OpTypeVector, t_bv4, t_bool, 4)
+ a.op('types', OpTypePointer, t_pin, Input, t_v4)
+ a.op('types', OpTypePointer, t_pout, Output, t_v4)
+ a.op('types', OpTypeStruct, t_struct, t_v4)
+@@ -150,7 +151,9 @@
+ a.op(F, OpFSub, t_f, my, y3, wy)
+ mv = a.id(); a.op(F, OpCompositeConstruct, t_v4, mv, mx, my, c_zero, c_zero)
+ ok = a.id(); a.op(F, OpFOrdGreaterThan, t_bool, ok, pw, c_eps)
+-res = a.id(); a.op(F, OpSelect, t_v4, res, ok, mv, c_vzero)
++# SPIR-V 1.0 requires a boolean vector condition for a vector result.
++mask = a.id(); a.op(F, OpCompositeConstruct, t_bv4, mask, ok, ok, ok, ok)
++res = a.id(); a.op(F, OpSelect, t_v4, res, mask, mv, c_vzero)
+ a.op(F, OpStore, v_out, res)
+ a.op(F, OpReturn)
+ a.op(F, OpFunctionEnd)
+--- a/runtime/mvobj_fs_spv.h
++++ b/runtime/mvobj_fs_spv.h
+@@ -0,0 +1,41 @@
++// Generated by tools/make_mvobj_fs.py: the per-object motion fragment shader (vk_mvobj.c). Do not edit.
++#define MVOBJ_FS_LOCATION_WORD 24   // the input Location literal, patched to the variant's
++static const uint32_t mvobj_fs_spv[] = {
++    0x07230203, 0x00010000, 0x00000000, 0x00000036, 0x00000000, 0x00020011, 0x00000001, 0x0003000e,
++    0x00000000, 0x00000001, 0x0008000f, 0x00000004, 0x00000001, 0x6e69616d, 0x00000000, 0x0000000f,
++    0x00000010, 0x00000011, 0x00030010, 0x00000001, 0x00000007, 0x00040047, 0x0000000f, 0x0000001e,
++    0x00000000, 0x00040047, 0x00000010, 0x0000000b, 0x0000000f, 0x00040047, 0x00000011, 0x0000001e,
++    0x00000000, 0x00030047, 0x0000000c, 0x00000002, 0x00050048, 0x0000000c, 0x00000000, 0x00000023,
++    0x00000000, 0x00040047, 0x00000012, 0x00000022, 0x00000000, 0x00040047, 0x00000012, 0x00000021,
++    0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000004,
++    0x00000020, 0x00040017, 0x00000005, 0x00000004, 0x00000002, 0x00040017, 0x00000006, 0x00000004,
++    0x00000004, 0x00040015, 0x00000007, 0x00000020, 0x00000000, 0x00020014, 0x00000008, 0x00040017,
++    0x00000009, 0x00000008, 0x00000004, 0x00040020, 0x0000000a, 0x00000001, 0x00000006, 0x00040020,
++    0x0000000b, 0x00000003, 0x00000006, 0x0003001e, 0x0000000c, 0x00000006, 0x00040020, 0x0000000d,
++    0x00000002, 0x0000000c, 0x00040020, 0x00000018, 0x00000002, 0x00000006, 0x0004002b, 0x00000004,
++    0x00000013, 0x3f000000, 0x0004002b, 0x00000004, 0x00000014, 0x00000000, 0x0004002b, 0x00000004,
++    0x00000015, 0x358637bd, 0x0004002b, 0x00000007, 0x00000016, 0x00000000, 0x0007002c, 0x00000006,
++    0x00000017, 0x00000014, 0x00000014, 0x00000014, 0x00000014, 0x0004003b, 0x0000000a, 0x0000000f,
++    0x00000001, 0x0004003b, 0x0000000a, 0x00000010, 0x00000001, 0x0004003b, 0x0000000b, 0x00000011,
++    0x00000003, 0x0004003b, 0x0000000d, 0x00000012, 0x00000002, 0x00050036, 0x00000002, 0x00000001,
++    0x00000000, 0x00000003, 0x000200f8, 0x00000019, 0x00050041, 0x00000018, 0x0000001a, 0x00000012,
++    0x00000016, 0x0004003d, 0x00000006, 0x0000001b, 0x0000001a, 0x0004003d, 0x00000006, 0x0000001c,
++    0x0000000f, 0x0004003d, 0x00000006, 0x0000001d, 0x00000010, 0x0007004f, 0x00000005, 0x0000001e,
++    0x0000001d, 0x0000001d, 0x00000000, 0x00000001, 0x0007004f, 0x00000005, 0x0000001f, 0x0000001b,
++    0x0000001b, 0x00000002, 0x00000003, 0x00050083, 0x00000005, 0x00000020, 0x0000001e, 0x0000001f,
++    0x00050051, 0x00000004, 0x00000021, 0x0000001c, 0x00000000, 0x00050051, 0x00000004, 0x00000022,
++    0x0000001c, 0x00000001, 0x00050051, 0x00000004, 0x00000023, 0x0000001c, 0x00000003, 0x00050088,
++    0x00000004, 0x00000024, 0x00000021, 0x00000023, 0x00050088, 0x00000004, 0x00000025, 0x00000022,
++    0x00000023, 0x00050051, 0x00000004, 0x00000026, 0x0000001b, 0x00000000, 0x00050051, 0x00000004,
++    0x00000027, 0x0000001b, 0x00000001, 0x00050085, 0x00000004, 0x00000028, 0x00000024, 0x00000013,
++    0x00050081, 0x00000004, 0x00000029, 0x00000028, 0x00000013, 0x00050085, 0x00000004, 0x0000002a,
++    0x00000029, 0x00000026, 0x00050085, 0x00000004, 0x0000002b, 0x00000025, 0x00000013, 0x00050083,
++    0x00000004, 0x0000002c, 0x00000013, 0x0000002b, 0x00050085, 0x00000004, 0x0000002d, 0x0000002c,
++    0x00000027, 0x00050051, 0x00000004, 0x0000002e, 0x00000020, 0x00000000, 0x00050051, 0x00000004,
++    0x0000002f, 0x00000020, 0x00000001, 0x00050083, 0x00000004, 0x00000030, 0x0000002a, 0x0000002e,
++    0x00050083, 0x00000004, 0x00000031, 0x0000002d, 0x0000002f, 0x00070050, 0x00000006, 0x00000032,
++    0x00000030, 0x00000031, 0x00000014, 0x00000014, 0x000500ba, 0x00000008, 0x00000033, 0x00000023,
++    0x00000015, 0x00070050, 0x00000009, 0x00000034, 0x00000033, 0x00000033, 0x00000033, 0x00000033,
++    0x000600a9, 0x00000006, 0x00000035, 0x00000034, 0x00000032, 0x00000017, 0x0003003e, 0x00000011,
++    0x00000035, 0x000100fd, 0x00010038
++};

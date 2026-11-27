@@ -1,0 +1,113 @@
+--- a/tests/seeded_pass_hook_check.py
++++ b/tests/seeded_pass_hook_check.py
+@@ -15,7 +15,8 @@
+     path = Path(os.getenv("SEEDED_PASS_CHECK_SOURCE", ROOT / "runtime" / "vk_exec.c"))
+     source = path.read_text(encoding="utf-8")
+     planning = function(source, "vk_exec_graphics_pass_capture_seeded")
+-    assert "graphics_pass_hooks_active()" not in planning[planning.index("    if (count)"):]
++    assert planning.index("capture_attachment_load_seeds(") < planning.index("return graphics_pass_capture(")
++    assert "graphics_pass_hooks_active()" not in planning
+ 
+     begin = function(source, "pass_begin")
+     assert begin.index("graphics_pass_selected_hooks") < begin.index("resource_targets_forget")
+@@ -238,7 +239,7 @@
+ }
+ '''
+     env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))
+-    runtime = ROOT / "runtime"
++    runtime = path.parent if (path.parent / "vk_exec.h").is_file() else ROOT / "runtime"
+     vma = cc.parent.parent / "include" / "vma"
+     overlay = os.getenv("SEEDED_PASS_CHECK_CLANG_OVERLAY")
+     compiler_scope = ["-ivfsoverlay", overlay] if overlay else []
+--- a/tests/query_order_check.py
++++ b/tests/query_order_check.py
+@@ -53,8 +53,15 @@
+ replay = replay_path.read_text()
+ chunk = re.search(r'^#define CHUNK_DRAWS\s+\d+.*$', replay, re.M)
+ assert chunk
++leader = function(replay, 'pool_leader_run')
++prepared_leader = 'prepare_ordered_graphics(' in leader
++leader_support = ''
++if prepared_leader:
++    boundary = re.search(r'enum \{ GRAPHICS_BOUNDARY_NONE[^}]+\};', replay)
++    assert boundary
++    leader_support = boundary[0] + '\n' + function(replay, 'graphics_opcode') + '\n'
+ (work / 'query_leader_under_test.h').write_text('// ' + marker + '\n' + chunk[0] + '\n' +
+-    function(replay, 'pool_leader_draw') + '\n' + function(replay, 'pool_leader_run'))
++    leader_support + function(replay, 'pool_leader_draw') + '\n' + leader)
+ cc = Path(os.environ['CC'])
+ exe = work / 'query_order_check.exe'
+ command = [str(cc), '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+@@ -62,6 +69,10 @@
+            '-fsanitize=undefined', '-fsanitize-trap=all', '-ffunction-sections', '-fdata-sections',
+            '-I', str(source / 'runtime'), '-I', str(work), '-I', str(cc.parent.parent / 'include/vma'),
+            str(root / 'tests/query_order_check.c'), '-Wl,--gc-sections', '-o', str(exe)]
++if prepared_leader:
++    command.insert(1, '-DQUERY_PREPARED_LEADER=1')
++if 'buffer_transfer_record(' in generated:
++    command.insert(1, '-DQUERY_PREPARED_TRANSFER=1')
+ if args.require_counter_prefix:
+     command.insert(1, '-DREQUIRE_COUNTER_PREFIX=1')
+ if 'CpuResultTarget' in prefix:
+--- a/tests/query_order_check.c
++++ b/tests/query_order_check.c
+@@ -104,6 +104,19 @@
+     return VK_SUCCESS;
+ }
+ 
++#ifdef QUERY_PREPARED_TRANSFER
++int vk_exec_recording_failed(void) { return 0; }
++VkExecBufferTransfer *vk_exec_effects_buffer_transfer(const VkExec *ex,uint32_t opcode,const void *payload) {
++    (void)ex; (void)opcode; (void)payload; abort();
++}
++static void buffer_transfer_record(VkExec *ex,VkExecBufferTransfer *transfer) {
++    (void)ex; (void)transfer; abort();
++}
++static void copy_buffer_to_image(VkExec *ex,const p_copy_b2t *payload) {
++    (void)ex; (void)payload; abort();
++}
++#endif
++
+ #include "query_under_test.h"
+ 
+ void vk_completion_add_result(uint64_t fence,void (*fn)(void *),void *arg) {
+@@ -163,6 +176,11 @@
+ #ifdef QUERY_POSITIONED_RESULTS
+ void plat_mutex_lock(PlatMutex *mutex) { assert(!mutex->p); mutex->p=mutex; }
+ void plat_mutex_unlock(PlatMutex *mutex) { assert(mutex->p==mutex); mutex->p=NULL; }
++void plat_cond_init(PlatCond *condition) { assert(!condition->p); condition->p=condition; }
++int plat_cond_wait_ns(PlatCond *condition,PlatMutex *mutex,uint64_t ns) {
++    (void)condition; (void)mutex; (void)ns; abort();
++}
++void plat_cond_broadcast(PlatCond *condition) { assert(condition->p==condition); }
+ void vk_completion_add_owned(uint64_t fence,void (*fn)(void *),void (*cancel)(void *,int),void *arg) {
+     (void)fence; (void)fn; (void)cancel; (void)arg;
+     abort(); // A detached CPU result has no duplicate command completion callback.
+@@ -285,6 +303,27 @@
+ void vk_exec_effects_recorded(void *effect,int deferred) { assert(!effect && !deferred); }
+ void vk_exec_effects_leave(void *effect) { assert(!effect); }
+ void vk_exec_effects_release(void *effect) { assert(!effect); }
++#ifdef QUERY_PREPARED_LEADER
++static VkExecGraphicsResult prepare_ordered_graphics(VkExec *ex,const op_hdr *op,int boundary,
++    RcRegistryPosition *attempted,RcRegistryPosition *replanned,VkExecGraphicsDraw **draw) {
++    assert(op->op==OP_DRAW && !boundary && !attempted->scene && !attempted->ordinal &&
++           !replanned->scene && !replanned->ordinal && !*draw);
++    return ex->render_disabled ? VK_EXEC_GRAPHICS_NOOP : VK_EXEC_GRAPHICS_COMPAT;
++}
++static int graphics_input_finished(VkExec *ex,const op_hdr *op,VkExecGraphicsResult result,
++                                  const VkExecGraphicsDraw *draw) {
++    assert(!draw && (result==VK_EXEC_GRAPHICS_COMPAT ||
++                    (op->op==OP_DRAW && ex->render_disabled && result==VK_EXEC_GRAPHICS_NOOP)));
++    (void)ex; (void)op;
++    return 1;
++}
++static void resource_declare_noop(VkExec *ex) { assert(ex->render_disabled); }
++static void graphics_noop_record(VkExec *ex,const op_hdr *op) {
++    assert(op->op==OP_DRAW && ex->render_disabled);
++}
++VkExecGraphicsDraw *vk_exec_graphics_draw_enter(VkExecGraphicsDraw *draw) { assert(!draw); return NULL; }
++void vk_exec_graphics_draw_cancel(VkExecGraphicsDraw **draw) { assert(draw && !*draw); }
++#endif
+ #include "query_leader_under_test.h"
+ 
+ static void group(VkExec *replay,const Op *ops,unsigned n,unsigned cut,int reverse) {

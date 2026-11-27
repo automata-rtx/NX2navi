@@ -1,0 +1,25 @@
+--- runtime\texture_resource.h
++++ build\flat3d-resource-owner\runtime\texture_resource.h
+@@ -53,6 +53,12 @@
+     uint8_t canonical, refused;
+ } VkTextureReadKey;
+ 
++// A caller with an exact sampled selection can prepare the derived view without rediscovering its source.
++const VkTexImage *vk_texture_flat3d_selected_locked(const VkTexImage *, VkTextureReadKey, uint32_t layer,
++                                                    VkCommandBuffer, int required);
++int vk_texture_flat3d_selected_current_locked(VkTextureReadKey, VkImage child);
++const VkTexImage *vk_texture_current_registration_read_locked(int logical, view_t *, int *, VkTextureReadKey *);
++
+ typedef struct {
+     const VkTexImage *image;
+     view_t view;
+@@ -99,8 +105,6 @@
+ // and native descriptor ownership. The returned actual producer edge does not authorize a source capture.
+ int vk_texture_binding_schedule_locked(int id, VkImage expected, RcRegistryPosition *next_read);
+ int vk_texture_resolved_schedule_locked(VkTextureReadKey key, VkImage expected, RcRegistryPosition *next_read);
+-// The caller protects the selected native set and its indexed descriptor. Only the exact ordinary material
+-// held by that descriptor can renew its scoped source permission after logical residency is detached.
+ typedef struct TextureImagePublication TextureImagePublication;
+ int vk_texture_published_sample_schedule_locked(const TextureImagePublication *set_images, uint32_t descriptor,
+-                                               VkTextureReadKey key, VkImage expected, RcRegistryPosition *next_read);
++    VkTextureReadKey key, VkImage expected, RcRegistryPosition *next_read);

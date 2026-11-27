@@ -1,0 +1,5 @@
+diagnostic-next7-command-author/archive-overlay/runtime/resource_command_effects.c	files/b3/b32d9e97fe14c4662493139ab6fa0313cf9c95dbc9bfd0853d003cdc025bdfad.c
+diagnostic-next7-command-author/archive-overlay/runtime/resource_core_registry.c	files/56/5664b231a695295ff571bfe4e60152aaae244538ace013b4050d07c9f9f76c83.c
+diagnostic-next7-command-author/archive-overlay/runtime/vk_exec.c	files/e4/e45e15e30001a67212feb63721c6d024379a73034146fc593fbbc3f64174e93b.c
+diagnostic-next7-command-author/archive-overlay/runtime/vk_memory.c	files/d8/d8969b6314ba70dcfe96c67687f2c5fb5e1ce71183a4367740567f92e358dfcc.c
+diagnostic-next7-command-author/probe-only.patch	files/1d/1d091b1df1247f3ceb71186effb367182b8b78d41a44fc4e9464dbf0b3432001.patch

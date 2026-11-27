@@ -1,0 +1,27 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -1444,6 +1444,24 @@
+         printf("probe-vkexec: ordered BC pass %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
+     }
++    // A probe-only selection for graphics providers independent of the old shader-census format.
++    {
++        bad = test_sync(b, guest, &first, &last);
++        if (!bad) bad = test_clear(b, guest, &inside);
++        if (!bad) printf("probe-vkexec: scoped public color/depth clears passed (%d scissored texels)\n", inside);
++        if (!bad) bad = test_c0() || test_zero(b, guest, &zero_bytes);
++        if (!bad) printf("probe-vkexec: scoped fixed c0/zero checks passed (%d bytes)\n", zero_bytes);
++        if (!bad) bad = test_pinned_clear(b, guest);
++        b->finish();
++        vk_pipeline_shutdown();
++        vk_exec_draw_shutdown();
++        vk_exec_xfer_shutdown();
++        vk_backend_shutdown();
++        const long errors = vk_validation_errors_total();
++        printf("probe-vkexec: scoped RT/pinned/fixed %s (%ld validation errors)\n",
++               bad || errors ? "FAILED" : "passed", errors);
++        return bad || errors ? 1 : 0;
++    }
+     if (present_only) {
+         if (bad || errors) {
+             printf("probe-vkexec: present-only FAILED (%ld validation errors)\n", errors);

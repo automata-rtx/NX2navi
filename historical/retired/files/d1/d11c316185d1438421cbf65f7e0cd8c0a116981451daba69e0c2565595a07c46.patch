@@ -1,0 +1,120 @@
+--- a/runtime/texture_resource.h
++++ b/runtime/texture_resource.h
+@@ -98,6 +98,9 @@
+ // native substitutions and storage views. A deferred ordinary selection leaves the recording unpublished.
+ enum { VK_TEXTURE_READ_REQUIRED = 1, VK_TEXTURE_READ_FORCE_COMPAT = 2 };
+ VkTextureSampleStatus vk_texture_resolve_sample_locked(int logical, unsigned flags, VkTextureSample *out);
++// Peek through the selected registration scope and query its exact current provider under the same lock.
++// Historical material still enters ordered acquisition. No provider may be created or adopted here.
++VkTextureSampleStatus vk_texture_select_sample_locked(int logical, unsigned flags, VkTextureSample *out);
+ struct VkExec;
+ // Record a dependency only for a required current sample whose observation hit an earlier positioned GPA writer.
+ int vk_texture_sample_wait_gpa_locked(struct VkExec *ex, int logical);
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -9792,6 +9792,21 @@
+     sample_result(id, e, out);
+     resource_path.ready++;
+     return VK_TEXTURE_SAMPLE_READY;
++}
++
++VkTextureSampleStatus vk_texture_select_sample_locked(int logical, unsigned flags, VkTextureSample *out) {
++    const TextureRegistration *history;
++    int native;
++    int historical = texture_registration_resolve(logical, &history, &native);
++    VkTextureSampleStatus status = VK_TEXTURE_SAMPLE_FALLBACK;
++    *out = (VkTextureSample){.native_slot = native, .historical = historical};
++    if (historical == VK_TEXTURE_REGISTRATION_GONE) return VK_TEXTURE_SAMPLE_GONE;
++    if (historical == VK_TEXTURE_REGISTRATION_ABSENT || (!historical && native < 0)) return VK_TEXTURE_SAMPLE_ABSENT;
++    if (!historical && !(flags & VK_TEXTURE_READ_FORCE_COMPAT)) {
++        status = vk_texture_sample_query_locked(native, out);
++        out->native_slot = native;
++    }
++    return status;
+ }
+ 
+ VkTextureSampleStatus vk_texture_sample_prepare_locked(int id, VkTextureSample *out) {
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -10692,11 +10692,15 @@
+     return VK_EXEC_GRAPHICS_READY;
+ }
+ 
+-static VkTextureSampleStatus graphics_sample_query_locked(int native, VkTextureSample *sample) {
+-    VkTextureSampleStatus status = vk_texture_sample_query_locked(native, sample);
+-    // The read-only provider fills the image and view. Keep the same exact native slot as the lookup.
+-    if (status == VK_TEXTURE_SAMPLE_READY) sample->native_slot = native;
+-    return status;
++static VkTextureSampleStatus graphics_select_sample_locked(int logical, unsigned flags, VkTextureSample *sample,
++    VkTextureAliasRead **alias, VkTexImage *alias_shape) {
++    VkTextureSampleStatus status = vk_texture_select_sample_locked(logical, flags, sample);
++    // This exact private upload has already proved its source. An alias probe could only rediscover it.
++    if (status == VK_TEXTURE_SAMPLE_ABSENT || sample->historical ||
++        (status == VK_TEXTURE_SAMPLE_READY && sample->canonical)) return status;
++    int composed = vk_texture_alias_sample_capture_locked(logical, alias, sample, alias_shape, 0);
++    if (composed < 0) return VK_TEXTURE_SAMPLE_UNAVAILABLE;
++    return composed > 0 ? VK_TEXTURE_SAMPLE_READY : status;
+ }
+ 
+ static GraphicsSample *graphics_retained_sample(VkExecGraphicsDraw *draw, const GfxShader *shader,
+@@ -10791,27 +10795,25 @@
+             } else {
+                 int logical = NVN_HANDLE_TEX(handle);
+                 VkTextureSample sample = {0};
+-                int historical = vk_texture_registration_expected_locked(logical, NULL);
+-                int native = registered_slot_locked(logical);
+-                if (!restoring && (historical == VK_TEXTURE_REGISTRATION_ABSENT || (!historical && native < 0)))
+-                    continue;
++                unsigned flags = resource->exact ? VK_TEXTURE_READ_FORCE_COMPAT : 0;
+                 VkTextureAliasRead *alias = NULL;
+                 VkTexImage alias_shape;
+-                int composed = restoring || historical ? 0 :
+-                    vk_texture_alias_sample_capture_locked(logical, &alias, &sample, &alias_shape, 0);
+-                if (composed < 0) return ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-                if (composed > 0) {
++                VkTextureSampleStatus status = restoring ? VK_TEXTURE_SAMPLE_PREPARE :
++                    graphics_select_sample_locked(logical, flags, &sample, &alias, &alias_shape);
++                const int historical = sample.historical;
++                if (status == VK_TEXTURE_SAMPLE_ABSENT) continue;
++                if (status == VK_TEXTURE_SAMPLE_UNAVAILABLE)
++                    return ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                if (alias) {
+                     if (!ordered) {
+                         vk_texture_alias_read_cancel(alias);
+                         return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+                     }
+                     graphics_keep_sample(draw, (GraphicsSample){.shader = shader, .resource = resource, .stage = stage,
+-                        .member = k, .handle = handle, .token = token_of(handle), .sample = sample,
++                        .member = k, .handle = handle, .sample = sample,
+                         .alias = alias, .image = alias_shape, .seen = 1});
+                     continue;
+                 }
+-                VkTextureSampleStatus status = VK_TEXTURE_SAMPLE_FALLBACK;
+-                if (!restoring && !historical && !resource->exact) status = graphics_sample_query_locked(native, &sample);
+                 if (!draw->sample_restore && status == VK_TEXTURE_SAMPLE_PREPARE && !historical && !resource->exact) {
+                     draw->sample_restore = vk_texture_sample_restore_capture_locked(logical);
+                     if (draw->sample_restore) {
+@@ -10830,7 +10832,7 @@
+                     status = VK_TEXTURE_SAMPLE_READY;
+                 } else if (ordered && status != VK_TEXTURE_SAMPLE_READY) {
+                     status = vk_texture_resolve_sample_locked(logical,
+-                        VK_TEXTURE_READ_REQUIRED | (resource->exact ? VK_TEXTURE_READ_FORCE_COMPAT : 0), &sample);
++                        VK_TEXTURE_READ_REQUIRED | flags, &sample);
+                 }
+                 if (status == VK_TEXTURE_SAMPLE_ABSENT) continue;
+                 if (status == VK_TEXTURE_SAMPLE_CANONICAL_REFUSED || status == VK_TEXTURE_SAMPLE_GONE) {
+@@ -10845,11 +10847,12 @@
+                     (res_view_type(resource->type) == VK_IMAGE_VIEW_TYPE_3D && sample.image->type == VK_IMAGE_TYPE_2D))
+                     return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+ 
++                uint64_t token = sample.registration || sample.historical ? 0 : token_of(handle);
+                 GraphicsSample selected = {.shader = shader, .resource = resource, .stage = stage, .member = k,
+-                    .handle = handle, .token = token_of(handle), .sample = sample, .image = *sample.image, .seen = 1};
++                    .handle = handle, .token = token, .sample = sample, .image = *sample.image, .seen = 1};
+                 VkExecGraphicsResult outcome = graphics_sample_admit(&selected, ordered);
+                 if (outcome == VK_EXEC_GRAPHICS_UNAVAILABLE && sample.canonical && !sample.historical && !restoring) {
+-                    status = vk_texture_sample_prepare_locked(native, &sample);
++                    status = vk_texture_sample_prepare_locked(sample.native_slot, &sample);
+                     if (status == VK_TEXTURE_SAMPLE_READY && sample.canonical && sample.image) {
+                         selected.sample = sample;
+                         selected.image = *sample.image;

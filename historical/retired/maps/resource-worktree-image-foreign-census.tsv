@@ -1,0 +1,9 @@
+image-foreign-census/9324ac86-compact-readback.patch	files/ea/eaf4d888d1c19d8391bbf519e60c797f96181664988a090cd302dd73fe19a8c7.patch
+image-foreign-census/9324ac86-foreign-images.patch	files/93/93f248de3193a83614e0c659aaa0cde20924410be8122dc561bb55dbe69c4833.patch
+image-foreign-census/check.c	files/b5/b5fbc7df6506b3eec4e5f392c2805df3c83411876e58697e2177ca186d83aec4.c
+image-foreign-census/compact-9324-check.c	files/eb/eb3d5b9ae14cad0453f9eca89ba9af13351d0e85b34a6b4139e66b5eda0aeee4.c
+image-foreign-census/compact-9324.c	files/e5/e5ddaf6296cf42bcd3695175962bdcc66bf08c0c8f63ea1a134d0eb0e33e7802.c
+image-foreign-census/compact_patch.py	files/81/81b5cb828b3bab473379b14850bd4bf78bccfae06bc540afc239c9684efaab22.py
+image-foreign-census/patch.py	files/6a/6a2b0ec3e9c2d62febac0b7ab720bf562b8cb6f9338f5b093293fe5cb8645bba.py
+image-foreign-census/registry.c	files/df/df590a7b65fc9778ca01b37cc44eaf60ab28b23146a3d10fcdad845629ba42b8.c
+image-foreign-census/test.py	files/79/7991334e88cfd21343183cce884b9d05d4d532563b7d5127b53d9630b65edba7.py

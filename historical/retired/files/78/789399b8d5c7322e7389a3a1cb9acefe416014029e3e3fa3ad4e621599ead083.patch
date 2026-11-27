@@ -1,0 +1,240 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -20238,12 +20238,17 @@
+     }
+ }
+ 
++const char *vk_mem_widen_host_input_branch(void);
++void vk_mem_widen_argument_observe(const VkMemSpanCapture *, const VkMemSpan *, const VkMemSpan *);
++
+ static VkExecHostInputResult graphics_widen_capture(VkExecGraphicsScratch *grant, const VkMemSpan *span,
+-                                                   const VkMemSpanCapture *hold) {
++                                                   const VkMemSpanCapture *hold, const char **branch) {
+     uint64_t address = grant->widen_draw->ibuf, count = (uint64_t)grant->widen_draw->count;
++    *branch = "capture-input";
+     if (!span || span->alloc || !hold || !address || count > UINT64_MAX - address)
+         return VK_EXEC_HOST_INPUT_UNSUPPORTED;
+     RcRegistryPosition read = vk_exec_resource_position();
++    *branch = "capture-position";
+     if (!rc_registry_position_valid(read) || read.scene != grant->owner->fence || read.ordinal != grant->ordinal * 2)
+         return VK_EXEC_HOST_INPUT_STALE;
+ 
+@@ -20252,8 +20257,10 @@
+     VkUsnapLease lease;
+     const uint8_t *snapshot = vk_usnap_map();
+     if (snapshot && vk_usnap_find_lease_at(address, count, 1, read, &descriptor, &lease)) {
++        *branch = "snapshot-before";
+         if (!vk_mem_span_capture_current(hold, span)) return VK_EXEC_HOST_INPUT_STALE;
+         graphics_widen_bytes(out, snapshot + descriptor.offset, count, grant->widen_restart);
++        *branch = "snapshot-after";
+         if (!vk_usnap_lease_valid_at(&lease, read) || !vk_mem_span_capture_current(hold, span))
+             return VK_EXEC_HOST_INPUT_STALE;
+     } else {
+@@ -20275,16 +20282,22 @@
+ 
+         VkExecHostInputRead source = {0};
+         VkExecHostInputResult result = vk_exec_host_input_begin(hold, span, address, count, read, &source);
+-        if (result != VK_EXEC_HOST_INPUT_READY) return result;
++        if (result != VK_EXEC_HOST_INPUT_READY) {
++            *branch = vk_mem_widen_host_input_branch();
++            return result;
++        }
+         if (!source.bytes) rt_fatal("vk: ready byte index input has no retained bytes");
++        *branch = "protection-before";
+         if (!stable || !mem_protection_range_unchanged(address, count, protection)) {
+             vk_exec_host_input_cancel(&source);
+             return frozen && protection ? VK_EXEC_HOST_INPUT_STALE : VK_EXEC_HOST_INPUT_UNSUPPORTED;
+         }
+         graphics_widen_bytes(out, source.bytes, count, grant->widen_restart);
+         result = vk_exec_host_input_finish(&source);
++        *branch = vk_mem_widen_host_input_branch();
+         if (result == VK_EXEC_HOST_INPUT_UNSUPPORTED) return VK_EXEC_HOST_INPUT_STALE;
+         if (result != VK_EXEC_HOST_INPUT_READY) return result;
++        *branch = "protection-after";
+         if (!mem_protection_range_unchanged(address, count, protection)) return VK_EXEC_HOST_INPUT_STALE;
+     }
+     vk_mem_count(span->cls, VK_MUSE_CPU_READ, count);
+@@ -20299,10 +20312,12 @@
+ }
+ 
+ static VkExecHostInputResult graphics_widen_import(VkExecGraphicsDraw *draw, const VkMemSpan *span,
+-                                                  VkExecGraphicsScratch *grant) {
++                                                  VkExecGraphicsScratch *grant, const char **branch) {
+     const p_draw_idx *indices = grant->widen_draw;
+     uint64_t count = (uint64_t)indices->count;
++    *branch = "import-before";
+     if (!graphics_widen_import_current(draw, span, indices)) return VK_EXEC_HOST_INPUT_STALE;
++    *branch = "import-cpu-visible";
+     if (!vk_mem_cpu_visible_span(span, indices->ibuf, count)) return VK_EXEC_HOST_INPUT_BLOCKED;
+ 
+     const VkMemSpanCapture *hold = draw->index_hold;
+@@ -20310,6 +20325,7 @@
+     // A selected mirror retains the native provider. The host borrow needs its original direct import.
+     if (!hold || draw->index.buffer != span->buffer) {
+         import = vk_mem_span_capture(indices->ibuf, count, span);
++        *branch = "import-capture";
+         if (!import) return VK_EXEC_HOST_INPUT_STALE;
+         hold = import;
+     }
+@@ -20322,8 +20338,10 @@
+         graphics_widen_bytes(out, read.bytes, count, grant->widen_restart);
+         result = vk_exec_host_input_finish(&read);
+     }
++    *branch = vk_mem_widen_host_input_branch();
+     vk_mem_span_capture_release(&import);
+     if (result != VK_EXEC_HOST_INPUT_READY) return result;
++    *branch = "import-after";
+     if (!graphics_widen_import_current(draw, span, indices)) return VK_EXEC_HOST_INPUT_STALE;
+     vk_mem_count(span->cls, VK_MUSE_CPU_READ, count);
+     return VK_EXEC_HOST_INPUT_READY;
+@@ -20385,12 +20403,20 @@
+         if (ready != VK_EXEC_GRAPHICS_READY) return ready;
+     }
+ 
++    const char *branch = native ? "native-readback" : "compat-input";
+     VkExecHostInputResult source = selected == VK_EXEC_GRAPHICS_COMPAT ? VK_EXEC_HOST_INPUT_UNSUPPORTED :
+-        native ? graphics_widen_native(ex, draw, grant) : graphics_widen_capture(grant, &draw->index, draw->index_hold);
++        native ? graphics_widen_native(ex, draw, grant) : graphics_widen_capture(grant, &draw->index, draw->index_hold, &branch);
++    const char *initial_branch = branch;
++    const VkExecHostInputResult initial = source;
++    int used_import = 0;
+     if (source == VK_EXEC_HOST_INPUT_UNSUPPORTED && ordered) {
+-        if (selected == VK_EXEC_GRAPHICS_READY && !vk_mem_lookup(indices->ibuf, (uint64_t)indices->count, &import))
++        if (selected == VK_EXEC_GRAPHICS_READY && !vk_mem_lookup(indices->ibuf, (uint64_t)indices->count, &import)) {
+             source = VK_EXEC_HOST_INPUT_STALE;
+-        else source = graphics_widen_import(draw, &import, grant);
++            branch = "import-lookup";
++        } else {
++            used_import = 1;
++            source = graphics_widen_import(draw, &import, grant, &branch);
++        }
+     }
+     if (source == VK_EXEC_HOST_INPUT_READY) {
+         draw->widened_index = grant;
+@@ -20401,6 +20427,21 @@
+     if (source == VK_EXEC_HOST_INPUT_UNSUPPORTED && !ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+     if (source == VK_EXEC_HOST_INPUT_STOPPED || vk_sync_stopping() || vk_device_is_lost() ||
+         vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
++    if (cfg_bool("NX2NAVI_WIDEN_INDEX_TRACE")) {
++        static unsigned reported;
++        if (__atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED) < 4) {
++            const RcRegistryPosition read = vk_exec_resource_position();
++            rt_log("vk: index-widen refusal read=%llu/%llu original=%llu/%llu program=%llu "
++                   "address=%#llx count=%d mode=%d restart=%d selected=%d native=%d ordered=%d "
++                   "initial=%d/%s result=%d/%s import=%d scratch-bytes=%llu pass=%d",
++                (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                (unsigned long long)draw->read_position.scene, (unsigned long long)draw->read_position.ordinal,
++                (unsigned long long)draw->program_serial, (unsigned long long)indices->ibuf,
++                indices->count, indices->itype, draw->restart, selected, native, ordered,
++                initial, initial_branch, source, branch, used_import, (unsigned long long)bytes, ex->in_pass);
++            vk_mem_widen_argument_observe(draw->index_hold, &draw->index, used_import ? &import : NULL);
++        }
++    }
+     return graphics_scratch_failure(draw, VK_EXEC_PREPARATION_MAPPING,
+         source == VK_EXEC_HOST_INPUT_STALE ? VK_EXEC_GRAPHICS_INVALIDATED : VK_EXEC_GRAPHICS_UNAVAILABLE,
+         source, VK_MUSE_IB);
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -4507,10 +4507,59 @@
+     }
+ }
+ 
++static _Thread_local const char *widen_host_input_branch;
++
++const char *vk_mem_widen_host_input_branch(void) {
++    return widen_host_input_branch ? widen_host_input_branch : "host-unknown";
++}
++
++void vk_mem_widen_argument_observe(const VkMemSpanCapture *capture, const VkMemSpan *selected,
++                                   const VkMemSpan *imported) {
++    if (!capture) {
++        rt_log("vk: index-widen provider absent held capture; import buffer %p offset %#llx class %d",
++            imported ? (void *)imported->buffer : NULL, (unsigned long long)(imported ? imported->offset : 0),
++            imported ? imported->cls : -1);
++        return;
++    }
++    plat_mutex_lock_shared(&pool_lock);
++    const PoolRec *window = capture->window;
++    const pidx_ent *found = pidx_find(&pool_index, capture->address, capture->size);
++    RcInterval first = {0};
++    uint32_t count = 0;
++    if (capture->device_count) first = capture->device_intervals[0];
++    else {
++        const RcInterval *ranges = mem_backing_intervals(capture->host ? capture->host : window->host_backing, &count);
++        for (uint32_t i = 0; i < count; ++i) if (ranges[i].address <= capture->address &&
++            capture->address - ranges[i].address < ranges[i].range.size) {
++            first = ranges[i];
++            first.range.offset += capture->address - first.address;
++            break;
++        }
++    }
++    rt_log("vk: index-widen provider address=%#llx+%#llx capture-buffer=%p/%#llx selected-buffer=%p/%#llx "
++           "import-buffer=%p/%#llx class=%d/%d native=%d span-current=%d same-window=%d "
++           "pool-kind=%d pool-state=%d capture-inc=%llu pool-inc=%llu import-scene=%llu/%llu map=%llu/%llu/%#llx",
++        (unsigned long long)capture->address, (unsigned long long)capture->size,
++        (void *)capture->selected.buffer, (unsigned long long)capture->selected.offset,
++        (void *)selected->buffer, (unsigned long long)selected->offset,
++        imported ? (void *)imported->buffer : NULL, (unsigned long long)(imported ? imported->offset : 0),
++        selected->cls, imported ? (int)imported->cls : -1, capture->native_input,
++        span_capture_match(capture, selected), !!found && found->buf == window, window->kind, window->mstate,
++        (unsigned long long)capture->mirror_incarnation, (unsigned long long)window->mirror_incarnation,
++        (unsigned long long)capture->import_mirror_scene, (unsigned long long)mirror_import_scene(window),
++        (unsigned long long)first.mapping, (unsigned long long)first.range.backing,
++        (unsigned long long)first.range.offset);
++    plat_mutex_unlock_shared(&pool_lock);
++}
++
+ static VkExecHostInputResult host_input_current(const HostInputRead *read) {
++    widen_host_input_branch = "host-current-stopped";
+     if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_HOST_INPUT_STOPPED;
+-    if (rc_registry_position_compare(read->position, vk_exec_resource_position()) ||
+-        !vk_mem_span_capture_current(read->span, NULL)) return VK_EXEC_HOST_INPUT_STALE;
++    widen_host_input_branch = "host-current-position";
++    if (rc_registry_position_compare(read->position, vk_exec_resource_position())) return VK_EXEC_HOST_INPUT_STALE;
++    widen_host_input_branch = "host-current-span";
++    if (!vk_mem_span_capture_current(read->span, NULL)) return VK_EXEC_HOST_INPUT_STALE;
++    widen_host_input_branch = "host-current-registry";
+     return host_input_result(rc_registry_gpu_capture_read_at(rc_registry_runtime(), read->producer,
+                                                              read->ranges, read->count, read->position));
+ }
+@@ -4526,18 +4575,22 @@
+ static VkExecHostInputResult host_input_begin(const VkMemSpanCapture *span, const VkMemSpan *selected,
+                                               uint64_t address, uint64_t size, RcRegistryPosition position,
+                                               VkExecHostInputRead *out, int logical_pointer) {
++    widen_host_input_branch = "host-begin-range";
+     if (!out || out->opaque || out->bytes || !span || !selected || !size || size > UINT64_MAX - address ||
+         address < span->address || address - span->address >= span->size ||
+         size > span->size - (address - span->address) || !rc_registry_position_valid(position))
+         return VK_EXEC_HOST_INPUT_UNSUPPORTED;
+     if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_HOST_INPUT_STOPPED;
+     const PoolRec *pool = span->window;
++    widen_host_input_branch = "host-begin-provider";
+     if (pool->kind != POOL_IMPORT || (!logical_pointer && (pool->smap || span->mirror_incarnation)) ||
+         selected->alloc || nvn_gpu_only(address) ||
+         (selected->cls != VK_MCLS_HOST_CACHED && selected->cls != VK_MCLS_HOST_UNC))
+         return VK_EXEC_HOST_INPUT_UNSUPPORTED;
+-    if (!vk_mem_span_capture_current(span, selected) ||
+-        rc_registry_position_compare(position, vk_exec_resource_position())) return VK_EXEC_HOST_INPUT_STALE;
++    widen_host_input_branch = "host-begin-span";
++    if (!vk_mem_span_capture_current(span, selected)) return VK_EXEC_HOST_INPUT_STALE;
++    widen_host_input_branch = "host-begin-position";
++    if (rc_registry_position_compare(position, vk_exec_resource_position())) return VK_EXEC_HOST_INPUT_STALE;
+     const MemBackingCapture *mapping = span->host ? span->host : pool->host_backing;
+     uint32_t mapped;
+     const RcInterval *intervals = mem_backing_intervals(mapping, &mapped);
+@@ -4554,11 +4607,14 @@
+     for (uint32_t i = 0; i < count; i++) read->ranges[i] = clipped[i].range;
+     free(clipped);
+     read->count = host_input_range_normalize(read->ranges, count);
++    widen_host_input_branch = "host-begin-registry";
+     VkExecHostInputResult result = host_input_result(rc_registry_gpu_capture_begin(rc_registry_runtime(), read->ranges,
+                                                                                     read->count, &read->producer));
+     if (result == VK_EXEC_HOST_INPUT_READY) result = host_input_current(read);
+-    if (result == VK_EXEC_HOST_INPUT_READY && !mem_backing_read_hold_at(mapping, address, size))
++    if (result == VK_EXEC_HOST_INPUT_READY && !mem_backing_read_hold_at(mapping, address, size)) {
++        widen_host_input_branch = "host-begin-cpu-read-hold";
+         result = vk_mem_span_capture_current(span, selected) ? VK_EXEC_HOST_INPUT_BLOCKED : VK_EXEC_HOST_INPUT_STALE;
++    }
+     if (result != VK_EXEC_HOST_INPUT_READY) { host_input_dispose(read); return result; }
+     read->mapped = 1;
+     *out = (VkExecHostInputRead){(const uint8_t *)(uintptr_t)address, read};

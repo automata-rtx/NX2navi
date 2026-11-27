@@ -1,0 +1,96 @@
+--- a/build/triforce-match/draw-reuse/source/runtime/resource_core_registry.c
++++ b/build/triforce-match/draw-reuse/source/runtime/resource_core_registry.c
+@@ -120,6 +120,13 @@
+ typedef struct { uint64_t id, horizon; uint32_t free_next; } Scope;
+ typedef struct { uint64_t id; RcRegistryHandle record; uint32_t free_next; uint8_t source; } Capture;
+ typedef struct { void *items; size_t stride; uint32_t root; } Tree;
++enum { SCHEDULE_OVERLAP_SLOTS = 128, SCHEDULE_OVERLAP_RECORDS = 8 };
++typedef struct {
++    RcSourceRange range;
++    uint64_t generation;
++    uint32_t count;
++    uint32_t records[SCHEDULE_OVERLAP_RECORDS];
++} ScheduleOverlap;
+ 
+ struct RcRegistry {
+ #ifndef RC_REGISTRY_SINGLE_THREADED
+@@ -162,6 +169,8 @@
+     struct { RcSourceRange range; RcRegistryPosition future; uint8_t hard; } cohort_changes[256];
+     RcRegistryPosition declared, handed;
+     Tree registrations, authority;
++    uint64_t registration_generation;
++    ScheduleOverlap schedule_overlaps[SCHEDULE_OVERLAP_SLOTS];
+     RcRegistryStats stats;
+     RcRegistryDiagnostics diagnostics;
+     uint64_t diagnostic_sequence;
+@@ -538,13 +547,53 @@
+     authority_epoch_advance(r, range, (RcRegistryPosition){0}, 0);
+     invalidate_scope(r, range, &flags);
+ }
++
++typedef struct {
++    ScheduleOverlap *overlap;
++    Invalidation *change;
++} ScheduleInvalidation;
++
++static int remember_schedule_record(RcRegistry *r, uint32_t record, void *data) {
++    ScheduleInvalidation *visit = data;
++    ScheduleOverlap *overlap = visit->overlap;
++    if (overlap->count <= SCHEDULE_OVERLAP_RECORDS) {
++        if (overlap->count < SCHEDULE_OVERLAP_RECORDS) overlap->records[overlap->count] = record;
++        overlap->count++;
++    }
++    return invalidate_record(r, record, visit->change);
++}
++
++static void invalidate_schedule_scope(RcRegistry *r, RcSourceRange range, Invalidation *change) {
++    if (!range.backing) {
++        invalidate_scope(r, range, change);
++        return;
++    }
++    const uint64_t key = mixed(range.backing ^ (range.offset >> 6) ^ mixed(range.size));
++    ScheduleOverlap *overlap = &r->schedule_overlaps[key % SCHEDULE_OVERLAP_SLOTS];
++    if (overlap->generation != r->registration_generation || !rc_range_equal(overlap->range, range)) {
++        overlap->generation = r->registration_generation;
++        overlap->range = range;
++        overlap->count = 0;
++        ScheduleInvalidation visit = {overlap, change};
++        overlaps(r, &r->registrations, r->registrations.root, range, remember_schedule_record, &visit);
++    } else if (overlap->count <= SCHEDULE_OVERLAP_RECORDS) {
++        // Replay the original treap's in-order visits. Every writer still publishes its own revisions
++        // and schedule events, including multiple producers sharing a position or an interval.
++        for (uint32_t i = 0; i < overlap->count; ++i) invalidate_record(r, overlap->records[i], change);
++    } else invalidate_scope(r, range, change);
++}
++
++static void registration_tree_changed(RcRegistry *r) {
++    if (++r->registration_generation == 0) memset(r->schedule_overlaps, 0, sizeof r->schedule_overlaps);
++}
++
+ static void invalidate_schedule(RcRegistry *r, RcSourceRange range, RcRegistryWrite writer,
+                                 RcRegistryPosition position, uint32_t kind) {
+     Invalidation change = {.flags = kind == RC_REGISTRY_SCHEDULE_EXPAND ? 5 : 6,
+         .writer = writer, .position = position, .kind = kind};
+     if (kind == RC_REGISTRY_SCHEDULE_EXPAND) authority_changed(r, range);
+     else authority_epoch_advance(r, range, kind == RC_REGISTRY_SCHEDULE_ADD ? position : (RcRegistryPosition){0}, 0);
+-    invalidate_scope(r, range, &change);
++    invalidate_schedule_scope(r, range, &change);
+ }
+ static uint64_t key_hash(int source, uint64_t key, RcSourceRange range, uint64_t association) {
+     uint64_t h = mixed(key ^ (source ? UINT64_C(0x80e8cf71336d94c5) : UINT64_C(0x162cfab8e1f53a21)));
+@@ -1179,6 +1228,7 @@
+     }
+     if (e->source) r->stats.source_records--;
+     r->registrations.root = erase_node(&r->registrations, r->registrations.root, i);
++    registration_tree_changed(r);
+     if (e->newer) r->records[e->newer].older = e->older;
+     else {
+         int found;
+@@ -1401,6 +1451,7 @@
+     r->keys[slot] = i;
+     r->source_span_count += shape.count;
+     r->registrations.root = insert_node(&r->registrations, r->registrations.root, i);
++    registration_tree_changed(r);
+     r->stats.records++; r->stats.registrations++;
+     if (source) r->stats.source_records++, r->stats.live_sources++;
+     else r->stats.live_descriptors++;

@@ -1,0 +1,121 @@
+--- tests\flat3d_preflight_check.py
++++ build\history-flat3d-provider\tests\flat3d_preflight_check.py
+@@ -14,20 +14,76 @@
+ #include <string.h>
+ #define VK_NULL_HANDLE 0
+ #define VK_POOL_TEX 8
++#define VK_POOL_KINDS 2
+ #define NVN_HANDLE_TEX(h) ((int)((h)&0xfffff))
+ enum {GFX_RES_TEX, VK_IMAGE_TYPE_2D=2, VK_IMAGE_TYPE_3D=3};
+-typedef struct {int type,skip,id;} VkTexImage;
++typedef uint64_t VkImage;
++typedef struct {int type,skip,id;VkImage image;} VkTexImage;
+ typedef struct {int set_layers;unsigned min_layer;} view_t;
+ typedef struct {uint64_t registration;} VkTextureReadKey;
+ typedef struct {int type,pool,count,slot,exact;} GfxShaderRes;
+ typedef struct {GfxShaderRes r[4];int count;} GfxShader;
+ typedef struct {int flat3d_pool_ready;} DrawCtx;
+-typedef struct {uint64_t tex[3][128],tex_pool;int cb,in_pass,recorded,bar_dirty;DrawCtx *dc;} VkExec;
++typedef struct {uint64_t tex[3][128],tex_pool,fence;int cb,in_pass,recorded,bar_dirty;DrawCtx *dc;} VkExec;
+ static DrawCtx draw;
+ static VkExec *current;
+ static VkTexImage images[8];static view_t views[8];
+ static int present[8],ready[8],metadata_unknown[8],deferred,locks,turns,barriers,copies,lookups,meta_calls;
+ static int fail_copy,fail_resolve,exact_calls,pool_count=8;static unsigned copied_mask;
++typedef struct {int id,ready;} VkTextureHistorical3D;
++typedef struct {int selected;} RcVmaDependency;
++typedef int VkResult,VkSyncProgressResult,VkTextureSampleStatus;
++enum {VK_SUCCESS,VK_NOT_READY,VK_ERROR_DEVICE_LOST,VK_SYNC_PROGRESS_COMPLETE,VK_SYNC_PROGRESS_UNAVAILABLE,
++ VK_TEXTURE_SAMPLE_READY,VK_TEXTURE_SAMPLE_ABSENT,VK_TEXTURE_SAMPLE_PREPARE,VK_TEXTURE_SAMPLE_FALLBACK};
++static VkTextureHistorical3D history;
++static VkTexImage old_child={.type=VK_IMAGE_TYPE_3D,.id=4,.image=903};
++static int history_id=-1,history_ready,history_tries,history_copies,history_refusals,history_valid;
++static uint64_t scope_token;
++static int history_pressure,waiting,pool_mt,pool_locked,pool_retry;
++static uint32_t pool_defer[VK_POOL_TEX],pool_ready_generation;
++static unsigned invalidated;
++static struct {VkImage image[VK_POOL_TEX*VK_POOL_KINDS];int ready,registration_live,nsets,registration_bound,sealed,retry;
++ uint32_t kinds;uint64_t registration_pool,registration_scope,cur_fence,set_fence[2];} PL;
++static void plat_mutex_lock(int *lock){assert(lock==&pool_mt&&!pool_locked&&!locks);pool_locked=1;}
++static void plat_mutex_unlock(int *lock){assert(lock==&pool_mt&&pool_locked);pool_locked=0;}
++static void pool_member_invalidate(uint32_t id){assert(pool_locked);invalidated|=1u<<id;}
++static void vk_pool_retry_add(int *retry,uint32_t id){assert(retry==&pool_retry&&pool_locked);*retry|=1u<<id;}
++static uint16_t pool_kind_type(int k){return k==1?4:3;}
++static uint64_t vk_texture_registration_scope_token(void){return scope_token;}
++static int vk_exec_in_chunk(void){return 0;}
++static int vk_sync_stopping(void){return 0;}
++static int vk_device_is_lost(void){return 0;}
++static void vk_device_lost_check(VkResult status,const char *label){(void)status;(void)label;assert(0);}
++static void vk_exec_registration_gone(VkExec *ex,int logical){
++ assert(ex==current&&(logical==history_id||logical==-history_id-1));history_refusals++;
++}
++static VkTextureSampleStatus vk_texture_history_flat3d_locked(int logical,const VkTexImage **image,VkTextureHistorical3D **plan){
++ assert(locks&&scope_token);*image=NULL;
++ if(logical!=history_id)return VK_TEXTURE_SAMPLE_FALLBACK;
++ if(history_ready){*image=&old_child;return VK_TEXTURE_SAMPLE_READY;}
++ if(plan){history=(VkTextureHistorical3D){.id=logical};*plan=&history;}
++ return VK_TEXTURE_SAMPLE_PREPARE;
++}
++static int vk_texture_history_flat3d_current(void *plan){assert(plan==&history&&!locks);return history_valid;}
++static VkResult vk_texture_history_flat3d_prepare(void *plan,RcVmaDependency *dependency){
++ assert(plan==&history&&!locks&&!history_ready);
++ history_tries++;dependency->selected=1;
++ if(history_pressure&&!waiting)return VK_NOT_READY;
++ history.ready=1;
++ return VK_SUCCESS;
++}
++static VkSyncProgressResult vk_exec_texture_capacity(VkExec *ex,const RcVmaDependency *dependency,VkResult result,
++ int(*changed)(void*),void *context,uint64_t *prior){
++ assert(ex==current&&dependency->selected&&result==VK_NOT_READY&&history_tries==1&&!locks&&!history_copies&&!*prior);
++ assert(!changed(context));waiting++;
++ return VK_SYNC_PROGRESS_COMPLETE;
++}
++static int vk_texture_history_flat3d_record_locked(VkTextureHistorical3D *plan,int cb){
++ assert(locks&&plan==&history&&history.ready&&cb==current->cb&&!current->in_pass);
++ history_ready=1;history_copies++;
++ return 1;
++}
++static void vk_texture_history_flat3d_cancel(VkTextureHistorical3D *plan){assert(plan==&history&&!locks);}
+ static int gfx_shader_resources(const GfxShader*s,int kind,const GfxShaderRes**r){assert(kind==GFX_RES_TEX);*r=s->r;return s->count;}
+ static void vk_texture_lock(void){assert(!locks);locks++;}
+ static void vk_texture_unlock(void){assert(locks==1);locks--;}
+@@ -65,7 +121,7 @@
+ static void reset(VkExec*ex){
+  memset(ex,0,sizeof *ex);memset(&draw,0,sizeof draw);ex->dc=&draw;ex->cb=77;ex->in_pass=1;current=ex;
+  memset(present,0,sizeof present);memset(ready,0,sizeof ready);memset(metadata_unknown,0,sizeof metadata_unknown);
+- for(int i=0;i<8;i++){images[i]=(VkTexImage){VK_IMAGE_TYPE_2D,0,i};views[i]=(view_t){1,0};}
++ for(int i=0;i<8;i++){images[i]=(VkTexImage){.type=VK_IMAGE_TYPE_2D,.id=i};views[i]=(view_t){1,0};}
+  deferred=locks=turns=barriers=copies=lookups=meta_calls=fail_copy=fail_resolve=exact_calls=0;copied_mask=0;
+ }
+ '''
+@@ -101,6 +157,19 @@
+  reset(&ex);shader.r[0].pool=2;
+  assert(flat3d_preflight(&ex,shaders,stages,2)&&!meta_calls&&!locks);
+  assert(!draw.flat3d_pool_ready);
++ reset(&ex);shader.r[0].pool=0;ex.tex[0][0]=4;
++ history_id=4;scope_token=19;history_valid=history_pressure=1;
++ int needs_order=0;
++ assert(flat3d_stage(&ex,&shader,0,0,1,&needs_order)&&needs_order&&!history_tries&&!history_copies&&!lookups);
++ assert(flat3d_preflight(&ex,shaders,stages,2)&&history_copies==1&&history_tries==2&&waiting==1&&!lookups);
++ assert(flat3d_preflight(&ex,shaders,stages,2)&&history_copies==1&&history_tries==2&&!history_refusals);
++ // The same archive now supplies a bindless kind. Only that logical entry is queued for republishing.
++ shader.r[0].pool=1;PL.ready=1;PL.registration_scope=19;PL.registration_live=8;PL.kinds=3;
++ PL.nsets=2;PL.registration_bound=1;PL.cur_fence=ex.fence=8;PL.set_fence[0]=8;
++ PL.image[4]=91;PL.image[VK_POOL_TEX+4]=92;
++ assert(flat3d_preflight(&ex,shaders,stages,2)&&history_copies==1&&PL.sealed&&PL.retry);
++ assert(PL.image[4]==91&&PL.image[VK_POOL_TEX+4]==92&&invalidated==(1u<<4)&&pool_retry==(1u<<4));
++ assert(!pool_locked&&!locks);
+  puts("flat3D preflight: ordered copies, pass preservation, deferred retry, exact mip and reachable pool coverage passed");
+ }
+ '''
+@@ -108,7 +177,9 @@
+ env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))
+ with tempfile.TemporaryDirectory(prefix="flat3d-preflight-", dir=ROOT / "build/test") as temp:
+     path = Path(temp) / "check.c"
+-    path.write_text(prefix + function(source, "flat3d_stage") + function(source, "flat3d_preflight") + tests)
++    names = ("flat3d_history_changed", "flat3d_history_prepare", "flat3d_history_pool_changed",
++             "flat3d_stage", "flat3d_preflight")
++    path.write_text(prefix + "\n".join(function(source, name) for name in names) + tests)
+     exe = path.with_suffix(".exe")
+     subprocess.run([str(cc), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
+                     "-fsanitize-trap=all", str(path), "-o", str(exe)], env=env, check=True)

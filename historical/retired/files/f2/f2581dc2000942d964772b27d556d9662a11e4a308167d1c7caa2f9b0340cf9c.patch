@@ -1,0 +1,118 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -133,7 +133,7 @@
+     TextureSourceAuthority source_authority;
+     TextureSourceStamp source_authority_stamp;
+     uint8_t source_blocked;       // Mixed/unknown GPU authority uses the compatibility renderer, never a CPU proof.
+-    uint8_t source_refusal, source_refusal_result;
++    uint8_t source_refusal, source_refusal_result, source_snapshot_mismatch;
+     RcRegistryPosition source_refusal_position;
+     TextureSourceSpan *source_spans;
+     uint32_t source_count;
+@@ -4436,6 +4436,7 @@
+     RcRegistryPosition position=vk_exec_resource_position();
+     RcRegistry *r=rc_registry_runtime();
+     if (!mapped) return !e->source_canonical && texture_authority_current(r,proof,position);
++    if (!e->source_mapping_pins) return 0; // Compatibility capture cannot certify a newly selected native mapping.
+     e->source_mapping_pins--;
+     return mem_backing_current(mapped->lease) && source_mapping_domain_current(e) &&
+         rc_registry_source_proofs_current(r,mapped->copied,mapped->count,position);
+@@ -4453,7 +4454,8 @@
+     e->source_refusal_position = vk_exec_resource_position();
+ }
+ 
+-static int source_observe(Tex *e, const TextureSourceStamp *prior, TextureSourceObservation *out) {
++static int source_observe_prior(Tex *e, const TextureSourceStamp *prior, TextureSourceObservation *out,
++                                const TextureSourceAuthority *capture) {
+     resource_bridge.observed++;
+     *out = (TextureSourceObservation){0};
+     e->source_blocked = 0;
+@@ -4462,11 +4464,12 @@
+     RcRegistry *r = rc_registry_runtime();
+     TextureSourceAuthority prior_authority = {0};
+     int prior_observed = prior && source_stamp_equal(prior,&e->source_authority_stamp);
+-    int prior_committed = prior && source_stamp_equal(prior,&e->source_stamp);
+-    if (prior) {
+-        if (prior_observed) prior_authority = e->source_authority;
+-        if (prior_committed) prior_authority = rc_registry_source_access_content(source_access_anchor(e));
+-    }
++    // A host stamp is a write-watch cutoff, not the identity of the registry observation. During copy
++    // verification the fresh authority belongs to the captured bytes even if older material has the same stamp.
++    int prior_committed = !capture && prior && source_stamp_equal(prior,&e->source_stamp);
++    if (capture) prior_authority = *capture;
++    else if (prior_committed) prior_authority = rc_registry_source_access_content(source_access_anchor(e));
++    else if (prior_observed) prior_authority = e->source_authority;
+     e->source_authority = (TextureSourceAuthority){0};
+     e->source_authority_stamp = (TextureSourceStamp){0};
+     if (e->released || !source_spans_init(e)) {
+@@ -4511,8 +4514,9 @@
+     // direct GPU stores never set Windows CPU write-watch bits; their registry revision is the only dirty evidence.
+     if (prior && !texture_authority_same(&prior_authority, &authority)) prior = NULL;
+     for (uint32_t i=1;mapped && prior && i<mapped->count;i++) {
+-        TextureSourceAuthority previous=prior_committed?rc_registry_source_access_content(&mapped->access[i]):mapped->observed[i];
+-        if ((!prior_committed && !prior_observed) || !texture_authority_same(&previous,&mapped->next[i])) prior=NULL;
++        TextureSourceAuthority previous = capture ? mapped->copied[i] :
++            prior_committed ? rc_registry_source_access_content(&mapped->access[i]) : mapped->observed[i];
++        if (!texture_authority_same(&previous, &mapped->next[i])) prior = NULL;
+     }
+     int state = vk_mem_observe_subresources(e->pub.addr, e->t.L.size, prior, submit_epoch,
+                                             e->source_spans, e->source_count, out);
+@@ -4538,6 +4542,31 @@
+     e->source_authority_stamp = out->stamp;
+     if (!texture_source_stamp_valid(&out->stamp)) source_note_refusal(e, SOURCE_REFUSAL_WATCH, RC_REGISTRY_UNSUPPORTED);
+     return state;
++}
++
++static int source_observe(Tex *e, const TextureSourceStamp *prior, TextureSourceObservation *out) {
++    return source_observe_prior(e, prior, out, NULL);
++}
++
++static int source_snapshot_verify(Tex *e, const TextureSourceStamp *before, const TextureSourceAuthority *proof) {
++    enum { HOST_DIRTY = 1, SOURCE_MOVED = 2, MAPPING_CHANGED = 4, PROTECTION_CHANGED = 8,
++           LINEAGE_CHANGED = 16, PROVIDER_CHANGED = 32 };
++    TextureSourceObservation after;
++    int state = source_observe_prior(e, before, &after, proof);
++    // Release the pinned backing regardless of the post-copy outcome. The old proof must still cover
++    // every actual source extent at this read; a new observation cannot certify bytes after a real write.
++    int current = source_snapshot_current(e, proof);
++    unsigned mismatch = 0;
++    if (state != TEX_SOURCE_CLEAN) mismatch |= HOST_DIRTY;
++    if (!current) mismatch |= SOURCE_MOVED;
++    // The host serials may advance for other addresses. Retain the pre-copy cutoff after checking the
++    // actual source range, including protection changes that would prevent publication under that cutoff.
++    if (!mem_mapping_range_unchanged(e->pub.addr, e->t.L.size, before->mapping)) mismatch |= MAPPING_CHANGED;
++    if (!mem_protection_range_unchanged(e->pub.addr, e->t.L.size, before->protection)) mismatch |= PROTECTION_CHANGED;
++    if (after.stamp.lineage != before->lineage) mismatch |= LINEAGE_CHANGED;
++    if (!content_image_eligible(e)) mismatch |= PROVIDER_CHANGED;
++    e->source_snapshot_mismatch = (uint8_t)mismatch;
++    return !mismatch;
+ }
+ 
+ static int source_permission_at(Tex *e, RcRegistryPosition position, RcRegistryReadObservation *out) {
+@@ -4596,6 +4625,9 @@
+            nvn_tex_is_linear(&e->t.d) ? nvn_tex_linear_stride(&e->t.d) : 0,
+            mapping ? mapping->count : 0, (unsigned long long)position.scene, (unsigned long long)position.ordinal,
+            e->uploaded, e->up_retry, (unsigned long long)e->pub.image);
++    if (e->source_refusal == SOURCE_REFUSAL_SNAPSHOT_CHANGED)
++        rt_log("vk: snapshot verification mismatch bits %#x (host/authority/mapping/protection/lineage/provider)",
++               e->source_snapshot_mismatch);
+     if (!mapping) return;
+     RcRegistryPosition query = e->source_refusal == SOURCE_REFUSAL_EFFECTS ? (RcRegistryPosition){0} : position;
+     for (uint32_t i = 0; i < mapping->count; i++) {
+--- a/runtime/vk_texture_content.h
++++ b/runtime/vk_texture_content.h
+@@ -487,13 +487,7 @@
+     if (!rc_admission_accounted(resource_core_budget_materialize(&capacity, &cost)))
+         rt_fatal("vk: snapshot capacity settlement failed");
+     // Later writes remain dirty. Both the digest and upload consume this snapshot, never a second guest read.
+-    TextureSourceObservation after;
+-    int state = source_observe(e, &obs.stamp, &after);
+-    int source_current=source_snapshot_current(e,&captured_authority);
+-    if (state != TEX_SOURCE_CLEAN ||
+-        !source_current || after.stamp.mapping != obs.stamp.mapping ||
+-        after.stamp.lineage != obs.stamp.lineage || after.stamp.protection != obs.stamp.protection ||
+-        !content_image_eligible(e)) {
++    if (!source_snapshot_verify(e, &obs.stamp, &captured_authority)) {
+         source_note_refusal(e, SOURCE_REFUSAL_SNAPSHOT_CHANGED, RC_REGISTRY_STALE);
+         free(copy);
+         resource_core_budget_retire(&capacity);

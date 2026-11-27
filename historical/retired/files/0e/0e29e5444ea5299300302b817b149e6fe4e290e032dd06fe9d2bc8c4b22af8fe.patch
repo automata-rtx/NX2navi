@@ -1,0 +1,32 @@
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -7503,20 +7503,22 @@
+     vk_exec_texture_publications_clear();
+     vk_texture_shutdown();
+     plat_rmutex_lock(&cmd_lock);
+-    if (image_holds.n || image_placements.n || __atomic_load_n(&image_readers, __ATOMIC_ACQUIRE))
++    if (image_holds.n || __atomic_load_n(&image_readers, __ATOMIC_ACQUIRE))
+         rt_fatal("vk: native image owners remain at memory shutdown");
++    retire(c, 1);
++    uint64_t keep = tl_noted;
++    tl_noted = 0;
++    for (int i = 0; i < ndead; i++) dead[i].seq = 0, dead[i].tl = 0;   // the device is idle
++    // Deferred bound images still exclude their physical spans until VkImage destruction.
++    collect_locked(c);
++    tl_noted = keep;
++    if (image_placements.n) rt_fatal("vk: native image placements remain after memory shutdown destruction");
+     free(image_holds.keys);
+     free(image_holds.vals);
+     nvn_hm_init(&image_holds, sizeof(VkImage));
+     free(image_placements.keys);
+     free(image_placements.vals);
+     nvn_hm_init(&image_placements, sizeof(VkDeviceMemory));
+-    retire(c, 1);
+-    uint64_t keep = tl_noted;
+-    tl_noted = 0;
+-    for (int i = 0; i < ndead; i++) dead[i].seq = 0, dead[i].tl = 0;   // the device is idle
+-    collect_locked(c);
+-    tl_noted = keep;
+     for (int i = 0; i < nspare; i++) {
+         vkDestroyFence(c->device, spare[i].fence, NULL);
+         free(spare[i].stg), free(spare[i].chunk);

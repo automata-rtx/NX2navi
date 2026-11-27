@@ -1,0 +1,31 @@
+--- tests\flat3d_preflight_check.py
++++ build\flat3d-resource-owner\tests\flat3d_preflight_check.py
+@@ -18,6 +18,7 @@
+ enum {GFX_RES_TEX, VK_IMAGE_TYPE_2D=2, VK_IMAGE_TYPE_3D=3};
+ typedef struct {int type,skip,id;} VkTexImage;
+ typedef struct {int set_layers;unsigned min_layer;} view_t;
++typedef struct {uint64_t registration;} VkTextureReadKey;
+ typedef struct {int type,pool,count,slot,exact;} GfxShaderRes;
+ typedef struct {GfxShaderRes r[4];int count;} GfxShader;
+ typedef struct {int flat3d_pool_ready;} DrawCtx;
+@@ -40,14 +41,19 @@
+  if(fail_resolve)deferred=1;
+  return present[id]?&images[id]:NULL;
+ }
++static const VkTexImage *vk_texture_current_registration_read_locked(int id,view_t*v,int*hv,VkTextureReadKey *key){
++ *key=(VkTextureReadKey){.registration=(uint64_t)id+1};
++ return vk_texture_current_registration_locked(id,v,hv);
++}
+ static int registered_slot_locked(int id){return id;}
+ static const VkTexImage *vk_texture_exact_by_id_locked(int id,view_t*v,int*hv){
+  exact_calls++;images[id].skip=0;return vk_texture_current_registration_locked(id,v,hv);
+ }
+ static int vk_texture_deferred(void){return deferred;}
+ static int vk_texture_deferred_take(void){int old=deferred;deferred=0;return old;}
+-static const VkTexImage *vk_texture_flat3d_locked(const VkTexImage*s,unsigned layer,int cb,int required){
++static const VkTexImage *vk_texture_flat3d_selected_locked(const VkTexImage*s,VkTextureReadKey key,unsigned layer,int cb,int required){
+  assert(locks&&layer==views[s->id].min_layer);
++ assert(!key.registration||key.registration==(uint64_t)s->id+1);
+  if(!cb){assert(required==2);if(ready[s->id])return s;deferred=1;return NULL;}
+  assert(required==1&&cb==current->cb&&!current->in_pass&&turns&&barriers);
+  if(fail_copy){deferred=1;return NULL;}

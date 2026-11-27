@@ -1,0 +1,42 @@
+--- a/runtime/vk_texture_content.h
++++ b/runtime/vk_texture_content.h
+@@ -454,10 +454,13 @@
+     uint64_t size = e->t.L.size;
+     RcAdmissionVector cost = {{0}};
+     cost.amount[RC_BUDGET_RAM] = cost.amount[RC_BUDGET_COMMIT] = size;
++    // Qualified uploads must retain the exact captured bytes. Background pool refresh and optional cache
++    // promotion still use discretionary headroom, as does compatibility capture with a valid native fallback.
++    int required = policy == MATERIAL_PREPARE_REQUIRED && e->source_canonical && !pool_ctx;
+     RcBudgetTicket capacity = {0};
+-    if (resource_core_budget_reserve(RC_BUDGET_SNAPSHOT, 0, &cost, &capacity) != RC_ADMISSION_OK &&
++    if (resource_core_budget_reserve(RC_BUDGET_SNAPSHOT, required, &cost, &capacity) != RC_ADMISSION_OK &&
+         (!content_drop_providers(size) ||
+-         resource_core_budget_reserve(RC_BUDGET_SNAPSHOT, 0, &cost, &capacity) != RC_ADMISSION_OK)) {
++         resource_core_budget_reserve(RC_BUDGET_SNAPSHOT, required, &cost, &capacity) != RC_ADMISSION_OK)) {
+         source_note_refusal(e, SOURCE_REFUSAL_SNAPSHOT_CAPACITY, RC_REGISTRY_CAPACITY);
+         material_stats.snapshot_refused++;
+         content_recovery_wait(e, (1u << RC_BUDGET_RAM) | (1u << RC_BUDGET_COMMIT));
+@@ -470,18 +473,19 @@
+         content_recovery_wait(e, (1u << RC_BUDGET_RAM) | (1u << RC_BUDGET_COMMIT));
+         return 0;
+     }
+-    if (!rc_admission_accounted(resource_core_budget_materialize(&capacity, &cost)))
+-        rt_fatal("vk: snapshot capacity settlement failed");
+     if (!source_snapshot_hold(e)) {
+         source_note_refusal(e, SOURCE_REFUSAL_SNAPSHOT_MAPPING, RC_REGISTRY_STALE);
+         free(copy);
+-        resource_core_budget_retire(&capacity);
+-        resource_core_budget_destroyed(&capacity);
++        resource_core_budget_cancel(&capacity);
+         content_recovery_wait_source(e, &obs.stamp, &captured_authority);
+         return 0;
+     }
++    // Keep both host allowances reserved through the copy so a concurrent sample cannot count an
++    // untouched malloc as materialized and forget the working-set growth.
+     source_snapshot_copy(e, copy, (size_t)size);
+     mem_read_release();
++    if (!rc_admission_accounted(resource_core_budget_materialize(&capacity, &cost)))
++        rt_fatal("vk: snapshot capacity settlement failed");
+     // Later writes remain dirty. Both the digest and upload consume this snapshot, never a second guest read.
+     TextureSourceObservation after;
+     int state = source_observe(e, &obs.stamp, &after);

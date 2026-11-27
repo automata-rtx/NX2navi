@@ -1,0 +1,324 @@
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -843,6 +843,7 @@
+ int vk_texture_alias_depth_clear_bound(const tex_t *);
+ const VkTexImage *vk_texture_get_alias_transfer_write(const tex_t *);
+ void vk_texture_alias_transfer_written(const tex_t *, VkImage, const view_t *, const NVNcopyRegion *);
++void vk_texture_alias_clear_written(const tex_t *, VkImage, const VkImageSubresourceRange *);
+ void vk_texture_alias_depth_clear_written(const tex_t *, VkImage, const NVNcopyRegion *);
+ VkImage vk_texture_alias_probe_receiver_image(const tex_t *);
+ typedef struct VkTextureAliasRead VkTextureAliasRead;
+@@ -918,6 +919,7 @@
+ void vk_texture_write_target_declare(const VkTextureWriteTarget *, struct ResourceCommandEffects *);
+ const VkTexImage *vk_texture_write_target_begin(VkTextureWriteTarget *, VkCommandBuffer);
+ void vk_texture_write_target_written(VkTextureWriteTarget *);
++void vk_texture_write_target_clear_written(VkTextureWriteTarget *, const VkImageSubresourceRange *);
+ // An operation may read or write this same exact private image in its subsequent phases.
+ void vk_texture_write_target_recorded(VkTextureWriteTarget *);
+ int vk_texture_write_target_use(const VkTextureWriteTarget *, VkImage);
+--- a/runtime/vk_exec_xfer.c
++++ b/runtime/vk_exec_xfer.c
+@@ -2241,7 +2241,10 @@
+ }
+ 
+ int vk_exec_clear_alias_candidate(const p_clear_tex *p) {
+-    if (!vk_texture_alias_region_transfer(p->tex, p->has_view ? &p->view : NULL, &p->r) ||
++    if (!p->tex) return 0;
++    view_t view = p->view;
++    if (view.set_format && view.format == p->tex->d.format) view.set_format = 0;
++    if (!vk_texture_alias_region_transfer(p->tex, p->has_view ? &view : NULL, &p->r) ||
+         (p->mask & 0xf) != 0xf || p->r.xoffset || p->r.yoffset ||
+         (uint32_t)p->r.width != p->tex->d.width || (uint32_t)p->r.height != p->tex->d.height) return 0;
+     TexVkFormat format;
+@@ -2275,7 +2278,7 @@
+     vk_dlaa_hud_write(image->image);
+     vkCmdClearColorImage(ex->cb, image->image, VK_IMAGE_LAYOUT_GENERAL, &clear->color, 1, &clear->range);
+     ex->recorded++;
+-    vk_texture_write_target_written(clear->target);
++    vk_texture_write_target_clear_written(clear->target, &clear->range);
+     clear->target = NULL;
+ }
+ 
+@@ -2307,10 +2310,7 @@
+     ex->recorded++;
+     resource_image_written((uint64_t)(uintptr_t)img->image, img->addr);
+     vk_texture_gpu_written(t);
+-    if (img->aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+-        const NVNcopyRegion actual = {s.x, s.y, s.z, (int)s.w, (int)s.h, (int)s.nz};
+-        vk_texture_alias_transfer_written(t, img->image, p->has_view ? &p->view : NULL, &actual);
+-    }
++    vk_texture_alias_clear_written(t, img->image, &clear.range);
+ }
+ 
+ // ---- parallel groups (vk_exec.c): the CPU side in the front pass, the rest in the workers
+--- a/runtime/vk_texture_alias_bytes.h
++++ b/runtime/vk_texture_alias_bytes.h
+@@ -78,6 +78,18 @@
+     return kept != 0;
+ }
+ 
++// Like a sampled view, an issued clear names complete planes. Validate the literal native subresource range
++// before translating it to the shared selector; clipping an invalid range would grant unwritten bytes.
++static int texture_alias_clear_planes(VkImageSubresourceRange range, const VkTexImage *image,
++                                      VkTextureAliasLayout *layout) {
++    if (range.aspectMask != image->aspect || !range.levelCount || !range.layerCount ||
++        range.baseMipLevel >= image->levels || range.levelCount > image->levels - range.baseMipLevel ||
++        range.baseArrayLayer >= image->layers || range.layerCount > image->layers - range.baseArrayLayer) return 0;
++    const view_t view = {.set_levels = 1, .base_level = range.baseMipLevel, .nlevels = range.levelCount,
++                         .set_layers = 1, .min_layer = range.baseArrayLayer, .nlayers = range.layerCount};
++    return texture_alias_selected_planes(&view, image, layout);
++}
++
+ static int texture_alias_view_covered(VkImageSubresourceRange range, const VkTextureAliasLayout *layout) {
+     if (range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || !range.levelCount || !range.layerCount ||
+         range.levelCount > layout->count / range.layerCount) return 0;
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -7717,13 +7717,24 @@
+     return current;
+ }
+ 
+-void vk_texture_write_target_written(VkTextureWriteTarget *target) {
++static void image_alias_clear_written_locked(Tex *, const VkImageSubresourceRange *);
++
++static void write_target_finish(VkTextureWriteTarget *target, const VkImageSubresourceRange *clear) {
+     lock();
+     write_target_recorded(target);
++    if (clear) image_alias_clear_written_locked(target->entry, clear);
+     nvn_texture_pin_release(target->pin);
+     unlock();
+     vk_texture_restore_cancel(target->seed);
+     free(target);
++}
++
++void vk_texture_write_target_written(VkTextureWriteTarget *target) {
++    write_target_finish(target, NULL);
++}
++
++void vk_texture_write_target_clear_written(VkTextureWriteTarget *target, const VkImageSubresourceRange *range) {
++    write_target_finish(target, range);
+ }
+ 
+ void vk_texture_gpu_written(const tex_t *t) {
+@@ -7818,6 +7829,22 @@
+     return projected;
+ }
+ 
++static void image_alias_note_private_projection(Tex *e, const RcInterval *covered, uint32_t count, int whole) {
++    __atomic_fetch_add(&alias_native_producers, 1, __ATOMIC_RELAXED);
++    if (!e->alias_fragment_owner) {
++        if (nvn_hm_put(&alias_fragment_owners, &e->pub.image, e))
++            rt_fatal("vk: duplicate native image fragment owner");
++        e->alias_fragment_owner = 1;
++    }
++    if (whole && !e->alias_full_demand) {
++        e->alias_full_demand = malloc(count * sizeof *e->alias_full_demand);
++        if (e->alias_full_demand) {
++            memcpy(e->alias_full_demand, covered, count * sizeof *covered);
++            e->alias_full_count = count;
++        }
++    }
++}
++
+ static int image_alias_note_written(Tex *e, const NVNcopyRegion *box, uint32_t pixel_bytes, RcRegistryPosition output) {
+     // Fragment proof attaches only to an independently placed actual VkImage. Its unchanged portions
+     // can survive a later write through another optimal tiling.
+@@ -7840,19 +7867,7 @@
+     }
+     if (!covered || !count) return 0;
+     int result = image_alias_project_write(e, e->image_private_mapping, maps, covered, count, output, 0);
+-    if (result) __atomic_fetch_add(&alias_native_producers, 1, __ATOMIC_RELAXED);
+-    if (result && !e->alias_fragment_owner) {
+-        if (nvn_hm_put(&alias_fragment_owners, &e->pub.image, e))
+-            rt_fatal("vk: duplicate native image fragment owner");
+-        e->alias_fragment_owner = 1;
+-    }
+-    if (result && whole && !e->alias_full_demand) {
+-        e->alias_full_demand = malloc(count * sizeof *e->alias_full_demand);
+-        if (e->alias_full_demand) {
+-            memcpy(e->alias_full_demand, covered, count * sizeof *covered);
+-            e->alias_full_count = count;
+-        }
+-    }
++    if (result) image_alias_note_private_projection(e, covered, count, whole);
+     free(box_coverage);
+     return result;
+ }
+@@ -7879,6 +7894,56 @@
+         e->bound_alias_whole = 1;
+         if (nvn_hm_put(&bound_alias_owners, &e->pub.image, e)) rt_fatal("vk: duplicate live bound texture owner");
+     }
++}
++
++static int image_alias_placement_current(const Tex *);
++
++static void image_alias_clear_written_locked(Tex *e, const VkImageSubresourceRange *range) {
++    if (!e || !range || e->pub.type != VK_IMAGE_TYPE_2D || !nvn_gpu_only(e->pub.addr)) return;
++    RcRegistryPosition output = vk_exec_resource_position();
++    if (!rc_registry_position_valid(output)) return;
++    output.ordinal |= 1;
++    const int whole = !range->baseMipLevel && range->levelCount == e->pub.levels &&
++        !range->baseArrayLayer && range->layerCount == e->pub.layers;
++    VkTextureAliasLayout layout;
++    if (!image_alias_exact_layout(e, &layout) || !texture_alias_clear_planes(*range, &e->pub, &layout)) return;
++    if (e->bound_to) {
++        // Bound snapshots require a whole-image receipt and current native binding. That receipt covers
++        // meaningful planes only. A partial clear must not revive the whole physical image.
++        if (whole && e->image_device_count && vk_mem_image_alias_current(e->pub.image, e->pub.addr,
++                e->image_device_size, e->bound_to, e->image_device_intervals, e->image_device_count)) {
++            bound_alias_forget(e);
++            bound_alias_whole_written(e, output);
++        }
++        return;
++    }
++    const uint32_t maps = e->image_private_mapping_count;
++    if (!maps || maps != e->image_mapped_hold_count || !image_alias_placement_current(e)) return;
++    RcInterval *demands = NULL;
++    const RcInterval *covered = whole ? e->alias_full_demand : NULL;
++    uint32_t count = covered ? e->alias_full_count : 0;
++    if (!covered) {
++        demands = malloc(IMAGE_ALIAS_MAX_WRITE_FRAGMENTS * sizeof *demands);
++        if (demands && texture_alias_demand(&e->t.d, &layout, e->image_private_mapping, maps,
++                e->pub.addr, e->t.L.size, demands, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &count)) covered = demands;
++    }
++    if (count && covered &&
++        image_alias_project_write(e, e->image_private_mapping, maps, covered, count, output, 0))
++        image_alias_note_private_projection(e, covered, count, whole);
++    free(demands);
++}
++
++void vk_texture_alias_clear_written(const tex_t *t, VkImage image, const VkImageSubresourceRange *range) {
++    if (!t || !image || !nvn_gpu_only((uintptr_t)t->mem)) return;
++    lock();
++    Tex *e = nvn_texture_pin_attachment(t);
++    if (!e) {
++        TexKey key;
++        make_key(t, &key);
++        e = nvn_hm_get(&by_key, &key);
++    }
++    if (e && e->t.serial == t->serial && e->pub.image == image) image_alias_clear_written_locked(e, range);
++    unlock();
+ }
+ 
+ static void image_alias_region_written(const tex_t *t, VkImage image, const view_t *view,
+--- a/tests/resource_core_native_image_check.c
++++ b/tests/resource_core_native_image_check.c
+@@ -625,7 +625,54 @@
+     rc_registry_destroy(r);
+ }
+ 
++static void clear_and_copy_keep_their_exact_same_image_planes(void) {
++    for (int clear_proved = 0; clear_proved <= 1; ++clear_proved) {
++        RcRegistry *r = rc_registry_create((RcRegistryConfig){16, 16, 4});
++        assert(r);
++        const RcInterval place = interval(9, 0, 512, 0x1000, 17);
++        const RcInterval read = interval(9, 64, 96, 0x5000, 18);
++        const RcInterval hole = interval(9, 160, 32, 0x5060, 18);
++        const RcInterval defined_prior = interval(9, 192, 32, 0x5080, 18);
++        const RcRegistryImageWriteExtent older = hold(r, 100, defined_prior), selected = hold(r, 200, place);
++        const RcRegistryWrite older_effect = declare_image(r, defined_prior, at(3)),
++            clear = declare_image(r, place, at(5)), copy = declare_image(r, place, at(7));
++        const RcSourceRange clear_plane = {9, 0, 160}, copied = {9, 64, 32};
++        OK(rc_registry_declare_through(r, at(16)));
++        publish(r, 100, older, &defined_prior.range, 1, at(3));
++        record(r, older_effect, 100, older, at(3));
++        const RcRegistryImageBinding binding = {200, selected.hold};
++        assert(rc_registry_image_hold_recorded(r, clear, binding, at(5), 1));
++        if (clear_proved) publish(r, 200, selected, &clear_plane, 1, at(5));
++        record(r, clear, 200, selected, at(5));
++        publish(r, 200, selected, &copied, 1, at(7));
++        record(r, copy, 200, selected, at(7));
++        OK(rc_registry_handoff_through(r, at(8)));
++        rc_registry_image_producer_native_completed(r, clear, at(5), binding);
++        OK(rc_registry_write_cancel(r, older_effect));
++        OK(rc_registry_write_cancel(r, clear));
++        OK(rc_registry_write_cancel(r, copy));
++        RcRegistryNativeImageFailure failure;
++        RcRegistryNativeImageFragment fragments[4];
++        uint32_t count;
++        RcRegistryResult got = rc_registry_native_image_snapshot_fragments(r, &read, 1, at(10), fragments, 4, &count, &failure);
++        if (clear_proved) {
++            assert(got == RC_REGISTRY_OK && count == 2);
++            expect_fragment(fragments[0], 0, 200, selected.hold, interval(9, 64, 32, 0x1040, 17), at(7));
++            expect_fragment(fragments[1], 0, 200, selected.hold, interval(9, 96, 64, 0x1060, 17), at(5));
++            OK(rc_registry_native_image_snapshot_fragments(r, &defined_prior, 1, at(10), fragments, 4, &count, &failure));
++            expect_fragment(fragments[0], 0, 100, older.hold, defined_prior, at(3));
++        } else {
++            assert(got == RC_REGISTRY_BLOCKED && !count && failure.gate == RC_NATIVE_IMAGE_READ_NO_PRODUCER &&
++                failure.cause == RC_NATIVE_IMAGE_BLOCK_UNPROJECTED && failure.blocking_output.ordinal == 5);
++        }
++        assert(rc_registry_native_image_snapshot_fragments(r, &hole, 1, at(10), fragments, 4, &count, &failure) ==
++            RC_REGISTRY_BLOCKED && !count && failure.gate == RC_NATIVE_IMAGE_READ_NO_PRODUCER);
++        rc_registry_destroy(r);
++    }
++}
++
+ int main(void) {
++    clear_and_copy_keep_their_exact_same_image_planes();
+     padded_bound_writer_leaves_older_independent_bytes_current();
+     ordered_bound_snapshot_keeps_registered_footprint();
+     exact_native_fragment_refusal();
+--- a/tests/ordered_image_writer_check.py
++++ b/tests/ordered_image_writer_check.py
+@@ -19,6 +19,15 @@
+         assert source.index('prepare_bound_texture_relocation') < source.index(capture)
+     source = function(replay, 'vk_exec_graphics_pass_capture_seeded')
+     assert source.index('prepare_bound_texture_relocation') < source.index('vk_texture_alias_target_capture')
++    source = function(xfer, 'vk_exec_clear_commit')
++    assert source.index('vkCmdClearColorImage') < source.index('vk_texture_write_target_clear_written')
++    source = function(xfer, 'clear_tex')
++    assert source.index('vkCmdClearColorImage') < source.index('vk_texture_alias_clear_written')
++    assert source.index('vkCmdClearDepthStencilImage') < source.index('vk_texture_alias_clear_written')
++    assert source.index('vk_texture_gpu_written') < source.index('vk_texture_alias_clear_written')
++    source = function(tex, 'write_target_finish')
++    assert source.index('write_target_recorded') < source.index('image_alias_clear_written_locked')
++    assert source.index('image_alias_clear_written_locked') < source.index('nvn_texture_pin_release')
+     source = function(xfer, 'copy_t2t')
+     assert source.index('image_copy_record') < source.index('vk_texture_alias_transfer_written')
+     source = function(draw, 'graphics_record_state')
+@@ -27,6 +36,10 @@
+     assert 'replacement ? NULL : vk_texture_target_loan' in capture
+     select = function(draw, 'graphics_draw_select')
+     assert select.index('graphics_pool_prepare(') < select.index('graphics_load_peers_prepare(') < select.index('graphics_descriptors_ready(')
++    plane_layout = (root / 'vk_texture_alias_bytes.h').read_text()
++    clear_planes = section(plane_layout, 'enum { VK_TEXTURE_ALIAS_MAX_PLANES', '#define VK_TEXTURE_ALIAS_MAX_BYTES')
++    clear_planes += section(plane_layout, 'typedef struct {\n    VkBufferImageCopy copy;', '// Every plane in the host stage')
++    clear_planes += functions(plane_layout, 'texture_alias_selected_planes', 'texture_alias_clear_planes')
+     all_peers = section(header, 'typedef enum {\n    VK_EXEC_GRAPHICS_COMPAT,', 'void vk_exec_graphics_failure_set(')
+     pass_result = section(header, 'typedef enum {\n    VK_EXEC_GRAPHICS_PASS_READY,', 'typedef struct {\n    VkExecTarget color[8]')
+     return r"""
+@@ -53,7 +66,7 @@
+     (void)ignored;
+     return t && (t->d.format == NVN_FORMAT_R8 || t->d.format == NVN_FORMAT_R32UI);
+ }
+-""" + functions(tex, 'vk_texture_alias_region_transfer') + '\n' + functions(
++""" + clear_planes + functions(tex, 'vk_texture_alias_region_transfer') + '\n' + functions(
+     xfer, 'int_format', 'vk_exec_clear_alias_candidate', 'vk_exec_texture_to_texture_alias_candidate') + '\n' + section(
+     tex, 'typedef struct {\n    uint64_t addr;', '// What makes two images interchangeable') + r"""
+ typedef struct Tex {
+@@ -196,6 +209,25 @@
+     assert(!vk_exec_clear_alias_candidate(&clear));
+     clear.c.u[0] = 0;
+     assert(vk_exec_clear_alias_candidate(&clear));
++    clear.has_view = clear.view.set_format = 1;
++    clear.view.format = gpu.d.format;
++    assert(vk_exec_clear_alias_candidate(&clear));
++    clear.view.format = NVN_FORMAT_R8;
++    assert(!vk_exec_clear_alias_candidate(&clear));
++    clear.view.format = gpu.d.format;
++    clear.view.set_levels = 1;
++    clear.view.base_level = 1;
++    assert(!vk_exec_clear_alias_candidate(&clear));
++    VkTexImage array = {.levels = 2, .layers = 2, .aspect = VK_IMAGE_ASPECT_COLOR_BIT};
++    VkTextureAliasLayout planes = {.count = 4, .bytes = 64, .planes = {
++        {{.bufferOffset = 0, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}},1,16,1},
++        {{.bufferOffset = 16, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,1}},1,16,1},
++        {{.bufferOffset = 32, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,1,0,1}},1,16,1},
++        {{.bufferOffset = 48, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,1,1,1}},1,16,1}}};
++    assert(!texture_alias_clear_planes((VkImageSubresourceRange){VK_IMAGE_ASPECT_DEPTH_BIT,1,1,1,1}, &array, &planes));
++    assert(!texture_alias_clear_planes((VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT,1,2,1,1}, &array, &planes));
++    assert(texture_alias_clear_planes((VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT,1,1,0,1}, &array, &planes));
++    assert(planes.count == 1 && planes.bytes == 48 && planes.planes[0].copy.bufferOffset == 32);
+     p_copy_t2t copy = {.src=&cpu,.dst=&gpu,.sr=full,.dr=full};
+     assert(vk_exec_texture_to_texture_alias_candidate(&copy));
+     copy.dr.width--;

@@ -1,0 +1,89 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2427,6 +2427,27 @@
+         .lod_max = 1, .cmp_mode = 1, .cmp_func = NVN_DEPTH_FUNC_LESS};
+     vk_sampler_register(SAMPLER, &sampler);
+     uint8_t *argument = pool.mem + 0x20000, *destination = pool.mem + 0x30000;
++    uint32_t *later = (uint32_t *)(void *)(pool.mem + 0x40000);
++    pool_t writable = {0};
++    const int alignment_probe = cfg_int("NX2NAVI_VK_SSBO_ALIGN") == 8192;
++    if (alignment_probe) {
++        const uintptr_t base = ((uintptr_t)(guest + 0xE00000) + 8191) & ~(uintptr_t)8191;
++        uint8_t *host = (uint8_t *)(base + 4096);
++        writable = (pool_t){.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = host, .size = 1 << 18, .game_mem = host};
++        CHECK(b->pool_init(&writable, &writable), "CPU-writable storage gets a real native provider");
++        destination = writable.mem + 4096;
++        VkPhysicalDeviceProperties physical;
++        vkGetPhysicalDeviceProperties(vk_ctx()->phys, &physical);
++        VkMemSpan span = {0};
++        const uint64_t device_alignment = physical.limits.minStorageBufferOffsetAlignment;
++        CHECK(vk_caps.sbuf_align == 8192 && device_alignment && 4096 % device_alignment == 0 &&
++              vk_mem_resolve((uintptr_t)destination, 32, &span) && span.buffer && span.offset == 4096 &&
++              !span.alloc, "expected real 4096-byte import offset under 8192-byte policy, offset %llu, driver %llu",
++              (unsigned long long)span.offset, (unsigned long long)device_alignment);
++        printf("probe-vkexec: writable storage actual VkBuffer %p, offset %llu, driver %llu, policy %u\n",
++               (void *)span.buffer, (unsigned long long)span.offset, (unsigned long long)device_alignment,
++               vk_caps.sbuf_align);
++    }
+     const VkDispatchIndirectCommand indirect_data = {1, 1, 1};
+     memcpy(argument, &indirect_data, sizeof indirect_data);
+     b->guest_written((uintptr_t)argument, sizeof indirect_data);
+@@ -2440,9 +2461,10 @@
+             const NVNcopyRegion full = {0, 0, 0, SIDE, SIDE, 1};
+             b->write_texels(&texture, NULL, &full, (const uint8_t *)texels, SIDE * 4, sizeof texels);
+         }
+-        uint32_t result[2];
+-        memset(destination, 0xa5, sizeof result);
+-        b->guest_written((uintptr_t)destination, sizeof result);
++        uint32_t result[8] = {0};
++        const uint64_t destination_bytes = alignment_probe ? sizeof result : 2 * sizeof *result;
++        memset(destination, 0xa5, (size_t)destination_bytes);
++        b->guest_written((uintptr_t)destination, destination_bytes);
+         _Alignas(8) uint8_t stream[4096];
+         uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
+         const p_bind_program program = {&definition.program, 1 << COMPUTE};
+@@ -2450,7 +2472,7 @@
+         const p_bind_handles sample = {.stage = COMPUTE, .n = 1,
+             .h = {TEXTURE | ((uint64_t)SAMPLER << 20)}};
+         next = put(next, OP_BIND_TEX, &sample, sizeof sample);
+-        const p_bind_buf output = {.stage = COMPUTE, .index = 0, .addr = (uintptr_t)destination, .size = sizeof result};
++        const p_bind_buf output = {.stage = COMPUTE, .index = 0, .addr = (uintptr_t)destination, .size = destination_bytes};
+         next = put(next, OP_BIND_SSBO, &output, sizeof output);
+         // Leave the declared R32_UINT storage image unbound on purpose.
+         if (phase) {
+@@ -2460,16 +2482,33 @@
+             const p_dispatch dispatch = {.x = 1, .y = 1, .z = 1};
+             next = put(next, OP_DISPATCH, &dispatch, sizeof dispatch);
+         }
++        if (alignment_probe) {
++            const p_barrier barrier = {0, 0};
++            const p_copy_b2b after = {(uintptr_t)destination, (uintptr_t)later, destination_bytes};
++            next = put(next, OP_BARRIER, &barrier, sizeof barrier);
++            next = put(next, OP_COPY_B2B, &after, sizeof after);
++        }
+         put(next, OP_END, NULL, 0);
+         uint64_t handle = (uint64_t)(uintptr_t)stream;
+         CHECK(b->fence_wait(b->submit(&handle, 1), UINT64_C(5000000000)), "actual fallback compute completed");
+-        b->guest_read((uintptr_t)destination, sizeof result);
+-        memcpy(result, destination, sizeof result);
++        b->guest_read((uintptr_t)destination, destination_bytes);
++        memcpy(result, destination, (size_t)destination_bytes);
+         CHECK(result[0] == phase && result[1] == 1-phase,
+               "native compare and missing R32_UINT read %u/%u in phase %u", result[0], result[1], phase);
++        if (alignment_probe) {
++            b->guest_read((uintptr_t)later, destination_bytes);
++            for (size_t word = 0; word < sizeof result / sizeof *result; ++word) {
++                CHECK(result[word] == later[word] && (word < 2 || result[word] == UINT32_C(0xa5a5a5a5)),
++                      "native transfer and guest destination differ at word %llu (%08x/%08x)",
++                      (unsigned long long)word, result[word], later[word]);
++            }
++            printf("probe-vkexec: %s storage write, same-scene native copy and guest bytes verified (mirror active %d)\n",
++                   phase ? "indirect" : "direct", vk_mem_mirrored((uintptr_t)destination, destination_bytes));
++        }
+         CHECK(vk_exec_draw_probe_compare_copies() == copies + phase+1 && vk_exec_draw_probe_typed_storage_ready(),
+               "actual earlier native compare copy and initialized typed storage provider");
+     }
++    if (alignment_probe) b->pool_fini(&writable);
+     b->texture_release(&texture);
+     b->pool_fini(&pool);
+     printf("probe-vkexec: prepared exact D32 compare and zero R32_UINT storage produced both CPU-checked outputs\n");

@@ -1,0 +1,68 @@
+[
+  {
+    "name": "resource-worktree",
+    "tip": "5bce7d1ddf26979341798d39f7114348ae699079",
+    "base": "b4a80c25b1dcdc8efef9180e2aa1764d447e4312",
+    "changes": 67
+  },
+  {
+    "name": "benchmark-worktree",
+    "tip": "fa730612c164b14532da918d371ef11e03d25697",
+    "base": "edc032f50481c8c8c7a2e6ec9d714c64bfb52a33",
+    "changes": 43
+  },
+  {
+    "name": "settings-worktree",
+    "tip": "cc10d292e6fe3552f66aa334b6a160076a205746",
+    "base": "b35f36deeac9dc8560aa5cf5e011b0c0c1863d83",
+    "changes": 1
+  },
+  {
+    "name": "area-diagnostic-worktree",
+    "tip": "4b0753f20090678ecbd038c60005570e90ad8039",
+    "base": "338adb588f5a26501a29d66159600aaa31e9a413",
+    "changes": 18
+  },
+  {
+    "name": "performance-worktree",
+    "tip": "41b2c44b1ddc3785376ef3c0dc778ffbc57254d2",
+    "base": "38846b37ad9ecabb9ad9d859245ee5e92f3df830",
+    "changes": 1
+  },
+  {
+    "name": "motion-vectors",
+    "tip": "f9bd900cefef607253dc0ee93ce532b9abfdd802"
+  },
+  {
+    "name": "audio",
+    "tip": "9be5b6cb080b25233ed36245f4c5515961a0fd4a"
+  },
+  {
+    "name": "interface",
+    "tip": "ed0bdca349b1fe741bfd570e20c4ccc3b7d55410"
+  },
+  {
+    "name": "camera",
+    "tip": "aaeb6f17d47522d4cf8dc34f73463b00a7814cab"
+  },
+  {
+    "name": "stash-replay-hotspots",
+    "tip": "a3590590e678c00ed46f1d25dd3ddf79014db774"
+  },
+  {
+    "name": "stash-motion-vectors",
+    "tip": "dc4a909fb6e1b705f0d41163c5368d454ad2ea9a"
+  },
+  {
+    "name": "stash-frame-handoff",
+    "tip": "62d82ec54c95e6bccda1e9216de38ecfa4506916"
+  },
+  {
+    "name": "stash-resource-preparation",
+    "tip": "689e74fee90a6ce0bf3ff982e01caa12d0ff39b9"
+  },
+  {
+    "name": "stash-motion-baseline",
+    "tip": "edf406ec6cb04fdc82805f49aaa391abab011f4d"
+  }
+]

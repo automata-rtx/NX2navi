@@ -1,0 +1,303 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -6937,13 +6937,87 @@
+     return e ? &e->pub : NULL;
+ }
+ 
++enum { COMPARISON_PROBE_LIMIT = 8 };
++static _Thread_local int comparison_probe_capture;
++static _Thread_local struct {
++    const char *source, *output;
++    const RcInterval *written;
++    uint32_t written_count;
++    uint64_t registration_serial, selected_serial, output_registration, output_requested_serial, output_selected_serial;
++    int enabled, current, overlap_input, overlap_output, key_relation;
++} comparison_probe;
++
++void vk_texture_probe_comparison_capture(int enabled) {
++    comparison_probe_capture = enabled;
++}
++
++void vk_texture_probe_comparison_begin(int enabled) {
++    comparison_probe = (__typeof__(comparison_probe)){
++        .enabled = enabled, .source = "unrecorded", .output = "unrecorded",
++        .current = -1, .overlap_input = -1, .overlap_output = -1,
++    };
++}
++
++static void comparison_probe_intervals(const char *kind, const RcInterval *ranges, uint32_t count) {
++    for (uint32_t i = 0; ranges && i < count && i < COMPARISON_PROBE_LIMIT; ++i) {
++        const RcInterval item = ranges[i];
++        rt_log("vk: comparison mapping %s %u/%u guest=%#llx map=%llu backing=%llu offset=%#llx bytes=%#llx",
++            kind, i, count, (unsigned long long)item.address, (unsigned long long)item.mapping,
++            (unsigned long long)item.range.backing,(unsigned long long)item.range.offset,(unsigned long long)item.range.size);
++    }
++}
++
+ struct VkTexturePresentSource {
+     uint64_t guest_serial;
+     TextureUseNode material;
+     const tex_t *pin;
+     VkMemoryImageHold *raw;
+     VkTextureAliasRead *seed;
++    uint64_t comparison_serial, comparison_guest, comparison_bytes, comparison_revision;
++    TexKey comparison_key;
++    uint32_t comparison_count;
++    RcInterval comparison_intervals[COMPARISON_PROBE_LIMIT];
+ };
++
++void vk_texture_probe_comparison_end(int pass, int native, uint64_t registration, int alias,
++    const VkTexturePresentSource *source, const RcInterval *input, uint32_t count) {
++    if (comparison_probe.enabled && !pass) {
++        uint64_t observed_reg = 0, requested = 0;
++        int key_relation = comparison_probe.key_relation;
++        if (native >= 0 && native < ntslots && tslots[native].used && tslots[native].registration) {
++            const TextureRegistration *observed = tslots[native].registration;
++            observed_reg = observed->handle.id;
++            requested = observed->descriptor.serial;
++            if (!key_relation && source && source->comparison_serial) {
++                TexKey logical;
++                make_key(&observed->descriptor,&logical);
++                key_relation = !memcmp(&logical,&source->comparison_key,sizeof logical) ? 1 :
++                    same_but_swizzle(&logical,&source->comparison_key) ? 2 : 3;
++            }
++        }
++        rt_log("vk: comparison mapping result source=%s input-vectors=%u output=%s current=%d output-vectors=%u "
++            "overlap=%d/%d requested-registration=%llu slot-observed-registration=%llu requested-serial=%llu "
++            "key-requested-serial=%llu key-selected-serial=%llu key-relation=%d output-registration=%llu "
++            "output-requested-serial=%llu output-selected-serial=%llu",
++            alias ? "alias-plan" : comparison_probe.source,count,comparison_probe.output,comparison_probe.current,
++            comparison_probe.written_count,comparison_probe.overlap_input,comparison_probe.overlap_output,
++            (unsigned long long)registration,(unsigned long long)observed_reg,(unsigned long long)requested,
++            (unsigned long long)comparison_probe.registration_serial,(unsigned long long)comparison_probe.selected_serial,key_relation,
++            (unsigned long long)comparison_probe.output_registration,(unsigned long long)comparison_probe.output_requested_serial,
++            (unsigned long long)comparison_probe.output_selected_serial);
++        if (source) {
++            rt_log("vk: comparison mapping physical hold=%p raw=%p pin=%p material=%p seed=%p serial=%llu guest=%#llx "
++                "bytes=%#llx revision=%llu recorded-vectors=%u",
++                (const void *)source,(void *)source->raw,(const void *)source->pin,(void *)source->material.use.instance,
++                (void *)source->seed,(unsigned long long)source->comparison_serial,(unsigned long long)source->comparison_guest,
++                (unsigned long long)source->comparison_bytes,(unsigned long long)source->comparison_revision,source->comparison_count);
++            comparison_probe_intervals("original-hold",source->comparison_intervals,source->comparison_count);
++        }
++        comparison_probe_intervals("admitted-input",input,count);
++        comparison_probe_intervals("output",comparison_probe.written,comparison_probe.written_count);
++    }
++    comparison_probe.enabled = 0;
++}
+ 
+ static int texture_history_sample_locked(int logical, VkTextureSample *out, int *native, int recording) {
+     const TextureRegistration *record;
+@@ -6991,6 +7065,16 @@
+         if (!source->pin) return 0;
+     }
+     source->raw = vk_mem_image_hold(image->image);
++    if (comparison_probe_capture) {
++        source->comparison_key = entry->key;
++        source->comparison_serial = entry->t.serial;
++        source->comparison_guest = entry->pub.addr;
++        source->comparison_bytes = entry->t.L.size;
++        source->comparison_revision = entry->content_revision;
++        const RcInterval *list = image_backing_intervals(entry,&source->comparison_count);
++        for (uint32_t i = 0; list && i < source->comparison_count && i < COMPARISON_PROBE_LIMIT; ++i)
++            source->comparison_intervals[i] = list[i];
++    }
+     return 1;
+ }
+ 
+@@ -8080,6 +8164,13 @@
+ RcRegistryResult vk_texture_write_compare_input(const VkTextureWriteTarget *target, const VkPinnedTextureWrite *pin,
+     const RcInterval *input, uint32_t input_count, RcInterval *overlap) {
+     if (overlap) *overlap = (RcInterval){0};
++    if (comparison_probe.enabled) {
++        comparison_probe.output = !input || !input_count ? "material-input-missing-before-current" : "material-unvalidated";
++        if (target) {
++            comparison_probe.output_registration = target->storage.registration;
++            comparison_probe.output_selected_serial = target->entry->t.serial;
++        }
++    }
+     if ((target != NULL) == (pin != NULL) || !input || !input_count) return RC_REGISTRY_INVALID;
+     lock();
+     const Tex *entry = NULL;
+@@ -8091,10 +8182,20 @@
+     if (entry && !entry->bound_to && !entry->image_device_count && entry->image_host_backing &&
+         mem_backing_current(entry->image_host_backing)) written = image_backing_intervals(entry, &count);
+     RcRegistryResult result = !entry ? RC_REGISTRY_STALE : written && count ? RC_REGISTRY_OK : RC_REGISTRY_UNSUPPORTED;
++    if (comparison_probe.enabled) {
++        comparison_probe.current = !!entry;
++        comparison_probe.written = written;
++        comparison_probe.written_count = count;
++        comparison_probe.output = !entry ? "material-stale" : !written || !count ? "material-vector-missing" : "material-vector";
++    }
+     for (uint32_t i = 0; result == RC_REGISTRY_OK && i < count; ++i)
+         for (uint32_t j = 0; j < input_count; ++j) {
+             if (!rc_range_overlap(written[i].range, input[j].range)) continue;
+             if (overlap) *overlap = written[i];
++            if (comparison_probe.enabled) {
++                comparison_probe.overlap_input = (int)j;
++                comparison_probe.overlap_output = (int)i;
++            }
+             result = RC_REGISTRY_BLOCKED;
+             break;
+         }
+@@ -12911,22 +13012,45 @@
+     uint32_t *count) {
+     *count = 0;
+     const TexSlot *slot = texture_read_key_slot(key);
++    if (comparison_probe.enabled)
++        comparison_probe.source = !key.registration ? "missing-key-registration" : !slot ? "key-slot-not-current" : !expected ? "image-missing" : "entry-unvalidated";
+     if (!slot || !expected) return NULL;
++    if (comparison_probe.enabled) comparison_probe.registration_serial = slot->registration->descriptor.serial;
+     if (key.projected) {
+         const Tex *entry = texture_projected_sample_locked(slot, key.native_slot, expected, NULL, NULL);
++        if (comparison_probe.enabled) comparison_probe.source = entry ? "projected-vector" : "projected-entry-missing";
+         return entry ? image_backing_intervals(entry, count) : NULL;
+     }
+     const Tex *entry = key.canonical ? texture_read_key_image(slot, expected) : texture_binding_entry(slot, key.native_slot);
++    if (comparison_probe.enabled && entry) {
++        TexKey requested;
++        make_key(&slot->registration->descriptor,&requested);
++        comparison_probe.key_relation = !memcmp(&requested,&entry->key,sizeof requested) ? 1 :
++            same_but_swizzle(&requested,&entry->key) ? 2 : 3;
++        comparison_probe.selected_serial = entry->t.serial;
++    }
+     if (!entry || entry->t.serial != slot->registration->descriptor.serial ||
+-        (!key.canonical && entry->pub.image != expected)) return NULL;
++        (!key.canonical && entry->pub.image != expected)) {
++        if (comparison_probe.enabled)
++            comparison_probe.source = !entry ? "actual-entry-missing" :
++                entry->t.serial != slot->registration->descriptor.serial ? "requested-serial-mismatch" : "selected-image-mismatch";
++        return NULL;
++    }
+     const TextureSourceMapping *source = entry->source_mapping;
+-    if (source && mem_backing_current(source->lease) && source_mapping_domain_current(entry))
++    if (source && mem_backing_current(source->lease) && source_mapping_domain_current(entry)) {
++        if (comparison_probe.enabled) comparison_probe.source = "source-lease";
+         return mem_backing_intervals(source->lease, count);
+-    if (image_alias_source_current(entry) || (entry->image_host_backing && mem_backing_current(entry->image_host_backing)))
++    }
++    if (image_alias_source_current(entry) || (entry->image_host_backing && mem_backing_current(entry->image_host_backing))) {
++        if (comparison_probe.enabled) comparison_probe.source = "alias-or-host-vector";
+         return image_backing_intervals(entry, count);
++    }
+     if (entry->image_device_count && image_alias_guest_mapping_current(entry->pub.addr, entry->t.L.size,
+-            entry->image_device_intervals, entry->image_device_count))
++            entry->image_device_intervals, entry->image_device_count)) {
++        if (comparison_probe.enabled) comparison_probe.source = "physical-device-vector";
+         return image_backing_intervals(entry, count);
++    }
++    if (comparison_probe.enabled) comparison_probe.source = "current-entry-without-accepted-vector";
+     return NULL;
+ }
+ 
+@@ -14951,14 +15075,37 @@
+ 
+ int vk_texture_storage_target_disjoint_input(const VkTextureStorageTarget *target,
+     const RcInterval *input, uint32_t input_count) {
++    if (comparison_probe.enabled) {
++        comparison_probe.output = !input || !input_count ? "independent-input-missing-before-current" : "independent-unvalidated";
++        if (target) {
++            comparison_probe.output_registration = target->registration;
++            comparison_probe.output_requested_serial = target->registration_serial;
++            comparison_probe.output_selected_serial = target->serial;
++            comparison_probe.written = target->mapping;
++            comparison_probe.written_count = target->mapping_count;
++        }
++    }
+     if (!target || !input || !input_count) return 0;
+     lock();
+-    int disjoint = storage_target_current_locked(target, 0) && target->mapping_count;
++    const int current = storage_target_current_locked(target, 0) != NULL;
++    int disjoint = current && target->mapping_count;
++    if (comparison_probe.enabled) {
++        comparison_probe.current = current;
++        comparison_probe.output = !current ? "independent-stale" :
++            !target->mapping_count ? "independent-vector-empty" : "independent-vector";
++    }
+     for (uint32_t i = 0; disjoint && i < target->mapping_count; ++i) {
+         const RcSourceRange written = target->mapping[i].range;
+         disjoint = rc_range_valid(written);
+-        for (uint32_t j = 0; disjoint && j < input_count; ++j)
++        if (comparison_probe.enabled && !disjoint) comparison_probe.output = "independent-invalid-output-range";
++        for (uint32_t j = 0; disjoint && j < input_count; ++j) {
+             disjoint = rc_range_valid(input[j].range) && !rc_range_overlap(written, input[j].range);
++            if (comparison_probe.enabled && !disjoint) {
++                comparison_probe.output = rc_range_valid(input[j].range) ? "independent-overlap" : "independent-invalid-input-range";
++                comparison_probe.overlap_input = (int)j;
++                comparison_probe.overlap_output = (int)i;
++            }
++        }
+     }
+     unlock();
+     return disjoint;
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -22397,11 +22397,19 @@
+         (uint64_t)read.layer0 + read.layers <= write.layer0 || (uint64_t)write.layer0 + write.layers <= read.layer0;
+ }
+ 
+-static int dispatch_storage_material_sample_disjoint(const EffectImageCapture *output, const GraphicsSample *sample) {
++void vk_texture_probe_comparison_capture(int enabled);
++void vk_texture_probe_comparison_begin(int enabled);
++void vk_texture_probe_comparison_end(int pass, int native, uint64_t registration, int alias,
++    const VkTexturePresentSource *source, const RcInterval *input, uint32_t count);
++
++static int dispatch_storage_material_sample_disjoint(const EffectImageCapture *output, const GraphicsSample *sample,
++                                                       int comparison, uint32_t binding, uint64_t program, RcRegistryPosition read) {
+     vk_texture_lock();
+     uint32_t count = 0;
+     const RcInterval *intervals = NULL;
+-    if (graphics_sample_shape_current(sample)) {
++    const int current = graphics_sample_shape_current(sample);
++    vk_texture_probe_comparison_begin(comparison);
++    if (current) {
+         const VkTextureReadKey key = {.registration = sample->sample.registration,
+             .native_slot = sample->sample.native_slot, .canonical = sample->sample.canonical,
+             .projected = sample->sample.projected};
+@@ -22411,6 +22419,24 @@
+     const int disjoint = output->independent ?
+         vk_texture_storage_target_disjoint_input(output->independent, intervals, count) :
+         vk_texture_write_disjoint_input(output->write_target, NULL, intervals, count);
++    if (comparison && !disjoint) {
++        ViewKey view = {0};
++        const int shaped = texture_view_key(&sample->image, &sample->sample.view, sample->sample.has_view,
++                                            sample->resource->type, 0, &view);
++        rt_log("vk: comparison mapping cut read=%llu/%llu program=%llu binding=%u member=%d handle=%#llx slot=%d "
++            "registration=%llu native-slot=%d token=%llu historical=%d canonical=%d projected=%d current=%d "
++            "image=%p guest=%#llx native=%u bound=%u gpu-owned=%u has-view=%d shaped=%d view=%u aspect=%u mip=%u/%u "
++            "layer=%u/%u output=%p range=%#llx+%#llx independent=%d material=%d",
++            (unsigned long long)read.scene,(unsigned long long)read.ordinal,(unsigned long long)program,binding,sample->member,
++            (unsigned long long)sample->handle,sample->resource->slot,(unsigned long long)sample->sample.registration,
++            sample->sample.native_slot,(unsigned long long)sample->token,sample->sample.historical,sample->sample.canonical,
++            sample->sample.projected,current,(void *)sample->image.image,(unsigned long long)sample->image.addr,
++            sample->image.format,sample->image.bound,sample->image.gpu_owned,sample->sample.has_view,shaped,
++            view.type,view.aspect,view.level0,view.levels,view.layer0,view.layers,(void *)output->image.image,
++            (unsigned long long)output->image.addr,(unsigned long long)output->size,!!output->independent,!!output->write_target);
++    }
++    vk_texture_probe_comparison_end(disjoint, sample->sample.native_slot, sample->sample.registration,
++                                    !!sample->alias, sample->hold, intervals, count);
+     vk_texture_unlock();
+     return disjoint;
+ }
+@@ -22510,7 +22536,8 @@
+                                                      sample->image.image, binding->binding, (int)j);
+             }
+             if ((comparison || (dispatch->compatibility && output->write_target)) &&
+-                !dispatch_storage_material_sample_disjoint(output, sample))
++                !dispatch_storage_material_sample_disjoint(output, sample, comparison, binding->binding,
++                    dispatch->program_serial, dispatch->read_position))
+                 return dispatch_storage_conflict(dispatch, output, comparison ? "sample-comparison-mapping" :
+                                                  "material-storage-sample-mapping",
+                                                  sample->image.image, binding->binding, (int)j);
+@@ -22926,9 +22953,11 @@
+                                                                VK_EXEC_GRAPHICS_INVALIDATED);
+                     break;
+                 }
++                vk_texture_probe_comparison_capture((resource->type & 0x400) != 0);
+                 picked.hold = picked.sample.historical == VK_TEXTURE_REGISTRATION_EXACT
+                     ? vk_texture_history_sample_retain_locked(logical, picked.sample.registration, image->image)
+                     : vk_texture_present_retain_image(image, image->image);
++                vk_texture_probe_comparison_capture(0);
+                 if (!picked.hold) {
+                     if (!required && !picked.sample.canonical && !picked.sample.projected && !picked.sample.historical) continue;
+                     result = compute_sample_selection_failure(dispatch, binding, &picked, status, "sample-hold-missing",

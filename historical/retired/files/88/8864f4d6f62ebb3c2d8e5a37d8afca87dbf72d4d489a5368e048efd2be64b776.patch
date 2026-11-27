@@ -1,0 +1,56 @@
+--- a/tests/mixed_texture_read_check.py
++++ b/tests/mixed_texture_read_check.py
+@@ -56,6 +56,7 @@
+ } RcRegistryNativeImageFailure;
+ typedef struct {RcInterval receiver;RcRegistryNativeImageFailure coverage;} VkTextureAliasFailure;
+ typedef struct {VkImage image;uint64_t addr;} VkTexImage;
++typedef struct {VkBuffer buffer;} VkMemSpan;
+ typedef struct {unsigned unused;} nvn_texdesc;
+ typedef struct {nvn_texdesc d;uint64_t serial; struct {size_t size;} L;} tex_t;
+ typedef struct {struct {VkBufferImageCopy copy;} planes[VK_TEXTURE_ALIAS_MAX_PLANES];uint32_t count;uint64_t bytes;}
+@@ -83,7 +84,8 @@
+     uint64_t key, receiver_logical;
+     RcRegistryPosition read;
+     VkTexImage result;
+-    int registration_only;
++    int registration_only, raw_output;
++    VkMemSpan raw_source;
+     uint64_t predecessor_serial;
+     VkImage predecessor;
+     VkMemoryImageHold *target_hold, *predecessor_hold;
+@@ -100,7 +102,7 @@
+ } VkTextureAliasRead;
+ 
+ static int by_key, alias_fragment_owners, bound_alias_owners;
+-static int locked, registry, stale_provider, diagnostics, offset_drift;
++static int locked, registry, stale_provider, diagnostics, offset_drift, mapping_drift;
+ static unsigned image_copies, buffer_copies, barriers, buffer_borrows, baseline_releases, markers;
+ static const Tex donor={.pub={17,0x2200},.t={.L={4}}};
+ static VkMemoryImageHold image_owner={.live=1};
+@@ -133,6 +135,12 @@
+ }
+ static int image_alias_guest_mapping_current(uint64_t address,uint64_t bytes,const RcInterval *mapping,uint32_t count){
+     return address==0x1100&&bytes==12&&mapping&&count==1&&mapping->mapping==8;
++}
++static uint32_t vk_mem_device_intervals(const VkMemSpan *span,uint64_t address,uint64_t bytes,RcInterval **out){
++    assert(locked&&span->buffer==31&&address==0x1100&&bytes==12);
++    *out=malloc(sizeof **out);assert(*out);
++    **out=(RcInterval){address,8+mapping_drift,{9,80,bytes}};
++    return 1;
+ }
+ static int image_alias_predecessor_matches(const VkTextureAliasRead *alias,const Tex *e){
+     (void)alias;(void)e;assert(0);return 0;
+@@ -243,6 +251,13 @@
+     owner.live=0;
+     assert(!image_alias_read_current_with(&alias,alias.read,scratch,3));
+     owner.live=1;
++    alias.raw_output=1;
++    alias.raw_source=(VkMemSpan){31};
++    alias.receiver=NULL; // A buffer gather must not rediscover a texture receiver.
++    assert(image_alias_read_current_with(&alias,alias.read,scratch,3));
++    mapping_drift=1;
++    assert(!image_alias_read_current_with(&alias,alias.read,scratch,3));
++    mapping_drift=0;
+     diagnostics=1;
+     vk_texture_alias_read_record(&alias,77,8);
+     assert(completion&&barriers==2&&image_copies==1&&buffer_copies==2&&markers==2&&alias.owners==2);

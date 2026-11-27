@@ -1,0 +1,93 @@
+diff --git a/runtime/vk_exec_draw.c b/runtime/vk_exec_draw.c
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -9386,6 +9386,22 @@
+     return graphics_vertices_select(ex, draw, mirror_policy);
+ }
+ 
++typedef struct {
++    RcRegistryPosition attempted;
++    VkExecGpaSampleScope **pending;
++    VkExecGraphicsResult result;
++} GraphicsCompatibilityPool;
++
++static int prepare_draw_phase(VkExec *, int, int32_t, int, int, int, GraphicsCompatibilityPool *);
++
++static int graphics_compat_pool_saturated(const VkExec *ex) {
++    if (!pool_on()) return 0;
++    plat_mutex_lock(&pool_mt);
++    int saturated = PL.nsets && PL.cur_fence == ex->fence && !pool_can_stay(ex) && pool_next_set(ex) < 0;
++    plat_mutex_unlock(&pool_mt);
++    return saturated;
++}
++
+ VkExecGraphicsResult vk_exec_graphics_draw_prepare(VkExec *ex, uint32_t opcode, const void *payload,
+     int ordered, RcRegistryPosition attempted, VkExecGpaSampleScope **pending, VkExecGraphicsDraw **out) {
+     if (pending) *pending = NULL;
+@@ -9426,6 +9442,17 @@
+         // Native compatibility may choose a different pass or shader, but it still uses the original byte input.
+         draw->index_hold = byte_input;
+         draw->compatibility = 1;
++        if (opcode == OP_DRAW_IDX && graphics_compat_pool_saturated(ex)) {
++            // Use the compatibility shader/pipeline selection at the original input position. The actual draw
++            // still records through the ordinary entered phase. Only earlier native work can release a set here.
++            const p_draw_idx *indexed = payload;
++            GraphicsCompatibilityPool preflight = {attempted, pending, VK_EXEC_GRAPHICS_COMPAT};
++            VkExecGraphicsDraw *previous = vk_exec_graphics_draw_enter(draw);
++            prepare_draw_phase(ex, indexed->prim, indexed->count, restart_for(ex, indexed->prim, indexed->itype),
++                               0, 0, &preflight);
++            vk_exec_graphics_draw_enter(previous);
++            result = preflight.result;
++        }
+     }
+     return result;
+ }
+@@ -9530,7 +9557,8 @@
+                                  draw->mesh, 0, draw->direct_mesh, requirement, draw);
+ }
+ 
+-static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh, int direct_mesh) {
++static int prepare_draw_phase(VkExec *ex, int prim, int32_t count, int restart, int mesh, int direct_mesh,
++                              GraphicsCompatibilityPool *preflight) {
+     RWT_CHAIN(work_prepare,RWT_REGION_DRAW_PREPARE);
+     RWT_STAGE(work_target, RWT_STAGE_TARGET);
+     DrawCtx *const cx = ex->dc;
+@@ -9655,10 +9683,26 @@
+     s.y_flip = 1;
+     s.prim_restart = (uint8_t)(restart != 0);
+     if (draw) {
++        if (draw->use.revision && memcmp(&draw->state, &s, sizeof s)) {
++            vk_exec_pool_grant_release(&draw->pool_grant);
++            vk_pipeline_graphics_release(&draw->use);
++        }
+         draw->state = s;
+         VkExecGraphicsResult result = graphics_pipeline_ready(ex, draw, 1);
+         if (result == VK_EXEC_GRAPHICS_READY && !flat_needed)
+-            result = graphics_pool_prepare(ex, draw, 1, 0, (RcRegistryPosition){0}, NULL);
++            result = graphics_pool_prepare(ex, draw, 1, preflight != NULL,
++                                           preflight ? preflight->attempted : (RcRegistryPosition){0},
++                                           preflight ? preflight->pending : NULL);
++        if (preflight) {
++            if (result != VK_EXEC_GRAPHICS_READY) preflight->result = result;
++            else if (draw->pool_grant) {
++                RcRegistryPosition read = vk_exec_resource_position();
++                rt_log("vk: compatibility bindless prefix prepared scene %llu input %llu program %llu kinds %#x",
++                       (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                       (unsigned long long)draw->program_serial, draw->pool_grant->kinds);
++            }
++            return 0;
++        }
+         if (result == VK_EXEC_GRAPHICS_READY) result = graphics_scratch_ready(ex, draw, 1);
+         if (result != VK_EXEC_GRAPHICS_READY) {
+             int ordered_gpa = result == VK_EXEC_GRAPHICS_NEEDS_ORDERED && vk_texture_deferred();
+@@ -9811,6 +9855,10 @@
+         return 0;
+     }
+     return graphics_record_state(ex, &s, p, info, fbl, mesh, 0, direct_mesh, requirement, NULL);
++}
++
++static int prepare_draw_ex(VkExec *ex, int prim, int32_t count, int restart, int mesh, int direct_mesh) {
++    return prepare_draw_phase(ex, prim, count, restart, mesh, direct_mesh, NULL);
+ }
+ 
+ static int prepare_draw(VkExec *ex, int prim, int32_t count, int restart) {

@@ -1,0 +1,34 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4720,7 +4720,30 @@
+ 
+ static void pool_order_renew_installed(RcRegistryPosition read) {
+     const TextureImagePublication *images = pool_member_installed_images();
+-    if (!images || !pool_frontier.count || pool_frontier.deadline[pool_frontier.ids[0]] > read.ordinal) return;
++    if (!images) return;
++    // The installed publication retains each physical member independently. A group whose shortcut missed
++    // ordinary refresh cannot certify their aggregate; return its still-due members to their own proofs.
++    unsigned discarded = 0;
++    while (pool_association_frontier.count) {
++        uint32_t index = pool_association_frontier.ids[0];
++        vk_pool_frontier_remove(&pool_association_frontier, index);
++        const PoolAssociation *group = pool_associations[index];
++        if (!group) continue;
++        if (discarded++ < 9) {
++            const VkSlotGroup *live = vk_texture_group_locked((int)group->group);
++            uint64_t want = (uint64_t)group->registration << 32 | group->agen;
++            uint64_t actual = pool_slot_token((int)group->representative);
++            rt_log("vk: bindless renew installed members at %llu/%llu owner %u representative %u admitted %u/%u "
++                   "scope %llu kinds %#x/%#x generation %llu/%llu incarnation %llu/%llu token %llu/%llu pending %u",
++                   (unsigned long long)read.scene, (unsigned long long)read.ordinal, index + 1, group->representative,
++                   group->active, group->count, (unsigned long long)PL.registration_scope, group->kinds, PL.kinds,
++                   (unsigned long long)group->generation, (unsigned long long)pool_frontier_state.generation,
++                   (unsigned long long)group->incarnation, (unsigned long long)live->incarnation,
++                   (unsigned long long)want, (unsigned long long)actual, group->install_pending);
++        }
++        pool_association_release(index + 1);
++    }
++    if (!pool_frontier.count || pool_frontier.deadline[pool_frontier.ids[0]] > read.ordinal) return;
+     unsigned pending = 0;
+     // This is a second proof pass at the same read, with the installed owner now known. A failed
+     // certificate stays due, and no validation result can enqueue itself into this bounded pass.

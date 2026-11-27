@@ -1,0 +1,13 @@
+# Finite-handle source and pool selection
+
+WIP18 keeps the WIP17 sample rate and output flag. It examines the packed buffer inputs of the selected original pipeline before the named plan can switch pipelines. The outcome answers whether the finite recipes could use those sources at that moment. Late pipeline selection and recorded draw or dispatch issuance have their own fields. A source result can stay valid as evidence about the earlier observation even when the later command changes scope, falls back, or never issues.
+
+The original geometry can be vertex/fragment or native task/mesh/fragment. An unpooled stage does not require a handle recipe. A pooled mesh or task stage remains unsupported. All pooled supported stages still need an exact shader identity, a complete recipe and a valid source lease.
+
+The first failed word's metadata records the descriptor kind, original set and binding, guest slot, backing, producer gate and carrier. It contains no address or word contents. The binding slot is the actual guest slot where it can be determined. Guest slot −2 denotes generated c0. Numeric backing, producer and carrier values are named by the offline scorer.
+
+The planning record includes each attempted call's cell count, full-repair flag, prefix fallback reason where cadence supplied one, pending-resolution time, pool ID and publication revision. Prefix reason zero indicates no recorded reason. The successor record reports the first observed successful named preparation on the same pool at a later ordered position tracked by a single bounded watch. It can disappear when the next sample supersedes it. A matching publication revision identifies a shared authored cut, while the full-repair and cell counts describe what the **baseline** prepared. The successor can fall beyond the movement endpoint, and the watch does not establish that its draw was issued.
+
+Skipping one full repair can leave old journal work for a later ordinary consumer. Compare paired warm runs with identical route and settings before claiming time saved. Measure total named planning plus install time and pending cell work across the whole movement window. Match the sampled full plans to later same-pool consumers and check whether their cell counts and times rise when the earlier repair disappears. Retain the skipped-versus-ordinary outcomes and visual checks in the same comparison. The shadow capture alone measures qualification and baseline work distribution.
+
+`finite-handles/score_shadow.py` reads both recorder versions and separates original source outcomes, late selections, issue receipts and baseline repair observations. `test_shadow_scope.c` exercises the two dominant WIP17 shapes and the denied late transitions.

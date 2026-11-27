@@ -1,0 +1,442 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -893,6 +893,17 @@
+ static int source_observe(Tex *e, const TextureSourceStamp *prior, TextureSourceObservation *out);
+ static void source_commit(Tex *e, const TextureSourceStamp *stamp, int same_contents);
+ static void tex_image_prepare(const Tex *e, uint64_t size);
++
++static _Thread_local struct {
++    int active;
++    int registry_result;
++    const char *reason;
++} graphics_receipt_diag;
++
++static void graphics_receipt_denied(const char *reason) {
++    if (graphics_receipt_diag.active) graphics_receipt_diag.reason = reason;
++}
++
+ static int source_permission_at(Tex *e, RcRegistryPosition position, RcRegistryReadObservation *out);
+ static int source_permission_current(Tex *e);
+ static const RcRegistrySourceAccess *source_access_anchor(const Tex *e) {
+@@ -4454,14 +4465,26 @@
+ static int source_permission_at(Tex *e, RcRegistryPosition position, RcRegistryReadObservation *out) {
+     if (e->source_canonical) {
+         TextureSourceMapping *mapped=e->source_mapping;
+-        if (!mapped || !mem_backing_current(mapped->lease) ||
+-            rc_registry_source_access_read_extents(rc_registry_runtime(),mapped->access,mapped->count,submit_epoch,
+-                                                 position,&e->source_vector_read)!=RC_REGISTRY_OK) return 0;
++        if (!mapped || !mem_backing_current(mapped->lease)) {
++            graphics_receipt_denied(mapped ? "canonical source backing changed" : "canonical source mapping missing");
++            return 0;
++        }
++        RcRegistryResult r = rc_registry_source_access_read_extents(rc_registry_runtime(),mapped->access,mapped->count,
++            submit_epoch,position,&e->source_vector_read);
++        if (r != RC_REGISTRY_OK) {
++            if (graphics_receipt_diag.active) graphics_receipt_diag.registry_result = r;
++            graphics_receipt_denied("canonical vector permission");
++            return 0;
++        }
+         if (out) *out=e->source_vector_read;
+         return 1;
+     }
+-    return rc_registry_source_access_read(rc_registry_runtime(), &e->source_access, submit_epoch,
+-                                          position, out) == RC_REGISTRY_OK;
++    RcRegistryResult r = rc_registry_source_access_read(rc_registry_runtime(), &e->source_access, submit_epoch, position, out);
++    if (r != RC_REGISTRY_OK) {
++        if (graphics_receipt_diag.active) graphics_receipt_diag.registry_result = r;
++        graphics_receipt_denied("ordinary scalar permission");
++    }
++    return r == RC_REGISTRY_OK;
+ }
+ static int source_permission_current(Tex *e) {
+     if (e->source_canonical) {
+@@ -7462,19 +7485,19 @@
+ }
+ static int source_binding_current(Tex *e) {
+     RcRegistryPosition position = vk_exec_resource_position();
+-    if (!source_binding_ordered(e)) { ordinary_path.unordered++; return 0; }
+-    if (!rc_registry_position_valid(position)) { ordinary_path.position++; return 0; }
+-    if (!texture_source_stamp_valid(&e->source_stamp)) { ordinary_path.stamp++; return 0; }
+-    if (!source_effects_read_allowed(e)) { ordinary_path.feedback++; return 0; }
++    if (!source_binding_ordered(e)) { ordinary_path.unordered++; graphics_receipt_denied("ordinary_path:unordered"); return 0; }
++    if (!rc_registry_position_valid(position)) { ordinary_path.position++; graphics_receipt_denied("ordinary_path:position"); return 0; }
++    if (!texture_source_stamp_valid(&e->source_stamp)) { ordinary_path.stamp++; graphics_receipt_denied("ordinary_path:stamp"); return 0; }
++    if (!source_effects_read_allowed(e)) { ordinary_path.feedback++; graphics_receipt_denied("ordinary_path:feedback"); return 0; }
+     if (e->material && (!e->material->ready || e->material->resident.image != e->pub.image ||
+         (rc_input_exact(&e->material->input) && e->material_version.id &&
+-        !rc_input_equal(&e->material_version.input, &e->material->input)))) { ordinary_path.material++; return 0; }
++        !rc_input_equal(&e->material_version.input, &e->material->input)))) { ordinary_path.material++; graphics_receipt_denied("ordinary_path:material"); return 0; }
+     int needs_version = e->material && rc_input_exact(&e->material->input) && !e->material_version.id;
+     TextureBindingProof key = source_binding_proof(e, position, 1);
+     if (!needs_version && e->checked == submit_epoch && key.scope == submit_epoch && source_binding_proof_same(&key, &e->binding_proof) &&
+         source_binding_proof_stable(&key)) return 1;
+-    if (!mem_mapping_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.mapping)) { ordinary_path.mapping++; return 0; }
+-    if (!mem_protection_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.protection)) { ordinary_path.protection++; return 0; }
++    if (!mem_mapping_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.mapping)) { ordinary_path.mapping++; graphics_receipt_denied("ordinary_path:mapping"); return 0; }
++    if (!mem_protection_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.protection)) { ordinary_path.protection++; graphics_receipt_denied("ordinary_path:protection"); return 0; }
+     RcRegistryReadObservation prior = source_latest_read(e);
+     if (!source_permission_at(e, position, NULL)) {
+         if (prior.scope != submit_epoch) ordinary_path.scope++;
+@@ -7482,12 +7505,12 @@
+         else ordinary_path.registry++;
+         return 0;
+     }
+-    if (!source_binding_proof_stable(&key)) { ordinary_path.race++; return 0; }
++    if (!source_binding_proof_stable(&key)) { ordinary_path.race++; graphics_receipt_denied("ordinary_path:race"); return 0; }
+     // Carry the dependency owner's already-observed CPU freshness into this binding. Dirty, unobserved,
+     // remapped or untracked sources still require actual preparation; a new submit alone does not.
+     if (e->checked != submit_epoch) {
+-        if (!pool_deps_certificate(e)) { ordinary_path.unchecked++; return 0; }
+-        if (!source_binding_proof_stable(&key)) { ordinary_path.race++; return 0; }
++        if (!pool_deps_certificate(e)) { ordinary_path.unchecked++; graphics_receipt_denied("ordinary_path:unchecked"); return 0; }
++        if (!source_binding_proof_stable(&key)) { ordinary_path.race++; graphics_receipt_denied("ordinary_path:race"); return 0; }
+         e->checked = submit_epoch;
+         e->checked_authority = rc_registry_authority_epoch(rc_registry_runtime());
+     }
+@@ -7495,10 +7518,10 @@
+         // Positionless preparation may install exact owned bytes before an ordered consumer exists. Acquire
+         // that consumer's version from the already validated material instead of resolving/uploading it again.
+         content_version(e, e->material);
+-        if (!e->material_version.id) { ordinary_path.material++; return 0; }
++        if (!e->material_version.id) { ordinary_path.material++; graphics_receipt_denied("ordinary_path:material"); return 0; }
+     }
+     TextureBindingProof renewed = source_binding_proof(e, position, 1);
+-    if (!source_binding_proof_stable(&key)) { ordinary_path.race++; return 0; }
++    if (!source_binding_proof_stable(&key)) { ordinary_path.race++; graphics_receipt_denied("ordinary_path:race"); return 0; }
+     e->binding_proof = renewed;
+     return 1;
+ }
+@@ -7506,21 +7529,21 @@
+ static int source_binding_compat_receipt(Tex *e, RcRegistryPosition *next_read) {
+     compatibility_path.uses++;
+     const RcRegistryBindingObservation *o = &e->compatibility_receipt.observation;
+-    if (!o->handle.id) { compatibility_path.use_empty++; return 0; }
++    if (!o->handle.id) { compatibility_path.use_empty++; graphics_receipt_denied("compatibility_path:use_empty"); return 0; }
+     RcRegistryPosition position = vk_exec_resource_position();
+-    if (!rc_registry_position_valid(position)) { compatibility_path.use_position++; return 0; }
++    if (!rc_registry_position_valid(position)) { compatibility_path.use_position++; graphics_receipt_denied("compatibility_path:use_position"); return 0; }
+     // The receipt's scope proves actual preparation in this submit. A notification-ring overflow may clear the
+     // unrelated legacy checked field; overlapping changes still invalidate the receipt's own registry revision.
+     if (!e->uploaded || e->up_retry || e->compatibility_image != e->pub.image ||
+         e->compatibility_wgen != e->wgen || e->compatibility_writes != e->wt_n) {
+-        compatibility_path.use_identity++; return 0;
++        compatibility_path.use_identity++; graphics_receipt_denied("compatibility_path:use_identity"); return 0;
+     }
+     if (o->image_binding.image && (o->image_binding.image != (uint64_t)(uintptr_t)e->pub.image ||
+         o->image_binding.hold.id != e->image_authority.id ||
+         o->image_binding.hold.index != e->image_authority.index)) {
+-        compatibility_path.use_identity++; return 0;
+-    }
+-    if (!vk_exec_effects_read_allowed(e->pub.addr, e->t.L.size)) { compatibility_path.use_feedback++; return 0; }
++        compatibility_path.use_identity++; graphics_receipt_denied("compatibility_path:use_identity"); return 0;
++    }
++    if (!vk_exec_effects_read_allowed(e->pub.addr, e->t.L.size)) { compatibility_path.use_feedback++; graphics_receipt_denied("compatibility_path:use_feedback"); return 0; }
+     TextureBindingProof key = source_binding_proof(e, position, 2);
+     if (key.scope == submit_epoch && source_binding_proof_same(&key, &e->binding_proof) &&
+         source_binding_proof_stable(&key)) {
+@@ -7529,29 +7552,29 @@
+         return 1;
+     }
+     if (!mem_mapping_range_unchanged(e->pub.addr, e->t.L.size, e->compatibility_mapping)) {
+-        compatibility_path.use_mapping++; return 0;
++        compatibility_path.use_mapping++; graphics_receipt_denied("compatibility_path:use_mapping"); return 0;
+     }
+     if (!mem_protection_range_unchanged(e->pub.addr, e->t.L.size, e->compatibility_protection)) {
+-        compatibility_path.use_protection++; return 0;
+-    }
+-    if (o->scope != submit_epoch) { compatibility_path.use_epoch++; return 0; }
+-    if (position.scene != o->position.scene) { compatibility_path.use_scope++; return 0; }
+-    if (rc_registry_position_compare(position, o->position) < 0) { compatibility_path.use_backwards++; return 0; }
++        compatibility_path.use_protection++; graphics_receipt_denied("compatibility_path:use_protection"); return 0;
++    }
++    if (o->scope != submit_epoch) { compatibility_path.use_epoch++; graphics_receipt_denied("compatibility_path:use_epoch"); return 0; }
++    if (position.scene != o->position.scene) { compatibility_path.use_scope++; graphics_receipt_denied("compatibility_path:use_scope"); return 0; }
++    if (rc_registry_position_compare(position, o->position) < 0) { compatibility_path.use_backwards++; graphics_receipt_denied("compatibility_path:use_backwards"); return 0; }
+     RcRegistryPosition sealed = rc_registry_sealed_deadline(o->sealed_through);
+     int renew = rc_registry_position_valid(sealed) && rc_registry_position_compare(position, sealed) >= 0 &&
+         !rc_registry_position_compare(o->next_read, sealed);
+     if (!renew && rc_registry_position_valid(o->next_read) && rc_registry_position_compare(position, o->next_read) >= 0) {
+-        compatibility_path.use_edge++; return 0;
++        compatibility_path.use_edge++; graphics_receipt_denied("compatibility_path:use_edge"); return 0;
+     }
+     RcRegistryBindingReceipt fresh;
+     RcRegistryResult result = renew ?
+         rc_registry_binding_renew(rc_registry_runtime(), &e->compatibility_receipt, submit_epoch, position, &fresh) :
+         rc_registry_binding_revalidate(rc_registry_runtime(), &e->compatibility_receipt, submit_epoch, position, &fresh);
+-    if (result != RC_REGISTRY_OK) { compatibility_path.use_registry++; return 0; }
+-    if (!source_binding_proof_stable(&key)) { compatibility_path.use_registry++; return 0; }
++    if (result != RC_REGISTRY_OK) { if (graphics_receipt_diag.active) graphics_receipt_diag.registry_result = result; compatibility_path.use_registry++; graphics_receipt_denied("compatibility_path:use_registry"); return 0; }
++    if (!source_binding_proof_stable(&key)) { compatibility_path.use_registry++; graphics_receipt_denied("compatibility_path:use_registry"); return 0; }
+     e->compatibility_receipt = fresh;
+     TextureBindingProof renewed = source_binding_proof(e, position, 2);
+-    if (!source_binding_proof_stable(&key)) { compatibility_path.use_registry++; return 0; }
++    if (!source_binding_proof_stable(&key)) { compatibility_path.use_registry++; graphics_receipt_denied("compatibility_path:use_registry"); return 0; }
+     e->binding_proof = renewed;
+     if (next_read) *next_read = fresh.observation.next_read;
+     compatibility_path.use_ready++;
+@@ -7563,11 +7586,11 @@
+     RcRegistryPosition edge = source_latest_read(e).next_write;
+     // An aggregate ends before the next producer's read phase, where writable view checks run.
+     if (rc_registry_position_valid(edge)) {
+-        if (edge.ordinal <= 1) { binding_path.ordinary_refused++; return 0; }
++        if (edge.ordinal <= 1) { binding_path.ordinary_refused++; graphics_receipt_denied("ordinary next-write ordinal"); return 0; }
+         edge.ordinal--;
+     }
+     RcRegistryPosition sealed = rc_registry_sealed_deadline(source_latest_read(e).sealed_through);
+-    if (!rc_registry_position_valid(sealed)) { binding_path.ordinary_refused++; return 0; }
++    if (!rc_registry_position_valid(sealed)) { binding_path.ordinary_refused++; graphics_receipt_denied("ordinary sealed deadline"); return 0; }
+     if (!rc_registry_position_valid(edge) || rc_registry_position_compare(sealed, edge) < 0) edge = sealed;
+     if (next_write) *next_write = edge;
+     binding_path.ordinary++;
+@@ -7585,12 +7608,12 @@
+     if (next_write) *next_write = (RcRegistryPosition){0};
+     if (id < 0 || id >= ntslots || !tslots[id].used) {
+         if (expected == VK_NULL_HANDLE) { binding_path.absent++; return 1; }
+-        binding_path.invalid_slot++; return 0;
++        binding_path.invalid_slot++; graphics_receipt_denied("binding_path:invalid_slot"); return 0;
+     }
+     const TexSlot *s = &tslots[id];
+     // A retained raw image is insufficient identity: aliases may share it while their current sources differ.
+     Tex *e = texture_binding_entry(s, id);
+-    if (!e) { binding_path.stale_slot++; return 0; }
++    if (!e) { binding_path.stale_slot++; graphics_receipt_denied("binding_path:stale_slot"); return 0; }
+     if (expected && expected != e->pub.image && !e->pub.gone) {
+         RcRegistryPosition position = vk_exec_resource_position();
+         for (const TextureFlat3D *copy = e->flat3d; copy; copy = copy->next) {
+@@ -7601,7 +7624,7 @@
+             uint32_t layer = has_view && view.set_layers ? view.min_layer : 0;
+             if (copy->layer != layer) continue;
+             int ordered = e->pub.gpu_owned || e->content_revision || e->material_writable || !from_storage(e);
+-            if (ordered && position.ordinal == UINT64_MAX) { binding_path.not_ready++; return 0; }
++            if (ordered && position.ordinal == UINT64_MAX) { binding_path.not_ready++; graphics_receipt_denied("binding_path:not_ready"); return 0; }
+             RcRegistryPosition edge = {0};
+             // The underlying source receipt records this query's single outcome.
+             binding_path.calls--;
+@@ -7615,30 +7638,30 @@
+             return VK_TEXTURE_BINDING_SOURCE | (proof & VK_TEXTURE_BINDING_LEGACY);
+         }
+     }
+-    if (!expected || e->pub.image != expected || e->pub.gone) { binding_path.image_mismatch++; return 0; }
++    if (!expected || e->pub.image != expected || e->pub.gone) { binding_path.image_mismatch++; graphics_receipt_denied("binding_path:image_mismatch"); return 0; }
+     if (s->finalized && e->released) { // Exact captured contents do not require a current guest source.
+         binding_path.finalized++; return 1;
+     }
+-    if (e->retiring || e->up_retry) { binding_path.not_ready++; return 0; }
++    if (e->retiring || e->up_retry) { binding_path.not_ready++; graphics_receipt_denied("binding_path:not_ready"); return 0; }
+     int direct = !from_storage(e) || e->pub.gpu_owned;
+     // slot_resolve may retain a released GPU-only slot's own image. The current bucket generation proves this
+     // association was selected after release; a CPU slot still requires its finalized exact-content path above.
+     if (e->released && (tex_mirrored(&s->t) || e->superseded || !direct)) {
+-        binding_path.not_ready++; return 0;
++        binding_path.not_ready++; graphics_receipt_denied("binding_path:not_ready"); return 0;
+     }
+     // Direct/bound and GPU-authored images have no guest-to-image upload to certify. Their contents follow the
+     // existing GPU command/barrier path; requiring a CPU-source receipt here would retry a nonexistent operation.
+     if (direct) { binding_path.direct_gpu++; return 1; }
+-    if (!e->uploaded) { binding_path.not_ready++; return 0; }
++    if (!e->uploaded) { binding_path.not_ready++; graphics_receipt_denied("binding_path:not_ready"); return 0; }
+     if (source_binding_ordered(e)) return source_binding_receipt(e, next_write);
+-    if (e->source_canonical) return 0;
++    if (e->source_canonical) { graphics_receipt_denied("canonical source cannot borrow compatibility proof"); return 0; }
+     if (source_binding_compat_receipt(e, next_write)) { binding_path.compatibility++; return VK_TEXTURE_BINDING_SOURCE; }
+     // Failed/unsupported interval preparation retains only its exact operation, never an unchecked epoch-wide hit.
+     RcRegistryPosition now = vk_exec_resource_position();
+     uint64_t authority = rc_registry_authority_epoch(rc_registry_runtime());
+     if (e->checked != submit_epoch || !authority || e->checked_authority != authority ||
+         !rc_registry_position_valid(now) || rc_registry_position_compare(now, e->compatibility_position)) {
+-        binding_path.compatibility_refused++; return 0;
++        binding_path.compatibility_refused++; graphics_receipt_denied("binding_path:compatibility_refused"); return 0;
+     }
+     if (next_write && rc_registry_position_valid(now))
+         *next_write = (RcRegistryPosition){now.scene, now.ordinal + 1};
+@@ -7650,27 +7673,41 @@
+ }
+ 
+ static const TexSlot *texture_read_key_slot(VkTextureReadKey key) {
+-    if (!key.registration || key.native_slot < 0 || key.native_slot >= ntslots) return NULL;
+-    const TexSlot *slot = &tslots[key.native_slot];
+-    return slot->used && slot->pool_owner == vk_exec_texture_pool() && slot->registration &&
+-        slot->registration->handle.id == key.registration &&
+-        slot->registration->publication <= vk_texture_registration_publication() ? slot : NULL;
++    const TexSlot *slot = key.native_slot >= 0 && key.native_slot < ntslots ? &tslots[key.native_slot] : NULL;
++    const char *invalid = !key.registration ? "registration missing" :
++        !slot ? "native slot out of range" : !slot->used ? "native slot unused" :
++        slot->pool_owner != vk_exec_texture_pool() ? "texture pool changed" :
++        !slot->registration ? "native registration missing" :
++        slot->registration->handle.id != key.registration ? "registration identity changed" :
++        slot->registration->publication > vk_texture_registration_publication() ? "registration outside publication scope" : NULL;
++    if (invalid) { graphics_receipt_denied(invalid); return NULL; }
++    return slot;
+ }
+ 
+ static Tex *texture_read_key_source(const TexSlot *slot, VkImage expected) {
+     Tex *e = texture_registration_source(slot);
+-    if (!e || !expected || e->pub.image != expected || !source_private_sample(e) || !e->source_canonical ||
+-        e->t.serial != slot->registration->descriptor.serial || e->released || e->retiring ||
+-        e->up_retry || !e->uploaded) return NULL;
++    const char *invalid = !e ? "canonical source missing" : !expected ? "expected image missing" :
++        e->pub.image != expected ? "canonical image changed" :
++        !source_private_sample(e) ? "canonical source not private" :
++        !e->source_canonical ? "source lost canonical classification" :
++        e->t.serial != slot->registration->descriptor.serial ? "canonical source serial changed" :
++        e->released ? "canonical source released" : e->retiring ? "canonical source retiring" :
++        e->up_retry ? "canonical upload retry" : !e->uploaded ? "canonical image not uploaded" : NULL;
++    if (invalid) { graphics_receipt_denied(invalid); return NULL; }
+     return e;
+ }
+ 
+ static int texture_read_key_compatibility(const TexSlot *slot, int native_slot) {
+     const Tex *e = texture_binding_entry(slot, native_slot);
+-    return e && e->t.serial == slot->registration->descriptor.serial;
+-}
+-
+-int vk_texture_resolved_receipt_locked(VkTextureReadKey key, VkImage expected, RcRegistryPosition *next_write) {
++    if (!e) { graphics_receipt_denied("compatibility association missing"); return 0; }
++    if (e->t.serial != slot->registration->descriptor.serial) {
++        graphics_receipt_denied("compatibility owner serial differs");
++        return 0;
++    }
++    return 1;
++}
++
++static int texture_resolved_receipt_impl(VkTextureReadKey key, VkImage expected, RcRegistryPosition *next_write) {
+     const TexSlot *slot = texture_read_key_slot(key);
+     if (!slot) return 0;
+     if (!key.canonical)
+@@ -7682,6 +7719,120 @@
+     if (next_write) *next_write = (RcRegistryPosition){0};
+     return source_binding_receipt(e, next_write);
+ }
++
++typedef struct {
++    RcRegistryPosition position;
++    uint64_t authority, registration, serial, scope;
++    VkImage image;
++    RcRegistryReadObservation read;
++    RcRegistryBindingObservation compatibility;
++    TextureBindingProof proof;
++    unsigned checked, upload;
++    const char *phase;
++    int canonical, native;
++} GraphicsReceiptSnapshot;
++
++enum { GRAPHICS_RECEIPT_DIAG_HISTORY = 512 };
++static GraphicsReceiptSnapshot graphics_selection_diag[GRAPHICS_RECEIPT_DIAG_HISTORY];
++static GraphicsReceiptSnapshot graphics_success_diag[GRAPHICS_RECEIPT_DIAG_HISTORY];
++static unsigned graphics_failure_diag[GRAPHICS_RECEIPT_DIAG_HISTORY];
++
++static int graphics_receipt_watch(int native) {
++    return native < 0 ? -1 : native % GRAPHICS_RECEIPT_DIAG_HISTORY;
++}
++
++static GraphicsReceiptSnapshot graphics_receipt_snapshot(const Tex *source, int native, uint64_t registration,
++                                                         int canonical, VkImage image, const char *phase) {
++    GraphicsReceiptSnapshot s = {.position = vk_exec_resource_position(),
++        .authority = rc_registry_authority_epoch(rc_registry_runtime()), .registration = registration,
++        .image = image, .scope = submit_epoch, .phase = phase, .canonical = canonical, .native = native};
++    if (source) {
++        s.serial = source->t.serial;
++        s.checked = source->checked;
++        s.upload = source->uploaded;
++        s.read = source_latest_read(source);
++        s.compatibility = source->compatibility_receipt.observation;
++        s.proof = source->binding_proof;
++    }
++    return s;
++}
++
++static void graphics_receipt_selected(int native, const VkTextureSample *sample, const char *phase) {
++    int watch = graphics_receipt_watch(native);
++    if (watch < 0 || !sample->image || sample->historical || native >= ntslots) return;
++    const TexSlot *slot = &tslots[native];
++    const Tex *source = sample->canonical ? texture_registration_source(slot) : texture_binding_entry(slot, native);
++    graphics_selection_diag[watch] = graphics_receipt_snapshot(source, native,
++        slot->registration ? slot->registration->handle.id : 0, sample->canonical, sample->image->image, phase);
++}
++
++#define DIAG_U64(value) ((unsigned long long)(value))
++#define DIAG_POSITION(value) DIAG_U64((value).scene), DIAG_U64((value).ordinal)
++#define DIAG_IMAGE(value) DIAG_U64((uintptr_t)(value))
++
++static void graphics_receipt_print(const GraphicsReceiptSnapshot *s) {
++    rt_log("vk: graphics source proof %s at %llu/%llu reg %llu canonical %d image %#llx serial %llu "
++           "submit/checked %llu/%u upload %u global authority %llu, read id %llu rev %llu content %llu topology %llu "
++           "scope %llu guard %llu origin %llu/%llu edge %llu/%llu seal %llu/%llu",
++           s->phase ? s->phase : "none", DIAG_POSITION(s->position), DIAG_U64(s->registration), s->canonical,
++           DIAG_IMAGE(s->image), DIAG_U64(s->serial), DIAG_U64(s->scope), s->checked, s->upload, DIAG_U64(s->authority),
++           DIAG_U64(s->read.handle.id), DIAG_U64(s->read.revision), DIAG_U64(s->read.content_revision),
++           DIAG_U64(s->read.topology_revision), DIAG_U64(s->read.scope), DIAG_U64(s->read.guard),
++           DIAG_POSITION(s->read.position), DIAG_POSITION(s->read.next_write), DIAG_POSITION(s->read.sealed_through));
++    rt_log("vk: graphics source proof %s compatibility id %llu rev %llu scope %llu guard %llu topology %llu "
++           "origin %llu/%llu edge %llu/%llu seal %llu/%llu producer %llu/%llu image %#llx "
++           "cached proof kind %u authority %llu scope %llu pos %llu/%llu map %llu protect %llu",
++           s->phase ? s->phase : "none", DIAG_U64(s->compatibility.handle.id), DIAG_U64(s->compatibility.revision),
++           DIAG_U64(s->compatibility.scope), DIAG_U64(s->compatibility.guard), DIAG_U64(s->compatibility.topology_revision),
++           DIAG_POSITION(s->compatibility.position), DIAG_POSITION(s->compatibility.next_read),
++           DIAG_POSITION(s->compatibility.sealed_through), DIAG_POSITION(s->compatibility.next_producer),
++           DIAG_U64(s->compatibility.image_binding.image), (unsigned)s->proof.kind, DIAG_U64(s->proof.authority),
++           DIAG_U64(s->proof.scope), DIAG_POSITION(s->proof.position), DIAG_U64(s->proof.mapping), DIAG_U64(s->proof.protection));
++}
++
++int vk_texture_resolved_receipt_locked(VkTextureReadKey key, VkImage expected, RcRegistryPosition *next_write) {
++    int watch = graphics_receipt_watch(key.native_slot);
++    if (watch < 0) return texture_resolved_receipt_impl(key, expected, next_write);
++    const TexSlot *slot = key.native_slot < ntslots ? &tslots[key.native_slot] : NULL;
++    const TextureRegistration *registration = slot ? slot->registration : NULL;
++    const Tex *owner = slot ? key.canonical ? texture_registration_source(slot) :
++        texture_binding_entry(slot, key.native_slot) : NULL;
++    GraphicsReceiptSnapshot before = graphics_receipt_snapshot(owner, key.native_slot,
++        registration ? registration->handle.id : 0, key.canonical, owner ? owner->pub.image : VK_NULL_HANDLE, "before-use");
++    graphics_receipt_diag.active = 1;
++    graphics_receipt_diag.reason = NULL;
++    graphics_receipt_diag.registry_result = -1;
++    int result = texture_resolved_receipt_impl(key, expected, next_write);
++    graphics_receipt_diag.active = 0;
++    GraphicsReceiptSnapshot after = graphics_receipt_snapshot(owner, key.native_slot,
++        registration ? registration->handle.id : 0, key.canonical, owner ? owner->pub.image : VK_NULL_HANDLE,
++        result ? "finite-receipt" : "after-use");
++    const GraphicsReceiptSnapshot *selected = &graphics_selection_diag[watch];
++    const GraphicsReceiptSnapshot *prior = &graphics_success_diag[watch];
++    int matched_selection = selected->phase && selected->native == key.native_slot &&
++        selected->registration == key.registration && selected->image == expected &&
++        !rc_registry_position_compare(selected->position, before.position);
++    int matched_prior = prior->phase && prior->native == key.native_slot &&
++        prior->registration == key.registration && prior->image == expected &&
++        !rc_registry_position_compare(prior->position, before.position);
++    if (result) graphics_success_diag[watch] = after;
++    else if ((matched_selection || matched_prior) && graphics_failure_diag[watch]++ < 16) {
++        rt_log("vk: graphics source receipt rejected native %d reg %llu canonical %d expected %#llx actual %#llx "
++               "descriptor serial %llu owner serial %llu, used %d pool %llu/%llu publication %llu/%llu "
++               "reason %s registry result %d",
++               key.native_slot, DIAG_U64(key.registration), key.canonical, DIAG_IMAGE(expected), DIAG_IMAGE(after.image),
++               DIAG_U64(registration ? registration->descriptor.serial : 0), DIAG_U64(after.serial),
++               slot ? slot->used : 0, DIAG_U64(slot ? slot->pool_owner : 0), DIAG_U64(vk_exec_texture_pool()),
++               DIAG_U64(registration ? registration->publication : 0), DIAG_U64(vk_texture_registration_publication()),
++               graphics_receipt_diag.reason ? graphics_receipt_diag.reason : "unclassified", graphics_receipt_diag.registry_result);
++        if (matched_selection) graphics_receipt_print(selected);
++        if (matched_prior) graphics_receipt_print(prior);
++        graphics_receipt_print(&before);
++        graphics_receipt_print(&after);
++    }
++    return result;
++}
++
+ 
+ static uint64_t texture_slot_registration(int native) {
+     const TextureRegistration *record = tslots[native].registration;
+@@ -7828,6 +7979,7 @@
+     } else if (!source_binding_compat_current(e))
+         return VK_TEXTURE_SAMPLE_PREPARE;
+     sample_result(s, e, out);
++    graphics_receipt_selected(id, out, "warm-query-ready");
+     resource_path.ready++;
+     return VK_TEXTURE_SAMPLE_READY;
+ }
+@@ -7982,6 +8134,7 @@
+     }
+     if (result == VK_TEXTURE_SAMPLE_READY) out->registration = texture_slot_registration(native);
+     out->native_slot = native;
++    if (result == VK_TEXTURE_SAMPLE_READY) graphics_receipt_selected(native, out, "ordered-resolve-ready");
+     return result;
+ }
+ 

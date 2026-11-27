@@ -1,0 +1,153 @@
+--- a/runtime/texture_resource.h
++++ b/runtime/texture_resource.h
+@@ -131,8 +131,8 @@
+     VkTextureReadKey receiver, VkImage expected, const VkTexImage **source, view_t *, int *has_view,
+     RcRegistryPosition *next_read);
+ // Live GPU-native producer. Its actual writer must precede the read, and its published pool view must still match.
+-int vk_texture_pool_current_view_locked(int logical, VkImage expected, const VkTexImage **image,
+-                                        view_t *view, int *has_view);
++int vk_texture_pool_current_view_locked(const TextureImagePublication *set, uint32_t descriptor,
++    int logical, VkImage expected, VkTexImage *image, view_t *view, int *has_view);
+ int vk_texture_pool_gpu_sample_locked(int logical, VkImage expected, VkTextureSample *);
+ int vk_texture_pool_gpu_hold_locked(TextureImagePublication *, uint32_t descriptor, const VkTextureSample *);
+ int vk_texture_pool_gpu_layout_current(const TextureImagePublication *, const VkImage *feedback, uint32_t count);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4599,7 +4599,7 @@
+     int *unres, nunres, cunres;        // those slots (some may have left: unres_on clear, dropped by the next walk)
+     uint32_t *ent;                     // [id]: the entry its last fill resolved to, held there (pool_hold); 0: none
+     uint64_t dirty_pos;                // vk_texture_dirty_slots_locked position (0: the next sync walks every slot)
+-    int ready, uab, sealed, partially_bound;            // sealed: a part of the current submission already reads sets[cur]
++    int ready, uab, sealed, partially_bound, finite_reconcile;            // sealed: a part of the current submission already reads sets[cur]
+     uint32_t kinds, gen, epoch, sgen;
+     int retry;                         // the last sync left slots to the creation budget
+     uint64_t frame, frame_ns;          // the frame of the last sync, and the sync time spent in it (pool_create_ns)
+@@ -5423,7 +5423,8 @@
+     uint64_t legacy=rc_registry_authority_epoch(rc_registry_runtime());
+     uint64_t mapping=mem_mapping_serial(),protection=mem_protection_serial();
+     uint32_t slots=vk_texture_slots_gen(),epoch=vk_texture_epoch(),samplers=vk_sampler_gen();
+-    int valid=!PL.set_registration_gone[PL.cur] && position.scene && authority && mapping && protection &&
++    int valid=!PL.finite_reconcile && !PL.set_registration_gone[PL.cur] && position.scene &&
++        authority && mapping && protection &&
+         rc_registry_position_open(rc_registry_runtime(),position);
+     RWT_REGION_CALL(RWT_REGION_TEXTURE_LOCK, vk_texture_lock());
+     int count=pool_visible_slots();
+@@ -6147,7 +6148,8 @@
+     if (pool_on()) {
+         int lk = vk_exec_shared();   // earlier groups may still record (NX2NAVI_REPLAY_PIPE)
+         if (lk) RWT_REGION_CALL(RWT_REGION_POOL_LOCK, plat_mutex_lock(&pool_mt));
+-        if (PL.cur_fence == ex->fence && !PL.sealed) {   // existing work only; no speculative first-set creation
++        if (PL.cur_fence == ex->fence && !PL.sealed && !PL.finite_reconcile) {
++            // Existing aggregate work only; finite publications carry their own actual member grants.
+             if (!lk && pool_group_set_current(ex->fence)) {
+                 DrawCtx *cx = ex->dc ? ex->dc : dc;
+                 cx->pool_stats.group_current++;
+@@ -6566,10 +6568,32 @@
+     vk_texture_create_budget_locked(-1);
+ }
+ 
++static void pool_sync_selected_entries(VkExec *ex, const VkExecPoolIndices *indices, uint32_t used, int count,
++                                       int spent) {
++    vk_texture_create_budget_locked(spent ? 0 : pool_create_budget());
++    for (uint32_t i = 0; i < indices->count; ++i) {
++        uint32_t id = indices->entries[i].slot, kinds = indices->entries[i].kinds & used;
++        if (id >= VK_POOL_TEX || !kinds) continue;
++        uint64_t token = id < (uint32_t)count ? pool_slot_token((int)id) : 0;
++        if (!PL.wanted_reconcile && token && pool_keep_selected(id, kinds)) continue;
++        if (pool_refill(ex, id, kinds, token, spent)) PL.tok[id] = token;
++    }
++    vk_texture_create_budget_locked(-1);
++    // The physical set may still hold old unselected members. Until the next whole-kind consumer
++    // performs its own actual update, no aggregate order or ready-group publication may use the set.
++    PL.finite_reconcile = 1;
++    PL.wanted_reconcile = 0;
++}
++
+ static void pool_sync_entries(VkExec *ex) {
+     RWT_REGION(work_entries, RWT_REGION_POOL_ENTRIES);
+     if((rt_trace&RT_TRACE_PERF) && !++pool_diag_sync) {
+         memset(pool_diag_groups,0,sizeof pool_diag_groups);pool_diag_sync=1;
++    }
++    const VkExecPoolIndices *indices = graphics_pool_restore ? graphics_pool_restore->indices : NULL;
++    if (!indices && PL.finite_reconcile) {
++        PL.wanted_reconcile = 1;
++        PL.finite_reconcile = 0;
+     }
+     uint32_t used = __atomic_load_n(&vk_pool_kinds_used, __ATOMIC_RELAXED);
+     uint32_t gen = vk_texture_slots_gen(), ep = vk_texture_epoch(), sg = vk_sampler_gen();
+@@ -6597,6 +6621,10 @@
+         pool_flush();
+         PL.all = 0;
+         PL.ready = 1, PL.sgen = 0;
++    }
++    if (indices) {
++        pool_sync_selected_entries(ex, indices, used, n, spent);
++        goto update_samplers;
+     }
+     pool_refresh_registration(ex, used, n, spent);
+     int retry = 0;   // slots whose texture the creation budget left: filled again by the next sync
+@@ -6741,6 +6769,7 @@
+         rt_log("vk: texture pool: an area load of about %llu textures was made in %llu frames (NX2NAVI_POOL_LOAD_BACKLOG)",
+                (unsigned long long)pool_load_made, (unsigned long long)(PL.frame - pool_load_frame0 + 1));
+     }
++update_samplers:
+     if (sg != PL.sgen) {
+         int ns = vk_sampler_slot_count_locked();
+         for (int id = 0; id < VK_POOL_SAMP; id++) {
+@@ -10521,16 +10550,15 @@
+             if (!vk_texture_publication_contains_image_locked(images,at,image)) return POOL_EXACT_OWNER;
+             continue;
+         }
+-        if (address_advanced) {
+-            // Image materialization can advance the address bucket after the table selected its token.
+-            // Recheck the receiver's real registered interpretation; never update the old table's token
+-            // or authorize another kind through this operation-scoped proof.
+-            const VkTexImage *source;
++        if (address_advanced || PL.finite_reconcile) {
++            // A prior finite update may have kept an unselected view. Verify the current receiver's
++            // actual typed interpretation before using it, even if another kind advanced the slot token.
++            VkTexImage source;
+             view_t view;
+             int has_view;
+             ViewKey key;
+-            if (!vk_texture_pool_current_view_locked((int)id, image, &source, &view, &has_view) ||
+-                !texture_view_key(source, &view, has_view, pool_kind_type(k), 0, &key) ||
++            if (!vk_texture_pool_current_view_locked(images, at, (int)id, image, &source, &view, &has_view) ||
++                !texture_view_key(&source, &view, has_view, pool_kind_type(k), 0, &key) ||
+                 (VkImageView)nvn_hm_get(&view_of, &key) != PL.view[at]) return POOL_EXACT_TOKEN;
+         }
+         RcRegistryPosition edge={0};
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8481,17 +8481,27 @@
+     return 1;
+ }
+ 
+-int vk_texture_pool_current_view_locked(int logical, VkImage expected, const VkTexImage **image,
+-                                        view_t *view, int *has_view) {
++int vk_texture_pool_current_view_locked(const TextureImagePublication *set, uint32_t descriptor,
++    int logical, VkImage expected, VkTexImage *image, view_t *view, int *has_view) {
+     const TextureRegistration *history;
+     int native;
+     if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT || native < 0)
+         return 0;
+     const TexSlot *slot = &tslots[native];
+     const Tex *entry = texture_binding_entry(slot, native);
+-    if (!slot->registration || slot->finalized || !entry || entry->pub.image != expected || entry->pub.gone ||
++    if (!slot->registration || slot->finalized || !entry || entry->pub.gone ||
+         entry->retiring || entry->overwritten || entry->pub.skip) return 0;
+-    *image = &entry->pub;
++    if (entry->pub.image != expected) {
++        // Exact detached material can remain owned by this physical descriptor. No other resident
++        // image, same-address replacement or different material may supply the requested view.
++        const TextureMaterialInstance *installed = texture_publication_image_locked(set, descriptor, expected);
++        const TextureMaterial *material = entry->material;
++        if (!installed || !material || installed->material != material || !material->ready || material->retired ||
++            !material->provider || !rc_input_exact(&material->input) || texture_registration_source(slot) != entry)
++            return 0;
++    }
++    *image = entry->pub;
++    image->image = expected;
+     slot_result_view(slot, entry, view, has_view);
+     return 1;
+ }

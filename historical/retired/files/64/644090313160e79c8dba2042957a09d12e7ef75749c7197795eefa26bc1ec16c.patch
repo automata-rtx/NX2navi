@@ -1,0 +1,403 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -3152,6 +3152,83 @@
+ 
+ #include "vk_exec_sparse_buffer_probe.inc"
+ 
++static int test_mirrored_volume_buffer_copy(const GfxBackend *b, uint8_t *guest) {
++    enum { SIDE = 32, VOLUME = SIDE * SIDE * SIDE * 4, OFFSET = 0x20000, GUARD = 64 };
++    static _Alignas(16) NVNcommandBuffer command;
++    static _Alignas(8) uint8_t control[8192];
++    pool_t inputs = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0x800000,
++                     .game_mem = guest + 0x800000, .size = 0x100000};
++    pool_t images = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0xA00000,
++                     .game_mem = guest + 0xA00000, .size = 0x100000};
++    CHECK(b->pool_init(&inputs, &inputs) && b->pool_init(&images, &images),
++          "initialize separate host-backed Vulkan input and image pools");
++    tex_t destination;
++    init_tex(&destination, &images, OFFSET, NVN_FORMAT_RGBA8SN);
++    destination.serial = nvn_new_serial();
++    destination.d.target = NVN_TEXTURE_TARGET_3D;
++    destination.d.width = destination.d.height = destination.d.depth = SIDE;
++    destination.d.flags = NVN_TEXTURE_FLAGS_IMAGE;
++    nvn_tex_layout(&destination.d, &destination.L);
++    CHECK(destination.L.size == VOLUME, "match original 32-cubed SNORM footprint");
++    uint8_t *source = inputs.mem + OFFSET;
++    uint8_t *gpu = inputs.mem + 3 * OFFSET;
++    uint8_t *cpu = malloc(VOLUME + GUARD * 2);
++    CHECK(cpu, "allocate guarded CPU readback");
++    memset(cpu, 0x73, VOLUME + GUARD * 2);
++    memset(source - GUARD, 0xa3, VOLUME + 2 * GUARD);
++    memset(gpu - GUARD, 0xb7, VOLUME + 2 * GUARD);
++    memset((uint8_t *)destination.mem - GUARD, 0x5f, VOLUME + 2 * GUARD);
++    for (unsigned i = 0; i < VOLUME; i++)
++        source[i] = (uint8_t)((i * 37u + (i >> 7) * 11u + (i >> 12) * 23u) ^ 0x5a);
++    b->guest_written((uintptr_t)source - GUARD, VOLUME + 2 * GUARD);
++    b->guest_written((uintptr_t)gpu - GUARD, VOLUME + 2 * GUARD);
++    b->guest_written((uintptr_t)destination.mem - GUARD, VOLUME + 2 * GUARD);
++    const view_t view = {.set_levels = 1, .base_level = 0, .nlevels = 1};
++    const NVNcopyRegion all = {.width = SIDE, .height = SIDE, .depth = SIDE};
++    VkMemSpan original_source;
++    CHECK(vk_mem_lookup((uintptr_t)source, VOLUME, &original_source) &&
++          original_source.buffer && original_source.avail >= VOLUME, "original host input has a retained native buffer");
++    const uint64_t retained_before = vk_exec_buffer_to_texture_probe_count();
++#define VB(proc, ...) pinned_clear_proc(nvnp_##proc, (const uint64_t[8]){(uintptr_t)&command, __VA_ARGS__})
++    CHECK(VB(nvnCommandBufferInitialize, 0), "initialize mirrored volume command buffer");
++    VB(nvnCommandBufferAddCommandMemory, (uintptr_t)&inputs, 0, 0x4000);
++    VB(nvnCommandBufferAddControlMemory, (uintptr_t)control, sizeof control);
++    VB(nvnCommandBufferBeginRecording, 0);
++    VB(nvnCommandBufferCopyBufferToTexture, (uintptr_t)source, (uintptr_t)&destination,
++       (uintptr_t)&view, (uintptr_t)&all, 0);
++    VB(nvnCommandBufferCopyTextureToBuffer, (uintptr_t)&destination, (uintptr_t)&view,
++       (uintptr_t)&all, (uintptr_t)gpu, 0);
++    uint64_t handle = VB(nvnCommandBufferEndRecording, 0);
++    CHECK(handle, "record actual B2T and T2B volume commands");
++    const uint64_t submitted = b->submit(&handle, 1);
++    CHECK(b->fence_wait(submitted, UINT64_C(5000000000)), "complete retained B2T and real native T2B");
++    CHECK(vk_exec_buffer_to_texture_probe_count() == retained_before + 1,
++          "full mirrored volume B2T used the captured destination, not the compatibility late lookup");
++    sync_t completed = {.fenced = 1, .fence = submitted};
++    CHECK(pinned_clear_proc(nvnp_nvnSyncWait, (const uint64_t[8]){(uintptr_t)&completed, 0}) ==
++          NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, "complete ordinary output coherence");
++    CHECK(!memcmp(gpu, source, VOLUME), "all native T2B bytes on all 32 slices equal original imported data");
++    b->read_texels(&destination, &view, &all, cpu + GUARD, SIDE * 4, SIDE * SIDE * 4);
++    CHECK(!memcmp(cpu + GUARD, source, VOLUME), "all normal CPU ReadTexels bytes equal native stored data");
++    for (unsigned i = 0; i < GUARD; i++) {
++        CHECK(source[-GUARD + (int)i] == 0xa3 && source[VOLUME + i] == 0xa3, "original import guard %u", i);
++        CHECK(gpu[-GUARD + (int)i] == 0xb7 && gpu[VOLUME + i] == 0xb7, "native T2B destination guard %u", i);
++        CHECK(cpu[i] == 0x73 && cpu[VOLUME + GUARD + i] == 0x73, "ordinary CPU read destination guard %u", i);
++        CHECK(((uint8_t *)destination.mem)[-GUARD + (int)i] == 0x5f &&
++              ((uint8_t *)destination.mem)[VOLUME + i] == 0x5f, "mirrored image allocation guard %u", i);
++    }
++    printf("probe-vkexec: mirrored volume 32x32x32 RGBA8SN retained B2T to actual Vulkan texture, "
++           "131072 native T2B bytes, 131072 public CPU bytes, 512 untouched guards, source class %d\n",
++           original_source.cls);
++    VB(nvnCommandBufferFinalize, 0);
++#undef VB
++    pinned_clear_proc(nvnp_nvnTextureFinalize, (const uint64_t[8]){(uintptr_t)&destination});
++    b->pool_fini(&images);
++    b->pool_fini(&inputs);
++    free(cpu);
++    return 0;
++}
++
+ int probe_vkexec(void) {
+     vk_hdr_off();   // the present checks read 8-bit swapchain pixels
+     layouts_equal = 0;
+@@ -3179,6 +3256,7 @@
+     int pointer_only = pointer_probe && !strcmp(pointer_probe, "1");
+     const char *graphics_pointer_probe = cfg_get("NX2NAVI_PROBE_GRAPHICS_DEVICE_POINTER");
+     int graphics_pointer_only = graphics_pointer_probe && !strcmp(graphics_pointer_probe, "1");
++    const int mirrored_volume_only = rt_knob("PROBE_MIRRORED_VOLUME_B2T", "0") == 1;
+     const char *b2t_probe = cfg_get("NX2NAVI_PROBE_PINNED_B2T");
+     int b2t_only = b2t_probe && !strcmp(b2t_probe, "1");
+     const char *storage_write_probe = cfg_get("NX2NAVI_PROBE_STORAGE_FIRST_WRITE");
+@@ -3199,7 +3277,9 @@
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+     const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 22);
+-    if (current_alias_only && current_alias == 20) {
++    if (mirrored_volume_only) {
++        bad = test_mirrored_volume_buffer_copy(b, guest);
++    } else if (current_alias_only && current_alias == 20) {
+         bad = test_current_bound_d32_alias(b, guest);
+     } else if (current_alias_only) {
+         bad = current_alias == 17 ? test_current_image_ordered_prior_writer(b, guest) :
+@@ -3252,6 +3332,10 @@
+     vk_exec_xfer_shutdown();
+     vk_backend_shutdown();
+     long errors = vk_validation_errors_total();
++    if (mirrored_volume_only) {
++        printf("probe-vkexec: mirrored volume B2T %s\n", bad || errors ? "FAILED" : "passed");
++        return !!(bad || errors);
++    }
+     if (sparse_buffer_only) {
+         printf("probe-vkexec: sparse buffer producer %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -7438,8 +7438,8 @@
+         format.vk == format.ideal && !format.expand_rgb && !format.astc_bw && !format.astc_bc && !format.depth && !format.stencil;
+ }
+ 
+-int vk_texture_alias_volume_transfer(const tex_t *t, const view_t *view) {
+-    if (!t || !nvn_gpu_only((uintptr_t)t->mem) || !t->L.size || t->L.size > VK_TEXTURE_ALIAS_MAX_BYTES ||
++static int transfer_volume_layout(const tex_t *t, const view_t *view) {
++    if (!t || !t->mem || !t->L.size || t->L.size > VK_TEXTURE_ALIAS_MAX_BYTES ||
+         t->d.target != NVN_TEXTURE_TARGET_3D || nvn_tex_is_linear(&t->d) ||
+         t->d.width <= 0 || t->d.height <= 0 || t->d.depth <= 0 || !t->d.levels || t->d.levels >= 32 ||
+         t->L.layers != 1 || t->d.samples > 1 ||
+@@ -7452,6 +7452,15 @@
+     return nvn_fmt_bpb(t->d.format, &bw, &bh) && bw == 1 && bh == 1 &&
+         tex_vk_format(t->d.format, &format) && format.vk == format.ideal &&
+         !format.expand_rgb && !format.astc_bw && !format.astc_bc && !format.depth && !format.stencil;
++}
++
++int vk_texture_alias_volume_transfer(const tex_t *t, const view_t *view) {
++    return t && nvn_gpu_only((uintptr_t)t->mem) && transfer_volume_layout(t, view);
++}
++
++int vk_texture_host_volume_transfer(const tex_t *t, const view_t *view) {
++    return t && !nvn_gpu_only((uintptr_t)t->mem) && tex_mirrored(t) &&
++        t->d.levels == 1 && transfer_volume_layout(t, view);
+ }
+ 
+ static VkFormat alias_depth_format(int format) {
+@@ -8829,20 +8838,72 @@
+     uint32_t mappings, pieces, prior_count, copy_count;
+     int whole;
+     Tex *issuing;
++    RcRegistryGpuCapture host_backing_proof;
++    RcSourceRange *host_ranges;
++    TextureSourceStamp host_stamp;
+ };
++
++static int first_mirrored_transfer_candidate(const Tex *e) {
++    return e->pub.mirrored && !e->pub.gpu_owned && !e->gpu_dirty &&
++        !e->image_authority.id && !e->image_mapped_holds && !e->pin_owned &&
++        !e->material && !e->pending_write && !e->bound_to && !e->image_device_count &&
++        !e->image_private_mapping_count && !e->pub.skip && !e->pub.block_views &&
++        e->alloc && e->image_host_backing && !e->released && !e->superseded && !e->overwritten;
++}
++
++static int first_mirrored_transfer_cpu_current(const Tex *e, const VkTextureProjectedTransfer *target) {
++    uint32_t generation;
++    return first_mirrored_transfer_candidate(e) && mem_backing_current(e->image_host_backing) &&
++        texture_source_stamp_valid(&target->host_stamp) &&
++        mem_mapping_range_unchanged(e->pub.addr, target->bytes, target->host_stamp.mapping) &&
++        mem_protection_range_unchanged(e->pub.addr, target->bytes, target->host_stamp.protection) &&
++        vk_mem_changed(e->pub.addr, target->bytes, target->host_stamp.generation, &generation) == 0 &&
++        rc_registry_gpu_capture_read_at(rc_registry_runtime(), target->host_backing_proof,
++                                        target->host_ranges, target->mappings, target->read) == RC_REGISTRY_OK;
++}
++
++static int first_mirrored_transfer_cpu_capture(MemBackingCapture *backing, uint64_t address,
++                                                 VkTextureProjectedTransfer *target) {
++    if (vk_mem_canonical_source_qualify(backing, address, target->bytes) != RC_REGISTRY_OK)
++        return 0;
++    const TextureSourceSpan whole = {0, target->bytes};
++    TextureSourceObservation observation;
++    vk_mem_observe_subresources(address, target->bytes, NULL, submit_epoch, &whole, 1, &observation);
++    target->host_stamp = observation.stamp;
++    if (!texture_source_stamp_valid(&target->host_stamp)) return 0;
++    target->host_ranges = malloc((size_t)target->mappings * sizeof *target->host_ranges);
++    if (!target->host_ranges) return 0;
++    for (uint32_t i = 0; i < target->mappings; i++) target->host_ranges[i] = target->mapping[i].range;
++    return rc_registry_gpu_capture_begin(rc_registry_runtime(), target->host_ranges, target->mappings,
++                                        &target->host_backing_proof) == RC_REGISTRY_OK &&
++        rc_registry_gpu_capture_read_at(rc_registry_runtime(), target->host_backing_proof, target->host_ranges,
++                                        target->mappings, target->read) == RC_REGISTRY_OK;
++}
++
++static void first_mirrored_transfer_cpu_cancel(VkTextureProjectedTransfer *target) {
++    if (target->host_backing_proof.id &&
++        rc_registry_gpu_capture_end(rc_registry_runtime(), &target->host_backing_proof) != RC_REGISTRY_OK)
++        rt_fatal("vk: mirrored transfer lost its original backing proof");
++    free(target->host_ranges);
++}
+ 
+ static Tex *projected_transfer_current_locked(const VkTextureProjectedTransfer *target) {
+     Tex *e = nvn_hm_get(&by_key, &target->key);
+     if (!e || e->t.serial != target->serial || e->pub.image != target->image || e->pub.gone ||
+         e->content_revision != target->revision || e->t.L.size != target->bytes || e->bound_to ||
+-        e->image_private_mapping_count != target->mappings || !target->hold ||
+-        vk_mem_image_hold_retired(target->hold)) return NULL;
+-    for (uint32_t i = 0; i < target->mappings; ++i) {
+-        RcInterval old = target->mapping[i], current = e->image_private_mapping[i];
++        !target->hold || vk_mem_image_hold_retired(target->hold)) return NULL;
++    uint32_t count;
++    const RcInterval *mapping = image_backing_intervals(e, &count);
++    if (count != target->mappings) return NULL;
++    for (uint32_t i = 0; i < count; ++i) {
++        RcInterval old = target->mapping[i], current = mapping[i];
+         if (old.address != current.address || old.mapping != current.mapping || !rc_range_equal(old.range, current.range))
+             return NULL;
+     }
+-    return image_alias_guest_mapping_current(e->pub.addr, target->bytes, target->mapping, target->mappings) ? e : NULL;
++    const int current = target->host_ranges ? first_mirrored_transfer_cpu_current(e, target) :
++        e->image_private_mapping_count == count &&
++        image_alias_guest_mapping_current(e->pub.addr, target->bytes, target->mapping, count);
++    return current ? e : NULL;
+ }
+ 
+ VkImage vk_texture_projected_transfer_image(const VkTextureProjectedTransfer *target) {
+@@ -8860,6 +8921,7 @@
+     VkTextureProjectedTransfer *target = *owned;
+     if (!target) return;
+     vk_mem_image_release(target->hold);
++    first_mirrored_transfer_cpu_cancel(target);
+     free(target->mapping);
+     free(target->covered);
+     free(target->prior);
+@@ -8878,15 +8940,16 @@
+     target->serial = e->t.serial;
+     target->revision = e->content_revision;
+     target->bytes = e->t.L.size;
+-    target->mappings = e->image_private_mapping_count;
++    const RcInterval *mapping = image_backing_intervals(e, &target->mappings);
+     target->hold = vk_mem_image_hold(target->image);
+-    target->mapping = malloc(target->mappings * sizeof *target->mapping);
+-    target->covered = malloc(IMAGE_ALIAS_MAX_WRITE_FRAGMENTS * sizeof *target->covered);
+-    if (!target->hold || !target->mapping || !target->covered) {
++    if (target->mappings) target->mapping = malloc((size_t)target->mappings * sizeof *target->mapping);
++    if (e->image_private_mapping_count)
++        target->covered = malloc(IMAGE_ALIAS_MAX_WRITE_FRAGMENTS * sizeof *target->covered);
++    if (!target->hold || !target->mapping || (e->image_private_mapping_count && !target->covered)) {
+         vk_texture_projected_transfer_cancel(&target);
+         return NULL;
+     }
+-    memcpy(target->mapping, e->image_private_mapping, target->mappings * sizeof *target->mapping);
++    memcpy(target->mapping, mapping, target->mappings * sizeof *target->mapping);
+     return target;
+ }
+ 
+@@ -9063,8 +9126,76 @@
+     return target->copies;
+ }
+ 
++static int first_mirrored_transfer_capture(const tex_t *t, const NVNcopyRegion *box, VkTexImage *shape,
++                                            RcRegistryPosition read, VkTextureProjectedTransfer **out) {
++    // This write defines the one complete color plane. No old image pixels serve as its initialization.
++    if (shape->type != VK_IMAGE_TYPE_3D || shape->format == VK_FORMAT_UNDEFINED ||
++        shape->aspect != VK_IMAGE_ASPECT_COLOR_BIT || shape->levels != 1 || shape->scale > 1 ||
++        box->xoffset || box->yoffset || box->zoffset || (uint32_t)box->width != shape->width ||
++        (uint32_t)box->height != shape->height || (uint32_t)box->depth != shape->depth) return 0;
++    TexKey key;
++    make_key(t, &key);
++    lock();
++    Tex *entry = nvn_hm_get(&by_key, &key);
++    if (entry && (entry->t.serial != t->serial || !first_mirrored_transfer_candidate(entry))) {
++        unlock();
++        return 0;
++    }
++    // Prove the unchanged host fallback before creating a native placement. No unsupported host input
++    // should become a quiet or empty texture merely because transfer preparation considered it.
++    MemBackingCapture *backing = NULL;
++    const uint64_t address = (uintptr_t)t->mem;
++    if (mem_backing_capture(address, t->L.size, &backing) != RC_BACKING_OK) {
++        unlock();
++        return 0;
++    }
++    VkTextureProjectedTransfer proof = {.bytes=t->L.size, .read=read};
++    const RcInterval *mapping = mem_backing_intervals(backing, &proof.mappings);
++    VkTextureProjectedTransfer *target = NULL;
++    int result = 0;
++    if (!mapping || !proof.mappings) goto done;
++    for (uint32_t i = 0; i < proof.mappings; i++) {
++        if (!rc_range_valid(mapping[i].range) || !mapping[i].mapping) goto done;
++    }
++    // Borrow this mapping only during proof capture. The selected native receipt copies its own exact mapping.
++    proof.mapping = (RcInterval *)mapping;
++    if (!first_mirrored_transfer_cpu_capture(backing, address, &proof)) goto done;
++    result = -1;
++    if (!entry) entry = entry_of_mode(t, 1, NULL);
++    if (!entry || !first_mirrored_transfer_candidate(entry) || entry->pub.gone || !entry->pub.image ||
++        entry->pub.type != shape->type || entry->pub.view_type != VK_IMAGE_VIEW_TYPE_3D ||
++        entry->pub.format != shape->format || entry->pub.aspect != shape->aspect ||
++        entry->pub.width != shape->width || entry->pub.height != shape->height ||
++        entry->pub.depth != shape->depth || entry->pub.samples != 1 || entry->pub.levels != 1 ||
++        entry->pub.layers != 1 || !(entry->pub.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
++        !mem_backing_current(backing)) goto done;
++    target = projected_transfer_alloc(entry, key, read);
++    if (!target || target->mappings != proof.mappings) goto done;
++    target->host_stamp = proof.host_stamp;
++    target->host_ranges = proof.host_ranges;
++    target->host_backing_proof = proof.host_backing_proof;
++    proof.host_ranges = NULL;
++    proof.host_backing_proof = (RcRegistryGpuCapture){0};
++    if (!projected_transfer_current_locked(target)) goto done;
++    target->whole = 1;
++    *shape = entry->pub;
++    *out = target;
++    target = NULL;
++    result = 1;
++done:
++    vk_texture_projected_transfer_cancel(&target);
++    first_mirrored_transfer_cpu_cancel(&proof);
++    mem_backing_release(&backing);
++    unlock();
++    return result;
++}
++
+ int vk_texture_projected_transfer_capture(const tex_t *t, const view_t *view, const NVNcopyRegion *box,
+                                           VkTexImage *shape, VkTextureProjectedTransfer **out) {
++    if (vk_texture_host_volume_transfer(t, view)) {
++        const RcRegistryPosition read = vk_exec_resource_position();
++        return rc_registry_position_valid(read) ? first_mirrored_transfer_capture(t, box, shape, read, out) : -1;
++    }
+     const VkImageAspectFlags aspect = shape->aspect;
+     const int volume = shape->type == VK_IMAGE_TYPE_3D;
+     int supported = volume ? aspect == VK_IMAGE_ASPECT_COLOR_BIT && vk_texture_alias_volume_transfer(t, view) :
+@@ -9137,9 +9268,19 @@
+     return 1; // Keep the selected entry locked through this command and its exact output report.
+ }
+ 
++static void first_mirrored_write_recorded(Tex *, RcRegistryPosition, uint32_t);
++
+ void vk_texture_projected_transfer_written(VkTextureProjectedTransfer *target) {
+     Tex *e = target->issuing;
+     target->issuing = NULL;
++    if (target->host_ranges) {
++        if (rc_registry_gpu_capture_end(rc_registry_runtime(), &target->host_backing_proof) != RC_REGISTRY_OK)
++            rt_fatal("vk: issued mirrored transfer lost its original backing proof");
++        resource_effects_emitted();
++        first_mirrored_write_recorded(e, target->read, target->host_stamp.generation);
++        unlock();
++        return;
++    }
+     gpu_written_prepared(e);
+     RcRegistryPosition output = {target->read.scene, target->read.ordinal + 1};
+     if (e->image_mapped_holds && e->image_mapped_hold_count == target->mappings &&
+@@ -15446,14 +15587,12 @@
+     texture_use_part_release(part);
+ }
+ 
+-static void storage_host_cpu_written(Tex *entry, const VkTextureStorageTarget *target) {
+-    TextureUseBatch *batch = texture_use_active(target->read.scene, 0);
+-    if (!batch) rt_fatal("vk: issued first mirrored storage write has no recording part");
++static void first_mirrored_write_recorded(Tex *entry, RcRegistryPosition read, uint32_t host_generation) {
++    TextureUseBatch *batch = texture_use_active(read.scene, 1);
++    if (!batch) rt_fatal("vk: issued first mirrored image write has no recording part");
+     HostStorageCpuWrite *write = malloc(sizeof *write);
+-    if (!write) rt_fatal("vk: allocating mirrored storage write disposition");
+-    if (rc_registry_gpu_capture_end(rc_registry_runtime(), &target->host_cpu->source) != RC_REGISTRY_OK)
+-        rt_fatal("vk: issued mirrored storage write lost its source observation");
+-    gpu_written_prepared_at(entry, &target->host_cpu->stamp.generation);
++    if (!write) rt_fatal("vk: allocating mirrored image write disposition");
++    gpu_written_prepared_at(entry, &host_generation);
+     *write = (HostStorageCpuWrite){entry->key, entry->pub.image, entry->t.serial, entry->content_revision};
+     resource_effects_retain_part_disposition(texture_use_part_retain(batch), texture_use_part_known_unhanded,
+         write, storage_host_cpu_write_dispose);
+@@ -15468,7 +15607,9 @@
+     if (target->host_layout) {
+         if (target->host_cpu) {
+             if (!target->host_cpu->recorded || !storage_host_planes_match(entry, target, defined_planes)) return 0;
+-            storage_host_cpu_written(entry, target);
++            if (rc_registry_gpu_capture_end(rc_registry_runtime(), &target->host_cpu->source) != RC_REGISTRY_OK)
++                rt_fatal("vk: issued mirrored storage write lost its source observation");
++            first_mirrored_write_recorded(entry, target->read, target->host_cpu->stamp.generation);
+             return 1;
+         }
+         if (!storage_host_planes_current(entry, target, defined_planes)) return 0;
+--- a/runtime/vk_exec_xfer.c
++++ b/runtime/vk_exec_xfer.c
+@@ -1995,7 +1995,8 @@
+ // ordered selection through issue. The fallback still accepts shapes outside this projected lane.
+ static int projected_b2t_capture(VkExec *ex, const p_copy_b2t *op, VkExecProjectedTransfer *transfer) {
+     const view_t *view = op->has_view ? &op->view : NULL;
+-    const int volume = vk_texture_alias_volume_transfer(op->tex, view);
++    const int volume = vk_texture_alias_volume_transfer(op->tex, view) ||
++        vk_texture_host_volume_transfer(op->tex, view);
+     if (!volume && !vk_texture_alias_region_transfer(op->tex, view, &op->r)) return 0;
+     VkExecBufferToTexture *copy = &transfer->buffer;
+     VkTexImage shape = {.type = VK_IMAGE_TYPE_2D, .aspect = VK_IMAGE_ASPECT_COLOR_BIT};
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -929,6 +929,7 @@
+ struct ResourceCommandEffects;
+ typedef struct VkTextureProjectedTransfer VkTextureProjectedTransfer;
+ int vk_texture_alias_volume_transfer(const tex_t *, const view_t *);
++int vk_texture_host_volume_transfer(const tex_t *, const view_t *);
+ int vk_texture_projected_transfer_capture(const tex_t *, const view_t *, const NVNcopyRegion *,
+                                           VkTexImage *, VkTextureProjectedTransfer **);
+ // An ordered sequence of disjoint same-image copies. Use these retained regions in order, with a barrier

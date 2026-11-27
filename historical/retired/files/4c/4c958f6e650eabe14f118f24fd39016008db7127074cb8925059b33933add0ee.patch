@@ -1,0 +1,59 @@
+--- a/tests/gpa_check.c
++++ b/tests/gpa_check.c
+@@ -465,6 +465,11 @@
+     RcRegistryHandle input = {0};
+     CHECK(rc_registry_source(registry, 112, sample.range, &input) == RC_REGISTRY_OK, "register the required input");
+     RcRegistryPosition producer = {scene, 41}, read = {scene, 134}, output = {scene, 135};
++    const RcSourceRange untouched = {90003, 32, 32};
++    const RcSourceRange captured[] = {sample.range, untouched};
++    RcRegistryGpuCapture uniforms = {0};
++    CHECK(rc_registry_gpu_capture_begin(registry, captured, 2, &uniforms) == RC_REGISTRY_OK,
++          "capture the two uniform ranges before the GPU writer");
+     VkGpaWriteScope *prior = vk_gpa_write_begin_at(&footprint, 1, 1, producer);
+     RcRegistryWrite current;
+     CHECK(rc_registry_write_begin_at(registry, sample.range, RC_REGISTRY_IMAGE, output, &current) == RC_REGISTRY_OK,
+@@ -488,6 +493,9 @@
+     CHECK(amended && record_of(lo) == amended, "the supplied writer can reach the newly projected sampled storage");
+     CHECK(rc_registry_read_range_at(registry, sample.range, read) == RC_REGISTRY_BLOCKED,
+           "a disjoint initial projection does not permit reading before real execution");
++    CHECK(rc_registry_gpu_capture_read_at(registry, uniforms, &sample.range, 1, read) == RC_REGISTRY_BLOCKED &&
++          rc_registry_gpu_capture_read_at(registry, uniforms, &untouched, 1, read) == RC_REGISTRY_BLOCKED,
++          "an immutable snapshot cannot bypass a live mutable projection on either range");
+     uint32_t sampled_pixels = 0x11223344;
+     if (read_through(lo + 16, 0) == dev_of(current_buffer) + 16)
+         sampled_pixels ^= 0x00ffffff; // test device store through the amended table, before the host-visible marker
+@@ -495,6 +503,14 @@
+           vk_gpa_write_prefix_complete(&request), "complete exactly the covered earlier scope");
+     CHECK(rc_registry_position_open(registry, read) && !vk_gpa_write_scene_may_need_prefix(scene),
+           "native prefix retires the writer without handing the current input or the final guest scene");
++    RcRegistryGpuReadEvidence evidence;
++    CHECK(rc_registry_gpu_capture_read_evidence(registry, uniforms, &sample.range, 1, read, &evidence) == RC_REGISTRY_STALE &&
++          evidence == RC_GPU_CAPTURE_EARLIER_VISIBLE,
++          "a real earlier overlap survives settlement and expires the original uniform snapshot");
++    CHECK(rc_registry_gpu_capture_read_evidence(registry, uniforms, &untouched, 1, read, &evidence) == RC_REGISTRY_OK &&
++          evidence == RC_GPU_CAPTURE_NO_EVIDENCE,
++          "disjoint immutable uniform bytes become usable at their original read without recapture");
++    CHECK(rc_registry_gpu_capture_end(registry, &uniforms) == RC_REGISTRY_OK, "retire the capture once");
+     RcRegistryReadObservation observation;
+     CHECK(rc_registry_observe_at(registry, input, 1, read, &observation) == RC_REGISTRY_OK && sampled_pixels == 0x11ddccbb,
+           "retry observes the new coherent overlapped bytes at the same input position");
+--- a/tests/ordered_dispatch_preparation_check.py
++++ b/tests/ordered_dispatch_preparation_check.py
+@@ -840,7 +840,16 @@
+         "{ (void)ex; (void)d; return VK_EXEC_GRAPHICS_READY; }\n"
+     ))
+     dispatch_work = between(source, "typedef struct {\n    VkExecDispatch *dispatch;", "} OrderedDispatchWork;")
+-    helpers = dispatch_work + "} OrderedDispatchWork;\n" + "\n".join(
++    # The GPA fixture uses actual projection and uniform capture authority. These selected
++    # dispatches have no bound host uniform range that can request a prefix.
++    helpers = r'''
++static VkExecGpaSampleScope *prepare_dispatch_uniform_gpa(VkExec *ex, const VkExecDispatch *dispatch,
++                                                        RcRegistryPosition read, RcRegistryPosition attempted) {
++    assert(ex == &exec && dispatch->selection && read.scene == SCENE && read.ordinal == 2 * ORDINAL);
++    (void)attempted;
++    return NULL;
++}
++''' + dispatch_work + "} OrderedDispatchWork;\n" + "\n".join(
+         function(source, name) for name in ("prepare_dispatch_parked", "prepare_dispatch_inputs", "prepare_ordered_dispatch"))
+     helpers = helpers.replace("&recording_failed", "&failed")
+     sync_helpers = "\n".join(function(sync, name) for name in

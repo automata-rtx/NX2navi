@@ -1,0 +1,1361 @@
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -39,7 +39,7 @@
+ typedef struct {
+     Interval interval;
+     uint64_t id, submission, producer_order, foreign_order;
+-    RcRegistryPosition position, visibility_position;
++    RcRegistryPosition position, visibility_position, visibility_latest;
+     uint32_t free_next, guard_prev, guard_next;
+     uint8_t state, kind, unordered, kinds;
+     uint64_t image;
+@@ -60,7 +60,7 @@
+     uint32_t count, next, prev;
+     uint8_t active, history_lost;
+ } GpuCapture;
+-typedef struct { RcSourceRange range; RcRegistryPosition producer; } GpuVisibility;
++typedef struct { RcSourceRange range; RcRegistryPosition producer, latest; } GpuVisibility;
+ typedef struct { uint64_t id, horizon; uint32_t free_next; } Scope;
+ typedef struct { uint64_t id; RcRegistryHandle record; uint32_t free_next; uint8_t source; } Capture;
+ typedef struct { void *items; size_t stride; uint32_t root; } Tree;
+@@ -82,6 +82,9 @@
+     GpuCapture *gpu_captures;
+     GpuVisibility *gpu_visibility;
+     uint64_t gpu_visible_sequence, gpu_capture_release_epoch;
++    uint64_t produced_scene, produced_begin;
++    RcRegistryPosition produced_lost;
++    int produced_lost_unknown;
+     uint32_t active_gpu_captures;
+     uint32_t *keys, *scratch;
+     uint32_t key_capacity, free_record, free_writer, free_scope, free_capture, retired_head, retired_scan;
+@@ -1404,33 +1407,55 @@
+ 
+ // Keep only visibility transitions relevant to an outstanding copy. The live writer tree remains the
+ // authority for pending and foreign bytes, and finished history never consumes recording capacity.
+-static void gpu_visibility_note(RcRegistry *r, RcSourceRange range, RcRegistryPosition producer) {
+-    if (!r->active_gpu_captures || range.backing == RC_GUEST_COMPATIBILITY_BACKING) return;
++static void gpu_visibility_note(RcRegistry *r, RcSourceRange range, RcRegistryPosition producer,
++                                RcRegistryPosition latest) {
++    if (range.backing == RC_GUEST_COMPATIBILITY_BACKING) return;
++    int produced = r->produced_scene && (!rc_registry_position_valid(latest) || latest.scene >= r->produced_scene) &&
++        (!rc_registry_position_valid(producer) || producer.scene <= r->produced_scene);
+     uint32_t i = r->active_gpu_captures;
+-    for (; i; i = r->gpu_captures[i].next)
+-        if (gpu_capture_overlaps(&r->gpu_captures[i], range)) break;
+-    if (!i) return;
++    if (!produced) {
++        for (; i; i = r->gpu_captures[i].next)
++            if (gpu_capture_overlaps(&r->gpu_captures[i], range)) break;
++        if (!i) return;
++    }
+     uint64_t sequence = r->gpu_visible_sequence;
+     if (sequence == UINT64_MAX) {
++        if (r->produced_scene) r->produced_lost_unknown = 1;
+         for (i = r->active_gpu_captures; i; i = r->gpu_captures[i].next) r->gpu_captures[i].history_lost = 1;
+         return;
+     }
+     GpuVisibility *entry = &r->gpu_visibility[sequence % r->capacity.records];
+     if (sequence >= r->capacity.records) {
+         uint64_t overwritten = sequence - r->capacity.records;
++        if (r->produced_scene && r->produced_begin <= overwritten) {
++            if (!rc_registry_position_valid(entry->latest)) r->produced_lost_unknown = 1;
++            else if (rc_registry_position_compare(entry->latest, r->produced_lost) > 0)
++                r->produced_lost = entry->latest;
++        }
+         for (i = r->active_gpu_captures; i; i = r->gpu_captures[i].next) {
+             GpuCapture *capture = &r->gpu_captures[i];
+             if (capture->before_copy <= overwritten && gpu_capture_overlaps(capture, entry->range))
+                 capture->history_lost = 1;
+         }
+     }
+-    *entry = (GpuVisibility){range, producer};
++    *entry = (GpuVisibility){range, producer, latest};
+     r->gpu_visible_sequence++;
+ }
+ 
+ static RcRegistryPosition gpu_visibility_earliest(RcRegistryPosition a, RcRegistryPosition b) {
+     if (!rc_registry_position_valid(a) || !rc_registry_position_valid(b)) return (RcRegistryPosition){0};
+     return rc_registry_position_compare(a, b) <= 0 ? a : b;
++}
++
++static RcRegistryPosition gpu_visibility_latest(RcRegistryPosition a, RcRegistryPosition b) {
++    if (!rc_registry_position_valid(a) || !rc_registry_position_valid(b)) return (RcRegistryPosition){0};
++    return rc_registry_position_compare(a, b) >= 0 ? a : b;
++}
++
++static int gpu_visibility_allocate(RcRegistry *r) {
++    if (r->gpu_visibility) return 1;
++    r->gpu_visibility = calloc(r->capacity.records, sizeof *r->gpu_visibility);
++    return r->gpu_visibility != NULL;
+ }
+ 
+ static GpuCapture *gpu_capture_of(RcRegistry *r, RcRegistryGpuCapture token) {
+@@ -1457,13 +1482,9 @@
+     else if (r->gpu_visible_sequence == UINT64_MAX) result = RC_REGISTRY_EXHAUSTED;
+     else if (!r->gpu_captures) {
+         GpuCapture *captures = calloc((size_t)r->capacity.scopes + 1, sizeof *captures);
+-        GpuVisibility *history = calloc(r->capacity.records, sizeof *history);
+-        if (!captures || !history) {
+-            free(captures); free(history); result = RC_REGISTRY_CAPACITY;
+-        } else {
+-            r->gpu_captures = captures;
+-            r->gpu_visibility = history;
+-        }
++        if (!captures || !gpu_visibility_allocate(r)) {
++            free(captures); result = RC_REGISTRY_CAPACITY;
++        } else r->gpu_captures = captures;
+     }
+     if (result == RC_REGISTRY_OK) {
+         uint32_t i = r->capacity.scopes - foreground_slots;
+@@ -1600,7 +1621,7 @@
+         if (capture->prev) r->gpu_captures[capture->prev].next = capture->next;
+         else r->active_gpu_captures = capture->next;
+         if (capture->next) r->gpu_captures[capture->next].prev = capture->prev;
+-        if (!r->active_gpu_captures) r->gpu_visible_sequence = 0;
++        if (!r->active_gpu_captures && !r->produced_scene) r->gpu_visible_sequence = 0;
+     }
+     *capture = (GpuCapture){0};
+     *token = (RcRegistryGpuCapture){0};
+@@ -1610,6 +1631,79 @@
+ #endif
+     unlock_registry(r);
+     return RC_REGISTRY_OK;
++}
++
++RcRegistryResult rc_registry_produced_scene_begin(RcRegistry *r, uint64_t scene) {
++    if (!r || !scene) return RC_REGISTRY_INVALID;
++    lock_registry(r);
++    RcRegistryResult result = RC_REGISTRY_OK;
++    if (r->produced_scene) result = RC_REGISTRY_BUSY;
++    else if (r->stats.fail_closed) result = RC_REGISTRY_BLOCKED;
++    else if (r->gpu_visible_sequence == UINT64_MAX) result = RC_REGISTRY_EXHAUSTED;
++    else if (!gpu_visibility_allocate(r)) result = RC_REGISTRY_CAPACITY;
++    else {
++        r->produced_scene = scene;
++        r->produced_begin = r->gpu_visible_sequence;
++    }
++    unlock_registry(r);
++    return result;
++}
++
++RcRegistryResult rc_registry_produced_scene_end(RcRegistry *r, uint64_t scene) {
++    if (!r || !scene) return RC_REGISTRY_INVALID;
++    lock_registry(r);
++    if (r->produced_scene != scene) { unlock_registry(r); return RC_REGISTRY_STALE; }
++    r->produced_scene = r->produced_begin = 0;
++    r->produced_lost = (RcRegistryPosition){0};
++    r->produced_lost_unknown = 0;
++    if (!r->active_gpu_captures) r->gpu_visible_sequence = 0;
++    unlock_registry(r);
++    return RC_REGISTRY_OK;
++}
++
++typedef struct { RcRegistryPosition output, read; } ProducedRead;
++
++static int produced_live_blocker(RcRegistry *r, uint32_t i, void *data) {
++    const Writer *w = &r->writers[i];
++    const ProducedRead *p = data;
++    if (w->state == WRITE_PENDING && rc_registry_position_valid(w->position) &&
++        rc_registry_position_compare(w->position, p->read) >= 0) return 0;
++    if (w->guard || w->state == WRITE_HOLD || !rc_registry_position_valid(w->visibility_latest)) return 1;
++    int order = rc_registry_position_compare(w->visibility_latest, p->output);
++    return order > 0 || (!order && (w->kinds & ~(1u << RC_REGISTRY_BUFFER)));
++}
++
++RcRegistryResult rc_registry_read_produced_at(RcRegistry *r, const RcInterval *ranges, uint32_t count,
++                                              RcRegistryPosition output, RcRegistryPosition read) {
++    if (!r || !ranges || !count || !rc_registry_position_valid(output) || output.scene != read.scene ||
++        rc_registry_position_compare(output, read) >= 0) return RC_REGISTRY_INVALID;
++    for (uint32_t i = 0; i < count; i++)
++        if (!rc_range_valid(ranges[i].range) || ranges[i].range.backing == RC_GUEST_COMPATIBILITY_BACKING)
++            return RC_REGISTRY_INVALID;
++    lock_registry(r);
++    RcRegistryResult result = RC_REGISTRY_OK;
++    ProducedRead position = {output, read};
++    if (r->produced_scene != read.scene) result = RC_REGISTRY_STALE;
++    else if (r->stats.fail_closed || !read_position_open(r, read)) result = RC_REGISTRY_BLOCKED;
++    for (uint32_t i = 0; i < count && result == RC_REGISTRY_OK; i++)
++        if (authority_overlaps(r, ranges[i].range, produced_live_blocker, &position)) result = RC_REGISTRY_BLOCKED;
++    if (result == RC_REGISTRY_OK && (r->produced_lost_unknown || rc_registry_position_compare(r->produced_lost, output) > 0))
++        result = RC_REGISTRY_CAPACITY;
++    uint64_t sequence = r->gpu_visible_sequence;
++    uint64_t floor = sequence > r->capacity.records ? sequence - r->capacity.records : 0;
++    if (floor < r->produced_begin) floor = r->produced_begin;
++    for (uint64_t i = floor; i < sequence && result == RC_REGISTRY_OK; i++) {
++        const GpuVisibility *event = &r->gpu_visibility[i % r->capacity.records];
++        if ((rc_registry_position_valid(event->latest) && rc_registry_position_compare(event->latest, output) <= 0) ||
++            (rc_registry_position_valid(event->producer) && rc_registry_position_compare(event->producer, read) >= 0))
++            continue;
++        for (uint32_t j = 0; j < count; j++) if (rc_range_overlap(event->range, ranges[j].range)) {
++            result = RC_REGISTRY_STALE;
++            break;
++        }
++    }
++    unlock_registry(r);
++    return result;
+ }
+ 
+ static int binding_interval_visit(RcRegistry *r, uint32_t i, void *data) {
+@@ -2327,7 +2421,7 @@
+     *w = (Writer){.interval = {.range = range, .order = id, .priority = mixed(id)}, .id = id,
+                   .producer_order = id, .state = WRITE_PENDING, .kind = (uint8_t)kind,
+                   .kinds = (uint8_t)(1u << kind), .position = position, .guard = guard,
+-                  .visibility_position = position,
++                  .visibility_position = position, .visibility_latest = position,
+                   .diagnostic_origin = origin, .diagnostic_position = position, .diagnostic_guard_reason = reason};
+     if (guard) {
+         w->guard_next = r->guards;
+@@ -2617,13 +2711,13 @@
+     RcSourceRange range = w->interval.range;
+     if (notify) invalidate(r, range);
+     if (cpu_visible) {
+-        gpu_visibility_note(r, range, w->visibility_position);
++        gpu_visibility_note(r, range, w->visibility_position, w->visibility_latest);
+         free_writer(r, index);
+     }
+     else if (w->guard) {
+         // All still-reachable backings remain excluded until the adapter can supply exhaustive coverage.
+         w->unordered = 1;
+-        w->visibility_position = (RcRegistryPosition){0};
++        w->visibility_position = w->visibility_latest = (RcRegistryPosition){0};
+         writer_set_state(r, w, WRITE_FOREIGN);
+     }
+     else {
+@@ -2634,7 +2728,7 @@
+         w->foreign_order = identity(r);
+         if (!w->foreign_order) w->foreign_order = UINT64_MAX;
+         w->unordered = !w->submission;
+-        if (w->unordered) w->visibility_position = (RcRegistryPosition){0};
++        if (w->unordered) w->visibility_position = w->visibility_latest = (RcRegistryPosition){0};
+         if (w->foreign_coverage) {
+             writer_set_state(r, w, WRITE_FOREIGN);
+             return;
+@@ -2661,6 +2755,7 @@
+                 if (other->submission > w->submission) w->submission = other->submission;
+                 w->unordered |= other->unordered;
+                 w->visibility_position = gpu_visibility_earliest(w->visibility_position, other->visibility_position);
++                w->visibility_latest = gpu_visibility_latest(w->visibility_latest, other->visibility_latest);
+                 w->kinds |= other->kinds;
+                 w->diagnostic_flags |= other->diagnostic_flags;
+                 if (w->diagnostic_origin != other->diagnostic_origin) w->diagnostic_origin = 0;
+@@ -2763,15 +2858,15 @@
+ }
+ 
+ static void readback_visibility(RcRegistry *r, RcInterval interval, const RcSourceRange *visible, uint32_t count,
+-                                RcRegistryPosition producer) {
+-    if (!r->active_gpu_captures) return;
++                                RcRegistryPosition producer, RcRegistryPosition latest) {
++    if (!r->active_gpu_captures && !r->produced_scene) return;
+     uint64_t end = interval.address + interval.range.size;
+     for (uint32_t i = 0; i < count && visible[i].offset < end; ++i) {
+         uint64_t begin = visible[i].offset > interval.address ? visible[i].offset : interval.address;
+         uint64_t finish = visible[i].offset + visible[i].size;
+         if (finish > end) finish = end;
+         if (finish > begin) gpu_visibility_note(r, (RcSourceRange){interval.range.backing,
+-            interval.range.offset + (begin - interval.address), finish - begin}, producer);
++            interval.range.offset + (begin - interval.address), finish - begin}, producer, latest);
+     }
+ }
+ 
+@@ -2821,7 +2916,7 @@
+             Writer *w = &r->writers[index];
+             // The adapter reports actual changed bytes separately while the original mapping is held.
+             invalidate_topology(r, w->interval.range);
+-            readback_visibility(r, target->interval, visible, visible_count, w->visibility_position);
++            readback_visibility(r, target->interval, visible, visible_count, w->visibility_position, w->visibility_latest);
+             uint32_t first = coverage ? foreign_span_first(coverage, target->interval.address) : 0;
+             if (coverage && first < coverage->count &&
+                 coverage->spans[first].begin < target->interval.address + target->interval.range.size) {
+@@ -2863,11 +2958,11 @@
+             invalidate_topology(r, whole);
+             for (uint32_t j = 0; j < completion->written_count; ++j) {
+                 invalidate(r, completion->written[j]);
+-                gpu_visibility_note(r, completion->written[j], provenance[i].visibility_position);
++                gpu_visibility_note(r, completion->written[j], provenance[i].visibility_position, provenance[i].visibility_latest);
+             }
+         } else {
+             invalidate(r, whole);
+-            gpu_visibility_note(r, whole, provenance[i].visibility_position);
++            gpu_visibility_note(r, whole, provenance[i].visibility_position, provenance[i].visibility_latest);
+         }
+         free_writer(r, completion->ticket.index);
+     }
+@@ -2961,7 +3056,7 @@
+             invalidate(r,(RcSourceRange){0});
+             old->id=incarnation;
+             old->producer_order=incarnation;
+-            old->visibility_position=(RcRegistryPosition){0};
++            old->visibility_position = old->visibility_latest = (RcRegistryPosition){0};
+             old->kinds|=w->kinds;
+             if (old->diagnostic_origin != w->diagnostic_origin) old->diagnostic_origin = 0;
+             if (old->diagnostic_position.scene != w->diagnostic_position.scene)
+@@ -3029,7 +3124,7 @@
+         uint64_t begin = range.offset > held.offset ? range.offset : held.offset;
+         uint64_t end = range.offset + range.size, held_end = held.offset + held.size;
+         if (end > held_end) end = held_end;
+-        gpu_visibility_note(r, (RcSourceRange){range.backing, begin, end - begin}, writer->visibility_position);
++        gpu_visibility_note(r, (RcSourceRange){range.backing, begin, end - begin}, writer->visibility_position, writer->visibility_latest);
+         return;
+     }
+     ForeignSpan clear = writer_foreign_span(writer, range);
+@@ -3040,7 +3135,7 @@
+         uint64_t begin = span.begin > clear.begin ? span.begin : clear.begin;
+         uint64_t end = span.end < clear.end ? span.end : clear.end;
+         gpu_visibility_note(r, (RcSourceRange){range.backing, held.offset + (begin - writer->foreign_address),
+-                                               end - begin}, writer->visibility_position);
++                                               end - begin}, writer->visibility_position, writer->visibility_latest);
+     }
+ }
+ 
+@@ -3080,7 +3175,7 @@
+         result = RC_REGISTRY_EXHAUSTED;
+         goto done;
+     }
+-    if (r->active_gpu_captures) for (uint32_t j = 0; j < g.count; j++)
++    if (r->active_gpu_captures || r->produced_scene) for (uint32_t j = 0; j < g.count; j++)
+         reconcile_visibility(r, &r->writers[r->scratch[j]], range, proof);
+     // Release completely covered entries first, and erase their scratch indices before split allocation reuses them.
+     for (uint32_t j = 0; j < g.count; j++) {
+@@ -3110,7 +3205,7 @@
+             r->writers[right] = (Writer){.interval = {.range = {old.backing, end, old_end - end},
+                 .order = id, .priority = mixed(id)}, .id = id, .submission = w->submission,
+                 .producer_order = w->producer_order, .foreign_order = w->foreign_order,
+-                .visibility_position = w->visibility_position,
++                .visibility_position = w->visibility_position, .visibility_latest = w->visibility_latest,
+                 .state = WRITE_FOREIGN, .kind = w->kind, .unordered = w->unordered, .kinds = w->kinds,
+                 .diagnostic_flags = w->diagnostic_flags, .diagnostic_origin = w->diagnostic_origin,
+                 .diagnostic_position = w->diagnostic_position, .diagnostic_guard_reason = w->diagnostic_guard_reason};
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -344,6 +344,12 @@
+ RcRegistryResult rc_registry_gpu_capture_read_evidence(RcRegistry *, RcRegistryGpuCapture, const RcSourceRange *,
+                                                        uint32_t count, RcRegistryPosition, RcRegistryGpuReadEvidence *);
+ RcRegistryResult rc_registry_gpu_capture_end(RcRegistry *, RcRegistryGpuCapture *);
++// One actual recorder owns this interval of the same bounded visibility history. A known immutable inline
++// output can serve a later ordered read only if no intervening producer changed that backing coverage.
++RcRegistryResult rc_registry_produced_scene_begin(RcRegistry *, uint64_t scene);
++RcRegistryResult rc_registry_produced_scene_end(RcRegistry *, uint64_t scene);
++RcRegistryResult rc_registry_read_produced_at(RcRegistry *, const RcInterval *, uint32_t count,
++                                              RcRegistryPosition output, RcRegistryPosition read);
+ int rc_registry_read_observation_current(RcRegistry *, const RcRegistryReadObservation *);
+ // Advance unchanged permission only within its captured sealed prefix and before its original next writer.
+ // Later declarations and cancellation cannot extend that prefix; extending it needs a new overlap query.
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -4186,24 +4186,38 @@
+     const void *payload = nvn_op_payload(h);
+     int update = h->op == OP_UPDATE_UB;
+     const char *operation = update ? "UpdateUniformBuffer" : "generated draw indices";
++    if (vk_sync_stopping() || vk_device_is_lost()) return 0;
++    VkExecUpdateDestination destination = {0};
++    if (update && vk_exec_draw_update_select(payload, &destination) != RC_REGISTRY_OK) {
++        vk_exec_required_graphics_unavailable(ex, h->op, "inline uniform destination capture unavailable");
++        return 0;
++    }
+     uint64_t observed_prior = 0;
+     int checked_empty_prefix = 0;
+     VkDrawScratchWaitContext wait = {.ex = ex, .bytes = bytes};
+     for (;;) {
+-        if (vk_sync_stopping() || vk_device_is_lost()) return 0;
++        if (vk_sync_stopping() || vk_device_is_lost()) break;
+         RcVmaDependency dependency = {0};
+-        VkResult result = update ? vk_exec_draw_update_prepare(ex, payload, grant, &dependency)
++        VkResult result = update ? vk_exec_draw_update_prepare(ex, payload, &destination, grant, &dependency)
+                                  : vk_exec_draw_index_prepare(ex, payload, grant, &dependency);
+         if (vk_sync_stopping() || vk_device_is_lost()) {
+             if (update) vk_exec_draw_update_cancel(ex, *grant);
+             else vk_exec_draw_index_finish(ex, *grant);
+             *grant = NULL;
+-            return 0;
++            break;
+         }
+         if (result == VK_SUCCESS) return 1;
+-        if (result != VK_NOT_READY)
++        if (result != VK_NOT_READY) {
++            int stale_destination = update && destination.hold &&
++                !vk_mem_span_capture_current(destination.hold, &destination.span);
++            vk_exec_draw_update_drop(&destination);
++            if (stale_destination) {
++                vk_exec_required_graphics_unavailable(ex, h->op, "inline uniform destination changed during scratch preparation");
++                return 0;
++            }
+             rt_fatal("vk: required %s preparation failed (%llu bytes, result %d)",
+                      operation, (unsigned long long)bytes, (int)result);
++        }
+ 
+         RcBudgetReadiness ready;
+         resource_core_budget_readiness(1, &ready);
+@@ -4213,7 +4227,7 @@
+             if (prior <= vk_sync_fence_done()) continue;
+             VkSyncProgressResult advanced = vk_sync_progress_wait_prior(prior);
+             if (advanced == VK_SYNC_PROGRESS_COMPLETE) continue;
+-            if (advanced == VK_SYNC_PROGRESS_STOPPED || vk_sync_stopping() || vk_device_is_lost()) return 0;
++            if (advanced == VK_SYNC_PROGRESS_STOPPED || vk_sync_stopping() || vk_device_is_lost()) break;
+         }
+         // The private cut waits for every earlier descriptor reader to finish. The ordinary asynchronous
+         // split's requirement for another free set does not apply while this recorder stays parked.
+@@ -4227,14 +4241,17 @@
+             if (tail) progress_adopt_tail(ex, tail);
+             if (cut == VK_SYNC_PROGRESS_COMPLETE) { checked_empty_prefix = 1; continue; }
+             if (cut == VK_SYNC_PROGRESS_STOPPED || cut == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT ||
+-                vk_sync_stopping() || vk_device_is_lost()) return 0;
++                vk_sync_stopping() || vk_device_is_lost()) break;
+         }
+         VkSyncProgressResult advanced = vk_sync_progress_wait_capacity(&dependency, vk_exec_draw_scratch_spare_ready, &wait);
+         if (advanced == VK_SYNC_PROGRESS_COMPLETE) continue;
+-        if (advanced == VK_SYNC_PROGRESS_STOPPED) return 0;
++        if (advanced == VK_SYNC_PROGRESS_STOPPED) break;
++        vk_exec_draw_update_drop(&destination);
+         rt_fatal("vk: required %s cannot acquire preparation capacity (%llu bytes)",
+                  operation, (unsigned long long)bytes);
+     }
++    vk_exec_draw_update_drop(&destination);
++    return 0;
+ }
+ 
+ static void image_write_input_position(VkExec *ex) {
+@@ -5308,6 +5325,7 @@
+     if (stopped) resource_targets_forget(ex);
+     if (RR.on > 0) runs_break(RB_SUBMIT);
+     vk_exec_draw_prepared_stats_flush(ex);
++    vk_exec_draw_update_history_end(ex->fence);
+     x_cur = NULL;
+     ex->registration_scope = NULL;
+     if (local_registration) {
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -387,8 +387,21 @@
+ // leaves the operation untouched and reports its capacity dependency. The recorder owns the immutable payload
+ // through retries. Update commit and generated-index emission consume the exact grant.
+ typedef struct VkDrawScratchUpdate VkDrawScratchUpdate;
+-VkResult vk_exec_draw_update_prepare(VkExec *ex, const p_update_ub *op, VkDrawScratchUpdate **out,
+-                                    RcVmaDependency *dependency);
++typedef struct {
++    VkMemSpan span;
++    VkMemSpanCapture *hold;
++    RcInterval *writes;
++    uint32_t count;
++    int backed;
++} VkExecUpdateDestination;
++RcRegistryResult vk_exec_draw_update_select(const p_update_ub *, VkExecUpdateDestination *);
++void vk_exec_draw_update_drop(VkExecUpdateDestination *);
++typedef enum { VK_EXEC_UNIFORM_UPDATE_NONE, VK_EXEC_UNIFORM_UPDATE_READY, VK_EXEC_UNIFORM_UPDATE_STALE }
++    VkExecUniformUpdateRead;
++VkExecUniformUpdateRead upd_read_uniform(const VkExec *, uint64_t address, uint64_t bytes, void *out);
++void vk_exec_draw_update_history_end(uint64_t scene);
++VkResult vk_exec_draw_update_prepare(VkExec *ex, const p_update_ub *op, VkExecUpdateDestination *,
++                                     VkDrawScratchUpdate **out, RcVmaDependency *dependency);
+ void vk_exec_draw_update_cancel(VkExec *ex, VkDrawScratchUpdate *update);
+ void vk_exec_draw_update_commit(VkExec *ex, const p_update_ub *op, VkDrawScratchUpdate *update);
+ VkResult vk_exec_draw_index_prepare(VkExec *ex, const p_draw *op, VkDrawScratchUpdate **out,
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -187,7 +187,8 @@
+     UpdateSlab *slab;
+     uint64_t fence, ordinal, dst, bytes, offset, aligned;
+     uint32_t opcode;
+-    int fresh, protected_span;
++    int fresh, protected_span, declared;
++    VkExecUpdateDestination destination;
+ };
+ typedef struct {
+     VkImage image;
+@@ -936,6 +937,7 @@
+ 
+ static void update_cancel_pending(CbRes *r) {
+     UpdateSlab *unused = r->update_pending.fresh ? r->update_pending.slab : NULL;
++    vk_exec_draw_update_drop(&r->update_pending.destination);
+     r->update_pending = (struct VkDrawScratchUpdate){0};
+     update_release(unused);
+ }
+@@ -3000,34 +3002,119 @@
+     return r->cbuf_slot >= 3 && r->cbuf_slot - 3 < 18;
+ }
+ 
+-// The inline uniform updates of the submission being replayed, newest last (a ring of UPD_N). op_update_ub writes them
+-// into the buffer's GPU copy; guest memory gets them only from the write-back when the submission ends. The terrain
+-// rewrites its pointer block this way before every draw, all at one address, so ubo_ptr reads the latest update that
+-// covers the pointer, else memory. Payloads stay in the recorded command buffer for the whole replay.
++// Each pointer-read payload names a native inline producer already recorded by this scene. Store the
++// selected backing-relative writes and actual buffer offset until the last CPU consumer finishes recording.
+ #define UPD_N 4096
++typedef struct {
++    uint64_t lo, hi;
++    const uint8_t *data; // borrowed from the active recording, independent of mapped scratch retirement
++    VkMemSpan span;
++    RcInterval *writes;
++    uint32_t count;
++    RcRegistryPosition written;
++} InlineUpdate;
+ static struct {
+-    uint64_t fence;                      // the submission the entries belong to
+-    uint32_t n;                          // updates noted in it
+-    struct { uint64_t lo, hi; const uint8_t *data; } u[UPD_N];
++    uint64_t fence;
++    uint32_t n;
++    int watched;
++    InlineUpdate u[UPD_N];
+ } UPD;
+ 
+-static void upd_note(const VkExec *ex, const p_update_ub *u) {
+-    if (UPD.fence != ex->fence) UPD.fence = ex->fence, UPD.n = 0;
+-    UPD.u[UPD.n++ % UPD_N] = (typeof(UPD.u[0])){u->dst, u->dst + u->size, u->data};
+-}
+-
+-// 1 when an update of this submission supplied [a, a+n).
+-static int upd_read(const VkExec *ex, uint64_t a, void *out, size_t n) {
+-    if (UPD.fence != ex->fence) return 0;
+-    uint32_t top = vk_exec_upd_top(UPD.n);   // a replay worker's chunk: the updates before its group
++static void upd_begin(const VkExec *ex) {
++    if (!UPD.fence) UPD.fence = ex->fence;
++    if (UPD.fence != ex->fence) rt_fatal("vk: inline uniform history still names an earlier recorder");
++}
++
++void vk_exec_draw_update_history_end(uint64_t scene) {
++    if (!UPD.fence) return;
++    if (UPD.fence != scene) rt_fatal("vk: closing a different inline uniform recorder");
++    if (UPD.watched && rc_registry_produced_scene_end(rc_registry_runtime(), scene) != RC_REGISTRY_OK)
++        rt_fatal("vk: inline uniform producer history lost its recorder");
++    uint32_t count = UPD.n < UPD_N ? UPD.n : UPD_N;
++    for (uint32_t i = 0; i < count; i++) {
++        free(UPD.u[i].writes);
++        UPD.u[i] = (InlineUpdate){0};
++    }
++    UPD.fence = 0;
++    UPD.n = 0;
++    UPD.watched = 0;
++}
++
++static void upd_note(const VkExec *ex, const p_update_ub *op, VkMemSpan span,
++                     VkExecUpdateDestination *destination) {
++    if (UPD.n == UINT32_MAX) rt_fatal("vk: inline uniform order exhausted");
++    InlineUpdate *entry = &UPD.u[UPD.n++ % UPD_N];
++    free(entry->writes);
++    *entry = (InlineUpdate){.lo = op->dst, .hi = op->dst + op->size, .data = op->data,
++        .span = span, .writes = destination->writes, .count = destination->count,
++        .written = {ex->fence, ex->resource_op * 2 + 1}};
++    destination->writes = NULL;
++}
++
++// The native buffer must have consumed these exact backing bytes. Aliases through another guest VA can match;
++// a different native mirror of the same host memory requires its own ordered visibility proof.
++static VkExecUniformUpdateRead upd_match(const InlineUpdate *entry, const VkMemSpan *selected, const RcInterval *ranges,
++                     uint32_t count, uint64_t address, uint64_t size, uint64_t *base) {
++    int intersects = 0, complete = count != 0;
++    uint64_t offset = selected->offset >= entry->span.offset ? selected->offset - entry->span.offset : UINT64_MAX;
++    uint64_t length = entry->hi - entry->lo;
++    for (uint32_t i = 0; i < count; i++) {
++        const RcInterval *read = &ranges[i];
++        uint64_t consumed = 0;
++        for (uint32_t j = 0; j < entry->count; j++) {
++            const RcInterval *write = &entry->writes[j];
++            if (!rc_range_overlap(write->range, read->range)) continue;
++            intersects = 1;
++            uint64_t start = read->range.offset + consumed;
++            if (offset >= length || write->range.offset > start ||
++                write->range.offset + write->range.size <= start) continue;
++            uint64_t from = write->address - entry->lo + start - write->range.offset;
++            if (from < offset || from - offset != read->address - address + consumed) continue;
++            uint64_t bytes = write->range.offset + write->range.size - start;
++            if (bytes > read->range.size - consumed) bytes = read->range.size - consumed;
++            consumed += bytes;
++        }
++        complete &= consumed == read->range.size;
++    }
++    if (!intersects) return VK_EXEC_UNIFORM_UPDATE_NONE;
++    if (!complete || entry->span.buffer != selected->buffer || offset >= length || size > length - offset)
++        return VK_EXEC_UNIFORM_UPDATE_STALE;
++    *base = offset;
++    return VK_EXEC_UNIFORM_UPDATE_READY;
++}
++
++VkExecUniformUpdateRead upd_read_uniform(const VkExec *ex, uint64_t address, uint64_t bytes, void *out) {
++    if (UPD.fence != ex->fence || !UPD.n || !bytes || bytes > UINT64_MAX - address) return VK_EXEC_UNIFORM_UPDATE_NONE;
++    uint32_t top = vk_exec_upd_top(UPD.n);
++    VkMemSpan span = {0};
++    VkMemSpanCapture *hold = NULL;
++    uint32_t count = 0;
++    RcInterval *ranges = NULL;
++    if (vk_mem_span_native_input(address, bytes, 0, &span, &hold) == RC_REGISTRY_OK)
++        count = vk_mem_span_input_intervals(hold, address, bytes, &ranges);
++    VkExecUniformUpdateRead result = VK_EXEC_UNIFORM_UPDATE_NONE;
+     for (uint32_t i = top, end = top > UPD_N ? top - UPD_N : 0; i-- > end;) {
+-        const typeof(UPD.u[0]) *e = &UPD.u[i % UPD_N];
+-        if (a >= e->hi || a + n <= e->lo) continue;
+-        if (a < e->lo || a + n > e->hi) return 0;   // partly covered: memory
+-        memcpy(out, e->data + (a - e->lo), n);
+-        return 1;
+-    }
+-    return 0;
++        const InlineUpdate *entry = &UPD.u[i % UPD_N];
++        uint64_t offset = 0;
++        if (!entry->count || !count) {
++            if (address >= entry->hi || address + bytes <= entry->lo) continue;
++            result = VK_EXEC_UNIFORM_UPDATE_STALE;
++            break;
++        }
++        result = upd_match(entry, &span, ranges, count, address, bytes, &offset);
++        if (result == VK_EXEC_UNIFORM_UPDATE_NONE) continue;
++        if (result == VK_EXEC_UNIFORM_UPDATE_READY) {
++            RcRegistryPosition read = vk_exec_resource_position();
++            if (!UPD.watched || !vk_mem_span_capture_current(hold, &span) ||
++                rc_registry_read_produced_at(rc_registry_runtime(), ranges, count, entry->written, read) != RC_REGISTRY_OK ||
++                !vk_mem_span_capture_current(hold, &span)) result = VK_EXEC_UNIFORM_UPDATE_STALE;
++            else memcpy(out, entry->data + offset, (size_t)bytes);
++        }
++        break;
++    }
++    free(ranges);
++    vk_mem_span_capture_release(&hold);
++    return result;
+ }
+ 
+ static int uniform_pointer_value(const VkExec *ex, const p_bind_buf *binding, uint64_t offset, uint64_t *out) {
+@@ -3174,15 +3261,30 @@
+ // buffer it names, as that buffer holds it at this point of the replay (like ubo_ptr); 0 when the buffer is unbound,
+ // too short or not backed. Ocarina binds such a table as NVN storage slot 1 of most stages (five pointers at 0-0x20)
+ // and its vertex, pixel and mesh shaders read their instance and light data through them (PORT-HANDOFF.md 7.17).
++static int ptr_addr_checked(const VkExec *ex, int st, const GfxShaderRes *r, uint64_t *out) {
++    p_bind_buf tmp;
++    int ubo, refused = 0;
++    *out = 0;
++    const p_bind_buf *b = ssbo_direct_checked(ex, st, r, &ubo, &tmp, &refused);
++    if (refused) return 0;
++    uint64_t offset = r->ptr - 1u;
++    if (!b || !b->addr || (b->size && b->size < offset + sizeof *out)) return 1;
++    if (offset + sizeof *out > UINT64_MAX - b->addr) return 0;
++    uint64_t address = b->addr + offset;
++    VkExecUniformUpdateRead update = upd_read_uniform(ex, address, sizeof *out, out);
++    if (update == VK_EXEC_UNIFORM_UPDATE_STALE) return 0;
++    if (update == VK_EXEC_UNIFORM_UPDATE_READY) return 1;
++    // Non-inline pointer tables are still the legacy storage provider. They never retry after a claimed
++    // inline producer loses its exact mapping or write order.
++    VkMemSpan sp;
++    if (vk_mem_lookup(address, sizeof *out, &sp)) memcpy(out, (const void *)(uintptr_t)address, sizeof *out);
++    return 1;
++}
++
+ static uint64_t ptr_addr(const VkExec *ex, int st, const GfxShaderRes *r) {
+-    p_bind_buf tmp;
+-    int ubo;
+-    const p_bind_buf *b = ssbo_direct(ex, st, r, &ubo, &tmp);
+-    uint64_t off = r->ptr - 1u, a = 0;
+-    VkMemSpan sp;
+-    if (!b || !b->addr || (b->size && b->size < off + 8) || upd_read(ex, b->addr + off, &a, 8)) return a;
+-    if (vk_mem_lookup(b->addr + off, 8, &sp)) memcpy(&a, (const void *)(uintptr_t)(b->addr + off), 8);
+-    return a;
++    uint64_t address;
++    ptr_addr_checked(ex, st, r, &address);
++    return address;
+ }
+ 
+ // vk_dump.c: the guest address a storage resource of NVN stage st resolves to, 0 when none.
+@@ -3491,8 +3593,10 @@
+     int ubo = 0, uniform_refused = 0;
+     p_bind_buf up = {0};
+     const p_bind_buf *b;
+-    if (r->ptr) up.addr = ptr_addr(ex, st, r), b = &up;   // size 0: up to the end of the backing
+-    else b = ssbo_direct_checked(ex, st, r, &ubo, &up, &uniform_refused);
++    if (r->ptr) {
++        uniform_refused = !ptr_addr_checked(ex, st, r, &up.addr);
++        b = &up; // size zero covers the remaining storage backing
++    } else b = ssbo_direct_checked(ex, st, r, &ubo, &up, &uniform_refused);
+     if (uniform_refused) {
+         uniform_input_refused(ex, !ex->dc->mo_ovr_on, VK_USNAP_RESOLVE_UNAVAILABLE);
+         return (VkDescriptorBufferInfo){0};
+@@ -13978,8 +14082,38 @@
+     return scratch_placement_fits(aligned, dependency);
+ }
+ 
++void vk_exec_draw_update_drop(VkExecUpdateDestination *destination) {
++    vk_mem_span_capture_release(&destination->hold);
++    free(destination->writes);
++    *destination = (VkExecUpdateDestination){0};
++}
++
++RcRegistryResult vk_exec_draw_update_select(const p_update_ub *update, VkExecUpdateDestination *destination) {
++    if (!update->size || !update->dst) return RC_REGISTRY_OK;
++    if (update->size > UINT64_MAX - update->dst) return RC_REGISTRY_INVALID;
++    // UpdateUniformBuffer previously picked an already-installed mirror. Before scratch admission it can
++    // commit to the same cold import for this scene without creating a mirror or changing the GPA table.
++    RcRegistryResult result = vk_mem_span_prepare_native_input(update->dst, update->size, 0, VK_MEM_MIRROR_IMPORT,
++                                                               &destination->span, &destination->hold);
++    if (result == RC_REGISTRY_UNSUPPORTED) {
++        VkMemSpan compatibility;
++        destination->backed = vk_mem_lookup(update->dst, update->size, &compatibility);
++        return RC_REGISTRY_OK;
++    }
++    if (result != RC_REGISTRY_OK) return result;
++    destination->backed = 1;
++    destination->count = vk_mem_span_input_intervals(destination->hold, update->dst, update->size,
++                                                     &destination->writes);
++    if (!destination->count) {
++        vk_exec_draw_update_drop(destination);
++        return RC_REGISTRY_CAPACITY;
++    }
++    return RC_REGISTRY_OK;
++}
++
+ static VkResult scratch_grant_prepare(VkExec *ex, uint32_t opcode, const void *payload, uint64_t dst,
+-                                      uint64_t requested, VkDrawScratchUpdate **grant, RcVmaDependency *dependency) {
++                                      uint64_t requested, VkExecUpdateDestination *destination,
++                                      VkDrawScratchUpdate **grant, RcVmaDependency *dependency) {
+     *grant = NULL;
+     *dependency = (RcVmaDependency){0};
+     if (!requested) return VK_SUCCESS;
+@@ -13993,8 +14127,9 @@
+     UpdateSlab *slab = NULL;
+     uint64_t offset = 0;
+     int fresh = 0, protected_span = 0;
+-    VkMemSpan destination;
+-    if (opcode == OP_DRAW || vk_mem_lookup(dst, requested, &destination)) {
++    if (destination && destination->hold && !vk_mem_span_capture_current(destination->hold, &destination->span))
++        return VK_ERROR_INITIALIZATION_FAILED;
++    if (!destination || destination->backed) {
+         for (slab = r ? r->update_slabs : NULL; slab; slab = slab->next)
+             if (bytes <= slab->chunk.size - slab->chunk.used) break;
+         if (slab) offset = slab->chunk.used;
+@@ -14013,24 +14148,28 @@
+             fresh = 1;
+         }
+     }
+-    // An unbacked update destination is a no-op at its preparation boundary. No buffer
+-    // lookup or payload copy from a refused attempt survives a pressure wait.
++    // A hole owns no scratch. A backed update carries its selected incarnation through a refused
++    // attempt and through actual output declaration. Guest command bytes remain in the recording.
+     if (!r) r = cb_res(ex);
+     r->update_pending = (VkDrawScratchUpdate){.owner = r, .payload = payload, .slab = slab, .opcode = opcode,
+         .fence = ex->fence, .ordinal = ex->resource_next + 1, .dst = dst, .bytes = requested,
+         .offset = offset, .aligned = bytes, .fresh = fresh, .protected_span = protected_span};
++    if (destination) {
++        r->update_pending.destination = *destination;
++        *destination = (VkExecUpdateDestination){0};
++    }
+     *grant = &r->update_pending;
+     return VK_SUCCESS;
+ }
+ 
+-VkResult vk_exec_draw_update_prepare(VkExec *ex, const p_update_ub *u, VkDrawScratchUpdate **grant,
+-                                     RcVmaDependency *dependency) {
+-    return scratch_grant_prepare(ex, OP_UPDATE_UB, u, u->dst, u->size, grant, dependency);
++VkResult vk_exec_draw_update_prepare(VkExec *ex, const p_update_ub *u, VkExecUpdateDestination *destination,
++                                     VkDrawScratchUpdate **grant, RcVmaDependency *dependency) {
++    return scratch_grant_prepare(ex, OP_UPDATE_UB, u, u->dst, u->size, destination, grant, dependency);
+ }
+ 
+ VkResult vk_exec_draw_index_prepare(VkExec *ex, const p_draw *d, VkDrawScratchUpdate **grant,
+                                     RcVmaDependency *dependency) {
+-    return scratch_grant_prepare(ex, OP_DRAW, d, 0, nvn_generated_draw_index_bytes(d), grant, dependency);
++    return scratch_grant_prepare(ex, OP_DRAW, d, 0, nvn_generated_draw_index_bytes(d), NULL, grant, dependency);
+ }
+ 
+ static CbRes *update_grant_owner(VkExec *ex, VkDrawScratchUpdate *grant) {
+@@ -14149,22 +14288,32 @@
+ }
+ 
+ static void update_begin(VkExec *ex) {
++    upd_begin(ex);
+     vk_exec_frame.ub_updates++;
+     if (ex->in_pass) vk_exec_frame.ub_pass_breaks++;
+     vk_exec_barrier(ex);   // earlier draws finished with the old contents
+ }
+ 
+-static void update_emit(VkExec *ex, const p_update_ub *u, VkMemSpan sp, VkBuffer buffer, VkDeviceSize offset) {
+-    VK_MEM_PICK(sp);
++static void update_emit(VkExec *ex, const p_update_ub *u, VkMemSpan sp, VkExecUpdateDestination *destination,
++                        VkBuffer buffer, VkDeviceSize offset) {
++    if (destination->hold) {
++        if (!UPD.watched)
++            UPD.watched = rc_registry_produced_scene_begin(rc_registry_runtime(), ex->fence) == RC_REGISTRY_OK;
++        int visible = vk_mem_span_input_cpu_visible(destination->hold);
++        note_buffer_written(ex, u->dst, u->size, &sp, visible, destination->writes, destination->count);
++        vk_exec_record_native_input_provider(ex, &destination->hold);
++    } else {
++        VK_MEM_PICK(sp);
++        note_written(ex, u->dst, u->size, &sp);
++    }
+     VkBufferCopy cp = {offset, sp.offset, u->size};
+-    note_written(ex, u->dst, u->size, &sp);
+     vkCmdCopyBuffer(ex->cb, buffer, sp.buffer, 1, &cp);
+     commit_recorded_writes(ex);
+     vk_mem_gpu_wrote(&sp, u->size);
+     vk_usnap_drop(u->dst, u->size);
+     ex->recorded++;
+     vk_mem_count(sp.cls, VK_MUSE_GPU_WRITE, u->size);
+-    upd_note(ex, u);
++    upd_note(ex, u, sp, destination);
+ }
+ 
+ static uint8_t *scratch_grant_take(CbRes *r, VkDrawScratchUpdate *grant, VkBuffer *buffer, VkDeviceSize *offset) {
+@@ -14213,18 +14362,33 @@
+     if (grant->opcode != OP_UPDATE_UB || grant->payload != u || grant->dst != u->dst ||
+         grant->bytes != u->size || grant->ordinal != ex->resource_op)
+         rt_fatal("vk: inline update grant names a different operation");
+-    VkMemSpan destination;
+-    if ((!grant->slab && !grant->protected_span) || !vk_mem_resolve(u->dst, u->size, &destination)) {
++    VkExecUpdateDestination *selected = &grant->destination;
++    VkMemSpan destination = selected->span;
++    if (selected->hold) {
++        int visible = vk_mem_span_input_cpu_visible(selected->hold);
++        if (!grant->declared || !vk_mem_span_record_input(selected->hold, &destination) ||
++            !resource_effects_buffer_prepare_intervals(selected->writes, selected->count, visible) ||
++            !resource_effects_buffer_prepare(u->dst, u->size, visible)) {
++            update_cancel_pending(r);
++            vk_exec_required_graphics_unavailable(ex, OP_UPDATE_UB, "retained inline uniform destination changed");
++            return;
++        }
++    } else if (!selected->backed || !vk_mem_resolve(u->dst, u->size, &destination)) {
++        int newly_backed = !selected->backed && vk_mem_lookup(u->dst, u->size, &destination);
+         update_cancel_pending(r);
+-        warn_once(W_UB, "UpdateUniformBuffer to %#llx is not backed: dropped", (unsigned long long)u->dst);
++        if (newly_backed)
++            vk_exec_required_graphics_unavailable(ex, OP_UPDATE_UB, "unmapped inline uniform destination changed");
++        else warn_once(W_UB, "UpdateUniformBuffer to %#llx is not backed: dropped", (unsigned long long)u->dst);
+         return;
+     }
++    VkExecUpdateDestination ownership = *selected;
+     VkBuffer buffer;
+     VkDeviceSize offset;
+     uint8_t *map = scratch_grant_take(r, grant, &buffer, &offset);
+     update_begin(ex);
+     memcpy(map, u->data, u->size);
+-    update_emit(ex, u, destination, buffer, offset);
++    update_emit(ex, u, destination, &ownership, buffer, offset);
++    vk_exec_draw_update_drop(&ownership);
+ }
+ 
+ static int replay_op_timing(void);
+@@ -15800,6 +15964,26 @@
+     return d;
+ }
+ 
++static RcRegistryResult update_declare(VkExec *ex, const p_update_ub *update, ResourceCommandEffects *effects) {
++    if (!update->size) return RC_REGISTRY_OK;
++    CbRes *r = update_current(ex);
++    VkDrawScratchUpdate *grant = r ? &r->update_pending : NULL;
++    if (!grant || grant->opcode != OP_UPDATE_UB || grant->payload != update || grant->ordinal != ex->resource_op)
++        return RC_REGISTRY_INVALID;
++    VkExecUpdateDestination *destination = &grant->destination;
++    if (!destination->backed) return RC_REGISTRY_OK;
++    if (!destination->hold) return RC_REGISTRY_UNSUPPORTED;
++    if (!vk_mem_span_capture_current(destination->hold, &destination->span)) return RC_REGISTRY_STALE;
++    RcRegistryResult result = resource_effects_add_intervals(effects, destination->writes, destination->count,
++                                                             destination->writes, destination->count, RC_REGISTRY_BUFFER);
++    if (result == RC_REGISTRY_OK) {
++        RcSourceRange range = {RC_GUEST_COMPATIBILITY_BACKING, update->dst, update->size};
++        resource_effects_add(effects, range, range, RC_REGISTRY_BUFFER);
++        grant->declared = 1;
++    }
++    return result;
++}
++
+ void *vk_exec_effects_declare(VkExec *ex,uint32_t opcode,const void *payload,RcRegistryPosition position) {
+     int graphics=0,compute=0,xfer=0;
+     switch(opcode) {
+@@ -15819,14 +16003,16 @@
+     VkExecGraphicsScratch *saved_scratch = graphics && graphics_current && !graphics_current->compatibility ?
+         vk_exec_draw_graphics_scratch_enter(graphics_current->scratch) : NULL;
+     if(xfer) {
+-        RcRegistryResult transfer = opcode == OP_COPY_B2B || opcode == OP_CLEAR_BUF ?
+-            vk_exec_buffer_transfer_prepare(opcode, payload, &d->buffer_transfer) : RC_REGISTRY_UNSUPPORTED;
+-        if (transfer == RC_REGISTRY_OK) {
++        RcRegistryResult transfer = RC_REGISTRY_UNSUPPORTED;
++        if (opcode == OP_COPY_B2B || opcode == OP_CLEAR_BUF)
++            transfer = vk_exec_buffer_transfer_prepare(opcode, payload, &d->buffer_transfer);
++        else if (opcode == OP_UPDATE_UB) transfer = update_declare(ex, payload, d->commands);
++        if (transfer == RC_REGISTRY_OK && d->buffer_transfer) {
+             transfer = vk_exec_buffer_transfer_declare(d->buffer_transfer, d->commands);
+             if (transfer == RC_REGISTRY_OK) d->buffer_payload = payload;
+             else vk_exec_required_graphics_unavailable(ex, opcode, "buffer transfer output declaration unavailable");
+-        } else if (transfer != RC_REGISTRY_UNSUPPORTED) {
+-            vk_exec_required_graphics_unavailable(ex, opcode, "buffer transfer backing capture unavailable");
++        } else if (transfer != RC_REGISTRY_OK && transfer != RC_REGISTRY_UNSUPPORTED) {
++            vk_exec_required_graphics_unavailable(ex, opcode, "buffer output backing capture unavailable");
+         }
+         const tex_t *destination = opcode == OP_COPY_B2T ? ((const p_copy_b2t *)payload)->tex :
+                                    opcode == OP_COPY_T2T ? ((const p_copy_t2t *)payload)->dst : NULL;
+--- a/tests/ordered_update_preparation_check.py
++++ b/tests/ordered_update_preparation_check.py
+@@ -14,6 +14,7 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include "resource_core_budget.h"
++#include "resource_core_registry.h"
+ typedef struct {int selected;} RcVmaDependency;
+ typedef uint64_t VkCommandBuffer;
+ typedef struct {VkCommandBuffer cb;uint64_t fence;int recorded,in_pass,dirty,rt_resolved;} VkExec;
+@@ -22,6 +23,7 @@
+ typedef struct {int32_t prim,first,count,base_instance,instances;} p_draw;
+ typedef struct {VkExec *ex;uint64_t bytes;} VkDrawScratchWaitContext;
+ typedef struct {int retained;} VkDrawScratchUpdate;
++typedef struct { void *hold; uint64_t span; } VkExecUpdateDestination;
+ typedef enum {VK_SYNC_PROGRESS_UNAVAILABLE,VK_SYNC_PROGRESS_COMPLETE,VK_SYNC_PROGRESS_STOPPED,
+     VK_SYNC_PROGRESS_STOPPED_AFTER_CUT} VkSyncProgressResult;
+ typedef enum {VK_SUCCESS,VK_NOT_READY,VK_ERROR_TOO_LARGE} VkResult;
+@@ -30,21 +32,36 @@
+ static const void *nvn_op_payload(const op_hdr *h){return h+1;}
+ static int part_start,split_draws,split_at,split_n;
+ static uint64_t part_t0,done,older;
++static int remap_after_wait;
+ static int calls,prior_waits,cuts,empty_markers,services,cancels,passes,new_buffers,lost,stop,prefix,refused_attempts;
+ static VkSyncProgressResult cut_result,service_result;
+ static VkResult first_result;
+ static uint64_t cut_tail;
+ static VkDrawScratchUpdate scratch;
+-static int stop_after_grant,failed;
++static int stop_after_grant,failed,captures,drops,remapped,refusals;
+ static jmp_buf crash;
+ static uint64_t kern_now_ns(void){return 123;}
+ static void vk_exec_draw_new_cb(void){new_buffers++;}
+ static int vk_sync_stopping(void){return stop;}
+ static int vk_device_is_lost(void){return lost;}
+ static void rt_fatal(const char *fmt,...){assert(fmt);failed++;longjmp(crash,1);}
+-static VkResult vk_exec_draw_update_prepare(VkExec *ex,const p_update_ub *u,VkDrawScratchUpdate **g,RcVmaDependency *dep){
++static RcRegistryResult vk_exec_draw_update_select(const p_update_ub *u,VkExecUpdateDestination *d){
++    assert(u->dst==0x2000&&!d->hold); captures++;d->hold=&scratch;d->span=37;return RC_REGISTRY_OK;
++}
++static void vk_exec_draw_update_drop(VkExecUpdateDestination *d){if(d->hold)drops++;*d=(VkExecUpdateDestination){0};}
++static int vk_mem_span_capture_current(const void *hold,const uint64_t *span){
++    assert(hold==&scratch&&*span==37);return !remapped;
++}
++static void vk_exec_required_graphics_unavailable(VkExec *ex,uint32_t op,const char *reason){
++    assert(ex->fence==7&&op==OP_UPDATE_UB&&reason);refusals++;
++}
++static VkResult vk_exec_draw_update_prepare(VkExec *ex,const p_update_ub *u,VkExecUpdateDestination *d,
++                                            VkDrawScratchUpdate **g,RcVmaDependency *dep){
+     assert(ex->fence==7&&u->dst==0x2000&&u->size==1&&u->data[0]==99&&!*g);
++    assert(d->hold==&scratch&&d->span==37);
+     if(++calls<=refused_attempts&&first_result!=VK_SUCCESS){dep->selected=1;return first_result;}
++    if(remapped)return VK_ERROR_TOO_LARGE;
++    *d=(VkExecUpdateDestination){0};
+     *g=&scratch;scratch.retained=1;if(stop_after_grant)stop=1;return VK_SUCCESS;
+ }
+ static void vk_exec_draw_update_cancel(VkExec *ex,VkDrawScratchUpdate *r){
+@@ -61,7 +78,7 @@
+           const RcBudgetReadiness *ready){assert(ex->fence==7&&bytes==1&&dep->selected&&ready);return prefix;}
+ static int vk_exec_draw_scratch_spare_ready(void *p){const VkDrawScratchWaitContext *c=p;assert(c->ex->fence==7&&c->bytes==1);return 0;}
+ static uint64_t vk_sync_fence_done(void){return done;}
+-static VkSyncProgressResult vk_sync_progress_wait_prior(uint64_t f){assert(f==older&&f>done);done=f;prior_waits++;return VK_SYNC_PROGRESS_COMPLETE;}
++static VkSyncProgressResult vk_sync_progress_wait_prior(uint64_t f){assert(f==older&&f>done);done=f;prior_waits++;remapped=remap_after_wait;return VK_SYNC_PROGRESS_COMPLETE;}
+ static void vk_exec_pass_end(VkExec *ex){assert(ex->in_pass);ex->in_pass=0;passes++;}
+ static VkSyncProgressResult vk_sync_progress_split(VkExec *ex,VkCommandBuffer *tail,int empty_tail){
+     assert(ex->cb==44&&!*tail);
+@@ -77,6 +94,7 @@
+ MAIN = r'''
+ static VkExec reset(void){
+     calls=prior_waits=cuts=empty_markers=services=cancels=passes=new_buffers=lost=stop=prefix=stop_after_grant=failed=0;
++    captures=drops=refusals=remapped=remap_after_wait=0;
+     refused_attempts=1;
+     older=done=cut_tail=part_t0=0;part_start=0;split_draws=9;split_at=10;split_n=32;scratch.retained=0;
+     first_result=VK_NOT_READY;cut_result=service_result=VK_SYNC_PROGRESS_UNAVAILABLE;
+@@ -92,6 +110,11 @@
+     VkDrawScratchUpdate *grant=NULL;VkExec ex=reset();older=5;
+     assert(prepare_update(&ex,&grant)&&grant==&scratch&&calls==2&&prior_waits==1&&!cuts&&!services);
+ 
++    assert(captures==1&&!drops);
++
++    grant=NULL;ex=reset();older=5;remap_after_wait=1;
++    assert(!prepare_update(&ex,&grant)&&!grant&&captures==1&&calls==2&&prior_waits==1&&drops==1&&refusals==1);
++
+     // Required progress also works when a single descriptor set prevents every ordinary asynchronous split.
+     grant=NULL;ex=reset();prefix=1;cut_tail=55;cut_result=VK_SYNC_PROGRESS_COMPLETE;
+     assert(prepare_update(&ex,&grant)&&grant==&scratch&&calls==2&&cuts==1&&!prior_waits&&!services);
+@@ -100,7 +123,7 @@
+ 
+     grant=NULL;ex=reset();prefix=1;cut_tail=55;cut_result=VK_SYNC_PROGRESS_STOPPED_AFTER_CUT;
+     assert(!prepare_update(&ex,&grant)&&!grant&&calls==1&&cuts==1&&!services);
+-    assert(ex.cb==55&&part_start==ex.recorded&&new_buffers==1); // Abandon the actual tail, even after a stop.
++    assert(ex.cb==55&&part_start==ex.recorded&&new_buffers==1&&captures==1&&drops==1); // Abandon the actual tail, even after a stop.
+ 
+     grant=NULL;ex=reset();prefix=1;service_result=VK_SYNC_PROGRESS_COMPLETE;
+     assert(prepare_update(&ex,&grant)&&calls==2&&cuts==1&&services==1);
+@@ -122,7 +145,7 @@
+ 
+     grant=NULL;ex=reset();first_result=VK_ERROR_TOO_LARGE;
+     if(!setjmp(crash)){prepare_update(&ex,&grant);assert(0);}
+-    assert(failed==1&&calls==1&&!services&&!cuts&&!prior_waits);
++    assert(failed==1&&calls==1&&captures==1&&drops==1&&!services&&!cuts&&!prior_waits);
+     puts("ordered uniform update: actual progress, exact operation, tail adoption and grant cancellation passed");
+ }
+ '''
+--- a/tests/mapped_draw_scratch_check.py
++++ b/tests/mapped_draw_scratch_check.py
+@@ -25,9 +25,11 @@
+     chunk_size = next(line for line in draw.splitlines() if line.startswith('#define CHUNK_BYTES '))
+     owners = section(draw, '// ---- resources of one command buffer', 'typedef struct {\n    VkPipelineLayout layout;')
+     provider = section(draw, 'static unsigned scratch_detach_spares(', 'static void cb_finish(')
++    provider = provider.replace('static void twin_use_release(struct TwinUse *use);',
++                                'static void twin_use_release(struct TwinUse *use) { assert(!use); }')
+     callbacks = '\n'.join(function(draw, name) for name in
+                           ('grow', 'cb_finish', 'cb_done', 'cb_cancel', 'vk_exec_draw_new_cb', 'cb_res', 'scratch'))
+-    updates = section(draw, 'static uint64_t scratch_span_bytes(', '// ---- bind ops')
++    updates = section(draw, 'static uint64_t scratch_span_bytes(', '// ---- bind ops') + function(draw, 'update_declare')
+     draw_index = section(draw, 'static void op_draw(VkExec *ex, const p_draw *d) {', '// Primitive restart')
+     group_declarations = '\n'.join(next(line for line in replay.splitlines() if line.startswith(marker))
+                                    for marker in ('#define GROUP_PEEK ', 'enum { GE_RUN,'))
+@@ -49,6 +51,7 @@
+ #include "platform/platform.h"
+ #include "resource_core_vma.h"
+ #include "resource_host_write.h"
++#include "resource_command_effects.h"
+ #include "vk_exec.h"
+ #include "vk_gpa.h"
+ #include "vk_texture_lifetime.h"
+@@ -267,7 +270,7 @@
+ void resource_host_write_dispose(ResourceHostWrite *host, uint64_t fence, int may, int cpu_visible) {
+     (void)host; (void)fence; (void)may; (void)cpu_visible; abort();
+ }
+-RcRegistry *rc_registry_runtime(void) { abort(); }
++RcRegistry *rc_registry_runtime(void) { return (RcRegistry *)(uintptr_t)1; }
+ RcRegistryResult rc_registry_write_abandon(RcRegistry *r, RcRegistryWrite w, int may) {
+     (void)r; (void)w; (void)may; abort();
+ }
+@@ -317,7 +320,19 @@
+ enum { W_UB, DEST_OFFSET = 1024 };
+ static const uint64_t destination = 0x10000;
+ static const VkBuffer destination_buffer = (VkBuffer)(uintptr_t)0x10000;
+-static int unbacked;
++static int unbacked, exact_destination, remapped_destination;
++static unsigned input_frees, native_resolves, refused_updates, declarations, raw_declarations;
++struct ResourceCommandEffects { unsigned alive; };
++static ResourceCommandEffects effects={1};
++RcRegistryResult resource_effects_add_intervals(ResourceCommandEffects *e,const RcInterval *plans,uint32_t count,
++ const RcInterval *actual,uint32_t n,RcRegistryWriterKind kind){
++ assert(e==&effects&&e->alive&&plans==actual&&count==1&&n==1&&kind==RC_REGISTRY_BUFFER&&plans[0].mapping==83);
++ declarations++;return RC_REGISTRY_OK;
++}
++void resource_effects_add(ResourceCommandEffects *e,RcSourceRange plan,RcSourceRange actual,RcRegistryWriterKind kind){
++ assert(e==&effects&&kind==RC_REGISTRY_BUFFER&&plan.backing==RC_GUEST_COMPATIBILITY_BACKING&&rc_range_equal(plan,actual));
++ raw_declarations++;
++}
+ static unsigned warnings;
+ static const p_update_ub *emitting;
+ static VkExec *emitting_scene;
+@@ -344,7 +359,40 @@
+     return 1;
+ }
+ int vk_mem_resolve(uint64_t address, uint64_t bytes, VkMemSpan *out) {
++    native_resolves++;
+     return vk_mem_lookup(address, bytes, out);
++}
++struct VkMemSpanCapture { VkMemSpan span; };
++RcRegistryResult vk_mem_span_prepare_native_input(uint64_t address,uint64_t bytes,int clamp,VkMemMirrorInputPolicy policy,
++                                                  VkMemSpan *span,VkMemSpanCapture **hold){
++    assert(!clamp&&!*hold&&policy==VK_MEM_MIRROR_IMPORT);
++    if (!exact_destination || !vk_mem_lookup(address,bytes,span)) return RC_REGISTRY_UNSUPPORTED;
++    *hold=malloc(sizeof **hold);assert(*hold);**hold=(VkMemSpanCapture){*span};return RC_REGISTRY_OK;
++}
++void vk_mem_span_capture_release(VkMemSpanCapture **hold){if(*hold){free(*hold);*hold=NULL;input_frees++;}}
++int vk_mem_span_capture_current(const VkMemSpanCapture *hold,const VkMemSpan *span){
++    assert(hold&&span&&span->buffer==hold->span.buffer);return !remapped_destination;
++}
++int vk_mem_span_record_input(VkMemSpanCapture *hold,const VkMemSpan *span){
++    return vk_mem_span_capture_current(hold,span);
++}
++uint32_t vk_mem_span_input_intervals(const VkMemSpanCapture *hold,uint64_t address,uint64_t size,RcInterval **out){
++    assert(hold&&size==hold->span.avail&&!*out);*out=malloc(sizeof **out);assert(*out);
++    **out=(RcInterval){address,83,{99,hold->span.offset,size}};return 1;
++}
++int vk_mem_span_input_cpu_visible(const VkMemSpanCapture *hold){assert(hold);return 1;}
++void vk_mem_input_provider_release(VkMemInputProvider provider){assert(!provider.pool);}
++void vk_exec_record_native_input_provider(VkExec *ex,VkMemSpanCapture **hold){
++    assert(ex&&*hold);vk_mem_span_capture_release(hold);
++}
++int resource_effects_buffer_prepare_intervals(const RcInterval *ranges,uint32_t count,int visible){
++    assert(ranges&&count==1&&ranges[0].mapping==83&&visible);return 1;
++}
++int resource_effects_buffer_prepare(uint64_t address,uint64_t size,int visible){
++    assert(address==destination&&size&&visible);return 1;
++}
++void vk_exec_required_graphics_unavailable(VkExec *ex,uint32_t opcode,const char *reason){
++    assert(ex&&opcode==OP_UPDATE_UB&&reason);refused_updates++;
+ }
+ void vk_exec_barrier(VkExec *ex) { assert(ex == emitting_scene); ex->in_pass = 0; event('B'); }
+ void vk_mem_pick(VkMemSpan *span) { assert(span->buffer == destination_buffer); event('P'); }
+@@ -352,6 +400,11 @@
+     assert(ex == emitting_scene && address == emitting->dst && bytes == emitting->size);
+     assert(span->buffer == destination_buffer && span->offset == DEST_OFFSET);
+     event('D');
++}
++static void note_buffer_written(VkExec *ex,uint64_t address,uint64_t size,const VkMemSpan *span,
++                                int visible,const RcInterval *captured,uint32_t count){
++    assert(visible&&count==1&&captured[0].mapping==83&&captured[0].address==address&&captured[0].range.size==size);
++    note_written(ex,address,size,span);
+ }
+ VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(VkCommandBuffer command, VkBuffer source, VkBuffer target,
+                                            uint32_t count, const VkBufferCopy *copies) {
+@@ -388,8 +441,13 @@
+     (void)category; (void)operation; (void)elapsed; abort();
+ }
+ static void cancel_unrecorded_writes(VkExec *ex) { (void)ex; }
+-static void upd_note(const VkExec *ex, const p_update_ub *op) {
+-    assert(ex == emitting_scene && op == emitting);
++static struct { int watched; } UPD;
++static void upd_begin(const VkExec *ex){assert(ex&&ex==emitting_scene);}
++RcRegistryResult rc_registry_produced_scene_begin(RcRegistry *r,uint64_t scene){
++    assert(r==rc_registry_runtime()&&scene==emitting_scene->fence);return RC_REGISTRY_OK;
++}
++static void upd_note(const VkExec *ex, const p_update_ub *op, VkMemSpan span, VkExecUpdateDestination *target) {
++    assert(ex == emitting_scene && op == emitting && span.buffer==destination_buffer && !target->hold);
+     event('U');
+ }
+ ''' + r'''
+@@ -494,6 +552,16 @@
+     return op;
+ }
+ 
++static VkResult prepare_update_once(VkExec *ex,const p_update_ub *op,VkDrawScratchUpdate **grant,RcVmaDependency *dep){
++    VkExecUpdateDestination output={0};
++    RcRegistryResult selected=vk_exec_draw_update_select(op,&output);
++    assert(selected==RC_REGISTRY_OK);
++    VkResult result=vk_exec_draw_update_prepare(ex,op,&output,grant,dep);
++    vk_exec_draw_update_drop(&output);
++    return result;
++}
++#define vk_exec_draw_update_prepare prepare_update_once
++
+ static void expect_update_rejected(VkExec *ex, const p_update_ub *op, VkDrawScratchUpdate *grant) {
+     assert(!emitted_count);
+     expect_fatal = 1;
+@@ -513,8 +581,10 @@
+     copy_source = VK_NULL_HANDLE;
+     int before = ex->recorded;
+     ex->resource_op = ++ex->resource_next;
++    const char *expected=exact_destination ? "BDCMWSNU" : "BPDCMWSNU";
++    if (exact_destination) assert(update_declare(ex,op,&effects)==RC_REGISTRY_OK&&grant->declared);
+     vk_exec_draw_update_commit(ex, op, grant);
+-    assert(emitted_count == sizeof "BPDCMWSNU" - 1 && !memcmp(emitted, "BPDCMWSNU", emitted_count));
++    assert(emitted_count == strlen(expected) && !memcmp(emitted, expected, emitted_count));
+     assert(ex->recorded == before + 1 && copy_source && !grant->owner);
+     emitted_count = 0;
+     emitting = NULL;
+@@ -601,6 +671,21 @@
+     assert(vk_exec_draw_update_prepare(&ex, tail, &grant, &dependency) == VK_SUCCESS);
+     assert(emit_update(&ex, tail, grant, 256) == reserved && update_attempts == before_reuse);
+     assert(recorder.res->update_slabs->chunk.used == 768 && backing(reserved)->map[0] == 0x61);
++
++    exact_destination=1;
++    unsigned resolves_before=native_resolves;
++    assert(vk_exec_draw_update_prepare(&ex,small,&grant,&dependency)==VK_SUCCESS&&grant->destination.hold);
++    assert(emit_update(&ex,small,grant,768)==reserved && input_frees==1 && declarations==1 && raw_declarations==1);
++    assert(native_resolves==resolves_before);
++    grant=NULL;
++    assert(vk_exec_draw_update_prepare(&ex,small,&grant,&dependency)==VK_SUCCESS&&grant->destination.hold);
++    ex.resource_op=++ex.resource_next;
++    assert(update_declare(&ex,small,&effects)==RC_REGISTRY_OK&&grant->declared);
++    remapped_destination=1;
++    vk_exec_draw_update_commit(&ex,small,grant);
++    assert(refused_updates==1 && !emitted_count && input_frees==2 && native_resolves==resolves_before);
++    assert(!grant->owner && recorder.res->update_slabs->chunk.used==1024);
++    remapped_destination=exact_destination=0;
+ 
+     advance(1, 1, 0);
+     assert(!qn && nspare_chunk == 1 && backing(reserved)->live);
+--- a/tests/resource_core_gpu_capture_check.c
++++ b/tests/resource_core_gpu_capture_check.c
+@@ -186,11 +186,80 @@
+     rc_registry_destroy(r);
+ }
+ 
++static RcRegistryResult read_inline(RcRegistry *r, RcInterval span, uint64_t output, uint64_t read) {
++    return rc_registry_read_produced_at(r, &span, 1, (RcRegistryPosition){1,output}, (RcRegistryPosition){1,read});
++}
++
++static void produced_history(void) {
++    RcRegistry *r = rc_registry_create((RcRegistryConfig){12,12,1});
++    assert(r);
++    const RcSourceRange a = {3,100,16}, disjoint = {3,300,16}, alias = {3,104,8};
++    const RcInterval read = {0x3000,9,alias};
++    RcRegistryGpuCapture captured = {0};
++    OK(rc_registry_gpu_capture_begin(r, &a, 1, &captured));
++    OK(rc_registry_produced_scene_begin(r,1)); // One real recorder shares the journal, even if all snapshot slots are occupied.
++    RcRegistryWrite earlier, output, other, canceled, later, future, untimed;
++    OK(rc_registry_write_begin_at(r,a,RC_REGISTRY_BUFFER,(RcRegistryPosition){1,1},&earlier));
++    OK(rc_registry_write_begin_at(r,a,RC_REGISTRY_BUFFER,(RcRegistryPosition){1,3},&output));
++    OK(rc_registry_write_begin_at(r,alias,RC_REGISTRY_BUFFER,(RcRegistryPosition){1,5},&canceled));
++    OK(rc_registry_write_begin_at(r,disjoint,RC_REGISTRY_BUFFER,(RcRegistryPosition){1,7},&other));
++    OK(rc_registry_write_begin_at(r,alias,RC_REGISTRY_BUFFER,(RcRegistryPosition){1,9},&later));
++    OK(rc_registry_write_begin_at(r,alias,RC_REGISTRY_BUFFER,(RcRegistryPosition){1,13},&future));
++    OK(rc_registry_declare_through(r,(RcRegistryPosition){1,14}));
++    IS(read_inline(r,read,3,6), RC_REGISTRY_BLOCKED);
++    OK(rc_registry_write_cancel(r,canceled));
++    OK(read_inline(r,read,3,6)); // Includes actual previous overwrite and excludes future positioned writers.
++    hand(r,earlier,1,1); OK(rc_registry_write_complete(r,earlier,1));
++    hand(r,output,1,3); OK(rc_registry_write_complete(r,output,1));
++    OK(read_inline(r,read,3,6));
++    hand(r,other,1,7); OK(rc_registry_write_complete(r,other,1));
++    OK(read_inline(r,read,3,8)); // A disjoint settled write leaves the original selected bytes valid.
++    IS(read_inline(r,read,3,10), RC_REGISTRY_BLOCKED);
++    hand(r,later,1,9); OK(rc_registry_write_complete(r,later,1));
++    IS(read_inline(r,read,3,10), RC_REGISTRY_STALE); // Actual completed bytes remain known after ticket retirement.
++    OK(read_inline(r,read,9,10));
++    OK(rc_registry_hold_begin(r,alias,RC_REGISTRY_UNKNOWN,&untimed));
++    IS(read_inline(r,read,9,10), RC_REGISTRY_BLOCKED);
++    OK(rc_registry_hold_release(r,untimed,1));
++    IS(read_inline(r,read,9,10), RC_REGISTRY_STALE); // An unpositioned settlement cannot claim to precede the write.
++    OK(rc_registry_write_cancel(r,future));
++    OK(rc_registry_produced_scene_end(r,1));
++    IS(read_inline(r,read,9,10), RC_REGISTRY_STALE);
++    assert(r->gpu_visible_sequence); // The unrelated copied snapshot still owns its context.
++    OK(rc_registry_gpu_capture_end(r,&captured));
++    assert(!r->gpu_visible_sequence);
++    rc_registry_destroy(r);
++
++    r = rc_registry_create((RcRegistryConfig){2,8,1});
++    assert(r);
++    OK(rc_registry_produced_scene_begin(r,1));
++    // Merged foreign ranges preserve both producer bounds before later readback removes the authority tree entries.
++    OK(rc_registry_write_begin_at(r,a,RC_REGISTRY_BUFFER,(RcRegistryPosition){1,1},&earlier));
++    OK(rc_registry_write_begin_at(r,alias,RC_REGISTRY_BUFFER,(RcRegistryPosition){1,5},&later));
++    OK(rc_registry_declare_through(r,(RcRegistryPosition){1,6}));
++    hand(r,earlier,1,1); OK(rc_registry_write_complete(r,earlier,0));
++    hand(r,later,1,5); OK(rc_registry_write_complete(r,later,0));
++    assert(rc_registry_stats(r).writer_foreign==1);
++    OK(rc_registry_reconcile_cpu(r,alias));
++    IS(read_inline(r,read,3,6), RC_REGISTRY_STALE);
++    OK(read_inline(r,read,5,6));
++    for (uint64_t p=7;p<=13;p+=2) {
++        OK(rc_registry_write_begin_at(r,disjoint,RC_REGISTRY_BUFFER,(RcRegistryPosition){1,p},&other));
++        OK(rc_registry_declare_through(r,(RcRegistryPosition){1,p+1}));
++        hand(r,other,1,p); OK(rc_registry_write_complete(r,other,1));
++    }
++    IS(read_inline(r,read,3,14), RC_REGISTRY_CAPACITY);
++    OK(read_inline(r,read,13,14)); // An actual later overwrite supplies a new usable anchor.
++    OK(rc_registry_produced_scene_end(r,1));
++    rc_registry_destroy(r);
++}
++
+ int main(void) {
+     queued_capacity_leaves_recorder_room();
+     reserve_then_observe();
+     ordered_and_exact();
+     readback_and_overflow();
++    produced_history();
+     puts("GPU capture cutoff: ordered native writers, visibility after completion, exact alias ranges and bounded retirement passed");
+     return 0;
+ }
+--- /dev/null
++++ b/tests/inline_uniform_backing_check.py
+@@ -0,0 +1,122 @@
++"""Exercise actual inline-update payload selection after native writes, including aliased and remapped reads."""
++import argparse
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++parser = argparse.ArgumentParser(description=__doc__)
++parser.add_argument('--runtime', type=Path, default=ROOT / 'runtime')
++args = parser.parse_args()
++source = (args.runtime / 'vk_exec_draw.c').read_text()
++start = source.index('// Each pointer-read payload names a native inline producer')
++end = source.index('static int uniform_pointer_value(', start)
++
++PREFIX = r'''
++#include <assert.h>
++#include <stdio.h>
++#define RC_REGISTRY_SINGLE_THREADED
++#define rc_registry_runtime registry_unused_runtime
++#include "resource_core_registry.c"
++#undef rc_registry_runtime
++#define OK(x) assert((x)==RC_REGISTRY_OK)
++typedef struct { uint64_t buffer,offset,avail; } VkMemSpan;
++typedef struct { uint64_t fence,resource_op; } VkExec;
++typedef struct { uint64_t dst,size; uint8_t data[32]; } p_update_ub;
++typedef struct { VkMemSpan span; uint64_t address,incarnation; } VkMemSpanCapture;
++typedef struct { VkMemSpan span; VkMemSpanCapture *hold; RcInterval *writes; uint32_t count; int backed; } VkExecUpdateDestination;
++typedef enum { VK_EXEC_UNIFORM_UPDATE_NONE,VK_EXEC_UNIFORM_UPDATE_READY,VK_EXEC_UNIFORM_UPDATE_STALE } VkExecUniformUpdateRead;
++static RcRegistry *r;
++static RcRegistry *rc_registry_runtime(void){return r;}
++static RcRegistryPosition position;
++static RcRegistryPosition vk_exec_resource_position(void){return position;}
++static _Noreturn void rt_fatal(const char *fmt){fputs(fmt,stderr);abort();}
++static uint64_t incarnation=1, alias_buffer=7, backing=3;
++static int unavailable, mapping_race, reads;
++static uint32_t vk_exec_upd_top(uint32_t n){return n;}
++static RcRegistryResult vk_mem_span_native_input(uint64_t a,uint64_t n,int clamp,VkMemSpan *span,VkMemSpanCapture **out){
++    *span=(VkMemSpan){0}; assert(!clamp&&!*out&&n&&n<=32);
++    if(unavailable)return RC_REGISTRY_UNSUPPORTED;
++    *span=(VkMemSpan){(a>=0x2000&&a<0x3000)?alias_buffer:7,0x200+(a&0xfff),n};
++    *out=malloc(sizeof **out);assert(*out);**out=(VkMemSpanCapture){*span,a,incarnation};
++    reads=0;return RC_REGISTRY_OK;
++}
++static int vk_mem_span_capture_current(VkMemSpanCapture *capture,const VkMemSpan *span){
++    assert(span->buffer==capture->span.buffer);
++    if(++reads==2&&mapping_race) incarnation++;
++    return incarnation==capture->incarnation;
++}
++static void vk_mem_span_capture_release(VkMemSpanCapture **hold){free(*hold);*hold=NULL;}
++static uint32_t vk_mem_span_input_intervals(VkMemSpanCapture *capture,uint64_t a,uint64_t n,RcInterval **out){
++    assert(capture->address==a&&!*out&&n==capture->span.avail);
++    *out=calloc(2,sizeof **out);assert(*out);
++    uint64_t offset=a&0xfff;
++    uint64_t first=offset<8?8-offset:0;
++    if(first>n)first=n;
++    unsigned count=0;
++    if(first)(*out)[count++]=(RcInterval){a,incarnation,{backing,100+offset,first}};
++    if(n>first)(*out)[count++]=(RcInterval){a+first,incarnation,{backing+1,200+offset+first,n-first}};
++    return count;
++}
++'''
++
++CASES = r'''
++static RcRegistryWrite declare(RcSourceRange coverage,uint64_t op){
++    RcRegistryWrite ticket;OK(rc_registry_write_begin_at(r,coverage,RC_REGISTRY_BUFFER,(RcRegistryPosition){1,op},&ticket));
++    return ticket;
++}
++int main(void){
++    r=rc_registry_create((RcRegistryConfig){16,16,2});assert(r);
++    VkExec ex={1,2};p_update_ub command={.dst=0x1000,.size=16};
++    for(unsigned i=0;i<16;i++)command.data[i]=(uint8_t)(0x61+i);
++    VkExecUpdateDestination target={0};
++    OK(vk_mem_span_native_input(command.dst,command.size,0,&target.span,&target.hold));
++    target.count=vk_mem_span_input_intervals(target.hold,command.dst,command.size,&target.writes);
++    assert(target.count==2);
++    RcRegistryWrite emitted[2]={declare(target.writes[0].range,5),declare(target.writes[1].range,5)};
++    RcRegistryWrite interferes=declare((RcSourceRange){4,210,2},9);
++    RcRegistryWrite disjoint=declare((RcSourceRange){3,500,4},7);
++    RcRegistryWrite future=declare((RcSourceRange){3,100,4},11);
++    OK(rc_registry_declare_through(r,(RcRegistryPosition){1,12}));
++    upd_begin(&ex);OK(rc_registry_produced_scene_begin(r,1));UPD.watched=1;
++    upd_note(&ex,&command,target.span,&target);
++    assert(!target.writes);
++    vk_mem_span_capture_release(&target.hold);
++    uint8_t bytes[16]={0};position=(RcRegistryPosition){1,6};
++    assert(upd_read_uniform(&ex,0x2004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_READY && !memcmp(bytes,command.data+4,8));
++    assert(upd_read_uniform(&ex,0x2004,16,bytes)==VK_EXEC_UNIFORM_UPDATE_STALE); // Only a prefix was updated.
++    assert(upd_read_uniform(&ex,0x3020,8,bytes)==VK_EXEC_UNIFORM_UPDATE_NONE);
++    alias_buffer=13;assert(upd_read_uniform(&ex,0x2004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_STALE); // Separate mirror, same guest backing.
++    alias_buffer=7;
++    uint64_t old=backing;backing=30;incarnation++;
++    assert(upd_read_uniform(&ex,0x1004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_NONE); // Proven new backing at the old address.
++    backing=old;
++    unavailable=1;assert(upd_read_uniform(&ex,0x1004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_STALE);unavailable=0;
++    mapping_race=1;assert(upd_read_uniform(&ex,0x1004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_STALE);mapping_race=0;
++    OK(rc_registry_handoff_through(r,(RcRegistryPosition){1,7}));
++    for(unsigned i=0;i<2;i++){OK(rc_registry_write_submit(r,emitted[i],1));OK(rc_registry_write_complete(r,emitted[i],1));}
++    OK(rc_registry_write_submit(r,disjoint,1));OK(rc_registry_write_complete(r,disjoint,1));
++    position.ordinal=8;assert(upd_read_uniform(&ex,0x2004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_READY);
++    position.ordinal=10;assert(upd_read_uniform(&ex,0x2004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_STALE);
++    OK(rc_registry_write_cancel(r,interferes));
++    assert(upd_read_uniform(&ex,0x2004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_READY);
++    OK(rc_registry_write_cancel(r,future));
++    vk_exec_draw_update_history_end(1);
++    assert(!UPD.n&&!UPD.fence&&!UPD.u[0].writes&&!r->produced_scene);
++    assert(upd_read_uniform(&ex,0x2004,8,bytes)==VK_EXEC_UNIFORM_UPDATE_NONE);
++    rc_registry_destroy(r);
++    puts("inline uniform producer: exact payload, normalized aliases, remap, interference and scene retirement passed");
++}
++'''
++
++cc = Path(os.environ['CC'])
++env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get('PATH', ''))
++with tempfile.TemporaryDirectory(prefix='inline-uniform-backing-') as temp:
++    c = Path(temp) / 'check.c'
++    c.write_text(PREFIX + source[start:end] + CASES)
++    exe = c.with_suffix('.exe')
++    subprocess.run([str(cc), '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
++                    '-fsanitize-trap=all', '-I' + str(args.runtime), '-I' + str(ROOT / 'runtime'), str(c), '-o', str(exe)],
++                   env=env, check=True)
++    subprocess.run([str(exe)], env=env, check=True)

@@ -1,0 +1,282 @@
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -4432,6 +4432,85 @@
+            a->lineage == b->lineage && a->generation == b->generation;
+ }
+ 
++typedef struct SampleRefusalTrace {
++    struct SampleRefusalTrace *previous;
++    Tex *entry;
++    const char *route, *permission, *observation, *commit;
++    int native, owned, checked, upload, blocked, current, fresh;
++    int permission_result, binding_result, acquire_result, observe_result, observation_current, observation_state, commit_result;
++    VkImage image;
++    TextureSourceStamp stamp;
++    RcRegistryReadObservation read;
++} SampleRefusalTrace;
++
++static _Thread_local SampleRefusalTrace *sample_refusal_trace;
++
++static SampleRefusalTrace *sample_refusal_of(const Tex *e) {
++    return sample_refusal_trace && sample_refusal_trace->entry == e ? sample_refusal_trace : NULL;
++}
++
++static void sample_refusal_start(SampleRefusalTrace *trace, Tex *e, int native, int owned, const char *route) {
++    *trace = (SampleRefusalTrace){.previous = sample_refusal_trace, .route = route, .native = native, .owned = owned,
++        .permission_result = -1, .binding_result = -1, .acquire_result = -1, .observe_result = -1,
++        .observation_current = -1, .observation_state = -1, .commit_result = -1};
++    if (!e || !e->source_canonical) return;
++    trace->entry = e;
++    trace->checked = e->checked;
++    trace->upload = e->uploaded;
++    trace->blocked = e->source_blocked;
++    trace->stamp = e->source_stamp;
++    trace->read = e->source_vector_read;
++    trace->image = e->pub.image;
++    sample_refusal_trace = trace;
++}
++
++static void sample_refusal_end(SampleRefusalTrace *trace) {
++    if (sample_refusal_trace == trace) sample_refusal_trace = trace->previous;
++}
++
++static void sample_refusal_report(const SampleRefusalTrace *trace, const Tex *e, int blocked, int permitted) {
++    RcRegistryPosition read = vk_exec_resource_position();
++    RcRegistryStats stats = rc_registry_stats(rc_registry_runtime());
++    const TextureSourceMapping *map = e->source_mapping;
++    rt_log("vk: sample refusal route %s native %d owned %d object %llu exact %llu/%llu "
++           "open %d provisional %d fail-closed %d prior checked/upload/blocked %u/%d/%d current %d refresh %d "
++           "actual stored blocked %d permission tested %d pass %d detail %s result %d binding result %d",
++           trace->route, trace->native, trace->owned, (unsigned long long)e->t.serial,
++           (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++           rc_registry_position_open(rc_registry_runtime(), read),
++           rc_registry_provisional_read_current(rc_registry_runtime(), read), stats.fail_closed,
++           (unsigned)trace->checked, trace->upload, trace->blocked, trace->current, trace->fresh,
++           blocked, !blocked, permitted, trace->permission ? trace->permission : "not tested",
++           trace->permission_result, trace->binding_result);
++    rt_log("vk: sample refusal observed %s acquire %d observe %d current %d watch %d, "
++           "commit %s result %d recorded refusal %u/%u at %llu/%llu; scope %u checked %u mapping legs %u, "
++           "old/new image %#llx/%#llx stamp mapping %llu/%llu protection %llu/%llu lineup %llu/%llu generation %llu/%llu",
++           trace->observation ? trace->observation : "not entered", trace->acquire_result, trace->observe_result,
++           trace->observation_current, trace->observation_state, trace->commit ? trace->commit : "not entered",
++           trace->commit_result, (unsigned)e->source_refusal, (unsigned)e->source_refusal_result,
++           (unsigned long long)e->source_refusal_position.scene, (unsigned long long)e->source_refusal_position.ordinal,
++           submit_epoch, e->checked, map ? map->count : 0,
++           (unsigned long long)trace->image, (unsigned long long)e->pub.image,
++           (unsigned long long)trace->stamp.mapping, (unsigned long long)e->source_stamp.mapping,
++           (unsigned long long)trace->stamp.protection, (unsigned long long)e->source_stamp.protection,
++           (unsigned long long)trace->stamp.lineage, (unsigned long long)e->source_stamp.lineage,
++           (unsigned long long)trace->stamp.generation, (unsigned long long)e->source_stamp.generation);
++    if (map && map->count) {
++        RcRegistryObservation content=rc_registry_source_proof_content(&map->access[0]._content);
++        RcRegistryReadObservation now=rc_registry_source_access_permission(&map->access[0]);
++        rt_log("vk: sample refusal content id %llu rev %llu guard %llu backing %llu:%#llx+%#llx; "
++               "permission was %llu/%llu scope %llu rev %llu content %llu now %llu/%llu scope %llu rev %llu content %llu",
++               (unsigned long long)content.handle.id, (unsigned long long)content.content_revision,
++               (unsigned long long)content.guard, (unsigned long long)content.range.backing,
++               (unsigned long long)content.range.offset, (unsigned long long)content.range.size,
++               (unsigned long long)trace->read.position.scene, (unsigned long long)trace->read.position.ordinal,
++               (unsigned long long)trace->read.scope, (unsigned long long)trace->read.revision,
++               (unsigned long long)trace->read.content_revision,
++               (unsigned long long)now.position.scene, (unsigned long long)now.position.ordinal,
++               (unsigned long long)now.scope, (unsigned long long)now.revision, (unsigned long long)now.content_revision);
++    }
++}
++
+ static void source_note_refusal(Tex *e, int stage, RcRegistryResult result) {
+     if (e->source_refusal) return;
+     e->source_refusal = (uint8_t)stage;
+@@ -4441,6 +4520,8 @@
+ 
+ static int source_observe(Tex *e, const TextureSourceStamp *prior, TextureSourceObservation *out) {
+     resource_bridge.observed++;
++    SampleRefusalTrace *trace = sample_refusal_of(e);
++    if (trace) trace->observation = "started";
+     *out = (TextureSourceObservation){0};
+     e->source_blocked = 0;
+     e->source_refusal = SOURCE_REFUSAL_NONE;
+@@ -4456,11 +4537,14 @@
+     e->source_authority = (TextureSourceAuthority){0};
+     e->source_authority_stamp = (TextureSourceStamp){0};
+     if (e->released || !source_spans_init(e)) {
++        if (trace) trace->observation = "released or unavailable footprint";
+         texture_source_all_dirty(out, e->source_count);
+         return TEX_SOURCE_UNKNOWN;
+     }
+     RcRegistryResult acquired = source_registration_acquire(e);
++    if (trace) trace->acquire_result = acquired;
+     if (acquired==RC_REGISTRY_OK && !source_effects_read_allowed(e)) {
++        if (trace) trace->observation = "operation effects";
+         source_note_refusal(e, SOURCE_REFUSAL_EFFECTS, RC_REGISTRY_BLOCKED);
+         e->source_blocked = 1;
+         resource_bridge.blocked++;
+@@ -4479,7 +4563,9 @@
+             authority=mapped->next[0];
+         } else observed=rc_registry_source_access_observe(r,&e->source_access,scope,position,&authority);
+     }
++    if (trace) trace->observe_result = observed;
+     if (acquired != RC_REGISTRY_OK || observed != RC_REGISTRY_OK) {
++        if (trace) trace->observation = acquired != RC_REGISTRY_OK ? "source acquisition" : "registry observation";
+         source_note_refusal(e, acquired != RC_REGISTRY_OK ? SOURCE_REFUSAL_ACQUIRE : SOURCE_REFUSAL_AUTHORITY, observed);
+         if (acquired == RC_REGISTRY_CAPACITY) resource_bridge.source_capacity++;
+         else if (acquired == RC_REGISTRY_STALE) resource_bridge.source_stale++;
+@@ -4504,6 +4590,11 @@
+                                             e->source_spans, e->source_count, out);
+     int current=mapped?mem_backing_current(mapped->lease) && source_mapping_domain_current(e) &&
+         rc_registry_source_proofs_current(r,mapped->next,mapped->count,position):texture_authority_current(r,&authority,position);
++    if (trace) {
++        trace->observation = current ? "registered and watched" : "observation invalidated";
++        trace->observation_current = current;
++        trace->observation_state = state;
++    }
+     if (!current) {
+         source_note_refusal(e, SOURCE_REFUSAL_RACE, RC_REGISTRY_STALE);
+         resource_bridge.raced++;
+@@ -4529,9 +4620,15 @@
+ static int source_permission_at(Tex *e, RcRegistryPosition position, RcRegistryReadObservation *out) {
+     if (e->source_canonical) {
+         TextureSourceMapping *mapped=e->source_mapping;
+-        if (!mapped || !mem_backing_current(mapped->lease) ||
+-            rc_registry_source_access_read_extents(rc_registry_runtime(),mapped->access,mapped->count,submit_epoch,
+-                                                 position,&e->source_vector_read)!=RC_REGISTRY_OK) return 0;
++        SampleRefusalTrace *trace = sample_refusal_of(e);
++        if (!mapped || !mem_backing_current(mapped->lease)) {
++            if (trace) trace->permission = mapped ? "mapped backing stale" : "missing mapping";
++            return 0;
++        }
++        RcRegistryResult result = rc_registry_source_access_read_extents(rc_registry_runtime(),mapped->access,mapped->count,
++                                                                         submit_epoch,position,&e->source_vector_read);
++        if (trace) trace->permission = "registry read extents", trace->permission_result = result;
++        if (result != RC_REGISTRY_OK) return 0;
+         if (out) *out=e->source_vector_read;
+         return 1;
+     }
+@@ -4609,6 +4706,8 @@
+ }
+ 
+ static void source_commit(Tex *e, const TextureSourceStamp *stamp, int same_contents) {
++    SampleRefusalTrace *trace = sample_refusal_of(e);
++    if (trace) trace->commit = "native stamp/mapping/protection gate";
+     TextureSourceStamp saved = *stamp;
+     stamp = &saved;
+     TextureSourceAuthority authority = e->source_authority;
+@@ -4628,10 +4727,12 @@
+     // Native cutoff validation precedes the service commit. That commit owns the distinction between unchanged
+     // copied bytes and current read permission; retaining a cutoff alone never authorizes another consumer.
+     int changed;
++    if (trace) trace->commit = "canonical backing gate";
+     if (e->source_canonical && (!mapped || !mem_backing_current(mapped->lease))) return;
+     RcRegistryResult committed=mapped?rc_registry_source_access_commit_extents(rc_registry_runtime(),mapped->access,
+         proofs,mapped->count,retained,&changed):rc_registry_source_access_commit(rc_registry_runtime(),&e->source_access,
+         &authority,retained,&changed);
++    if (trace) trace->commit = "registry commit", trace->commit_result = committed;
+     if (committed!=RC_REGISTRY_OK) return;
+     e->source_stamp = *stamp;
+     if (changed) e->material_version = (RcRegistryReadVersion){0};
+@@ -7591,7 +7692,11 @@
+ 
+ static RcRegistryResult source_binding_mapped_permission(Tex *e, RcRegistryPosition position) {
+     TextureSourceMapping *mapping = e->source_mapping;
+-    if (!mapping || !mem_backing_read_hold(mapping->lease)) return RC_REGISTRY_STALE;
++    SampleRefusalTrace *trace = sample_refusal_of(e);
++    if (!mapping || !mem_backing_read_hold(mapping->lease)) {
++        if (trace) trace->binding_result = RC_REGISTRY_STALE;
++        return RC_REGISTRY_STALE;
++    }
+     RcRegistryResult result = RC_REGISTRY_STALE;
+     if (mem_mapping_range_unchanged(e->pub.addr, e->t.L.size, e->source_stamp.mapping)) {
+         result = rc_registry_source_access_read_extents(rc_registry_runtime(), mapping->access, mapping->count,
+@@ -7601,6 +7706,7 @@
+             result = RC_REGISTRY_STALE;
+     }
+     mem_read_release();
++    if (trace) trace->binding_result = result;
+     return result;
+ }
+ 
+@@ -8121,11 +8227,17 @@
+         source_note_refusal(e, SOURCE_REFUSAL_RESTORE, RC_REGISTRY_UNSUPPORTED);
+         return e->source_canonical ? VK_TEXTURE_SAMPLE_CANONICAL_REFUSED : VK_TEXTURE_SAMPLE_UNAVAILABLE;
+     }
++    SampleRefusalTrace trace __attribute__((cleanup(sample_refusal_end)));
++    sample_refusal_start(&trace, e, id, own_identity, "typed prepare");
+     uint64_t authority = rc_registry_authority_epoch(rc_registry_runtime());
+     int current = source_binding_ordered(e) ? source_binding_current(e) :
+         source_binding_compat_current(e);
++    trace.current = current;
+     if (!e->uploaded || e->checked != submit_epoch || !current || source_mapping_due(e)) {
+-        if (!current || source_mapping_due(e) || !pool_deps_certificate(e)) make_fresh_snap(e);
++        if (!current || source_mapping_due(e) || !pool_deps_certificate(e)) {
++            trace.fresh = 1;
++            make_fresh_snap(e);
++        }
+         if (vk_texture_deferred()) {
+             resource_path.deferred++;
+             return VK_TEXTURE_SAMPLE_DEFERRED;
+@@ -8133,10 +8245,14 @@
+         e->checked = submit_epoch;
+         e->checked_authority = authority;
+     }
+-    if (e->source_canonical && (e->source_blocked || !source_permission_current(e))) {
+-        resource_path.unavailable++;
+-        source_note_refusal(e, SOURCE_REFUSAL_PERMISSION, RC_REGISTRY_BLOCKED);
+-        return VK_TEXTURE_SAMPLE_CANONICAL_REFUSED;
++    if (e->source_canonical) {
++        int blocked = e->source_blocked;
++        if (blocked || !source_permission_current(e)) {
++            resource_path.unavailable++;
++            source_note_refusal(e, SOURCE_REFUSAL_PERMISSION, RC_REGISTRY_BLOCKED);
++            sample_refusal_report(&trace, e, blocked, 0);
++            return VK_TEXTURE_SAMPLE_CANONICAL_REFUSED;
++        }
+     }
+     if (e->source_blocked) {
+         resource_path.fallback++;
+@@ -8544,13 +8660,19 @@
+     // A crossed boundary requires actual preparation even when no new authority event changed the global epoch.
+     // A held slot still counts as checked for look_round, just as registered slots evicted by disuse do.
+     uint64_t authority = rc_registry_authority_epoch(rc_registry_runtime());
++    SampleRefusalTrace trace __attribute__((cleanup(sample_refusal_end)));
++    sample_refusal_start(&trace, e, id, owned != NULL, "legacy slot resolver");
+     int current = !e || e->released || (!source_mapping_due(e) && source_binding_ready(e));
++    trace.current = current;
+     uint32_t checked = owned ? e->checked : s->cepoch;
+     if ((e || s->cheld) && (checked != submit_epoch || !current)) {
+         round_checks++;
+         // a released entry here is a finalized slot's own (stale_kept): the storage may be the game's to free or reuse
+         if (e && !e->released && (!e->uploaded || e->checked != submit_epoch || !current)) {
+-            if (!current || !pool_deps_certificate(e)) make_fresh_snap(e);
++            if (!current || !pool_deps_certificate(e)) {
++                trace.fresh = 1;
++                make_fresh_snap(e);
++            }
+             if (tex_deferred) {
+                 if (status) *status = VK_TEXTURE_SAMPLE_DEFERRED;
+                 return NULL;
+@@ -8561,13 +8683,19 @@
+         }
+         s->cepoch = submit_epoch;
+     }
+-    if (e && !e->released && e->source_canonical && !e->pub.gpu_owned &&
+-        (e->source_blocked || !source_permission_current(e) || !e->uploaded || e->up_retry)) {
+-        int missing = !e->uploaded || e->up_retry;
+-        source_note_refusal(e, missing ? SOURCE_REFUSAL_UPLOAD : SOURCE_REFUSAL_PERMISSION,
+-                            missing ? RC_REGISTRY_UNSUPPORTED : RC_REGISTRY_BLOCKED);
+-        if (status) *status = VK_TEXTURE_SAMPLE_CANONICAL_REFUSED;
+-        return NULL;
++    if (e && !e->released && e->source_canonical && !e->pub.gpu_owned) {
++        int blocked = e->source_blocked;
++        int permitted = !blocked && source_permission_current(e);
++        if (!permitted || !e->uploaded || e->up_retry) {
++            int missing = !e->uploaded || e->up_retry;
++            source_note_refusal(e, missing ? SOURCE_REFUSAL_UPLOAD : SOURCE_REFUSAL_PERMISSION,
++                                missing ? RC_REGISTRY_UNSUPPORTED : RC_REGISTRY_BLOCKED);
++            if (status) {
++                *status = VK_TEXTURE_SAMPLE_CANONICAL_REFUSED;
++                sample_refusal_report(&trace, e, blocked, permitted);
++            }
++            return NULL;
++        }
+     }
+     if (status && e && !e->released && e->source_canonical && !e->pub.gpu_owned) {
+         *status = VK_TEXTURE_SAMPLE_READY;

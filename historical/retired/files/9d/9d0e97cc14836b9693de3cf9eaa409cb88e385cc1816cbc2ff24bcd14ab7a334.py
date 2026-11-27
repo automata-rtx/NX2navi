@@ -1,0 +1,504 @@
+"""Exercise production pool member receipts and boundary-only refresh without Vulkan."""
+from pathlib import Path
+import os, re, subprocess, tempfile, sys
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from bind_recipe_check import function
+ROOT=Path(__file__).resolve().parents[1]
+CC=Path(os.environ["CC"])
+source=(ROOT/"runtime/vk_exec_draw.c").read_text()
+def extract(name):
+    m=re.search(r"^(?:static )?(?:void|int|uint64_t) "+name+r"\([^;{]*\)\s*\{",source,re.M)
+    assert m,name
+    return function(source[m.start():],name)
+prefix=r'''
+#include <stdint.h>
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include "replay_work_trace.h"
+#define VK_POOL_TEX 4
+#define VK_POOL_KINDS 2
+#define RT_TRACE_PERF 1
+static unsigned rt_trace;
+static int diagnostic_groups[4]={0,0,-1,-1};
+static int vk_texture_slot_group_locked(int id){return id>=0&&id<4?diagnostic_groups[id]:-1;}
+typedef uintptr_t VkImage;
+typedef uintptr_t VkImageView;
+typedef struct {int unused;} VkExec;
+typedef struct {uint64_t incarnation;uint32_t association;int head;} VkSlotGroup;
+static VkSlotGroup groups[2];
+static VkSlotGroup *vk_texture_group_locked(int group){assert(group>=0&&group<2);return &groups[group];}
+static int vk_texture_group_next_locked(int id){(void)id;return -1;}
+static void vk_texture_pool_hold_locked(uint32_t old,uint32_t next){(void)old;(void)next;}
+typedef struct {uint64_t scene,ordinal;} RcRegistryPosition;
+static struct {VkImage image[8];uint32_t kinds;uint64_t registration_scope;} PL={.kinds=1};
+enum { VK_TEXTURE_REGISTRATION_CURRENT=0, VK_TEXTURE_REGISTRATION_EXACT=1, VK_TEXTURE_REGISTRATION_GONE=-2 };
+static int history_slot=-1,history_status;
+static VkImage history_image;
+static uint64_t vk_texture_registration_scope_token(void){return PL.registration_scope;}
+static int vk_texture_registration_expected_locked(int id,VkImage *image){
+ *image=id==history_slot?history_image:0;return id==history_slot?history_status:VK_TEXTURE_REGISTRATION_CURRENT;
+}
+static int active_slots=4,race_mapping,race_epoch;
+static void vk_texture_lock(void){}
+static void vk_texture_unlock(void){}
+static int vk_texture_slot_count_locked(void){return active_slots;}
+static RcRegistryPosition position={1,2};
+static uint64_t authority=1,legacy_delta,mapping=1,protection=1;
+static uint64_t source_head;static unsigned source_events[64],source_drains;
+static uint64_t schedule_head;static unsigned schedule_events[64],schedule_drains;
+static int schedule_overflow,schedule_race,position_open=1,position_race;static unsigned schedule_race_bits;
+static void schedule_change(unsigned bits){assert(schedule_head<64);schedule_events[schedule_head++]=bits;legacy_delta++;}
+static int source_overflow,source_race;static unsigned source_race_bits;
+static void source_change(unsigned bits){assert(source_head<64);source_events[source_head++]=bits;authority++;}
+static int vk_texture_source_dirty_slots_locked(uint64_t *cursor,void(*visit)(int,void*),void *arg){
+ uint64_t end=source_head;unsigned bits=0;source_drains++;
+ if(source_overflow){source_overflow=0;*cursor=end;return 0;}
+ while(*cursor<end)bits|=source_events[(*cursor)++];
+ for(int id=0;id<4;id++)if(bits>>id&1)visit(id,arg);
+ if(source_race){source_race=0;source_change(source_race_bits);}
+ return authority!=0;
+}
+static int vk_texture_schedule_dirty_slots_locked(uint64_t *cursor,void(*visit)(int,void*),void *arg){
+ uint64_t end=schedule_head;unsigned bits=0;schedule_drains++;
+ if(schedule_overflow){schedule_overflow=0;*cursor=end;return 0;}
+ while(*cursor<end)bits|=schedule_events[(*cursor)++];
+ for(int id=0;id<4;id++)if(bits>>id&1)visit(id,arg);
+ if(schedule_race){schedule_race=0;schedule_change(schedule_race_bits);}
+ return authority!=0;
+}
+static uint32_t slots=1,epoch=1,samplers=1,vk_pool_kinds_used=1;
+enum {VK_TEXTURE_BINDING_DIRECT=1,VK_TEXTURE_BINDING_SOURCE=2,VK_TEXTURE_BINDING_LEGACY=4};
+static uint64_t tokens[4]={1,1,1,1},dirty_serial=1;
+static unsigned dirty_bits;static int dirty_overflow;
+static int proof_type[4]={2,2,2,2};
+static int extra_proof_type[4]={1,1,1,1};
+static uint64_t vk_texture_slot_token(int id){return tokens[id];}
+static uint64_t vk_texture_dirty_pos_locked(void){return dirty_serial;}
+static int vk_texture_dirty_slots_locked(uint64_t *cursor,void(*fn)(int,void*),void(*g)(int,void*),void *arg){
+ (void)g;if(dirty_overflow){*cursor=dirty_serial;dirty_overflow=0;return 0;}
+ if(*cursor!=dirty_serial)for(int id=0;id<4;id++)if(dirty_bits>>id&1)fn(id,arg);
+ *cursor=dirty_serial;return 1;
+}
+static unsigned validations[4];static uint64_t edges[4]={4,10,0,0};static int stale[4],race_legacy;
+static RcRegistryPosition vk_exec_resource_position(void){return position;}
+static int rc_registry_position_compare(RcRegistryPosition a,RcRegistryPosition b){
+ if(a.scene!=b.scene)return a.scene<b.scene?-1:1;
+ return a.ordinal==b.ordinal?0:(a.ordinal<b.ordinal?-1:1);
+}
+static void *rc_registry_runtime(void){return NULL;}
+static uint64_t rc_registry_ordered_epoch(void *p){(void)p;return authority;}
+static uint64_t rc_registry_authority_epoch(void *p){(void)p;return authority?authority+legacy_delta:0;}
+static int rc_registry_position_open(void *p,RcRegistryPosition at){
+ (void)p;(void)at;if(position_race){legacy_delta++;position_race=0;}return position_open;
+}
+static uint64_t mem_mapping_serial(void){return mapping;}
+static uint64_t mem_protection_serial(void){return protection;}
+static uint32_t vk_texture_slots_gen(void){return slots;}
+static uint32_t vk_texture_epoch(void){return epoch;}
+static uint32_t vk_sampler_gen(void){return samplers;}
+static int vk_texture_binding_schedule_locked(int id,VkImage image,RcRegistryPosition *next){
+ assert(image==PL.image[id]||image==PL.image[VK_POOL_TEX+id]);validations[id]++;if(race_mapping){mapping++;race_mapping=0;}
+ if(race_epoch){epoch++;race_epoch=0;}
+ if(race_legacy){legacy_delta++;race_legacy=0;}if(stale[id])return 0;
+ *next=(RcRegistryPosition){edges[id]?position.scene:0,edges[id]};
+ return image==PL.image[id]?proof_type[id]:extra_proof_type[id];
+}
+'''
+start=source.index("typedef struct {\n    uint64_t generation,authority,token,legacy_authority;")
+end=source.index("static void pool_order_publish(",start)
+order_declaration=re.search(r"static struct \{[^\n]+\} pool_order;",source).group(0)
+member=prefix+order_declaration+source[start:end]+extract("pool_association_current")+extract("pool_association_member")+extract("pool_order_publish")+extract("pool_order_current")+r'''
+static uint64_t pool_ready_generation,pool_ready_authority;
+'''+extract("vk_exec_pool_generation")+r'''
+static void publish_order(void){pool_order_publish();pool_ready_authority=rc_registry_authority_epoch(NULL);}
+int main(void){
+ VkPoolFrontier oracle={0};uint32_t random=1;uint8_t present[VK_POOL_TEX]={0};uint64_t deadlines[VK_POOL_TEX]={0};
+ for(unsigned k=0;k<100000;k++){
+  random=random*1664525u+1013904223u;unsigned id=(random>>4)%VK_POOL_TEX;
+  if(random&1){deadlines[id]=(random>>10)%17;present[id]=1;vk_pool_frontier_set(&oracle,id,deadlines[id]);}
+  else{present[id]=0;vk_pool_frontier_remove(&oracle,id);}
+  unsigned count=0;uint64_t least=UINT64_MAX;
+  for(unsigned j=0;j<VK_POOL_TEX;j++){assert(!!oracle.at[j]==present[j]);if(present[j]){count++;if(deadlines[j]<least)least=deadlines[j];}}
+  assert(count==oracle.count);if(count)assert(oracle.deadline[oracle.ids[0]]==least);
+  for(unsigned j=0;j<count;j++){assert(oracle.at[oracle.ids[j]]==j+1);if(j)assert(!vk_pool_frontier_less(&oracle,oracle.ids[j],oracle.ids[(j-1)/2]));}
+ }
+ PL.image[0]=11;PL.image[1]=12;
+ assert(pool_slot_binding_current(0,1)&&pool_slot_binding_current(1,1));
+ assert(validations[0]==1&&validations[1]==1);
+ position.ordinal=3;assert(pool_slot_binding_current(0,1)&&pool_slot_binding_current(1,1));
+ assert(validations[0]==1&&validations[1]==1);
+ position.ordinal=4;stale[0]=1;
+ assert(!pool_slot_binding_current(0,1)&&pool_slot_binding_current(1,1));
+ assert(validations[0]==2&&validations[1]==1); // Only the crossed member is queried again.
+ stale[0]=0;edges[0]=8;assert(pool_slot_binding_current(0,1));
+ assert(pool_slot_binding_current(1,1)&&validations[1]==1);
+ mapping++;assert(pool_slot_binding_current(0,1)&&pool_slot_binding_current(1,1));
+ assert(validations[0]==4&&validations[1]==2);
+ protection++;assert(pool_slot_binding_current(1,1)&&validations[1]==3);
+ PL.image[1]=17;pool_member[1].generation=0;
+ assert(pool_slot_binding_current(1,1)&&validations[1]==4);
+ position.scene=2;edges[1]=0;assert(pool_slot_binding_current(1,1)&&validations[1]==5);
+ // A descriptor containing only a stand-in has no source image to revalidate. It remains guarded by the same
+ // registration/mapping selector guards, and a real replacement must obtain its own proof.
+ PL.image[2]=0;stale[2]=1;
+ for(unsigned i=0;i<1000;i++){position.ordinal++;assert(pool_slot_binding_current(2,1));}
+ assert(!validations[2]);
+ mapping++;assert(pool_slot_binding_current(2,1)&&!validations[2]);
+ PL.image[2]=19;slots++;tokens[2]++;stale[2]=0;
+ assert(pool_slot_binding_current(2,1)&&validations[2]==1);
+ authority=0;assert(!pool_slot_binding_current(1,1));
+ assert(pool_member_hits && pool_member_checks);
+ // External changes rebuild once. An unprovable member never invalidates the independent members' schedule.
+ authority=1;position=(RcRegistryPosition){3,1};edges[0]=edges[1]=edges[2]=0;
+ stale[0]=stale[1]=stale[2]=0;stale[3]=1;PL.image[3]=20;
+ assert(pool_frontier_prepare(1,4));uint64_t rebuilds=pool_frontier_rebuilds;
+ unsigned other=validations[0]+validations[1]+validations[2];
+ assert(pool_frontier.count==1 && pool_frontier.ids[0]==3 && !pool_frontier.deadline[3]);
+ for(unsigned i=0;i<1000;i++){position.ordinal++;assert(pool_frontier_prepare(1,4));}
+ assert(pool_frontier_rebuilds==rebuilds && validations[0]+validations[1]+validations[2]==other);
+ // Actual descriptor replacement re-enters the frontier even with unchanged global guards.
+ pool_member_invalidate(1);assert(pool_frontier.at[1] && !pool_frontier.deadline[1]);
+ assert(pool_slot_binding_current(1,1));assert(!pool_frontier.at[1]);
+ // Backwards and new-scene readers revoke source permission without rebuilding the selector frontier.
+ position.ordinal=1;assert(pool_frontier_prepare(1,4)&&pool_frontier_rebuilds==rebuilds);
+ assert(pool_frontier.count==4&&!pool_member[0].generation&&!pool_member[1].generation&&!pool_member[2].generation);
+ position.scene++;assert(pool_frontier_prepare(1,4)&&pool_frontier_rebuilds==rebuilds);
+ assert(pool_frontier_prepare(1,3)&&pool_frontier_rebuilds==++rebuilds&&!pool_frontier.at[3]);
+ mapping++;assert(pool_frontier_prepare(1,3)&&pool_frontier_rebuilds==++rebuilds);
+ active_slots=3;publish_order();assert(pool_order.scene==position.scene&&!pool_order.next_scene);
+ edges[0]=position.ordinal+2;pool_member_invalidate(0);assert(pool_slot_binding_current(0,1));
+ publish_order();assert(pool_order.scene==position.scene&&pool_order.next_ordinal==edges[0]);
+ position.ordinal=edges[0];publish_order();assert(!pool_order.scene);
+ edges[0]=0;pool_member_invalidate(0);assert(pool_slot_binding_current(0,1));
+ publish_order();assert(pool_order.scene);
+ // Unrelated registry changes preserve every existing source receipt after an exact drain.
+ proof_type[1]=VK_TEXTURE_BINDING_DIRECT;pool_member_invalidate(1);assert(pool_slot_binding_current(1,1));
+ unsigned direct_checks=validations[1];rebuilds=pool_frontier_rebuilds;authority++;
+ assert(pool_frontier_prepare(1,3)&&pool_frontier_rebuilds==rebuilds);
+ assert(!pool_frontier.at[0] && !pool_frontier.at[1] && !pool_frontier.at[2]);
+ unsigned source_checks=validations[0]+validations[2];
+ assert(pool_slot_binding_current(0,1)&&pool_slot_binding_current(2,1));
+ assert(validations[0]+validations[2]==source_checks);
+ // A matching generic source revision invalidates only its own slot, even with unchanged content/image/token.
+ source_change(1);assert(pool_frontier_prepare(1,3)&&pool_frontier_rebuilds==rebuilds);
+ assert(pool_frontier.at[0] && !pool_frontier.at[1] && !pool_frontier.at[2]);
+ assert(pool_slot_binding_current(1,1)&&validations[1]==direct_checks);
+ assert(pool_slot_binding_current(0,1)&&pool_slot_binding_current(2,1));publish_order();assert(pool_order.scene);
+ assert(validations[0]+validations[2]==source_checks+1);
+ // Even an emitted slot ID cannot invalidate a physically exact GPU receipt.
+ source_change(2);assert(pool_frontier_prepare(1,3)&&!pool_frontier.at[1]);
+ assert(pool_slot_binding_current(1,1)&&validations[1]==direct_checks);
+ // A new registration at even the same image must invalidate dependency classification via its own token.
+ tokens[1]++;slots++;dirty_serial++;dirty_bits|=2;proof_type[1]=VK_TEXTURE_BINDING_SOURCE;
+ assert(pool_frontier_prepare(1,3)&&pool_frontier_rebuilds==rebuilds&&pool_frontier.at[1]);
+ assert(pool_slot_binding_current(1,1)&&validations[1]==direct_checks+1);
+ source_change(2);assert(pool_frontier_prepare(1,3)&&pool_frontier.at[1]);
+ assert(pool_slot_binding_current(0,1)&&pool_slot_binding_current(1,1)&&pool_slot_binding_current(2,1));
+ // A hard source event can shorten the supplied horizon even when the prior test receipt had no cutoff.
+ edges[0]=position.ordinal+3;source_change(1);assert(pool_frontier_prepare(1,3));
+ assert(pool_slot_binding_current(0,1));publish_order();assert(pool_order.next_ordinal==edges[0]);
+ position.ordinal=edges[0];stale[0]=1;assert(!pool_slot_binding_current(0,1));
+ stale[0]=0;edges[0]=0;source_change(1);assert(pool_frontier_prepare(1,3));
+ assert(pool_slot_binding_current(0,1));
+ // Before the drain, a receipt from the older epoch must be checked even in an out-of-frontier caller.
+ source_change(4);unsigned before_unacked=validations[2];stale[2]=1;
+ assert(!pool_slot_binding_current(2,1)&&validations[2]==before_unacked+1);
+ stale[2]=0;assert(pool_frontier_prepare(1,3)&&pool_slot_binding_current(2,1));
+ // Events arriving after the captured drain end stay pending and cannot advance the epoch acknowledgement.
+ uint64_t ack=pool_source_authority;source_change(1);source_race=1;source_race_bits=4;
+ assert(!pool_frontier_prepare(1,3)&&pool_source_authority==ack&&pool_source_cursor+1==source_head);
+ assert(pool_frontier_prepare(1,3)&&pool_source_cursor==source_head);
+ assert(pool_frontier.at[0]&&pool_frontier.at[2]);
+ assert(pool_slot_binding_current(0,1)&&pool_slot_binding_current(2,1));
+ // Lost source history invalidates SOURCE receipts once; direct bindings and unrelated later epochs survive.
+ proof_type[1]=VK_TEXTURE_BINDING_DIRECT;pool_member_invalidate(1);assert(pool_slot_binding_current(1,1));
+ direct_checks=validations[1];source_overflow=1;authority++;
+ assert(pool_frontier_prepare(1,3)&&pool_frontier.at[0]&&pool_frontier.at[2]&&!pool_frontier.at[1]);
+ uint64_t invalidations=pool_frontier_source_invalidations;unsigned drains=source_drains;
+ assert(pool_frontier_prepare(1,3)&&pool_frontier_source_invalidations==invalidations&&source_drains==drains);
+ assert(pool_slot_binding_current(0,1)&&pool_slot_binding_current(1,1)&&pool_slot_binding_current(2,1));
+ assert(validations[1]==direct_checks);
+ dirty_overflow=1;assert(pool_frontier_prepare(1,3)&&pool_frontier_rebuilds==rebuilds+1);
+ assert(pool_frontier_source_invalidations && pool_frontier_slot_invalidations);
+ assert(pool_frontier_reason[0] && pool_frontier_reason[5] && pool_frontier_reason[7]);
+ race_mapping=1;mapping++;publish_order();assert(!pool_order.scene);
+ publish_order();assert(pool_order.scene);
+ // A standalone descriptor lookup can certify a SOURCE outside the currently scheduled count. An event
+ // must invalidate that receipt before count growth, rather than let the new global ack bless its old proof.
+ assert(pool_frontier_state.count==3);stale[3]=0;proof_type[3]=VK_TEXTURE_BINDING_SOURCE;edges[3]=0;
+ pool_member_invalidate(3);assert(pool_slot_binding_current(3,1));
+ unsigned outside_checks=validations[3];uint64_t outside_token=tokens[3];
+ stale[3]=1;source_change(8);assert(pool_frontier_prepare(1,4));
+ assert(tokens[3]==outside_token&&!pool_member[3].generation&&validations[3]==outside_checks+1);
+ // Shrinking the scheduling count must not erase the source membership of a retained receipt. A later
+ // standalone fast hit and lost event history still require that excluded member to be invalidated.
+ stale[3]=0;assert(pool_slot_binding_current(3,1));assert(pool_frontier_prepare(1,3));
+ outside_checks=validations[3];assert(pool_slot_binding_current(3,1)&&validations[3]==outside_checks);
+ stale[3]=1;source_overflow=1;authority++;assert(pool_frontier_prepare(1,4));
+ assert(!pool_member[3].generation&&validations[3]==outside_checks+1);
+ // Schedule proofs include the actual known producer deadline. Later declarations revoke the aggregate until
+ // both notification rings are drained, but an unrelated declaration does not revalidate these members.
+ position=(RcRegistryPosition){20,2};active_slots=3;
+ for(unsigned id=0;id<4;id++){stale[id]=0;edges[id]=0;proof_type[id]=VK_TEXTURE_BINDING_DIRECT;pool_member_invalidate(id);}
+ proof_type[0]=VK_TEXTURE_BINDING_SOURCE;edges[0]=5;publish_order();
+ pool_ready_generation=900;pool_ready_authority=rc_registry_authority_epoch(NULL);
+ assert(pool_order.next_ordinal==5&&!pool_order.legacy_authority&&vk_exec_pool_generation()==900);
+ unsigned finite_checks=validations[0],finite_drains=source_drains;
+ legacy_delta++;position.ordinal=4;
+ assert(!vk_exec_pool_generation());publish_order();
+ assert(vk_exec_pool_generation()==900&&pool_slot_binding_current(0,1));
+ assert(validations[0]==finite_checks&&source_drains==finite_drains+1);
+ position.ordinal=5;assert(!vk_exec_pool_generation());
+ edges[0]=9;assert(pool_slot_binding_current(0,1));publish_order();
+ assert(pool_order.next_ordinal==9&&vk_exec_pool_generation()==900);
+ legacy_delta++;assert(!vk_exec_pool_generation());publish_order();assert(vk_exec_pool_generation()==900);
+ position.ordinal=9;assert(!vk_exec_pool_generation());
+ // The same-operation bridge has an additional legacy dependency. A later declaration at the same query
+ // position must invalidate both the aggregate and its member, but not unrelated finite/direct receipts.
+ position.ordinal=10;edges[0]=11;proof_type[0]=VK_TEXTURE_BINDING_SOURCE|VK_TEXTURE_BINDING_LEGACY;
+ pool_member_invalidate(0);assert(pool_slot_binding_current(0,1));publish_order();
+ assert(pool_legacy_count==1&&pool_legacy_total==1);
+ assert(pool_order.legacy_authority==rc_registry_authority_epoch(NULL)&&vk_exec_pool_generation()==900);
+ unsigned legacy_checks=validations[0],unrelated_checks=validations[1]+validations[2];
+ legacy_delta++;assert(!vk_exec_pool_generation());stale[0]=1;
+ assert(pool_frontier_prepare(1,3)&&pool_frontier.at[0]&&!pool_member[0].generation);
+ assert(!pool_slot_binding_current(0,1)&&validations[0]==legacy_checks+1);
+ assert(pool_slot_binding_current(1,1)&&pool_slot_binding_current(2,1));
+ assert(validations[1]+validations[2]==unrelated_checks);
+ stale[0]=0;assert(pool_slot_binding_current(0,1));publish_order();assert(vk_exec_pool_generation()==900);
+ position.ordinal=11;assert(!vk_exec_pool_generation()); // The legacy flag does not remove the operation edge.
+ position.ordinal=12;edges[0]=13;pool_member_invalidate(0);race_legacy=1;
+ assert(!pool_slot_binding_current(0,1)); // A declaration racing proof acquisition cannot publish old permission.
+ assert(pool_slot_binding_current(0,1));publish_order();assert(vk_exec_pool_generation()==900);
+ // Replacing the bridge with a finite proof removes the conditional global dependency immediately.
+ proof_type[0]=VK_TEXTURE_BINDING_SOURCE;edges[0]=30;pool_member_invalidate(0);
+ assert(pool_slot_binding_current(0,1));publish_order();
+ assert(!pool_legacy_count&&!pool_legacy_total&&!pool_order.legacy_authority);
+ legacy_delta++;assert(!vk_exec_pool_generation());publish_order();assert(vk_exec_pool_generation()==900);
+ // A retained bridge outside a shrunken active frontier still loses permission on a legacy change.
+ proof_type[3]=VK_TEXTURE_BINDING_SOURCE|VK_TEXTURE_BINDING_LEGACY;edges[3]=13;
+ assert(pool_slot_binding_current(3,1)&&pool_legacy_total==1&&!pool_legacy_count);
+ legacy_delta++;assert(pool_frontier_prepare(1,3)&&!pool_member[3].generation);
+ stale[3]=1;assert(pool_frontier_prepare(1,4)&&pool_legacy_count==1&&!pool_member[3].generation);
+ // Reclamation clears receipt values before rebuilding the frontier. Retained membership bits/counts may
+ // conservatively survive, but each rescheduled bit must be removed exactly once, including after shrink.
+ assert(pool_frontier_prepare(1,3)&&!pool_legacy_count&&pool_legacy_total==1);
+ memset(pool_member,0,sizeof pool_member);pool_frontier_state.generation=0;
+ assert(pool_frontier_prepare(1,3)&&!pool_legacy_count&&pool_legacy_total==1);
+ assert(pool_frontier_prepare(1,4)&&!pool_legacy_count&&!pool_legacy_total);
+ active_slots=4;publish_order();assert(!pool_order.scene); // Failed cleared member still blocks publication.
+ stale[3]=0;assert(pool_slot_binding_current(3,1)&&pool_legacy_count==1&&pool_legacy_total==1);
+ // The actual generation-wrap branch also clears receipts. Replacing the old legacy classification during
+ // that rebuild cannot underflow a count or leave a publication without its remaining dependencies.
+ pool_member_guard.generation=UINT64_MAX;mapping++;proof_type[3]=VK_TEXTURE_BINDING_DIRECT;
+ assert(pool_frontier_prepare(1,4)&&pool_member_guard.generation==1);
+ assert(!pool_legacy_count&&!pool_legacy_total);publish_order();assert(pool_order.scene);
+ // Soft schedule additions have their own bounded history. They invalidate only affected SOURCE schedules,
+ // without erasing unrelated byte proofs; an event after drain-entry cannot be acknowledged prematurely.
+ edges[3]=0;pool_member_invalidate(3);assert(pool_slot_binding_current(3,1));
+ proof_type[2]=VK_TEXTURE_BINDING_SOURCE;edges[2]=0;pool_member_invalidate(2);assert(pool_slot_binding_current(2,1));
+ unsigned unaffected=validations[2],schedule_before=schedule_drains;
+ edges[0]=position.ordinal+2;schedule_change(1);assert(pool_frontier_prepare(1,4));
+ assert(pool_frontier.at[0]&&!pool_frontier.at[2]&&schedule_drains==schedule_before+1);
+ assert(pool_slot_binding_current(0,1)&&pool_slot_binding_current(2,1)&&validations[2]==unaffected);
+ ack=pool_source_authority;schedule_change(1);schedule_race=1;schedule_race_bits=4;
+ assert(!pool_frontier_prepare(1,4)&&pool_source_authority==ack&&pool_schedule_cursor+1==schedule_head);
+ assert(pool_frontier_prepare(1,4)&&pool_frontier.at[0]&&pool_frontier.at[2]);
+ assert(pool_slot_binding_current(0,1)&&pool_slot_binding_current(2,1));
+ schedule_overflow=1;legacy_delta++;assert(pool_frontier_prepare(1,4));
+ assert(pool_frontier.at[0]&&pool_frontier.at[2]&&!pool_frontier.at[1]&&!pool_frontier.at[3]);
+ assert(pool_slot_binding_current(0,1)&&pool_slot_binding_current(2,1));publish_order();
+ assert(vk_exec_pool_generation()==900);position_open=0;assert(!vk_exec_pool_generation());
+ publish_order();assert(!pool_order.scene);position_open=1;publish_order();assert(vk_exec_pool_generation()==900);
+ position_race=1;assert(!vk_exec_pool_generation()); // The final open-position check cannot hide a new topology event.
+ publish_order();assert(vk_exec_pool_generation()==900);
+ // Diagnostic attribution is bounded to the same refresh, exact current group, kinds and address generation.
+ // Tagged cache collisions lose coverage rather than inventing a representative skip.
+ rt_trace=RT_TRACE_PERF;pool_diag_sync=100;
+ tokens[1]=(tokens[1]&UINT64_C(0xffffffff00000000))|(uint32_t)tokens[0];
+ pool_diag_skip(0,1,tokens[0]);assert(pool_diag_skipped(0,1)&&pool_diag_skipped(1,1));
+ assert(!pool_diag_skipped(2,1)&&!pool_diag_skipped(1,3));
+ pool_member[1].token=tokens[1]-1;uint64_t tagged=pool_diag.after_skip;
+ pool_frontier_dirty_slot(1,NULL);assert(pool_diag.invalidated==1&&pool_diag.grouped==1&&pool_diag.after_skip==tagged+1);
+ tokens[1]++;assert(!pool_diag_skipped(1,1));
+ pool_diag_skip(POOL_DIAG_GROUPS,1,tokens[0]);assert(pool_diag.cache_replaced==1&&!pool_diag_skipped(0,1));
+ pool_diag_skip(0,1,tokens[0]);pool_diag_sync++;assert(!pool_diag_skipped(0,1));
+ rt_trace=0;pool_diag_skip(0,1,tokens[0]);assert(!pool_diag_skipped(0,1));
+ // Scope changes revoke only read permission. Use the actual receipt/frontier functions, including a real
+ // installed group record, so an old-scene physical selector is not re-resolved through a test substitute.
+ memset(pool_member,0,sizeof pool_member);memset(pool_source_members,0,sizeof pool_source_members);
+ memset(pool_legacy_members,0,sizeof pool_legacy_members);pool_legacy_count=pool_legacy_total=0;
+ memset(&pool_frontier_state,0,sizeof pool_frontier_state);vk_pool_frontier_reset(&pool_frontier);
+ position=(RcRegistryPosition){40,10};active_slots=4;
+ for(unsigned id=0;id<4;id++){proof_type[id]=VK_TEXTURE_BINDING_DIRECT;stale[id]=0;edges[id]=0;PL.image[id]=id+101;}
+ proof_type[1]=VK_TEXTURE_BINDING_SOURCE;stale[2]=1;
+ assert(pool_frontier_prepare(1,4));rebuilds=pool_frontier_rebuilds;
+ uint64_t selector_generation=pool_member_generation();unsigned first_direct=validations[0],first_source=validations[1];
+ // A SOURCE bit outside the active count survives shrink, scope invalidation, and later growth.
+ active_slots=3;assert(pool_frontier_prepare(1,3));rebuilds=pool_frontier_rebuilds;
+ proof_type[3]=VK_TEXTURE_BINDING_SOURCE;tokens[3]++;pool_member_invalidate(3);
+ assert(pool_slot_binding_current(3,1)&&(pool_source_members[0]&8));unsigned high_source=validations[3];
+ PoolAssociation *a=calloc(1,sizeof *a);assert(a);
+ uint64_t token=vk_texture_slot_token(0);groups[0]=(VkSlotGroup){.incarnation=1,.association=1,.head=0};
+ *a=(PoolAssociation){.incarnation=1,.version=1,.generation=selector_generation,.group=0,.representative=0,
+  .registration=(uint32_t)(token>>32),.agen=(uint32_t)token,.kinds=1,.head=1,.count=1,.active=1};
+ pool_associations[0]=a;pool_association_next=1;
+ pool_association_slot[0].owner=1;pool_association_slot[0].registration=(uint32_t)(token>>32);pool_association_slot[0].installed=1;
+ pool_member_schedule(0);
+ epoch++;position=(RcRegistryPosition){41,2};
+ assert(pool_member_generation()==selector_generation&&pool_association_member(0,1));
+ stale[1]=1;assert(!pool_slot_binding_current(1,1)&&validations[1]==first_source+1); // No frontier call required.
+ assert(pool_frontier_prepare(1,3)&&pool_frontier_rebuilds==rebuilds);
+ assert(pool_association_member(0,1)&&validations[0]==first_direct);
+ assert(pool_frontier.at[1]&&pool_frontier.at[2]&&!pool_frontier.deadline[2]); // Unresolved work survives.
+ assert(!pool_member[3].generation&&(pool_source_members[0]&8));
+ stale[1]=0;assert(pool_slot_binding_current(1,1));unsigned renewed_source=validations[1];
+ assert(pool_slot_binding_current(3,1)&&validations[3]==high_source+1);
+ publish_order();assert(!pool_order.scene); // The unchanged unresolved DIRECT-looking entry still blocks readiness.
+ stale[2]=0;assert(pool_slot_binding_current(2,1));publish_order();assert(pool_order.scene);
+ // A later-to-earlier query inside the same scene cannot reuse a forward read proof, including outside refresh.
+ position.ordinal=20;pool_member_invalidate(1);assert(pool_slot_binding_current(1,1));renewed_source=validations[1];
+ assert(pool_frontier_prepare(1,3));position.ordinal=10;stale[1]=1;
+ assert(!pool_slot_binding_current(1,1)&&validations[1]==renewed_source+1);
+ assert(pool_frontier_prepare(1,3)&&pool_frontier_rebuilds==rebuilds&&pool_association_member(0,1));
+ stale[1]=0;assert(pool_slot_binding_current(1,1));
+ // Reclassification updates the retained bitset. A direct interval survives scope changes; a later SOURCE
+ // interval at the same physical image must again enforce the new epoch and source-event acknowledgement.
+ proof_type[1]=VK_TEXTURE_BINDING_DIRECT;tokens[1]++;pool_member_invalidate(1);assert(pool_slot_binding_current(1,1));
+ assert(!(pool_source_members[0]&2));unsigned reclassified=validations[1];epoch++;position.scene++;
+ assert(pool_frontier_prepare(1,3)&&pool_frontier_rebuilds==rebuilds);
+ assert(pool_slot_binding_current(1,1)&&validations[1]==reclassified);
+ proof_type[1]=VK_TEXTURE_BINDING_SOURCE;tokens[1]++;pool_member_invalidate(1);assert(pool_slot_binding_current(1,1));
+ assert(pool_source_members[0]&2);reclassified=validations[1];epoch++;stale[1]=1;
+ assert(!pool_slot_binding_current(1,1)&&validations[1]==reclassified+1);
+ stale[1]=0;race_epoch=1;assert(!pool_slot_binding_current(1,1)); // Epoch changes during acquisition refuse publication.
+ assert(pool_slot_binding_current(1,1));
+ assert(pool_frontier_prepare(1,3)&&!pool_member[3].generation);high_source=validations[3];stale[3]=1;
+ assert(pool_frontier_prepare(1,4)&&!pool_member[3].generation&&validations[3]==high_source+1);
+ assert(pool_frontier.at[3]);stale[3]=0;assert(pool_slot_binding_current(3,1));
+ // A physical selector token event still queues the group, even though scene/epoch changes no longer do.
+ tokens[0]++;dirty_serial++;dirty_bits|=1;assert(pool_frontier_prepare(1,4));
+ assert(!a->generation&&pool_association_frontier.count==1);publish_order();assert(!pool_order.scene);
+ pool_association_clear();
+ // A newly requested view kind can introduce a source dependency outside the active prefix, even if the
+ // previously installed kind was DIRECT. Its receipt must join the retained source set before acknowledgement.
+ active_slots=3;proof_type[3]=VK_TEXTURE_BINDING_DIRECT;pool_member_invalidate(3);
+ assert(pool_slot_binding_current(3,1)&&!(pool_source_members[0]&8));
+ PL.kinds=vk_pool_kinds_used=3;PL.image[VK_POOL_TEX+3]=501;extra_proof_type[3]=VK_TEXTURE_BINDING_SOURCE;
+ assert(pool_slot_binding_current(3,3)&&(pool_source_members[0]&8));
+ assert(pool_frontier_prepare(3,3));high_source=validations[3];epoch++;position.scene++;
+ assert(pool_frontier_prepare(3,3)&&!pool_member[3].generation);stale[3]=1;
+ assert(!pool_slot_binding_current(3,3)&&validations[3]==high_source+1);
+ assert(pool_frontier_prepare(3,4)&&!pool_member[3].generation&&pool_frontier.at[3]);
+ history_slot=3;history_status=VK_TEXTURE_REGISTRATION_EXACT;history_image=PL.image[3]=55;
+ PL.image[VK_POOL_TEX+3]=0;
+ unsigned checked=validations[3];
+ assert(pool_slot_binding_current(3,3)&&validations[3]==checked);
+ assert(!pool_frontier.at[3]);
+ PL.image[3]=56;assert(!pool_slot_binding_current(3,3)); // Current or unrelated native set cannot satisfy old proof.
+ history_status=VK_TEXTURE_REGISTRATION_GONE;history_image=0;PL.image[3]=0;
+ assert(pool_slot_binding_current(3,3)&&validations[3]==checked); // Explicit stand-in, never a futile source retry.
+ puts("pool member receipts: exact producer cutoff, selective revalidation, external guards and replacement passed");
+}
+'''
+# Existing fixture supplies unrelated Vulkan/pool services; production refresh and dirty-member functions remain exact.
+base=(ROOT/"tests/pool_retry_check.c").read_text().split('#include "pool_under_test.h"')[0]
+base='#include "replay_work_trace.h"\n'+base
+base=base.replace("uint64_t tok[VK_POOL_TEX]", "uint64_t authority,registration_scope; uint64_t tok[VK_POOL_TEX]")
+base=base.replace("int ready,all", "int registration_refresh; uint64_t registration_publication,registration_target; int ready,all")
+base=base.replace("typedef struct { int head,n; uint32_t stamp,fmask; } VkSlotGroup;",
+ "typedef struct { int head,n; uint32_t stamp,fmask; uint64_t incarnation; } VkSlotGroup;")
+base=base.replace("static int vk_texture_pool_fresh_locked(void){return slot_count;}",
+ "static unsigned global_refreshes; static int vk_texture_pool_fresh_locked(void){global_refreshes++;return slot_count;}")
+base=base.replace("static int pool_fill(VkExec *ex", "static int slot_current[VK_POOL_TEX],persistent_failed[VK_POOL_TEX];\nstatic int pool_fill(VkExec *ex")
+base=base.replace("fills[id]++;", "fills[id]++;slot_current[id]=!persistent_failed[id];")
+base+=r'''
+#define RT_TRACE_PERF 1
+static unsigned rt_trace;
+static unsigned registration_delta;
+static int history_lost;
+static void pool_association_detach(uint32_t id){(void)id;}
+static int vk_texture_registration_changes_locked(uint64_t from,uint64_t to,void(*visit)(int,void*),void *arg){
+ assert(from!=to&&from&&to);
+ if(history_lost)return 0;
+ for(int id=0;id<VK_POOL_TEX;id++)if(registration_delta>>id&1)visit(id,arg);
+ return 1;
+}
+static int vk_texture_slot_group_locked(int id){(void)id;return -1;}
+static uint64_t pool_member_refills;
+typedef struct {uint32_t group;uint64_t incarnation;} PoolAssociation;
+static PoolAssociation *pool_associations[VK_POOL_TEX];
+static void pool_association_release(uint32_t owner){(void)owner;assert(0);}
+static int pool_association_refresh(VkExec *ex,int group,uint32_t kinds,int count,int spent){
+ (void)ex;(void)group;(void)kinds;(void)count;(void)spent;return 0;
+}
+static int pool_association_install_existing(uint32_t id,uint32_t kinds){(void)id;(void)kinds;return 0;}
+static void *rc_registry_runtime(void){return NULL;}
+static uint64_t rc_registry_authority_epoch(void *r){(void)r;return 1;}
+static int pool_order_current(void){return 0;}
+static int pool_slot_binding_current(uint32_t id,uint32_t kinds){(void)kinds;return slot_current[id];}
+#include "vk_pool_frontier.h"
+typedef struct {uint64_t scene,ordinal;} RcRegistryPosition;
+static VkPoolFrontier pool_frontier;
+static VkPoolFrontier pool_association_frontier;
+static uint32_t pool_association_work[VK_POOL_TEX];
+static uint32_t pool_frontier_work[VK_POOL_TEX];static uint64_t pool_frontier_due;
+static RcRegistryPosition refresh_position={1,2};
+static RcRegistryPosition vk_exec_resource_position(void){return refresh_position;}
+static int rc_registry_position_valid(RcRegistryPosition p){return p.scene&&p.ordinal;}
+static int pool_frontier_prepare(uint32_t kinds,int count){
+ (void)kinds;for(int id=0;id<count;id++)if(!slot_current[id])vk_pool_frontier_set(&pool_frontier,id,0);return 1;
+}
+static int pool_slot_binding_receipt(uint32_t id,uint32_t kinds,void *edge){(void)edge;return pool_slot_binding_current(id,kinds);}
+static void pool_member_schedule(uint32_t id){if(slot_current[id])vk_pool_frontier_remove(&pool_frontier,id);else vk_pool_frontier_set(&pool_frontier,id,0);}
+'''
+base+=source[source.index('#define POOL_DIAG_GROUPS '):source.index('#include "vk_pool_frontier.h"')]
+base+="\n".join(extract(n) for n in ("pool_refill","pool_dirty_slot","pool_dirty_group","pool_registration_slot",
+                                    "pool_refresh_registration","pool_sync_entries"))
+base+=r'''
+static void pool_sync(VkExec *ex){pool_sync_entries(ex);}
+int main(void){
+ VkExec ex={0};PL.ready=1;PL.authority=1;PL.kinds=PL.gen=PL.epoch=PL.sgen=1;
+ rt_trace=RT_TRACE_PERF;
+ PL.dirty_pos=1;vk_pool_kinds_used=gen=ep=sg=1;slot_count=VK_POOL_TEX;walk_ok=1;
+ for(int i=0;i<VK_POOL_TEX;i++){slot_current[i]=1;PL.tok[i]=tokens[i]=1;}
+ slot_current[3]=0;refresh_position=(RcRegistryPosition){0};
+ pool_sync_entries(&ex);assert(!fills[3]&&!pool_member_refills);
+ // A maintenance update cannot consume the pending read boundary. The next real consumer must repair it.
+ refresh_position=(RcRegistryPosition){1,2};pool_sync_entries(&ex);
+ assert(!global_refreshes && !PL.n_full && pool_member_refills==1 && fills[3]==1);
+ for(int i=0;i<VK_POOL_TEX;i++)if(i!=3)assert(!fills[i]);
+ // An unrelated authority event validates source receipts; it does not repeat global legacy discovery.
+ PL.authority=2;pool_sync_entries(&ex);assert(!global_refreshes && fills[3]==1);
+ // The legacy memory epoch still requests its original memory discovery path.
+ ep++;pool_sync_entries(&ex);assert(global_refreshes==1);
+ slot_current[3]=0;persistent_failed[3]=1;unsigned before=fills[3];uint64_t due=pool_frontier_due;
+ for(unsigned k=0;k<100;k++)pool_sync_entries(&ex);
+ assert(fills[3]==before+100 && pool_frontier_due==due+100 && pool_frontier.at[3]);
+ unsigned total_fills=0;for(unsigned id=0;id<VK_POOL_TEX;id++)total_fills+=fills[id];
+ assert(pool_diag.fills==total_fills&&pool_diag.attempts>=pool_diag.fills);
+ // Image preparation succeeds even when the subsequent authority proof stays false: this is the repeated
+ // successful-but-unchanged refill chain, distinct from an unfinished allocation/upload attempt.
+ assert(pool_diag.unchanged==pool_diag.fills&&!pool_diag.changed&&!pool_diag.incomplete);
+ assert(!pool_diag.skip_attempts&&!pool_diag.skip_fills);
+ persistent_failed[3]=0;slot_current[3]=1;
+ memset(fills,0,sizeof fills);
+ PL.registration_refresh=1;PL.registration_publication=10;PL.registration_target=7;registration_delta=2;
+ pool_sync_entries(&ex);
+ assert(fills[1]==1&&!fills[0]&&!fills[2]&&!fills[3]&&!PL.wanted_reconcile);
+ history_lost=1;PL.registration_refresh=1;
+ pool_refresh_registration(&ex,1,VK_POOL_TEX,0);
+ assert(PL.wanted_reconcile); // Lost history calls the existing complete rebuild through the selected horizon.
+ (void)pool_sync_calls;(void)lock_calls;(void)unresolved_calls;
+ puts("pool refresh: logical boundary refills only the expired member without global dependency traversal");
+}
+'''
+env=dict(os.environ,PATH=str(CC.parent)+os.pathsep+os.environ.get("PATH",""))
+with tempfile.TemporaryDirectory(prefix="pool-receipts-",dir=ROOT/"build/test") as tmp:
+ for name,text in (("member",member),("refresh",base)):
+  p=Path(tmp)/(name+".c");p.write_text(text);exe=p.with_suffix(".exe")
+  subprocess.run([str(CC),"-std=gnu11","-O1","-Wall","-Wextra","-Werror","-Wno-unused-function","-Wno-unused-variable",
+   "-fsanitize=undefined","-fsanitize-trap=all","-I",str(ROOT/"runtime"),str(p),"-o",str(exe)],env=env,check=True)
+  subprocess.run([str(exe)],env=env,check=True)

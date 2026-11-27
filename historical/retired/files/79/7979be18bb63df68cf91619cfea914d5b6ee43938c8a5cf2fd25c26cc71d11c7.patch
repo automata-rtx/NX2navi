@@ -1,0 +1,458 @@
+diff --git a/runtime/vk.h b/runtime/vk.h
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -750,6 +750,8 @@
+ void vk_texture_write_target_cancel(VkTextureWriteTarget *);
+ typedef struct VkTextureRestore VkTextureRestore;
+ VkTextureRestore *vk_texture_restore_capture(const tex_t *, VkTexImage *shape);
++// The transfer owns this optional COW target. Reserve its native placement with the restoration before either grows.
++void vk_texture_restore_pair_write_target(VkTextureRestore *, VkTextureWriteTarget *);
+ VkResult vk_texture_restore_prepare(VkTextureRestore *, struct RcVmaDependency *);
+ int vk_texture_restore_spare_ready(void *);
+ uint64_t vk_texture_restore_upload_supplier(const VkTextureRestore *, uint64_t after);
+diff --git a/runtime/vk_texture.c b/runtime/vk_texture.c
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -5191,10 +5191,16 @@
+         rt_fatal("vk: material recovery lost its preparation reservation");
+ }
+ 
++static VkImageCreateInfo write_target_image_info(const VkTextureWriteTarget *);
++static VkResult write_target_create(VkTextureWriteTarget *, const VkImageCreateInfo *, const VmaAllocationCreateInfo *,
++                                    const RcVmaRequest *, RcAdmissionStatus *);
++static void write_target_release_allocation(VkTextureWriteTarget *);
++
+ struct VkTextureRestore {
+     TextureMaterial *material;
+     MaterialSource *source;
+     TextureMaterialUse use;
++    VkTextureWriteTarget *write_target;
+     VkTexImage picture;
+     TextureRecoveryCopy copy;
+     VkPreparedStaging stage;
+@@ -5280,6 +5286,12 @@
+     return restore;
+ }
+ 
++void vk_texture_restore_pair_write_target(VkTextureRestore *restore, VkTextureWriteTarget *target) {
++    if (restore->write_target || !vk_texture_write_target_needs_allocation(target))
++        rt_fatal("vk: paired texture restore requires a fresh private destination");
++    restore->write_target = target;
++}
++
+ static int restore_peak_add(RcAdmissionVector *total, const RcAdmissionVector *add) {
+     for (uint32_t i = 0; i < RC_ADMISSION_MAX_DOMAINS; ++i) {
+         if (add->amount[i] > UINT64_MAX - total->amount[i]) return 0;
+@@ -5305,10 +5317,11 @@
+     restore->staging_missing = 0;
+     lock();
+     int resident = restore->material->resident.image != VK_NULL_HANDLE;
+-    if (resident && texture_material_use_begin(restore->material, &restore->use) != RC_LIFETIME_OK)
++    if (resident && !restore->use.instance && texture_material_use_begin(restore->material, &restore->use) != RC_LIFETIME_OK)
+         rt_fatal("vk: exact texture restore could not retain another producer's native image");
+     unlock();
+-    if (resident) return VK_SUCCESS;
++    VkTextureWriteTarget *target = restore->write_target;
++    if (restore->use.instance) return target ? vk_texture_write_target_allocate(target, dependency) : VK_SUCCESS;
+     const ImgKey *key = &restore->material->key;
+     VkImageCreateInfo image_info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = key->flags,
+         .imageType = (VkImageType)key->type, .format = (VkFormat)key->format, .extent = {key->w,key->h,key->d},
+@@ -5319,6 +5332,20 @@
+     RcAdmissionVector image_peak, stage_peak;
+     VkResult result = resource_core_vma_image_peak(&request, &image_info, &settings, &placement, &image_peak);
+     if (result != VK_SUCCESS) return result;
++    VkImageCreateInfo target_info;
++    VmaAllocationCreateInfo target_placement;
++    RcVmaDependency target_dependency = {0};
++    if (target) {
++        target_info = write_target_image_info(target);
++        RcVmaRequest companion = request;
++        companion.dependency = &target_dependency;
++        RcAdmissionVector target_peak;
++        result = resource_core_vma_image_peak(&companion, &target_info, &settings, &target_placement, &target_peak);
++        if (result != VK_SUCCESS) return result;
++        if (!restore_peak_add(&image_peak, &target_peak)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++        dependency->can_reuse = dependency->can_reuse && target_dependency.can_reuse &&
++                                restore_peak_add(&dependency->reuse, &target_dependency.reuse);
++    }
+     resource_core_budget_readiness(1, &dependency->before);
+     TextureRecoveryCopy *copy = &restore->copy;
+     result = vk_staging_prepare_plan(copy->bytes, &restore->stage, &stage_peak);
+@@ -5349,6 +5376,7 @@
+         if (admitted == RC_ADMISSION_OK) {
+             reuse_only = 1;
+             placement.flags |= VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
++            if (target) target_placement.flags |= VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
+         } else dependency->reuse_unattempted = 1;
+     }
+     if (admitted != RC_ADMISSION_OK) {
+@@ -5370,22 +5398,49 @@
+     // Try the default-pool image before making staging. A failed image must not mistake rollback of a
+     // staging allocation made by this same attempt for a newer compatible native giveback.
+     RcVmaDependency native = {0};
++    RcAdmissionStatus allocation_status = RC_ADMISSION_OK;
+     request.peak_ticket = &copy->ticket;
+     request.dependency = &native;
+     result = resource_core_vma_create_image(&request, vk_ctx()->vma, &image_info, &placement,
+-                                            &restore->image, &restore->allocation, NULL, NULL);
++                                            &restore->image, &restore->allocation, NULL, target ? &allocation_status : NULL);
++    int target_refused = 0;
++    if (target && result == VK_SUCCESS) {
++        result = write_target_create(target, &target_info, &target_placement, &request, &allocation_status);
++        target_refused = result != VK_SUCCESS;
++    }
+     if (result != VK_SUCCESS && native.selected) {
+         dependency->owner_full = native.owner_full;
+         dependency->memory_type = native.memory_type;
+         dependency->released = native.released;
+-        dependency->reuse = native.reuse;
+-        dependency->can_reuse = native.can_reuse && restore_peak_add(&dependency->reuse, &work) &&
+-            restore_peak_add(&dependency->reuse, &stage_peak);
++        if (!target) {
++            dependency->reuse = native.reuse;
++            dependency->can_reuse = native.can_reuse && restore_peak_add(&dependency->reuse, &work) &&
++                restore_peak_add(&dependency->reuse, &stage_peak);
++        }
+     }
+     if (result != VK_SUCCESS) {
+         // The full incremental peak is still unavailable. A non-growing miss proves no compatible slot
+         // was available for this request; a genuinely new compatible release or growth grant can retry it.
+-        if (reuse_only && result == VK_ERROR_OUT_OF_DEVICE_MEMORY) result = VK_NOT_READY;
++        if (target && allocation_status == RC_ADMISSION_NO_RECORDS) {
++            // A single just-returned owner slot cannot admit the entire compound request.
++            dependency->selected = 0;
++            result = VK_ERROR_TOO_MANY_OBJECTS;
++        } else if (reuse_only && result == VK_ERROR_OUT_OF_DEVICE_MEMORY) result = VK_NOT_READY;
++        if (target_refused && dependency->selected) {
++            restore_attempt_cancel(restore);
++            // Rollback can return a compatible slot from our own first placement. Observe after that return.
++            RcVmaDependency after;
++            VmaAllocationCreateInfo selected;
++            RcAdmissionVector unused;
++            request.peak_ticket = NULL;
++            request.dependency = &after;
++            if (resource_core_vma_image_peak(&request, &target_info, &target_placement, &selected, &unused) == VK_SUCCESS &&
++                after.memory_type == dependency->memory_type)
++                dependency->released = after.released;
++            else dependency->can_reuse = 0;
++            resource_core_budget_readiness(1, &dependency->before);
++            return result;
++        }
+         goto failed;
+     }
+     result = vk_staging_prepare_allocate(&restore->stage, &copy->ticket, 1);
+@@ -5397,6 +5452,7 @@
+     if (recovery_copy_fill(&recipe, copy, restore->stage.map)) return VK_SUCCESS;
+     result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+ failed:
++    if (target) write_target_release_allocation(target);
+     restore_attempt_cancel(restore);
+     return result;
+ }
+@@ -5406,7 +5462,7 @@
+     lock();
+     int has_residency = restore->material->resident.image != VK_NULL_HANDLE;
+     unlock();
+-    if (has_residency) return 1;
++    if (has_residency && !restore->use.instance) return 1;
+     if (!restore->staging_missing || !vk_staging_prepare_available(restore->copy.bytes)) return 0;
+     RcBudgetReadiness now;
+     resource_core_budget_readiness(1, &now);
+@@ -6896,14 +6952,36 @@
+     return target->source_use.instance != NULL;
+ }
+ 
+-VkResult vk_texture_write_target_allocate(VkTextureWriteTarget *target, RcVmaDependency *dependency) {
+-    *dependency = (RcVmaDependency){0};
+-    if (!target->source_use.instance) return VK_SUCCESS; // a prior write made this pinned version private
++static VkImageCreateInfo write_target_image_info(const VkTextureWriteTarget *target) {
+     const ImgKey *k = &target->key;
+-    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = k->flags,
++    return (VkImageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = k->flags,
+         .imageType = (VkImageType)k->type, .format = (VkFormat)k->format, .extent = {k->w, k->h, k->d},
+         .mipLevels = k->levels, .arrayLayers = k->layers, .samples = (VkSampleCountFlagBits)k->samples,
+         .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = k->usage, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
++}
++
++static VkResult write_target_create(VkTextureWriteTarget *target, const VkImageCreateInfo *info,
++                                    const VmaAllocationCreateInfo *placement, const RcVmaRequest *request,
++                                    RcAdmissionStatus *admission) {
++    VmaAllocationInfo actual;
++    VkResult result = resource_core_vma_create_image(request, vk_ctx()->vma, info, placement,
++                                                     &target->image, &target->allocation, &actual, admission);
++    if (result == VK_SUCCESS) target->bytes = actual.size;
++    return result;
++}
++
++static void write_target_release_allocation(VkTextureWriteTarget *target) {
++    if (!target->image) return;
++    resource_core_vma_destroy_image(vk_ctx()->vma, target->image, target->allocation);
++    target->image = VK_NULL_HANDLE;
++    target->allocation = NULL;
++    target->bytes = 0;
++}
++
++VkResult vk_texture_write_target_allocate(VkTextureWriteTarget *target, RcVmaDependency *dependency) {
++    *dependency = (RcVmaDependency){0};
++    if (!target->source_use.instance || target->image) return VK_SUCCESS;
++    VkImageCreateInfo ci = write_target_image_info(target);
+     RcVmaRequest request = {.producer = RC_BUDGET_TEXTURE, .required = 1, .dependency = dependency};
+     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+     VkCtx *c = vk_ctx();
+@@ -6917,10 +6995,7 @@
+         target->bytes = actual.size;
+         return VK_SUCCESS;
+     }
+-    VkResult result = resource_core_vma_create_image(&request, c->vma, &ci, &ai,
+-                                                     &target->image, &target->allocation, &actual, NULL);
+-    if (result == VK_SUCCESS) target->bytes = actual.size;
+-    return result;
++    return write_target_create(target, &ci, &ai, &request, NULL);
+ }
+ 
+ void vk_texture_write_target_declare(const VkTextureWriteTarget *target,ResourceCommandEffects *effects) {
+@@ -6939,7 +7014,7 @@
+ 
+ void vk_texture_write_target_cancel(VkTextureWriteTarget *target) {
+     if (!target) return;
+-    if (target->image) resource_core_vma_destroy_image(vk_ctx()->vma, target->image, target->allocation);
++    write_target_release_allocation(target);
+     lock();
+     write_target_release_source(target);
+     nvn_texture_pin_release(target->pin);
+diff --git a/runtime/vk_exec_xfer.c b/runtime/vk_exec_xfer.c
+--- a/runtime/vk_exec_xfer.c
++++ b/runtime/vk_exec_xfer.c
+@@ -1336,10 +1336,7 @@
+         !image_copy_shape(&shape, &dst, op->dst, &op->dv, op->has_dv) ||
+         !(shape.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return 0;
+     copy->source_hold = vk_texture_transfer_read_capture(op->src, &copy->source);
+-    // A COW target and a cold source require a joint incremental peak. Until that is admitted together,
+-    // only a previously committed private destination can use this cold-source path.
+-    if (!copy->source_hold && shape.gpu_owned)
+-        copy->restore = vk_texture_restore_capture(op->src, &copy->source);
++    if (!copy->source_hold) copy->restore = vk_texture_restore_capture(op->src, &copy->source);
+     if (!copy->source_hold && !copy->restore) return 0;
+     int status = 0;
+     if (!image_copy_shape(&copy->source, &src, op->src, &op->sv, op->has_sv) ||
+@@ -1389,8 +1386,10 @@
+     }
+     status = vk_texture_write_target_capture(op->dst, &shape, &copy->target);
+     if (status > 0) {
+-        if ((copy->restore || copy->scratch_recipe.sType) && vk_texture_write_target_needs_allocation(copy->target))
+-            rt_fatal("vk: exact image transfer changed its private destination placement");
++        if (vk_texture_write_target_needs_allocation(copy->target)) {
++            if (copy->scratch_recipe.sType) rt_fatal("vk: exact image transfer changed its private destination placement");
++            if (copy->restore) vk_texture_restore_pair_write_target(copy->restore, copy->target);
++        }
+         return status;
+     }
+ discard:
+diff --git a/tests/ordered_texture_to_texture_check.py b/tests/ordered_texture_to_texture_check.py
+--- a/tests/ordered_texture_to_texture_check.py
++++ b/tests/ordered_texture_to_texture_check.py
+@@ -31,7 +31,7 @@
+ static VkCtx context;
+ static VkTexImage src_shape, dst_shape;
+ static tex_t input, output;
+-static int source_calls, restore_calls, capture_calls, releases, cold, contact;
++static int source_calls, restore_calls, capture_calls, releases, cold, contact, paired;
+ static VkFormatFeatureFlags features;
+ VkCtx *vk_ctx(void) { return &context; }
+ static void warn_once(int kind, const char *fmt, ...) { assert(kind >= 0 && fmt); }
+@@ -79,6 +79,10 @@
+     restore.held=1;
+     return &restore;
+ }
++void vk_texture_restore_pair_write_target(VkTextureRestore *restoring, VkTextureWriteTarget *writing) {
++    assert(restoring==&restore && restore.held && writing==&target && target.held && !dst_shape.gpu_owned);
++    paired++;
++}
+ void vk_exec_texture_to_texture_cancel(VkExecTextureToTexture *copy) {
+     if (copy->source_hold) { assert(resident.held); resident.held=0; releases++; }
+     if (copy->restore) { assert(restore.held); restore.held=0; releases++; }
+@@ -91,7 +95,7 @@
+ }
+ static p_copy_t2t reset(void) {
+     assert(!resident.held && !restore.held && !target.held);
+-    source_calls=restore_calls=capture_calls=releases=cold=contact=0;
++    source_calls=restore_calls=capture_calls=releases=cold=contact=paired=0;
+     input.d.format=output.d.format=NVN_FORMAT_RGBA8;
+     dst_shape=(VkTexImage){.image=(VkImage)(uintptr_t)4,.usage=VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         .type=VK_IMAGE_TYPE_2D,.format=VK_FORMAT_R8G8B8A8_UNORM,.aspect=VK_IMAGE_ASPECT_COLOR_BIT,
+@@ -150,9 +154,13 @@
+     op=reset();
+     cold=1;
+     dst_shape.gpu_owned=0;
+-    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==0 && !copy.target && !restore_calls && !capture_calls);
++    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==1 && copy.target && copy.restore);
++    assert(restore_calls==1 && capture_calls==1 && paired==1);
++    vk_exec_texture_to_texture_cancel(&copy);
++    op=reset();
++    cold=1;
+     dst_shape.gpu_owned=1;
+-    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==1 && copy.target && copy.restore && restore_calls==1);
++    assert(vk_exec_texture_to_texture_capture(&ex,&op,&copy)==1 && copy.target && copy.restore && restore_calls==1 && !paired);
+     vk_exec_texture_to_texture_cancel(&copy);
+ 
+     op=reset();
+diff --git a/tests/texture_material_integration_check.py b/tests/texture_material_integration_check.py
+--- a/tests/texture_material_integration_check.py
++++ b/tests/texture_material_integration_check.py
+@@ -459,12 +459,14 @@
+     [RC_BUDGET_COMMIT]=UINT64_C(1)<<30,[RC_BUDGET_GPU_FIRST]=UINT64_C(1)<<30,[RC_BUDGET_STAGING]=UINT64_C(1)<<30}};
+ static unsigned availability_calls,reserve_calls;
+ static int snapshot_refused;
+-static int restore_growth_refused, restore_reuse_plan;
++static int restore_growth_refused, restore_reuse_plan, paired_failure;
++static uint64_t paired_attempt_release, paired_peak_bytes;
+ static unsigned restore_reuse_attempts;
+ void resource_core_budget_availability(RcBudgetAvailability *out){availability_calls++;*out=available;}
+ RcAdmissionStatus resource_core_budget_reserve(RcBudgetProducer producer,int required,
+     const RcAdmissionVector *cost,RcBudgetTicket *out){
+-    reserve_calls++;if(snapshot_refused || (restore_growth_refused && cost->amount[RC_BUDGET_GPU_FIRST]))
++    reserve_calls++;paired_peak_bytes=cost->amount[RC_BUDGET_GPU_FIRST];
++    if(snapshot_refused || (restore_growth_refused && cost->amount[RC_BUDGET_GPU_FIRST]))
+         return RC_ADMISSION_REFUSED;
+     (void)required;(void)cost;*out=(RcBudgetTicket){.producer=producer};out->token.ledger=(RcAdmission *)(uintptr_t)1;
+     return RC_ADMISSION_OK;}
+@@ -478,7 +480,7 @@
+ VK_IMAGE_LAYOUT_UNDEFINED=0,VK_IMAGE_LAYOUT_GENERAL=1,VK_SUCCESS=0,ALL_RW=7,VK_PIPELINE_STAGE_2_COPY_BIT=8,
+ VK_ACCESS_2_TRANSFER_READ_BIT=1,VK_ACCESS_2_TRANSFER_WRITE_BIT=2,VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE=1 };
+ enum {VK_NOT_READY=1,VK_ERROR_OUT_OF_DEVICE_MEMORY=-1,VK_ERROR_OUT_OF_HOST_MEMORY=-2,
+-      VK_ERROR_INITIALIZATION_FAILED=-3,VK_ERROR_FORMAT_NOT_SUPPORTED=-4};
++      VK_ERROR_INITIALIZATION_FAILED=-3,VK_ERROR_FORMAT_NOT_SUPPORTED=-4,VK_ERROR_TOO_MANY_OBJECTS=-5};
+ #define UPLOAD_PART (32ull<<20)
+ typedef struct { unsigned width,height,depth; } Extent;
+ typedef struct { unsigned sType,flags,imageType,format; Extent extent; unsigned mipLevels,arrayLayers,samples,tiling,usage,initialLayout; } VkImageCreateInfo;
+@@ -494,6 +496,13 @@
+ typedef struct {RcBudgetProducer producer;RcBudgetTicket *peak_ticket;int required;RcVmaDependency *dependency;} RcVmaRequest;
+ typedef struct {uint8_t *map;VkBuffer buffer;} VkPreparedStaging;
+ typedef struct VkTextureRestore VkTextureRestore;
++typedef struct VkTextureWriteTarget {
++    TextureMaterialUse source_use;
++    ImgKey key;
++    VkImage image;
++    VmaAllocation allocation;
++    uint64_t bytes;
++} VkTextureWriteTarget;
+ static int texture_reclaim_on_heap(VmaAllocation allocation,uint32_t domain){return !domain||(uintptr_t)allocation==domain;}
+ typedef struct { uint64_t addr; unsigned layout; } TexKey;
+ typedef struct { VkImage image; uint64_t addr; unsigned fb_learned,gone,gpu_owned,bound,mirrored,skip,samples,type,levels,layers,usage,width,height,aspect; } VkTexImage;
+@@ -609,22 +618,32 @@
+ #define SUBALLOC_MAX 1024
+ static int resource_core_vma_image_peak(const RcVmaRequest *req,const VkImageCreateInfo *ci,
+  const VmaAllocationCreateInfo *ai,VmaAllocationCreateInfo *placement,RcAdmissionVector *peak){
+- assert(req->producer==RC_BUDGET_TEXTURE&&!req->peak_ticket&&ci->extent.width==4);
+- *placement=*ai;*peak=(RcAdmissionVector){.amount[RC_BUDGET_GPU_FIRST]=64};
+- if(req->dependency)*req->dependency=(RcVmaDependency){.selected=1,.can_reuse=restore_reuse_plan};
++ assert(req->producer==RC_BUDGET_TEXTURE&&!req->peak_ticket&&(ci->extent.width==4||ci->extent.width==8));
++ *placement=*ai;*peak=(RcAdmissionVector){.amount[RC_BUDGET_GPU_FIRST]=ci->extent.width*16};
++ if(req->dependency)*req->dependency=(RcVmaDependency){.selected=1,.can_reuse=restore_reuse_plan,
++     .memory_type=0,.released=paired_attempt_release};
+  return VK_SUCCESS;
+ }
+ static int resource_core_vma_create_image(const RcVmaRequest *req,unsigned vma,const VkImageCreateInfo *ci,
+- const VmaAllocationCreateInfo *ai,VkImage *out,VmaAllocation *allocation,void *info,void *status){
+- (void)vma;assert(req->peak_ticket->token.ledger&&ai->usage==VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE&&!info&&!status);
++ const VmaAllocationCreateInfo *ai,VkImage *out,VmaAllocation *allocation,VmaAllocationInfo *info,RcAdmissionStatus *status){
++ (void)vma;assert(req->peak_ticket->token.ledger&&ai->usage==VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
++ if(status)*status=RC_ADMISSION_OK;
+  if(ai->flags&VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT){
+     assert(restore_growth_refused && restore_reuse_plan);restore_reuse_attempts++;
+     assert(req->dependency);*req->dependency=(RcVmaDependency){.selected=1,.can_reuse=1,.released=12};
+  }
++ if(ci->extent.width==8 && paired_failure){
++    assert(status && req->dependency && info);
++    *req->dependency=(RcVmaDependency){.selected=1,.memory_type=0,.can_reuse=restore_reuse_plan,
++        .released=paired_attempt_release,.owner_full=paired_failure==2};
++    if(paired_failure==2){*status=RC_ADMISSION_NO_RECORDS;return VK_NOT_READY;}
++    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++ }
++ if(info)info->size=128;
+  return vma_image(vk_ctx(),ci,NULL,out,allocation);
+ }
+ static void resource_core_vma_destroy_image(unsigned vma,VkImage image,VmaAllocation allocation){
+- (void)vma;assert(image&&allocation);retired++;last_retired=image;
++ (void)vma;assert(image&&allocation);retired++;last_retired=image;paired_attempt_release++;
+ }
+ static int vk_staging_prepare_plan(VkDeviceSize bytes,VkPreparedStaging *stage,RcAdmissionVector *peak){
+  assert(bytes==64&&!stage->map);
+@@ -686,6 +705,11 @@
+ if(decode_failure){e->uploaded=0;e->up_retry=1;content_source_discard(e);return;}
+ memcpy(physical[e->pub.image],e->source_copy,64);e->uploaded=1;e->n_up++;
+ source_commit(e,&e->source_copy_stamp,0);content_image_publish(e,e->source_digest,e->source_copy_size);content_source_discard(e);}
++static VkResult vk_texture_write_target_allocate(VkTextureWriteTarget *target, RcVmaDependency *dependency) {
++    (void)target;(void)dependency;
++    abort(); // paired fixture starts from a nonresident source
++}
++/* production paired write target */
+ /* production optional recovery */
+ /* production exact restore */
+ /* production residency requirement */
+@@ -738,6 +762,47 @@
+  vk_texture_restore_use(restore);assert(restore_batch_uses==1);
+  vk_texture_restore_cancel(restore);
+  assert(!((MaterialSource *)material->provider)->restore_refs && material->refs==1);
++ content_release(&selected,1);content_collect(UINT64_MAX);
++ assert(!material_snapshot_bytes && !material_ledger.owners);
++}
++
++static void paired_restore_contract(void){
++ uint8_t bytes[64];memset(bytes,0x72,sizeof bytes);
++ Tex selected=make_tex((uintptr_t)bytes,bytes);selected.t.serial=83;head=&selected;
++ observes=0;assert(!content_early_prepare(&selected));publish_snapshot(&selected,205);
++ selected.source_canonical=1;submit_epoch++;
++ assert(vk_texture_restore_probe_evict(&selected.t));
++ VkTexImage shape;VkTextureRestore *restore=vk_texture_restore_capture(&selected.t,&shape);
++ assert(restore && !shape.image);
++ TextureMaterialInstance seed={0};
++ VkTextureWriteTarget target={.key=selected.ik,.source_use={.instance=&seed}};
++ target.key.w=8;
++ vk_texture_restore_pair_write_target(restore,&target);
++ uint64_t initial_records=stage_records;
++ unsigned initial_alloc=allocations, initial_stage=stage_attempts;
++ RcVmaDependency dependency;
++ snapshot_refused=1;
++ assert(vk_texture_restore_prepare(restore,&dependency)==VK_NOT_READY);
++ assert(paired_peak_bytes==192 && dependency.peak.amount[RC_BUDGET_STAGING]==64);
++ assert(allocations==initial_alloc && stage_attempts==initial_stage && !target.image);
++ snapshot_refused=0;restore_growth_refused=restore_reuse_plan=1;
++ paired_failure=1;
++ uint64_t before=paired_attempt_release;
++ assert(vk_texture_restore_prepare(restore,&dependency)==VK_NOT_READY && dependency.can_reuse);
++ assert(dependency.released==paired_attempt_release && paired_attempt_release==before+1);
++ assert(!restore->image && !target.image && stage_attempts==initial_stage && !restore->copy.ticket.token.ledger);
++ paired_failure=2;
++ assert(vk_texture_restore_prepare(restore,&dependency)==VK_ERROR_TOO_MANY_OBJECTS && !dependency.selected);
++ assert(!restore->image && !target.image && !restore->copy.ticket.token.ledger);
++ paired_failure=0;restore_growth_refused=restore_reuse_plan=0;
++ assert(vk_texture_restore_prepare(restore,&dependency)==VK_SUCCESS);
++ assert(restore->image && target.image && target.bytes==128 && stage_records==initial_records);
++ const VkTexImage *image=vk_texture_restore_publish(restore);
++ assert(image && image->image && physical[image->image][63]==0x72 && target.image);
++ assert(stage_records==initial_records+1 && !restore->copy.ticket.token.ledger);
++ vk_texture_restore_cancel(restore);
++ assert(target.image); // the transfer, not source publication, owns its admitted destination
++ write_target_release_allocation(&target);
+  content_release(&selected,1);content_collect(UINT64_MAX);
+  assert(!material_snapshot_bytes && !material_ledger.owners);
+ }
+@@ -1025,6 +1090,7 @@
+ for(unsigned i=0;i<5;i++)content_release(&events[i],1);
+ content_collect(UINT64_MAX);assert(!material_snapshot_bytes && !material_ledger.owners);
+ ordered_restore_contract();
++paired_restore_contract();
+ content_shutdown();assert(!material_snapshot_bytes && !rel_bytes);
+ puts("texture content integration: immutable provider, live eviction, exact reacquisition, COW and final-owner retirement passed");return 0;
+ }
+@@ -1215,6 +1281,9 @@
+     restore_start = source.index('struct VkTextureRestore {', start)
+     recover_start = source.index('// Promote only after a private image', restore_start)
+     result = result.replace('/* production exact restore */', source[restore_start:recover_start])
++    begin = source.index('int vk_texture_write_target_needs_allocation(')
++    finish = source.index('VkResult vk_texture_write_target_allocate(', begin)
++    result = result.replace('/* production paired write target */', source[begin:finish])
+     result = result.replace('/* production optional recovery */',
+                             '#define malloc content_malloc\n' + source[start:restore_start] + source[recover_start:end] + '#undef malloc\n')
+     start = source.index('static int make_fresh_source(')

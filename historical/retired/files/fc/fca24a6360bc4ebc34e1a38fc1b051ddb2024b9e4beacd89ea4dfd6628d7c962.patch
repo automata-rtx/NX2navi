@@ -1,0 +1,259 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -7335,25 +7335,53 @@
+ // clears that generation before mutation and publishes a new one afterward; other callers hold pool_mt.
+ // The sealed no-change path may restore an old generation only because it never edits this receipt.
+ static struct {uint64_t scene,ordinal,next_scene,next_ordinal,authority,legacy_authority,mapping,protection;uint32_t slots,epoch,samplers,kinds;} pool_order;
+-static int pool_order_current_for(uint32_t kinds) {
++typedef struct {
++    RcRegistryPosition origin, next;
++    const char *gate;
++    uint64_t actual, expected;
++    uint32_t member, kind, member_status;
++} PoolPublicationCheck;
++
++static int pool_publication_value(PoolPublicationCheck *check, const char *gate,
++                                    uint64_t actual, uint64_t expected, int valid) {
++    if (!valid && check) {
++        check->gate = gate;
++        check->actual = actual;
++        check->expected = expected;
++    }
++    return valid;
++}
++
++static int pool_order_check(uint32_t kinds, PoolPublicationCheck *check) {
+     RWT_REGION(work_order, RWT_REGION_POOL_ORDER);
+     RcRegistryPosition p=vk_exec_resource_position();
+     RcRegistryPosition origin={__atomic_load_n(&pool_order.scene,__ATOMIC_ACQUIRE),__atomic_load_n(&pool_order.ordinal,__ATOMIC_ACQUIRE)};
+     RcRegistryPosition next={__atomic_load_n(&pool_order.next_scene,__ATOMIC_ACQUIRE),__atomic_load_n(&pool_order.next_ordinal,__ATOMIC_ACQUIRE)};
+     uint64_t authority=rc_registry_authority_epoch(rc_registry_runtime());
+     uint64_t legacy=__atomic_load_n(&pool_order.legacy_authority,__ATOMIC_ACQUIRE);
+-    return p.scene && p.scene==origin.scene && rc_registry_position_compare(p,origin)>=0 &&
+-        (!next.scene || rc_registry_position_compare(p,next)<0) && authority &&
+-        authority==__atomic_load_n(&pool_order.authority,__ATOMIC_ACQUIRE) &&
+-        (!legacy || legacy==rc_registry_authority_epoch(rc_registry_runtime())) &&
+-        mem_mapping_serial()==__atomic_load_n(&pool_order.mapping,__ATOMIC_ACQUIRE) &&
+-        mem_protection_serial()==__atomic_load_n(&pool_order.protection,__ATOMIC_ACQUIRE) &&
+-        vk_texture_slots_gen()==__atomic_load_n(&pool_order.slots,__ATOMIC_ACQUIRE) &&
+-        vk_texture_epoch()==__atomic_load_n(&pool_order.epoch,__ATOMIC_ACQUIRE) &&
+-        vk_sampler_gen()==__atomic_load_n(&pool_order.samplers,__ATOMIC_ACQUIRE) &&
+-        (kinds & __atomic_load_n(&pool_order.kinds,__ATOMIC_ACQUIRE)) == kinds &&
+-        rc_registry_position_open(rc_registry_runtime(),p) &&
+-        authority==rc_registry_authority_epoch(rc_registry_runtime());
++    if (check) check->origin=origin, check->next=next;
++#define ORDER_VALUE(gate, value, observed)     ((actual=(value)), (expected=(observed)), pool_publication_value(check,gate,actual,expected,actual==expected))
++    uint64_t actual,expected;
++    return pool_publication_value(check,"whole-origin",p.scene,origin.scene,p.scene && p.scene==origin.scene &&
++            rc_registry_position_compare(p,origin)>=0) &&
++        pool_publication_value(check,"whole-next-edge",p.ordinal,next.ordinal,
++            !next.scene || rc_registry_position_compare(p,next)<0) &&
++        pool_publication_value(check,"whole-authority-zero",authority,1,authority!=0) &&
++        ORDER_VALUE("whole-authority",authority,__atomic_load_n(&pool_order.authority,__ATOMIC_ACQUIRE)) &&
++        (!legacy || ORDER_VALUE("whole-legacy-authority",rc_registry_authority_epoch(rc_registry_runtime()),legacy)) &&
++        ORDER_VALUE("whole-mapping",mem_mapping_serial(),__atomic_load_n(&pool_order.mapping,__ATOMIC_ACQUIRE)) &&
++        ORDER_VALUE("whole-protection",mem_protection_serial(),__atomic_load_n(&pool_order.protection,__ATOMIC_ACQUIRE)) &&
++        ORDER_VALUE("whole-slots",vk_texture_slots_gen(),__atomic_load_n(&pool_order.slots,__ATOMIC_ACQUIRE)) &&
++        ORDER_VALUE("whole-texture-epoch",vk_texture_epoch(),__atomic_load_n(&pool_order.epoch,__ATOMIC_ACQUIRE)) &&
++        ORDER_VALUE("whole-samplers",vk_sampler_gen(),__atomic_load_n(&pool_order.samplers,__ATOMIC_ACQUIRE)) &&
++        ORDER_VALUE("whole-kinds",kinds & __atomic_load_n(&pool_order.kinds,__ATOMIC_ACQUIRE),kinds) &&
++        pool_publication_value(check,"whole-read-closed",0,1,rc_registry_position_open(rc_registry_runtime(),p)) &&
++        ORDER_VALUE("whole-final-authority",rc_registry_authority_epoch(rc_registry_runtime()),authority);
++#undef ORDER_VALUE
++}
++
++static int pool_order_current_for(uint32_t kinds) {
++    return pool_order_check(kinds,NULL);
+ }
+ 
+ static int pool_order_current(void) {
+@@ -14467,14 +14495,73 @@
+     return NULL;
+ }
+ 
++static void retained_compute_sample_refused(VkExec *ex, const ComputeSamples *samples,
++    const GraphicsSample *sample, RcRegistryPosition now, uint32_t member, const GfxShaderRes *resource) {
++    const int logical = NVN_HANDLE_TEX(sample->handle);
++    const int cut_changed = rc_registry_position_compare(samples->read, now);
++    const VkTextureSample *receipt = &sample->sample;
++    const char *check;
++    if (cut_changed) check = "original-cut";
++    else if (sample->geometry.registration) check = receipt->query_image ? "query-carrier" : "geometry";
++    else if (receipt->historical == VK_TEXTURE_REGISTRATION_ABSENT) check = "absent-registration";
++    else if (receipt->historical == VK_TEXTURE_REGISTRATION_EXACT) check = "historical-image";
++    else if (!sample->image.image && receipt->registration && !sample->alias) check = "unbacked-registration";
++    else if (sample->alias) check = "composed-alias";
++    else if (receipt->registration) check = receipt->projected ? "projected-registration" :
++        receipt->canonical ? "canonical-registration" : "compat-registration";
++    else check = "legacy-slot-binding";
++    VkImage expected = VK_NULL_HANDLE;
++    const int registration = vk_texture_registration_expected_locked(logical, &expected);
++    const uint64_t current_token = token_of(sample->handle);
++    const VkTexImage *image = &sample->image;
++    const view_t *view = &receipt->view;
++    const VkTextureSampleGeometry *geometry = &sample->geometry;
++    const RcRegistryPosition handed = rc_registry_handed_cutoff(rc_registry_runtime());
++    const int native = dispatch_current != NULL;
++    const int compatibility = effect_current->compat_compute_pipeline != VK_NULL_HANDLE;
++    rt_log("vk: retained compute sample refusal check=%s native=%d compatibility=%d "
++           "captured=%llu/%llu current=%llu/%llu effect=%llu/%llu handed=%llu/%llu program=%llu op=%u "
++           "translated-set=%d translated-binding=%d slot=%d member=%u handle=%#llx logical=%d "
++           "native-slot=%d registration=%llu current-state=%d historical=%d canonical=%d projected=%d "
++           "held-token=%llu current-token=%llu original-pub=%llu scope-pub=%llu texture-pool=%#llx "
++           "selected-image=%p historical-expected=%p addr=%#llx vkformat=%u aspect=%#x extent=%ux%ux%u "
++           "mips=%u layers=%u samples=%u bound=%u mirrored=%u gpu-owned=%u scale=%u "
++           "view=%d levels=%u/%u/%u layers=%u/%u/%u format=%u/%u target=%u/%u alias=%d owner=%d query=%d "
++           "geometry-read=%llu/%llu geometry-registration=%llu material=%llu layout=%llu normalized=%llu:%#llx+%#llx",
++           check, native, compatibility, (unsigned long long)samples->read.scene,
++           (unsigned long long)samples->read.ordinal, (unsigned long long)now.scene, (unsigned long long)now.ordinal,
++           (unsigned long long)effect_current->position.scene, (unsigned long long)effect_current->position.ordinal,
++           (unsigned long long)handed.scene, (unsigned long long)handed.ordinal,
++           (unsigned long long)(ex->prog ? ex->prog->serial : 0), effect_current->opcode, resource->set, resource->binding,
++           resource->slot, member, (unsigned long long)sample->handle, logical, receipt->native_slot,
++           (unsigned long long)receipt->registration, registration, receipt->historical, receipt->canonical,
++           receipt->projected, (unsigned long long)sample->token, (unsigned long long)current_token,
++           (unsigned long long)geometry->publication, (unsigned long long)vk_texture_registration_publication(),
++           (unsigned long long)vk_exec_texture_pool(), (void *)image->image, (void *)expected,
++           (unsigned long long)image->addr, image->format, image->aspect, image->width, image->height, image->depth,
++           image->levels, image->layers, image->samples, image->bound, image->mirrored, image->gpu_owned, image->scale,
++           receipt->has_view, view->set_levels, view->base_level, view->nlevels, view->set_layers, view->min_layer,
++           view->nlayers, view->set_format, view->format, view->set_target, view->target,
++           sample->alias != NULL, sample->hold != NULL, receipt->query_image != NULL,
++           (unsigned long long)geometry->read.scene, (unsigned long long)geometry->read.ordinal,
++           (unsigned long long)geometry->registration, (unsigned long long)geometry->material,
++           (unsigned long long)geometry->layout_revision, (unsigned long long)geometry->mapping.range.backing,
++           (unsigned long long)geometry->mapping.range.offset, (unsigned long long)geometry->mapping.range.size);
++    if (resource_effects_image_trace_enabled()) vk_texture_registration_report_unavailable(logical);
++    VkTextureSample shape = *receipt;
++    shape.image = image->image ? image : NULL;
++    sampled_binding_refusal(ex, NVN_STAGE_CS, member, resource, sample->handle, VK_TEXTURE_SAMPLE_UNAVAILABLE,
++        &shape, NULL, geometry->registration != 0, "retained compute sample changed");
++}
++
+ static int compute_sample(VkExec *ex, uint32_t member, const GfxShaderRes *resource, uint64_t handle,
+                           VkTextureSample *out, VkTextureAliasRead **alias, const VkTexturePresentSource **source) {
+     const ComputeSamples *samples = effect_current ? effect_current->compute_samples : NULL;
+     const GraphicsSample *sample = compute_sample_receipt(samples, member, resource, handle);
+     if (!sample) return 0;
+-    if (rc_registry_position_compare(samples->read, vk_exec_resource_position()) ||
+-        !graphics_sample_shape_current(sample)) {
+-        vk_exec_required_graphics_unavailable(ex, effect_current->opcode, "retained compute sample changed");
++    const RcRegistryPosition now = vk_exec_resource_position();
++    if (rc_registry_position_compare(samples->read, now) || !graphics_sample_shape_current(sample)) {
++        retained_compute_sample_refused(ex, samples, sample, now, member, resource);
+         return -1;
+     }
+     *out = sample->sample;
+@@ -15690,21 +15777,35 @@
+ 
+ // Called with the physical descriptor publication locked. A separately advancing host writer must
+ // not leave a certificate assembled from different authority states.
+-static int pool_selected_members_current(const VkExecPoolIndices *indices, RcRegistryPosition read) {
++static int pool_selected_members_check(const VkExecPoolIndices *indices, RcRegistryPosition read, PoolPublicationCheck *check) {
+     RcRegistry *registry = rc_registry_runtime();
+     uint64_t authority = rc_registry_authority_epoch(registry);
+     uint64_t mapping = mem_mapping_serial(), protection = mem_protection_serial();
+     int current = authority && mapping && protection && rc_registry_position_open(registry, read);
++    if (!current && check) check->gate = "finite-read-not-open";
+     vk_texture_lock();
+     for (uint32_t i = 0; current && i < indices->count; i++) {
+         uint32_t failed_kind;
+-        current = pool_selected_member_status(indices->entries[i].slot, indices->entries[i].kinds,
+-                                              &failed_kind) == POOL_EXACT_READY;
+-    }
+-    current &= authority == rc_registry_authority_epoch(registry) && mapping == mem_mapping_serial() &&
++        const unsigned status = pool_selected_member_status(indices->entries[i].slot, indices->entries[i].kinds,
++                                                             &failed_kind);
++        current = status == POOL_EXACT_READY;
++        if (!current && check) {
++            check->gate = "finite-exact-member";
++            check->member = indices->entries[i].slot;
++            check->kind = failed_kind;
++            check->member_status = status;
++        }
++    }
++    const int stamps = authority == rc_registry_authority_epoch(registry) && mapping == mem_mapping_serial() &&
+         protection == mem_protection_serial() && rc_registry_position_open(registry, read);
++    if (current && !stamps && check) check->gate = "finite-authority-or-read-change";
++    current &= stamps;
+     vk_texture_unlock();
+     return current;
++}
++
++static int pool_selected_members_current(const VkExecPoolIndices *indices, RcRegistryPosition read) {
++    return pool_selected_members_check(indices,read,NULL);
+ }
+ 
+ static VkExecPoolGrant *pool_hold_grant_locked(VkExecPoolGrant base, const VkExecPoolIndices *indices,
+@@ -16149,8 +16250,32 @@
+                 }
+             }
+         }
+-        int ready=!request.restore && !missing && eligible && !vk_texture_deferred() &&
+-            (indices ? pool_selected_members_current(indices,read) : pool_order_current_for(kinds));
++        PoolPublicationCheck check={.member=UINT32_MAX,.kind=UINT32_MAX};
++        const int deferred = vk_texture_deferred();
++        int ready=!request.restore && !missing && eligible && !deferred &&
++            (indices ? pool_selected_members_check(indices,read,&check) : pool_order_check(kinds,&check));
++        if (!ready && !request.restore && !missing && !aliases.refused && !depth.refused &&
++            !graphics_pool_alias_pending(&aliases) && !graphics_pool_alias_pending(&depth)) {
++            const char *gate = !eligible ? "set-identity" : deferred ? "texture-deferred" :
++                check.gate ? check.gate : "unrecorded";
++            rt_log("vk: pool publication refusal read=%llu/%llu program=%llu gate=%s route=%s "
++                   "eligible=%d deferred=%d selected-count=%u member=%u kind=%u member-status=%u "
++                   "expected=%llu actual=%llu origin=%llu/%llu next=%llu/%llu "
++                   "set=%p cur=%d target=%d generation=%llu ready-generation=%llu set-count=%d kinds=%#x installed-kinds=%#x "
++                   "pool=%p publication=%llu slots=%u sealed=%d bound=%d prepare-refs=%u finite-reconcile=%d "
++                   "frontier=%u association-frontier=%u legacy-count=%u",
++                (unsigned long long)read.scene, (unsigned long long)read.ordinal,
++                (unsigned long long)(ex->prog ? ex->prog->serial : 0), gate, indices ? "finite" : "whole",
++                eligible, deferred, indices ? indices->count : 0, check.member, check.kind, check.member_status,
++                (unsigned long long)check.expected, (unsigned long long)check.actual,
++                (unsigned long long)check.origin.scene, (unsigned long long)check.origin.ordinal,
++                (unsigned long long)check.next.scene, (unsigned long long)check.next.ordinal,
++                (void *)request.base.set, PL.cur, request.target_set, (unsigned long long)request.base.generation,
++                (unsigned long long)__atomic_load_n(&pool_ready_generation,__ATOMIC_ACQUIRE),
++                (int)PL.nsets, kinds, PL.kinds, (void *)ex->tex_pool, (unsigned long long)request.base.publication,
++                count, (int)PL.sealed, (int)PL.registration_bound, PL.set_prepare_refs[PL.cur], (int)PL.finite_reconcile,
++                (unsigned)pool_frontier.count, (unsigned)pool_association_frontier.count, (unsigned)pool_legacy_count);
++        }
+         graphics_pool_restore = NULL;
+         if (ready && !aliases.refused && !depth.refused && !graphics_pool_alias_pending(&aliases) &&
+             !graphics_pool_alias_pending(&depth)) {
+@@ -16197,8 +16322,14 @@
+             }
+             return result;
+         }
+-        if (!request.restore) return pool_preparation_failure(failure, VK_EXEC_PREPARATION_DESCRIPTOR_SET,
+-            VK_EXEC_GRAPHICS_UNAVAILABLE, eligible, UINT32_MAX, "pool-publication-incomplete");
++        if (!request.restore) {
++            const char *gate = !eligible ? "pool-set-identity" : deferred ? "pool-texture-deferred" :
++                check.gate ? check.gate : "pool-publication-incomplete";
++            VkExecGraphicsResult stopped = pool_preparation_failure(failure, VK_EXEC_PREPARATION_DESCRIPTOR_SET,
++                VK_EXEC_GRAPHICS_UNAVAILABLE, eligible, check.member, gate);
++            if (failure) failure->role = check.kind;
++            return stopped;
++        }
+         if (!eligible || request.logical == last || restored == (indices ? indices->count : count)) {
+             vk_texture_restore_cancel(request.restore);
+             return pool_preparation_failure(failure, VK_EXEC_PREPARATION_PLACEMENT, VK_EXEC_GRAPHICS_UNAVAILABLE,
+@@ -16381,7 +16512,18 @@
+     receipt.table = 1;
+     receipt.status = failure->detail;
+     receipt.present = 1;
+-    if (failure->owner != VK_EXEC_PREPARATION_POOL_IMAGE || failure->role >= VK_POOL_KINDS) return receipt;
++    if (failure->owner != VK_EXEC_PREPARATION_POOL_IMAGE) return receipt;
++    if (failure->role >= VK_POOL_KINDS) {
++        // No single image cell failed. A unique stage declaring pooled inputs still identifies the command shader.
++        const GfxShader *unique = NULL;
++        for (uint32_t i = 0; i < 3; i++) {
++            if (!shaders[i] || !vk_exec_pool_shader_kinds(shaders[i])) continue;
++            if (unique) return receipt;
++            unique = shaders[i];
++        }
++        if (unique) sampled_failure_site(&receipt, unique, NULL, NULL);
++        return receipt;
++    }
+     const uint16_t type = pool_kind_type(failure->role);
+     for (uint32_t i = 0; i < 3; ++i) {
+         if (!shaders[i]) continue;

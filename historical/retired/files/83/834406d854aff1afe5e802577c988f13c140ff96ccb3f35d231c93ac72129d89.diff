@@ -1,0 +1,64 @@
+--- 29/runtime/vk_texture_content.h
+
++++ current/runtime/vk_texture_content.h
+
+@@ -301,11 +301,15 @@
+
+         .stamp = e->source_stamp, .material_id = s->material->id, .slot = slot + 1};
+ }
+ static void content_version(Tex *e, TextureMaterial *m) {
++    TextureSourceAuthority origin = {.ordered = e->material_version.origin};
++    if (rc_input_exact(&m->input) && texture_source_stamp_valid(&e->source_stamp) &&
++        e->material_version.id && rc_input_equal(&e->material_version.input, &m->input) &&
++        texture_authority_same(&origin, &e->source_committed_authority)) return;
+     e->material_version = (RcRegistryReadVersion){0};
++    RcRegistryReadObservation permission;
+     if (rc_input_exact(&m->input) && texture_source_stamp_valid(&e->source_stamp) &&
+-        rc_registry_position_valid(e->source_committed_authority.ordered.position))
+-        rc_registry_read_commit(rc_registry_runtime(), &e->source_committed_authority.ordered,
+-                                &m->input, &e->material_version);
++        source_permission_at(e, vk_exec_resource_position(), &permission))
++        rc_registry_read_commit(rc_registry_runtime(), &permission, &m->input, &e->material_version);
+ }
+ static void content_adopt(Tex *e, unsigned at, const TextureSourceStamp *stamp) {
+     const MaterialSlot *s = &material_slots[at];
+@@ -315,7 +319,7 @@
+
+     if (e->material == m && e->pub.image == resident.image && e->uploaded && !e->up_retry) {
+         // A newer source proof for identical contents does not replace the image or change any binding. Preserve
+         // descriptor and derived-view generations; only the evidence about the guest source advances.
+-        source_commit(e, stamp);
++        source_commit(e, stamp, 1);
+         content_version(e, m);
+         memcpy(e->source_digest, s->digest, 32);
+         e->source_digest_valid = 1;
+@@ -353,7 +357,7 @@
+
+     e->upload_mapping = e->upload_protection = 0;
+     e->material_prepared = 1;
+     e->reusable = e->reused = 0;
+-    source_commit(e, stamp);
++    source_commit(e, stamp, 0);
+     content_version(e, m);
+     memcpy(e->source_digest, s->digest, 32);
+     e->source_digest_valid = 1;
+@@ -535,7 +539,7 @@
+
+     int exact = e->source_copy && e->source_copy_version.id && rc_input_exact(&e->source_copy_version.input);
+     if (!e->uploaded || e->up_retry || bytes != e->t.L.size ||
+         (!exact && (!texture_source_stamp_valid(&e->source_stamp) ||
+-        !texture_authority_current(rc_registry_runtime(), &e->source_committed_authority, vk_exec_resource_position()))) ||
++        !source_permission_at(e, vk_exec_resource_position(), NULL))) ||
+         !content_image_eligible(e) || (!e->material && (!e->alloc || !e->pub.image))) return;
+     TextureMaterial *m = e->material;
+     if (!m) {
+@@ -609,7 +613,7 @@
+
+         if (e->material != m) return 0;
+         image_owner_replaced(e, m->resident.image);
+         e->pub.image = m->resident.image; e->uploaded = 1; e->up_retry = 0; e->material_prepared = 1;
+-        source_commit(e, &cutoff); content_version(e, m);
++        source_commit(e, &cutoff, 0); content_version(e, m);
+         content_source_discard(e);
+         memcpy(e->source_digest, p->digest, 32); e->source_digest_valid = 1;
+         texture_material_note_use(m, vk_exec_recording_fence(), submit_epoch);

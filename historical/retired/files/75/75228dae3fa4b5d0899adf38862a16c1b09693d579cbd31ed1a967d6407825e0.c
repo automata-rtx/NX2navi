@@ -1,0 +1,1790 @@
+#include "resource_core_registry.h"
+#include <stdlib.h>
+#include <string.h>
+#include <limits.h>
+#ifndef RC_REGISTRY_SINGLE_THREADED
+#include "platform/platform.h"
+#endif
+
+// Two interval treaps index registrations and writer authority independently. Generated identities determine
+// priorities, not guest addresses. Fixed storage keeps records stable and makes capacity refusal explicit.
+typedef struct {
+    RcSourceRange range;
+    uint64_t order, priority, max_end;
+    uint32_t left, right;
+} Interval;
+typedef struct {
+    Interval interval;
+    uint64_t id, key, object, interpretation, revision, scope, end;
+    uint64_t content, representation, payload;
+    uint64_t content_revision, ordered_revision, version, policy, published_revision, publication_scope;
+    RcRegistryPosition publication;
+    uint32_t older, newer, refs, owners, free_next, retired_prev, retired_next;
+    uint8_t used, source, current, finalized, retired_queued, provider_kind;
+} Record;
+enum { WRITE_PENDING = 1, WRITE_SUBMITTED, WRITE_FOREIGN, WRITE_HOLD };
+typedef struct {
+    RcRegistryPosition position;
+    RcRegistryImageBinding image, prefix_image;
+    uint32_t refs, unresolved, active;
+    uint8_t unknown, prefix_bad, prefix_active;
+} ImageProducer;
+typedef struct {
+    Interval interval;
+    uint64_t id, submission, producer_order, foreign_order;
+    RcRegistryPosition position;
+    uint32_t free_next;
+    uint8_t state, kind, unordered, kinds;
+    uint64_t image;
+    ImageProducer *image_positions;
+    uint32_t image_count, image_capacity, image_dirty;
+    uint8_t image_incomplete, image_forgotten;
+    uint32_t diagnostic_flags;
+} Writer;
+typedef struct { uint64_t id, horizon; uint32_t free_next; } Scope;
+typedef struct { uint64_t id; RcRegistryHandle record; uint32_t free_next; uint8_t source; } Capture;
+typedef struct { void *items; size_t stride; uint32_t root; } Tree;
+
+struct RcRegistry {
+#ifndef RC_REGISTRY_SINGLE_THREADED
+    PlatMutex lock;
+#endif
+    RcRegistryConfig capacity;
+    Record *records;
+    Writer *writers;
+    Scope *scopes;
+    Capture *captures;
+    RcRegistryChange *changes;
+    uint64_t change_sequence;
+    RcRegistryScheduleChange *schedule_changes;
+    uint64_t schedule_sequence;
+    uint32_t *keys, *scratch;
+    uint32_t key_capacity, free_record, free_writer, free_scope, free_capture, retired_head, retired_scan;
+    uint64_t clock, oldest_scope, guard, authority_epoch, ordered_epoch;
+    RcRegistryPosition declared, handed;
+    Tree registrations, authority;
+    RcRegistryStats stats;
+    RcRegistryDiagnostics diagnostics;
+    uint64_t diagnostic_sequence;
+};
+
+static void lock_registry(RcRegistry *r) {
+#ifndef RC_REGISTRY_SINGLE_THREADED
+    plat_mutex_lock(&r->lock);
+#else
+    (void)r;
+#endif
+}
+static void unlock_registry(RcRegistry *r) {
+#ifndef RC_REGISTRY_SINGLE_THREADED
+    plat_mutex_unlock(&r->lock);
+#else
+    (void)r;
+#endif
+}
+static uint64_t mixed(uint64_t x) {
+    x ^= x >> 30; x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27; x *= UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+static void poison(RcRegistry *r) {
+    r->stats.fail_closed = 1;
+    __atomic_store_n(&r->authority_epoch, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->ordered_epoch, 0, __ATOMIC_RELEASE);
+}
+static void epoch_advance(RcRegistry *r, uint64_t *epoch) {
+    uint64_t old = __atomic_load_n(epoch, __ATOMIC_RELAXED);
+    if (!old) return;
+    if (old == UINT64_MAX) poison(r);
+    else __atomic_store_n(epoch, old + 1, __ATOMIC_RELEASE);
+}
+static void authority_changed(RcRegistry *r) {
+    epoch_advance(r, &r->authority_epoch);
+    epoch_advance(r, &r->ordered_epoch);
+}
+static uint64_t identity(RcRegistry *r) {
+    if (r->clock == UINT64_MAX) { poison(r); return 0; }
+    return ++r->clock;
+}
+static Interval *node(Tree *tree, uint32_t i) {
+    return i ? (Interval *)((char *)tree->items + (size_t)i * tree->stride) : NULL;
+}
+static void repair(Tree *tree, uint32_t i) {
+    Interval *n = node(tree, i);
+    n->max_end = n->range.offset + n->range.size;
+    Interval *a = node(tree, n->left), *b = node(tree, n->right);
+    if (a && a->max_end > n->max_end) n->max_end = a->max_end;
+    if (b && b->max_end > n->max_end) n->max_end = b->max_end;
+}
+static int before(const Interval *a, const Interval *b) {
+    if (a->range.backing != b->range.backing) return a->range.backing < b->range.backing;
+    if (a->range.offset != b->range.offset) return a->range.offset < b->range.offset;
+    return a->order < b->order;
+}
+static uint32_t rotate_left(Tree *tree, uint32_t i) {
+    Interval *n = node(tree, i);
+    uint32_t right = n->right;
+    Interval *child = node(tree, right);
+    n->right = child->left; child->left = i;
+    repair(tree, i); repair(tree, right);
+    return right;
+}
+static uint32_t rotate_right(Tree *tree, uint32_t i) {
+    Interval *n = node(tree, i);
+    uint32_t left = n->left;
+    Interval *child = node(tree, left);
+    n->left = child->right; child->right = i;
+    repair(tree, i); repair(tree, left);
+    return left;
+}
+static uint32_t insert_node(Tree *tree, uint32_t root, uint32_t i) {
+    if (!root) { repair(tree, i); return i; }
+    Interval *n = node(tree, root), *add = node(tree, i);
+    if (before(add, n)) {
+        n->left = insert_node(tree, n->left, i);
+        if (node(tree, n->left)->priority < n->priority) root = rotate_right(tree, root);
+    } else {
+        n->right = insert_node(tree, n->right, i);
+        if (node(tree, n->right)->priority < n->priority) root = rotate_left(tree, root);
+    }
+    repair(tree, root);
+    return root;
+}
+static uint32_t erase_node(Tree *tree, uint32_t root, uint32_t i) {
+    if (!root) return 0;
+    Interval *n = node(tree, root), *target = node(tree, i);
+    if (root == i) {
+        if (!n->left) return n->right;
+        if (!n->right) return n->left;
+        if (node(tree, n->left)->priority < node(tree, n->right)->priority) {
+            root = rotate_right(tree, root);
+            node(tree, root)->right = erase_node(tree, node(tree, root)->right, i);
+        } else {
+            root = rotate_left(tree, root);
+            node(tree, root)->left = erase_node(tree, node(tree, root)->left, i);
+        }
+    } else if (before(target, n)) n->left = erase_node(tree, n->left, i);
+    else n->right = erase_node(tree, n->right, i);
+    repair(tree, root);
+    return root;
+}
+typedef int (*IntervalVisit)(RcRegistry *, uint32_t, void *);
+static int overlaps(RcRegistry *r, Tree *tree, uint32_t root, RcSourceRange range,
+                    IntervalVisit visit, void *data) {
+    if (!root) return 0;
+    Interval *n = node(tree, root);
+    r->stats.overlap_visits++;
+    if (n->range.backing < range.backing) return overlaps(r, tree, n->right, range, visit, data);
+    if (n->range.backing > range.backing) return overlaps(r, tree, n->left, range, visit, data);
+    Interval *left = node(tree, n->left);
+    if (left && left->max_end > range.offset && overlaps(r, tree, n->left, range, visit, data)) return 1;
+    if (rc_range_overlap(n->range, range) && visit(r, root, data)) return 1;
+    if (n->range.offset < range.offset + range.size)
+        return overlaps(r, tree, n->right, range, visit, data);
+    return 0;
+}
+static void diagnose(RcRegistry *r, RcRegistryDiagnosticReason reason, uint32_t index,
+                     RcSourceRange requested, RcRegistryPosition read_position,
+                     RcRegistryImageBinding selected, const ImageProducer *producer, uint32_t prepared) {
+    RcRegistryDiagnostics *d = &r->diagnostics;
+    d->counts[reason]++;
+    uint32_t n = d->sample_count[reason];
+    if (n == RC_REGISTRY_DIAGNOSTIC_SAMPLES) return;
+    const Writer *w = index ? &r->writers[index] : NULL;
+    uint64_t id = w ? w->id : 0;
+    for (uint32_t j = 0; j < n; ++j)
+        if (d->samples[reason][j].writer.id == id && d->samples[reason][j].selected.image == selected.image) return;
+    RcRegistryDiagnosticSample *s = &d->samples[reason][n];
+    *s = (RcRegistryDiagnosticSample){.sequence = ++r->diagnostic_sequence, .requested = requested,
+        .read_position = read_position, .selected = selected, .prepared_actuals = prepared};
+    if (w) {
+        s->writer = (RcRegistryWrite){w->id, index}; s->range = w->interval.range;
+        s->submission = w->submission; s->position = w->position; s->writer_image = w->image;
+        s->state = w->state; s->kind = w->kind; s->producer_count = w->image_count;
+        s->flags = w->diagnostic_flags | (w->image_forgotten ? RC_REGISTRY_DIAG_FORGOTTEN : 0) |
+            (w->image_incomplete ? RC_REGISTRY_DIAG_INCOMPLETE : 0) | (w->unordered ? RC_REGISTRY_DIAG_UNORDERED : 0);
+    }
+    if (producer) {
+        s->producer_position = producer->position; s->producer_image = producer->image;
+        s->producer_refs = producer->refs; s->producer_unresolved = producer->unresolved;
+        s->producer_active = producer->active; s->producer_unknown = producer->unknown;
+        s->prefix_bad = producer->prefix_bad;
+    }
+    d->sample_count[reason]++;
+}
+typedef struct { RcSourceRange range; RcRegistryPosition position; } SourceDiagnostic;
+static int observation_blocker(RcRegistry *r, uint32_t i, void *data) {
+    Writer *w = &r->writers[i];
+    if (w->state == WRITE_PENDING) r->stats.blocked_pending++;
+    else if (w->state == WRITE_SUBMITTED) r->stats.blocked_submitted++;
+    else if (w->state == WRITE_FOREIGN) r->stats.blocked_foreign++;
+    else r->stats.blocked_held++;
+    if (w->kind == RC_REGISTRY_IMAGE) r->stats.blocked_image++;
+    else if (w->kind == RC_REGISTRY_BUFFER) r->stats.blocked_buffer++;
+    else r->stats.blocked_unknown++;
+    SourceDiagnostic *source = data;
+    diagnose(r, (RcRegistryDiagnosticReason)((w->state - WRITE_PENDING) * 3 + w->kind), i,
+        source ? source->range : (RcSourceRange){0}, source ? source->position : (RcRegistryPosition){0},
+        (RcRegistryImageBinding){0}, NULL, 0);
+    return 1;
+}
+static int pending_writer(RcRegistry *r, uint32_t i, void *data) {
+    (void)data; return r->writers[i].state != WRITE_FOREIGN;
+}
+typedef struct {
+    int flags;
+    RcRegistryWrite writer;
+    RcRegistryPosition position;
+    uint32_t kind;
+} Invalidation;
+static int invalidate_record(RcRegistry *r, uint32_t i, void *data) {
+    Record *e = &r->records[i];
+    int flags = data ? *(const int *)data : 0;
+    if (flags & 1) {
+        if (e->content_revision == UINT64_MAX) poison(r);
+        else e->content_revision++;
+    }
+    if (e->revision == UINT64_MAX) poison(r);
+    else e->revision++;
+    if (!(flags & 2)) {
+        if (e->ordered_revision == UINT64_MAX) poison(r);
+        else e->ordered_revision++;
+    }
+    if (e->source && !(flags & 2)) {
+        if (r->change_sequence == UINT64_MAX) poison(r);
+        else {
+            r->changes[r->change_sequence % r->capacity.records] = (RcRegistryChange){
+                .handle = {e->id, i}, .object_serial = e->object, .revision = e->ordered_revision,
+                .range = e->interval.range};
+            r->change_sequence++;
+        }
+    }
+    if (e->source && (flags & 4)) {
+        const Invalidation *change = data;
+        if (r->schedule_sequence == UINT64_MAX) poison(r);
+        else {
+            r->schedule_changes[r->schedule_sequence % r->capacity.records] = (RcRegistryScheduleChange){
+                .handle = {e->id, i}, .object_serial = e->object, .topology_revision = e->revision,
+                .range = e->interval.range, .writer = change->writer, .position = change->position, .kind = change->kind};
+            r->schedule_sequence++;
+        }
+    }
+    r->stats.invalidations++;
+    return 0;
+}
+static void invalidate_content(RcRegistry *r, RcSourceRange range, int content) {
+    authority_changed(r);
+    overlaps(r, &r->registrations, r->registrations.root, range, invalidate_record, &content);
+}
+static void invalidate(RcRegistry *r, RcSourceRange range) { invalidate_content(r, range, 1); }
+// Positioned additions cannot enter an already sealed prefix; removals only relax authority. Legacy observers
+// have no prefix and still lose permission, but existing finite ordered proofs need no source notification.
+static void invalidate_topology(RcRegistry *r, RcSourceRange range) {
+    int flags = 2;
+    epoch_advance(r, &r->authority_epoch);
+    overlaps(r, &r->registrations, r->registrations.root, range, invalidate_record, &flags);
+}
+static void invalidate_schedule(RcRegistry *r, RcSourceRange range, RcRegistryWrite writer,
+                                RcRegistryPosition position, uint32_t kind) {
+    Invalidation change = {.flags = kind == RC_REGISTRY_SCHEDULE_EXPAND ? 5 : 6,
+        .writer = writer, .position = position, .kind = kind};
+    if (kind == RC_REGISTRY_SCHEDULE_EXPAND) authority_changed(r);
+    else epoch_advance(r, &r->authority_epoch);
+    overlaps(r, &r->registrations, r->registrations.root, range, invalidate_record, &change);
+}
+static uint64_t key_hash(int source, uint64_t key, RcSourceRange range) {
+    uint64_t h = mixed(key ^ (source ? UINT64_C(0x80e8cf71336d94c5) : UINT64_C(0x162cfab8e1f53a21)));
+    if (source) h ^= mixed(range.backing) ^ mixed(range.offset) ^ mixed(range.size);
+    return h;
+}
+static uint32_t key_slot(RcRegistry *r, int source, uint64_t key, RcSourceRange range, int *found) {
+    uint32_t at = (uint32_t)key_hash(source, key, range) & (r->key_capacity - 1), tomb = UINT32_MAX;
+    *found = 0;
+    for (uint32_t n = 0; n < r->key_capacity; n++, at = (at + 1) & (r->key_capacity - 1)) {
+        uint32_t i = r->keys[at];
+        if (!i) return tomb != UINT32_MAX ? tomb : at;
+        if (i == UINT32_MAX) { if (tomb == UINT32_MAX) tomb = at; continue; }
+        Record *e = &r->records[i];
+        if (e->source == source && e->key == key && (!source || rc_range_equal(e->interval.range, range))) {
+            *found = 1; return at;
+        }
+    }
+    return tomb;
+}
+// Backward-shift deletion keeps lookup cost dependent on occupied keys, not all registrations ever visited.
+static void key_remove(RcRegistry *r, uint32_t hole) {
+    uint32_t mask = r->key_capacity - 1;
+    for (uint32_t at = (hole + 1) & mask; r->keys[at]; at = (at + 1) & mask) {
+        Record *e = &r->records[r->keys[at]];
+        uint32_t home = (uint32_t)key_hash(e->source, e->key, e->interval.range) & mask;
+        if (((at - home) & mask) < ((at - hole) & mask)) continue;
+        r->keys[hole] = r->keys[at]; hole = at;
+    }
+    r->keys[hole] = 0;
+}
+static Record *record_of(RcRegistry *r, RcRegistryHandle handle) {
+    if (!handle.id || !handle.index || handle.index > r->capacity.records) return NULL;
+    Record *e = &r->records[handle.index];
+    return e->used && e->id == handle.id ? e : NULL;
+}
+static Writer *writer_of(RcRegistry *r, RcRegistryWrite ticket) {
+    if (!ticket.id || !ticket.index || ticket.index > r->capacity.writers) return NULL;
+    Writer *w = &r->writers[ticket.index];
+    return w->state && w->id == ticket.id ? w : NULL;
+}
+static int image_binding_equal(RcRegistryImageBinding a, RcRegistryImageBinding b) {
+    return a.image == b.image && a.hold.id == b.hold.id && a.hold.index == b.hold.index;
+}
+static int image_binding_current_locked(RcRegistry *r, RcRegistryImageBinding image, RcSourceRange range) {
+    Writer *w = writer_of(r, image.hold);
+    return image.image && w && w->state == WRITE_HOLD && w->kind == RC_REGISTRY_IMAGE && !w->image_forgotten &&
+        w->image == image.image && w->interval.range.backing == range.backing &&
+        w->interval.range.offset <= range.offset &&
+        range.size <= w->interval.range.size && range.offset - w->interval.range.offset <= w->interval.range.size - range.size;
+}
+static void image_positions_clear(RcRegistry *r, Writer *w) {
+    r->stats.image_positions -= w->image_count;
+    free(w->image_positions); w->image_positions = NULL;
+    w->image_count = w->image_capacity = w->image_dirty = 0;
+    w->image_incomplete = 0;
+}
+static uint32_t image_position_lower(const Writer *w, RcRegistryPosition position) {
+    uint32_t lo = 0, hi = w->image_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (rc_registry_position_compare(w->image_positions[mid].position, position) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+static void image_position_prefix(Writer *w, uint32_t end) {
+    for (uint32_t i = w->image_dirty; i < end; ++i) {
+        ImageProducer *p = &w->image_positions[i];
+        p->prefix_bad = p->unknown || p->unresolved;
+        p->prefix_active = p->active != 0;
+        p->prefix_image = p->image;
+        if (i) {
+            const ImageProducer *before = &w->image_positions[i - 1];
+            p->prefix_bad |= before->prefix_bad;
+            if (before->prefix_active) {
+                if (p->prefix_active && !image_binding_equal(before->prefix_image, p->prefix_image)) p->prefix_bad = 1;
+                p->prefix_active = 1; p->prefix_image = before->prefix_image;
+            }
+        }
+    }
+    if (end > w->image_dirty) w->image_dirty = end;
+}
+RcRegistryResult rc_registry_image_hold_bind(RcRegistry *r, RcRegistryWrite hold, uint64_t image) {
+    if (!r || !image) return RC_REGISTRY_INVALID;
+    lock_registry(r); Writer *w = writer_of(r, hold);
+    if (!w || w->state != WRITE_HOLD || w->kind != RC_REGISTRY_IMAGE || w->image_forgotten ||
+        (w->image && w->image != image)) {
+        unlock_registry(r); return RC_REGISTRY_STALE;
+    }
+    if (!w->image) { w->image = image; invalidate_content(r, w->interval.range, 0); }
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+void rc_registry_image_hold_forget(RcRegistry *r, RcRegistryWrite hold) {
+    if (!r) return;
+    lock_registry(r); Writer *w = writer_of(r, hold);
+    if (w && w->state == WRITE_HOLD && w->kind == RC_REGISTRY_IMAGE && !w->image_forgotten) {
+        w->image_forgotten = 1;
+        invalidate_content(r, w->interval.range, 0);
+    }
+    unlock_registry(r);
+}
+int rc_registry_image_binding_current(RcRegistry *r, RcRegistryImageBinding image) {
+    if (!r || !image.image) return 0;
+    lock_registry(r); Writer *w = writer_of(r, image.hold);
+    int current = !r->stats.fail_closed && w && w->state == WRITE_HOLD &&
+        w->kind == RC_REGISTRY_IMAGE && !w->image_forgotten && w->image == image.image;
+    unlock_registry(r); return current;
+}
+int rc_registry_image_hold_covers(RcRegistry *r, RcRegistryWrite hold, RcSourceRange range) {
+    if (!r || !rc_range_valid(range)) return 0;
+    lock_registry(r); Writer *w = writer_of(r, hold);
+    int covered = w && w->state == WRITE_HOLD && w->kind == RC_REGISTRY_IMAGE &&
+        w->interval.range.backing == range.backing && w->interval.range.offset <= range.offset &&
+        range.size <= w->interval.range.size &&
+        range.offset - w->interval.range.offset <= w->interval.range.size - range.size;
+    unlock_registry(r); return covered;
+}
+RcRegistryResult rc_registry_image_producer_add(RcRegistry *r, RcRegistryWrite ticket, RcRegistryPosition position) {
+    if (!r || !rc_registry_position_valid(position)) return RC_REGISTRY_INVALID;
+    lock_registry(r); Writer *w = writer_of(r, ticket);
+    if (!w || w->state != WRITE_PENDING || w->kind != RC_REGISTRY_IMAGE || position.scene != w->position.scene) {
+        unlock_registry(r); return RC_REGISTRY_STALE;
+    }
+    if (rc_registry_position_compare(position, r->declared) <= 0 ||
+        rc_registry_position_compare(position, w->position) < 0) {
+        r->stats.late_declarations++; poison(r); unlock_registry(r); return RC_REGISTRY_STALE;
+    }
+    if (w->image_count) invalidate_schedule(r, w->interval.range, ticket, position, RC_REGISTRY_SCHEDULE_ADD);
+    uint32_t at = image_position_lower(w, position);
+    if (at < w->image_count && !rc_registry_position_compare(w->image_positions[at].position, position)) {
+        ImageProducer *p = &w->image_positions[at];
+        if (p->refs == UINT32_MAX || p->unresolved == UINT32_MAX) goto capacity;
+        p->refs++; p->unresolved++;
+        if (at < w->image_dirty) w->image_dirty = at;
+        unlock_registry(r); return RC_REGISTRY_OK;
+    }
+    if (r->stats.image_positions == r->capacity.records) goto capacity;
+    if (w->image_count == w->image_capacity) {
+        uint32_t capacity = w->image_capacity ? w->image_capacity * 2 : 4;
+        if (capacity > r->capacity.records) capacity = r->capacity.records;
+        ImageProducer *grown = realloc(w->image_positions, (size_t)capacity * sizeof *grown);
+        if (!grown) goto capacity;
+        w->image_positions = grown; w->image_capacity = capacity;
+    }
+    memmove(w->image_positions + at + 1, w->image_positions + at, (w->image_count - at) * sizeof *w->image_positions);
+    w->image_positions[at] = (ImageProducer){.position = position, .refs = 1, .unresolved = 1};
+    w->image_count++; r->stats.image_positions++;
+    if (r->stats.image_positions > r->stats.image_position_peak) r->stats.image_position_peak = r->stats.image_positions;
+    if (at < w->image_dirty) w->image_dirty = at;
+    unlock_registry(r); return RC_REGISTRY_OK;
+capacity:
+    w->image_incomplete = 1; r->stats.image_position_refusals++;
+    unlock_registry(r); return RC_REGISTRY_CAPACITY;
+}
+RcRegistryResult rc_registry_image_producer_resolve(RcRegistry *r, RcRegistryWrite ticket,
+    RcRegistryPosition position, const RcRegistryImageBinding *image, int canceled) {
+    if (!r || !rc_registry_position_valid(position) || (image && canceled)) return RC_REGISTRY_INVALID;
+    lock_registry(r); Writer *w = writer_of(r, ticket);
+    if (!w || w->state != WRITE_PENDING || w->kind != RC_REGISTRY_IMAGE) {
+        unlock_registry(r); return RC_REGISTRY_STALE;
+    }
+    uint32_t at = image_position_lower(w, position);
+    if (at == w->image_count || rc_registry_position_compare(w->image_positions[at].position, position) ||
+        !w->image_positions[at].unresolved) {
+        w->image_incomplete = 1; invalidate_content(r, w->interval.range, 0);
+        unlock_registry(r); return RC_REGISTRY_STALE;
+    }
+    ImageProducer *p = &w->image_positions[at]; p->unresolved--;
+    if (!canceled) {
+        if (!image || !image_binding_current_locked(r, *image, w->interval.range)) p->unknown = 1;
+        else if (p->active && !image_binding_equal(p->image, *image)) p->unknown = 1;
+        else p->image = *image;
+        p->active++;
+    }
+    if (at < w->image_dirty) w->image_dirty = at;
+    // Resolving an already declared boundary does not extend any existing receipt past that boundary. A prior
+    // unresolved producer could not issue a receipt at all. Avoid turning ordinary command progress into a new
+    // source-wide invalidation; additions and contradictory/late updates still invalidate explicitly.
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+void rc_registry_image_producer_invalidate(RcRegistry *r, RcRegistryWrite ticket) {
+    if (!r) return;
+    lock_registry(r); Writer *w = writer_of(r, ticket);
+    if (w && !w->image_incomplete) { w->image_incomplete = 1; invalidate_content(r, w->interval.range, 0); }
+    unlock_registry(r);
+}
+static RcRegistryRecord record_value(Record *e, uint32_t index) {
+    return (RcRegistryRecord){.handle = {e->id, index}, .key = e->key, .object_serial = e->object,
+        .interpretation = e->interpretation, .range = e->interval.range, .content = e->content,
+        .representation = e->representation, .payload = e->payload,
+        .finalized = e->finalized, .current = e->current};
+}
+static void retire_record(RcRegistry *r, uint32_t i, uint64_t end) {
+    Record *e = &r->records[i];
+    if (e->current) {
+        if (e->source) r->stats.live_sources--; else r->stats.live_descriptors--;
+    }
+    e->current = 0;
+    if (!e->end) e->end = end;
+    if (e->retired_queued) return;
+    e->retired_next = r->retired_head;
+    if (e->retired_next) r->records[e->retired_next].retired_prev = i;
+    r->retired_head = i;
+    if (!r->retired_scan) r->retired_scan = i;
+    e->retired_queued = 1; r->stats.retired_records++;
+}
+static void free_record(RcRegistry *r, uint32_t i) {
+    Record *e = &r->records[i];
+    if (e->current) {
+        if (e->source) r->stats.live_sources--; else r->stats.live_descriptors--;
+    }
+    if (e->retired_queued) {
+        if (r->retired_scan == i) r->retired_scan = e->retired_next;
+        if (e->retired_prev) r->records[e->retired_prev].retired_next = e->retired_next;
+        else r->retired_head = e->retired_next;
+        if (e->retired_next) r->records[e->retired_next].retired_prev = e->retired_prev;
+        r->stats.retired_records--;
+    }
+    if (e->source) r->stats.source_records--;
+    r->registrations.root = erase_node(&r->registrations, r->registrations.root, i);
+    if (e->newer) r->records[e->newer].older = e->older;
+    else {
+        int found;
+        uint32_t slot = key_slot(r, e->source, e->key, e->interval.range, &found);
+        if (found && r->keys[slot] == i) {
+            if (e->older) r->keys[slot] = e->older;
+            else key_remove(r, slot);
+        }
+    }
+    if (e->older) r->records[e->older].newer = e->newer;
+    memset(e, 0, sizeof *e);
+    e->free_next = r->free_record; r->free_record = i;
+    r->stats.records--; r->stats.collected++;
+}
+static uint32_t collect_locked(RcRegistry *r, uint32_t budget) {
+    uint32_t freed = 0;
+    if (budget > r->stats.retired_records) budget = r->stats.retired_records;
+    for (uint32_t n = 0; n < budget; n++) {
+        uint32_t i = r->retired_scan ? r->retired_scan : r->retired_head;
+        if (!i) break;
+        Record *e = &r->records[i];
+        r->retired_scan = e->retired_next;
+        if (e->used && !e->current && !e->refs && e->end && e->end <= r->oldest_scope) {
+            free_record(r, i); freed++;
+        }
+    }
+    return freed;
+}
+
+RcRegistry *rc_registry_create(RcRegistryConfig c) {
+    if (!c.records || !c.writers || !c.scopes || c.records > (1u << 26) ||
+        c.writers > (1u << 26) || c.scopes > (1u << 20)) return NULL;
+    RcRegistry *r = calloc(1, sizeof *r);
+    if (!r) return NULL;
+    r->capacity = c; r->key_capacity = 2;
+    while (r->key_capacity < c.records * 2) r->key_capacity <<= 1;
+    r->records = calloc((size_t)c.records + 1, sizeof *r->records);
+    r->writers = calloc((size_t)c.writers + 1, sizeof *r->writers);
+    r->scopes = calloc((size_t)c.scopes + 1, sizeof *r->scopes);
+    r->captures = calloc((size_t)c.records + 1, sizeof *r->captures);
+    r->changes = calloc(c.records, sizeof *r->changes);
+    r->schedule_changes = calloc(c.records, sizeof *r->schedule_changes);
+    r->keys = calloc(r->key_capacity, sizeof *r->keys);
+    r->scratch = calloc(c.writers, sizeof *r->scratch);
+    if (!r->records || !r->writers || !r->scopes || !r->captures || !r->changes || !r->schedule_changes || !r->keys || !r->scratch) {
+        rc_registry_destroy(r); return NULL;
+    }
+    for (uint32_t i = 1; i <= c.records; i++) r->records[i].free_next = r->captures[i].free_next = i == c.records ? 0 : i + 1;
+    for (uint32_t i = 1; i <= c.writers; i++) r->writers[i].free_next = i == c.writers ? 0 : i + 1;
+    for (uint32_t i = 1; i <= c.scopes; i++) r->scopes[i].free_next = i == c.scopes ? 0 : i + 1;
+    r->free_record = r->free_writer = r->free_scope = r->free_capture = 1;
+    r->oldest_scope = UINT64_MAX; r->guard = 1; r->authority_epoch = r->ordered_epoch = 1;
+    r->registrations = (Tree){r->records, sizeof *r->records, 0};
+    r->authority = (Tree){r->writers, sizeof *r->writers, 0};
+    return r;
+}
+void rc_registry_destroy(RcRegistry *r) {
+    if (!r) return;
+    if (r->writers) for (uint32_t i = 1; i <= r->capacity.writers; ++i) free(r->writers[i].image_positions);
+    free(r->records); free(r->writers); free(r->scopes); free(r->captures); free(r->changes); free(r->schedule_changes);
+    free(r->keys); free(r->scratch); free(r);
+}
+#ifndef RC_REGISTRY_SINGLE_THREADED
+static RcRegistry *runtime_registry;
+static PlatOnce runtime_registry_once = PLAT_ONCE_INIT;
+static void runtime_registry_init(void *unused) {
+    (void)unused;
+    runtime_registry = rc_registry_create((RcRegistryConfig){32768, 8192, 256});
+}
+RcRegistry *rc_registry_runtime(void) {
+    plat_once(&runtime_registry_once, runtime_registry_init, NULL);
+    return runtime_registry;
+}
+#else
+RcRegistry *rc_registry_runtime(void) { return NULL; }
+#endif
+
+static RcRegistryResult register_locked(RcRegistry *r, int source, uint64_t key, uint64_t object,
+                                        RcSourceRange range, uint64_t interpretation, RcRegistryHandle *out) {
+    int found;
+    uint32_t slot = key_slot(r, source, key, range, &found), old = found ? r->keys[slot] : 0;
+    if (old) {
+        Record *e = &r->records[old];
+        if (e->current && !e->finalized && e->object == object && e->interpretation == interpretation &&
+            rc_range_equal(e->interval.range, range)) { *out = (RcRegistryHandle){e->id, old}; return RC_REGISTRY_OK; }
+        authority_changed(r);
+    }
+    // No scope or capture can resolve this old head after replacement. Reuse its slot immediately, including
+    // when the pool is full; retaining invisible history until a periodic scan only amplifies descriptor churn.
+    if (old && !r->stats.scopes && !r->records[old].refs) {
+        if (r->clock == UINT64_MAX) { poison(r); return RC_REGISTRY_EXHAUSTED; }
+        free_record(r, old);
+    }
+    if (!r->free_record) collect_locked(r, r->stats.retired_records);
+    // Collection can remove this key's historical head; locate it again before linking its replacement.
+    slot = key_slot(r, source, key, range, &found); old = found ? r->keys[slot] : 0;
+    if (!r->free_record || slot == UINT32_MAX) { r->stats.record_refusals++; return RC_REGISTRY_CAPACITY; }
+    uint64_t id = identity(r);
+    if (!id) return RC_REGISTRY_EXHAUSTED;
+    uint32_t i = r->free_record;
+    Record *e = &r->records[i]; r->free_record = e->free_next;
+    *e = (Record){.interval = {.range = range, .order = id, .priority = mixed(id)}, .id = id,
+        .key = key, .object = object, .interpretation = interpretation, .revision = 1, .content_revision = 1,
+        .ordered_revision = 1,
+        .older = old, .used = 1, .source = (uint8_t)source, .current = 1};
+    if (old) {
+        retire_record(r, old, id);
+        r->records[old].newer = i;
+        invalidate_record(r, old, NULL);
+    }
+    r->keys[slot] = i;
+    r->registrations.root = insert_node(&r->registrations, r->registrations.root, i);
+    r->stats.records++; r->stats.registrations++;
+    if (source) r->stats.source_records++, r->stats.live_sources++;
+    else r->stats.live_descriptors++;
+    *out = (RcRegistryHandle){id, i};
+    return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_register(RcRegistry *r, uint64_t key, uint64_t object, RcSourceRange range,
+                                      uint64_t interpretation, RcRegistryHandle *out) {
+    if (out) *out = (RcRegistryHandle){0};
+    if (!r || !out || !key || !object || !rc_range_valid(range)) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    RcRegistryResult result = register_locked(r, 0, key, object, range, interpretation, out);
+    unlock_registry(r); return result;
+}
+RcRegistryResult rc_registry_source(RcRegistry *r, uint64_t object, RcSourceRange range, RcRegistryHandle *out) {
+    if (out) *out = (RcRegistryHandle){0};
+    if (!r || !out || !object || !rc_range_valid(range)) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    RcRegistryResult result = register_locked(r, 1, object, object, range, 0, out);
+    unlock_registry(r); return result;
+}
+RcRegistryResult rc_registry_source_acquire(RcRegistry *r, uint64_t object, RcSourceRange range, RcRegistrySource *lease) {
+    if (!r || !lease || !object || !rc_range_valid(range)) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    if (lease->id) {
+        Capture *owner = lease->index && lease->index <= r->capacity.records ? &r->captures[lease->index] : NULL;
+        Record *e = owner && owner->id == lease->id && owner->source ? record_of(r, owner->record) : NULL;
+        RcRegistryResult result = e && e->current && !e->finalized && e->object == object &&
+            rc_range_equal(e->interval.range, range) && e->id == lease->handle.id &&
+            owner->record.index == lease->handle.index ? RC_REGISTRY_OK : RC_REGISTRY_STALE;
+        unlock_registry(r); return result;
+    }
+    if (lease->index || lease->handle.id || lease->handle.index) { unlock_registry(r); return RC_REGISTRY_INVALID; }
+    if (!r->free_capture) { r->stats.record_refusals++; unlock_registry(r); return RC_REGISTRY_CAPACITY; }
+    RcRegistryHandle handle;
+    RcRegistryResult result = register_locked(r, 1, object, object, range, 0, &handle);
+    if (result != RC_REGISTRY_OK) { unlock_registry(r); return result; }
+    Record *e = record_of(r, handle);
+    if (e->refs == UINT32_MAX || e->owners == UINT32_MAX) { unlock_registry(r); return RC_REGISTRY_CAPACITY; }
+    uint64_t id = identity(r);
+    if (!id) { unlock_registry(r); return RC_REGISTRY_EXHAUSTED; }
+    uint32_t i = r->free_capture; r->free_capture = r->captures[i].free_next;
+    r->captures[i] = (Capture){.id = id, .record = handle, .source = 1};
+    e->refs++; e->owners++; r->stats.source_leases++;
+    *lease = (RcRegistrySource){id, i, handle};
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_source_release(RcRegistry *r, RcRegistrySource *lease) {
+    if (!r || !lease || !lease->id || !lease->index || lease->index > r->capacity.records) return RC_REGISTRY_INVALID;
+    lock_registry(r); Capture *owner = &r->captures[lease->index];
+    Record *e = owner->id == lease->id && owner->source ? record_of(r, owner->record) : NULL;
+    if (!e || !e->refs || !e->owners || e->id != lease->handle.id || owner->record.index != lease->handle.index) {
+        *lease = (RcRegistrySource){0};
+        unlock_registry(r); return RC_REGISTRY_STALE;
+    }
+    e->refs--; e->owners--; r->stats.source_leases--;
+    uint32_t record = owner->record.index;
+    *owner = (Capture){.free_next = r->free_capture}; r->free_capture = lease->index;
+    *lease = (RcRegistrySource){0};
+    if (!e->owners && e->current) {
+        uint64_t end = identity(r);
+        if (end) { authority_changed(r); e->finalized = 1; invalidate_record(r, record, NULL); retire_record(r, record, end); }
+    }
+    if (!e->current && !e->refs && e->end && e->end <= r->oldest_scope) free_record(r, record);
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_finalize(RcRegistry *r, uint64_t key, uint64_t object) {
+    if (!r || !key || !object) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    int found; uint32_t slot = key_slot(r, 0, key, (RcSourceRange){0}, &found);
+    Record *e = found ? &r->records[r->keys[slot]] : NULL;
+    RcRegistryResult result = RC_REGISTRY_STALE;
+    if (e && e->current && e->object == object) {
+        if (!e->finalized) { authority_changed(r); e->finalized = 1; invalidate_record(r, r->keys[slot], NULL); }
+        result = RC_REGISTRY_OK;
+    }
+    unlock_registry(r); return result;
+}
+typedef struct { uint64_t object, end; int gone; } Finalize;
+static int writer_mapping_gone(RcRegistry *r, uint32_t i, void *data) {
+    // A flat guest-address range may now denote replacement backing. Retain the old writer's exclusion, but an
+    // earlier copy proof cannot remove it even if its execution callback arrives after this mapping change.
+    r->writers[i].producer_order = *(uint64_t *)data;
+    return 0;
+}
+static int finalize_record(RcRegistry *r, uint32_t i, void *data) {
+    Record *e = &r->records[i]; Finalize *f = data;
+    if (!f->gone && e->object != f->object) return 0;
+    e->finalized = 1;
+    if ((f->gone || e->source) && e->current) retire_record(r, i, f->end);
+    invalidate_record(r, i, NULL);
+    return 0;
+}
+RcRegistryResult rc_registry_finalize_object(RcRegistry *r, uint64_t object, RcSourceRange range) {
+    if (!r || !object || !rc_range_valid(range)) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    authority_changed(r);
+    uint64_t end = identity(r);
+    Finalize f = {object, end, 0};
+    if (end) overlaps(r, &r->registrations, r->registrations.root, range, finalize_record, &f);
+    unlock_registry(r); return end ? RC_REGISTRY_OK : RC_REGISTRY_EXHAUSTED;
+}
+RcRegistryResult rc_registry_range_gone(RcRegistry *r, RcSourceRange range) {
+    if (!r || !rc_range_valid(range)) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    authority_changed(r);
+    uint64_t end = identity(r);
+    Finalize f = {0, end, 1};
+    if (end) overlaps(r, &r->registrations, r->registrations.root, range, finalize_record, &f);
+    if (end) overlaps(r, &r->authority, r->authority.root, range, writer_mapping_gone, &end);
+    // Pending writers retain their own completion identity. A flat virtual-address adapter conservatively keeps
+    // their authority until real backing/visibility reconciliation; an old completion cannot certify replacement data.
+    unlock_registry(r); return end ? RC_REGISTRY_OK : RC_REGISTRY_EXHAUSTED;
+}
+RcRegistryResult rc_registry_cpu_changed(RcRegistry *r, RcSourceRange range) {
+    if (!r || !rc_range_valid(range)) return RC_REGISTRY_INVALID;
+    lock_registry(r); invalidate(r, range); unlock_registry(r); return RC_REGISTRY_OK;
+}
+
+RcRegistryResult rc_registry_scope_begin(RcRegistry *r, RcRegistryScope *out) {
+    if (out) *out = (RcRegistryScope){0};
+    if (!r || !out) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    if (!r->free_scope) { unlock_registry(r); return RC_REGISTRY_CAPACITY; }
+    uint64_t horizon = r->clock, id = identity(r);
+    if (!id) { unlock_registry(r); return RC_REGISTRY_EXHAUSTED; }
+    uint32_t i = r->free_scope; r->free_scope = r->scopes[i].free_next;
+    r->scopes[i] = (Scope){id, horizon, 0};
+    if (horizon < r->oldest_scope) r->oldest_scope = horizon;
+    r->stats.scopes++; *out = (RcRegistryScope){id, i};
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_scope_end(RcRegistry *r, RcRegistryScope scope) {
+    if (!r || !scope.id || !scope.index || scope.index > r->capacity.scopes) return RC_REGISTRY_INVALID;
+    lock_registry(r); Scope *s = &r->scopes[scope.index];
+    if (s->id != scope.id) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    *s = (Scope){.free_next = r->free_scope}; r->free_scope = scope.index; r->stats.scopes--;
+    r->oldest_scope = UINT64_MAX;
+    for (uint32_t i = 1; i <= r->capacity.scopes; i++)
+        if (r->scopes[i].id && r->scopes[i].horizon < r->oldest_scope) r->oldest_scope = r->scopes[i].horizon;
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_resolve(RcRegistry *r, uint64_t key, RcRegistryScope scope, RcRegistryRecord *out) {
+    if (out) *out = (RcRegistryRecord){0};
+    if (!r || !key || !out) return RC_REGISTRY_INVALID;
+    lock_registry(r); uint64_t horizon = UINT64_MAX;
+    if (scope.id) {
+        if (!scope.index || scope.index > r->capacity.scopes || r->scopes[scope.index].id != scope.id) {
+            unlock_registry(r); return RC_REGISTRY_STALE;
+        }
+        horizon = r->scopes[scope.index].horizon;
+    } else if (scope.index) { unlock_registry(r); return RC_REGISTRY_INVALID; }
+    int found; uint32_t slot = key_slot(r, 0, key, (RcSourceRange){0}, &found);
+    for (uint32_t i = found ? r->keys[slot] : 0; i; i = r->records[i].older) {
+        Record *e = &r->records[i]; r->stats.history_visits++;
+        if ((!scope.id && e->current) || (scope.id && e->id <= horizon && (!e->end || horizon < e->end))) {
+            *out = record_value(e, i); unlock_registry(r); return RC_REGISTRY_OK;
+        }
+        if (!scope.id) break;
+    }
+    unlock_registry(r); return RC_REGISTRY_STALE;
+}
+RcRegistryResult rc_registry_get(RcRegistry *r, RcRegistryHandle handle, RcRegistryRecord *out) {
+    if (out) *out = (RcRegistryRecord){0};
+    if (!r || !out) return RC_REGISTRY_INVALID;
+    lock_registry(r); Record *e = record_of(r, handle);
+    if (e) *out = record_value(e, handle.index);
+    unlock_registry(r); return e ? RC_REGISTRY_OK : RC_REGISTRY_STALE;
+}
+RcRegistryResult rc_registry_capture(RcRegistry *r, RcRegistryHandle handle, RcRegistryCapture *out) {
+    if (!r || !out || out->id) return RC_REGISTRY_INVALID;
+    lock_registry(r); Record *e = record_of(r, handle);
+    if (!e) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    if (!r->free_capture || e->refs == UINT32_MAX) { unlock_registry(r); return RC_REGISTRY_CAPACITY; }
+    uint64_t id = identity(r);
+    if (!id) { unlock_registry(r); return RC_REGISTRY_EXHAUSTED; }
+    uint32_t i = r->free_capture; r->free_capture = r->captures[i].free_next;
+    r->captures[i] = (Capture){.id = id, .record = handle};
+    e->refs++; r->stats.captures++;
+    *out = (RcRegistryCapture){.id = id, .index = i, .record = record_value(e, handle.index)};
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_capture_release(RcRegistry *r, RcRegistryCapture capture) {
+    if (!r || !capture.id || !capture.index || capture.index > r->capacity.records) return RC_REGISTRY_INVALID;
+    lock_registry(r); Capture *c = &r->captures[capture.index];
+    if (c->id != capture.id || c->source) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    Record *e = record_of(r, c->record);
+    if (!e || !e->refs) { poison(r); unlock_registry(r); return RC_REGISTRY_INVALID; }
+    e->refs--; r->stats.captures--;
+    *c = (Capture){.free_next = r->free_capture}; r->free_capture = capture.index;
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+
+static int observation_current_locked(RcRegistry *r, const RcRegistryObservation *o) {
+    Record *e = o ? record_of(r, o->handle) : NULL;
+    return e && !r->stats.fail_closed && e->current && !e->finalized && e->revision == o->revision &&
+        e->content_revision == o->content_revision && e->scope == o->scope && o->scope &&
+        o->guard == r->guard && rc_range_equal(e->interval.range, o->range);
+}
+RcRegistryResult rc_registry_observe(RcRegistry *r, RcRegistryHandle handle, uint64_t scope, RcRegistryObservation *out) {
+    if (out) *out = (RcRegistryObservation){0};
+    if (!r || !out || !scope) return RC_REGISTRY_INVALID;
+    lock_registry(r); Record *e = record_of(r, handle);
+    if (!e || !e->current || e->finalized) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    if (r->stats.fail_closed) {
+        r->stats.blocked_fail_closed++;
+        unlock_registry(r); return RC_REGISTRY_BLOCKED;
+    }
+    SourceDiagnostic source = {.range = e->interval.range};
+    if (overlaps(r, &r->authority, r->authority.root, e->interval.range, observation_blocker, &source)) {
+        unlock_registry(r); return RC_REGISTRY_BLOCKED;
+    }
+    e->scope = scope; r->stats.observations++;
+    *out = (RcRegistryObservation){.handle = handle, .revision = e->revision, .scope = scope,
+        .guard = r->guard, .content_revision = e->content_revision, .range = e->interval.range};
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+int rc_registry_observation_current(RcRegistry *r, const RcRegistryObservation *o) {
+    if (!r || !o) return 0;
+    lock_registry(r); int current = observation_current_locked(r, o); unlock_registry(r); return current;
+}
+int rc_registry_content_current(RcRegistry *r, const RcRegistryObservation *o) {
+    if (!r || !o) return 0;
+    lock_registry(r); Record *e = record_of(r, o->handle);
+    int current = e && !r->stats.fail_closed && e->current && !e->finalized && o->content_revision &&
+        o->guard && o->guard == r->guard && e->content_revision == o->content_revision &&
+        rc_range_equal(e->interval.range, o->range);
+    unlock_registry(r); return current;
+}
+RcRegistryResult rc_registry_publish(RcRegistry *r, const RcRegistryObservation *o, uint64_t content,
+                                     uint64_t representation, uint64_t payload) {
+    if (!r || !o || !content || !representation || !payload) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    if (!observation_current_locked(r, o)) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    Record *e = &r->records[o->handle.index];
+    e->content = content; e->representation = representation; e->payload = payload;
+    e->version = 0;
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+
+RcRegistryResult rc_registry_declare_through(RcRegistry *r, RcRegistryPosition position) {
+    if (!r || !rc_registry_position_valid(position)) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    RcRegistryResult result = RC_REGISTRY_OK;
+    if (rc_registry_position_compare(position, r->declared) < 0) result = RC_REGISTRY_STALE;
+    else r->declared = position;
+    unlock_registry(r); return result;
+}
+RcRegistryResult rc_registry_handoff_through(RcRegistry *r, RcRegistryPosition position) {
+    if (!r || !rc_registry_position_valid(position)) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    RcRegistryResult result = RC_REGISTRY_OK;
+    if (rc_registry_position_compare(position, r->handed) < 0 ||
+        rc_registry_position_compare(position, r->declared) > 0) result = RC_REGISTRY_STALE;
+    else r->handed = position;
+    unlock_registry(r); return result;
+}
+static int read_position_open(RcRegistry *r, RcRegistryPosition position) {
+    return rc_registry_position_valid(position) && rc_registry_position_compare(position, r->declared) <= 0 &&
+           rc_registry_position_compare(position, r->handed) > 0;
+}
+int rc_registry_position_open(RcRegistry *r, RcRegistryPosition position) {
+    if (!r) return 0;
+    lock_registry(r); int open = !r->stats.fail_closed && read_position_open(r, position);
+    unlock_registry(r); return open;
+}
+typedef struct { RcRegistryPosition position, next_write; RcSourceRange range; } OrderedRead;
+static int ordered_read_blocker(RcRegistry *r, uint32_t i, void *data) {
+    OrderedRead *read = data;
+    const RcRegistryPosition *position = &read->position;
+    const Writer *w = &r->writers[i];
+    if (w->state == WRITE_PENDING && rc_registry_position_valid(w->position) &&
+        rc_registry_position_compare(w->position, *position) > 0) {
+        r->stats.future_writers_ignored++;
+        if (!rc_registry_position_valid(read->next_write) ||
+            rc_registry_position_compare(w->position, read->next_write) < 0) read->next_write = w->position;
+        return 0;
+    }
+    SourceDiagnostic source = {.range = read->range, .position = read->position};
+    return observation_blocker(r, i, &source);
+}
+static int read_observation_current_locked(RcRegistry *r, const RcRegistryReadObservation *o) {
+    Record *e = o ? record_of(r, o->handle) : NULL;
+    // A sealed declaration prefix cannot gain an earlier positioned producer. Unpositioned changes, actual CPU
+    // visibility and mapping expansion advance content_revision. Future declarations only change generic revision.
+    return e && !r->stats.fail_closed && e->current && !e->finalized && o->scope && o->guard == r->guard &&
+           e->content_revision == o->content_revision && e->ordered_revision == o->revision &&
+           rc_registry_position_valid(o->sealed_through) &&
+           rc_registry_position_compare(o->position, o->sealed_through) <= 0 &&
+           rc_range_equal(e->interval.range, o->range) &&
+           read_position_open(r, o->position);
+}
+RcRegistryResult rc_registry_observe_at(RcRegistry *r, RcRegistryHandle handle, uint64_t scope,
+                                       RcRegistryPosition position, RcRegistryReadObservation *out) {
+    if (out) *out = (RcRegistryReadObservation){0};
+    if (!r || !out || !scope || !rc_registry_position_valid(position)) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    Record *e = record_of(r, handle);
+    if (!e || !e->current || e->finalized) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    if (r->stats.fail_closed || !read_position_open(r, position) ||
+        !rc_registry_position_valid(rc_registry_sealed_deadline(r->declared))) {
+        r->stats.ordered_blocked++;
+        if (r->stats.fail_closed) r->stats.blocked_fail_closed++;
+        unlock_registry(r); return RC_REGISTRY_BLOCKED;
+    }
+    OrderedRead read = {.position = position, .range = e->interval.range};
+    if (overlaps(r, &r->authority, r->authority.root, e->interval.range, ordered_read_blocker, &read)) {
+        r->stats.ordered_blocked++;
+        unlock_registry(r); return RC_REGISTRY_BLOCKED;
+    }
+    *out = (RcRegistryReadObservation){.handle = handle, .content_revision = e->content_revision,
+        .scope = scope, .guard = r->guard, .range = e->interval.range, .position = position,
+        .revision = e->ordered_revision, .topology_revision = e->revision,
+        .next_write = read.next_write, .sealed_through = r->declared};
+    r->stats.ordered_observations++;
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+int rc_registry_read_observation_current(RcRegistry *r, const RcRegistryReadObservation *o) {
+    if (!r || !o) return 0;
+    lock_registry(r); int result = read_observation_current_locked(r, o); unlock_registry(r); return result;
+}
+RcRegistryResult rc_registry_read_revalidate(RcRegistry *r, const RcRegistryReadObservation *prior,
+    uint64_t scope, RcRegistryPosition position, RcRegistryReadObservation *out) {
+    if (!r || !prior || !out || !scope) return RC_REGISTRY_INVALID;
+    RcRegistryReadObservation old = *prior; // in-place update is allowed
+    *out = (RcRegistryReadObservation){0};
+    lock_registry(r);
+    Record *e = record_of(r, old.handle);
+    int valid = e && !r->stats.fail_closed && e->current && !e->finalized && old.scope && old.guard == r->guard &&
+        e->content_revision == old.content_revision && e->ordered_revision == old.revision &&
+        rc_range_equal(e->interval.range, old.range) && read_position_open(r, position) &&
+        rc_registry_position_valid(old.sealed_through) &&
+        rc_registry_position_compare(position, old.sealed_through) <= 0 &&
+        rc_registry_position_compare(position, old.position) >= 0 &&
+        (!rc_registry_position_valid(old.next_write) || rc_registry_position_compare(position, old.next_write) < 0);
+    if (valid) { *out = old; out->scope = scope; out->position = position; }
+    unlock_registry(r);
+    return valid ? RC_REGISTRY_OK : RC_REGISTRY_STALE;
+}
+RcRegistryResult rc_registry_read_renew(RcRegistry *r, const RcRegistryReadObservation *prior,
+    uint64_t scope, RcRegistryPosition position, RcRegistryReadObservation *out) {
+    if (!r || !prior || !out || !scope) return RC_REGISTRY_INVALID;
+    RcRegistryReadObservation old = *prior; *out = (RcRegistryReadObservation){0};
+    lock_registry(r); Record *e = record_of(r, old.handle);
+    if (!e || !e->current || e->finalized || !old.content_revision || old.content_revision != e->content_revision ||
+        !old.guard || old.guard != r->guard || !rc_range_equal(old.range, e->interval.range) ||
+        old.scope != scope || !rc_registry_position_valid(old.position) || position.scene != old.position.scene ||
+        rc_registry_position_compare(position, old.position) < 0 || !rc_registry_position_valid(old.sealed_through) ||
+        rc_registry_position_compare(old.position, old.sealed_through) > 0) {
+        unlock_registry(r); return RC_REGISTRY_STALE;
+    }
+    if (r->stats.fail_closed || !read_position_open(r, position) ||
+        !rc_registry_position_valid(rc_registry_sealed_deadline(r->declared))) {
+        unlock_registry(r); return RC_REGISTRY_BLOCKED;
+    }
+    if (old.topology_revision && old.topology_revision == e->revision && old.revision == e->ordered_revision &&
+        (!rc_registry_position_valid(old.next_write) || rc_registry_position_compare(position, old.next_write) < 0)) {
+        *out = old; out->position = position; out->sealed_through = r->declared;
+        r->stats.read_renew_fast++;
+        unlock_registry(r); return RC_REGISTRY_OK;
+    }
+    r->stats.read_renew_queries++;
+    OrderedRead read = {.position = position, .range = e->interval.range};
+    if (overlaps(r, &r->authority, r->authority.root, e->interval.range, ordered_read_blocker, &read)) {
+        r->stats.ordered_blocked++; unlock_registry(r); return RC_REGISTRY_BLOCKED;
+    }
+    *out = (RcRegistryReadObservation){.handle = old.handle, .content_revision = e->content_revision,
+        .scope = scope, .guard = r->guard, .range = e->interval.range, .position = position,
+        .revision = e->ordered_revision, .topology_revision = e->revision,
+        .next_write = read.next_write, .sealed_through = r->declared};
+    r->stats.ordered_observations++;
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_read_range_at(RcRegistry *r, RcSourceRange range, RcRegistryPosition position) {
+    if (!r || !rc_range_valid(range) || !rc_registry_position_valid(position)) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    if (r->stats.fail_closed || !read_position_open(r, position)) {
+        r->stats.ordered_blocked++;
+        unlock_registry(r); return RC_REGISTRY_BLOCKED;
+    }
+    OrderedRead read = {.position = position, .range = range};
+    int blocked = overlaps(r, &r->authority, r->authority.root, range, ordered_read_blocker, &read);
+    if (blocked) r->stats.ordered_blocked++;
+    else r->stats.ordered_observations++;
+    unlock_registry(r); return blocked ? RC_REGISTRY_BLOCKED : RC_REGISTRY_OK;
+}
+static int binding_interval_visit(RcRegistry *r, uint32_t i, void *data) {
+    RcRegistryBindingObservation *o = data;
+    Writer *w = &r->writers[i];
+    o->writer_kinds |= 1u << w->kind;
+    if (o->image_binding.image && (w->kinds & (1u << RC_REGISTRY_IMAGE))) {
+        RcRegistryDiagnosticReason reason = w->state == WRITE_FOREIGN ? RC_REGISTRY_DIAG_IMAGE_FOREIGN :
+            w->image_incomplete ? RC_REGISTRY_DIAG_IMAGE_INCOMPLETE : RC_REGISTRY_DIAG_IMAGE_SCHEDULE;
+        const ImageProducer *offender = NULL;
+        if (w->state == WRITE_HOLD) {
+            reason = RC_REGISTRY_DIAG_OTHER_HOLD;
+            o->provenance |= RC_REGISTRY_BINDING_HELD;
+            if (w->id == o->image_binding.hold.id && i == o->image_binding.hold.index &&
+                w->image == o->image_binding.image) return 0;
+        } else if ((w->state == WRITE_PENDING || w->state == WRITE_SUBMITTED) &&
+                   !w->image_incomplete && w->image_count &&
+                   !rc_registry_position_compare(w->image_positions[0].position, w->position)) {
+            uint32_t at = image_position_lower(w, o->position);
+            image_position_prefix(w, at);
+            if (at) {
+                const ImageProducer *prior = &w->image_positions[at - 1];
+                offender = prior;
+                if (prior->prefix_bad) { reason = RC_REGISTRY_DIAG_IMAGE_PREFIX; goto image_refused; }
+                if (prior->prefix_active && !image_binding_equal(prior->prefix_image, o->image_binding)) {
+                    reason = RC_REGISTRY_DIAG_IMAGE_IDENTITY; goto image_refused;
+                }
+                o->provenance |= w->state == WRITE_PENDING ? RC_REGISTRY_BINDING_PRIOR_PENDING :
+                                                           RC_REGISTRY_BINDING_PRIOR_SUBMITTED;
+            }
+            for (; at < w->image_count; ++at) {
+                const ImageProducer *next = &w->image_positions[at];
+                if (!next->unresolved && !next->active) continue; // Explicitly canceled references only.
+                offender = next; reason = RC_REGISTRY_DIAG_IMAGE_EDGE;
+                if (w->state != WRITE_PENDING || next->position.ordinal <= 1) goto image_refused;
+                RcRegistryPosition edge = {next->position.scene, next->position.ordinal - 1};
+                if (rc_registry_position_compare(edge, o->position) <= 0) goto image_refused;
+                if (!rc_registry_position_valid(o->next_read) || rc_registry_position_compare(edge, o->next_read) < 0)
+                    o->next_read = edge;
+                break;
+            }
+            return 0;
+        }
+image_refused:
+        // Foreign/coalesced image coverage has no exact surviving provider identity. It cannot be promoted to
+        // the selected image merely because an actual preparation happened at an overlapping address.
+        diagnose(r, reason, i, o->range, o->position, o->image_binding, offender, 0);
+        r->stats.binding_image_alias++; return 1;
+    }
+    // Unknown holds can stand for physical aliases whose future virtual-address producers do not overlap this
+    // range. Their stable revision is not a producer boundary. Retirement without ordered completion retains
+    // that uncertainty; an actually completed unknown-range command still has ordinary legacy provenance.
+    if (w->state == WRITE_HOLD) {
+        o->provenance |= RC_REGISTRY_BINDING_HELD;
+        if (w->kinds & (1u << RC_REGISTRY_UNKNOWN)) { r->stats.binding_unknown_held++; return 1; }
+        if (w->kinds & (1u << RC_REGISTRY_IMAGE)) {
+            diagnose(r, RC_REGISTRY_DIAG_GENERIC_IMAGE, i, o->range, o->position, o->image_binding, NULL, 0);
+            r->stats.binding_image_alias++; return 1;
+        }
+        return 0;
+    }
+    if (w->state == WRITE_FOREIGN) {
+        o->provenance |= RC_REGISTRY_BINDING_FOREIGN;
+        if (w->unordered && (w->kinds & (1u << RC_REGISTRY_UNKNOWN))) {
+            r->stats.binding_unordered_foreign++; return 1;
+        }
+        return 0;
+    }
+    if (!rc_registry_position_valid(w->position)) { r->stats.binding_unpositioned++; return 1; }
+    int order = rc_registry_position_compare(w->position, o->position);
+    if (order < 0) {
+        // Repeated image writes may share this first-position claim. It cannot certify that a CPU alias's
+        // prepared image remains current until the next separately declared producer.
+        if (w->kinds & (1u << RC_REGISTRY_IMAGE)) {
+            diagnose(r, RC_REGISTRY_DIAG_GENERIC_IMAGE, i, o->range, o->position, o->image_binding, NULL, 0);
+            r->stats.binding_image_alias++; return 1;
+        }
+        o->provenance |= w->state == WRITE_PENDING ? RC_REGISTRY_BINDING_PRIOR_PENDING :
+                                                   RC_REGISTRY_BINDING_PRIOR_SUBMITTED;
+        return 0;
+    }
+    if (!order || w->state != WRITE_PENDING || w->position.ordinal <= 1) { r->stats.binding_edge++; return 1; }
+    RcRegistryPosition edge = {w->position.scene, w->position.ordinal - 1};
+    if (rc_registry_position_compare(edge, o->position) <= 0) { r->stats.binding_edge++; return 1; }
+    if (!rc_registry_position_valid(o->next_read) || rc_registry_position_compare(edge, o->next_read) < 0)
+        o->next_read = edge;
+    return 0;
+}
+static int binding_observation_current_locked(RcRegistry *r, const RcRegistryBindingObservation *o,
+                                              uint64_t scope, RcRegistryPosition position) {
+    Record *e = o ? record_of(r, o->handle) : NULL;
+    return e && !r->stats.fail_closed && e->current && !e->finalized && o->scope && o->scope == scope &&
+        (!o->image_binding.image || image_binding_current_locked(r, o->image_binding, o->range)) &&
+        o->guard == r->guard && e->ordered_revision == o->revision && rc_range_equal(e->interval.range, o->range) &&
+        rc_registry_position_valid(o->position) && position.scene == o->position.scene &&
+        rc_registry_position_valid(o->sealed_through) && rc_registry_position_compare(position, o->sealed_through) <= 0 &&
+        rc_registry_position_compare(position, o->position) >= 0 && read_position_open(r, position) &&
+        (!rc_registry_position_valid(o->next_read) || rc_registry_position_compare(position, o->next_read) < 0);
+}
+static RcRegistryResult binding_begin(RcRegistry *r, RcRegistryHandle handle, uint64_t scope,
+    RcRegistryPosition position, RcRegistryImageBinding image, RcRegistryBindingObservation *out) {
+    if (out) *out = (RcRegistryBindingObservation){0};
+    if (!r || !out || !scope || !rc_registry_position_valid(position)) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    r->stats.binding_begins++;
+    if (image.image) r->diagnostics.counts[RC_REGISTRY_DIAG_TYPED_BEGIN]++;
+    Record *e = record_of(r, handle);
+    if (!e || !e->current || e->finalized) {
+        r->stats.binding_stale++; unlock_registry(r); return RC_REGISTRY_STALE;
+    }
+    if (image.image && !image_binding_current_locked(r, image, e->interval.range)) {
+        Writer *w = writer_of(r, image.hold);
+        RcRegistryDiagnosticReason reason = !w ? RC_REGISTRY_DIAG_HOLD_MISSING :
+            w->state != WRITE_HOLD ? RC_REGISTRY_DIAG_HOLD_STATE :
+            w->kind != RC_REGISTRY_IMAGE ? RC_REGISTRY_DIAG_HOLD_KIND :
+            w->image_forgotten ? RC_REGISTRY_DIAG_HOLD_FORGOTTEN :
+            !w->image ? RC_REGISTRY_DIAG_HOLD_UNBOUND :
+            w->image != image.image ? RC_REGISTRY_DIAG_HOLD_IMAGE : RC_REGISTRY_DIAG_HOLD_RANGE;
+        diagnose(r, reason, w ? image.hold.index : 0, e->interval.range, position, image, NULL, 0);
+        r->stats.binding_image_alias++; unlock_registry(r); return RC_REGISTRY_BLOCKED;
+    }
+    if (r->stats.fail_closed || !read_position_open(r, position)) {
+        if (r->stats.fail_closed) r->stats.binding_failed++;
+        else r->stats.binding_closed++;
+        unlock_registry(r); return RC_REGISTRY_BLOCKED;
+    }
+    RcRegistryBindingObservation observation = {.handle = handle, .revision = e->ordered_revision,
+        .topology_revision = e->revision, .scope = scope,
+        .guard = r->guard, .range = e->interval.range, .position = position, .image_binding = image,
+        .sealed_through = r->declared};
+    RcRegistryPosition sealed_end = rc_registry_sealed_deadline(r->declared);
+    if (!rc_registry_position_valid(sealed_end)) {
+        r->stats.binding_edge++; unlock_registry(r); return RC_REGISTRY_BLOCKED;
+    }
+    int blocked = overlaps(r, &r->authority, r->authority.root, e->interval.range, binding_interval_visit, &observation);
+    if (!blocked) {
+        observation.next_producer = observation.next_read;
+        if (!rc_registry_position_valid(observation.next_read) || rc_registry_position_compare(sealed_end, observation.next_read) < 0)
+            observation.next_read = sealed_end;
+        *out = observation; r->stats.binding_ready++;
+        if (image.image) r->diagnostics.counts[RC_REGISTRY_DIAG_TYPED_READY]++;
+    }
+    unlock_registry(r); return blocked ? RC_REGISTRY_BLOCKED : RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_binding_begin(RcRegistry *r, RcRegistryHandle handle, uint64_t scope,
+    RcRegistryPosition position, RcRegistryBindingObservation *out) {
+    return binding_begin(r, handle, scope, position, (RcRegistryImageBinding){0}, out);
+}
+RcRegistryResult rc_registry_binding_begin_image(RcRegistry *r, RcRegistryHandle handle, uint64_t scope,
+    RcRegistryPosition position, RcRegistryImageBinding image, RcRegistryBindingObservation *out) {
+    if (!image.image || !image.hold.id) { if (out) *out = (RcRegistryBindingObservation){0}; return RC_REGISTRY_INVALID; }
+    return binding_begin(r, handle, scope, position, image, out);
+}
+RcRegistryResult rc_registry_binding_commit(RcRegistry *r, const RcRegistryBindingObservation *observation,
+                                            RcRegistryBindingReceipt *out) {
+    if (!r || !observation || !out) return RC_REGISTRY_INVALID;
+    RcRegistryBindingObservation saved = *observation;
+    *out = (RcRegistryBindingReceipt){0};
+    lock_registry(r);
+    int current = binding_observation_current_locked(r, &saved, saved.scope, saved.position);
+    if (current) out->observation = saved;
+    unlock_registry(r); return current ? RC_REGISTRY_OK : RC_REGISTRY_STALE;
+}
+RcRegistryResult rc_registry_binding_revalidate(RcRegistry *r, const RcRegistryBindingReceipt *prior,
+                                                uint64_t scope, RcRegistryPosition position,
+                                                RcRegistryBindingReceipt *out) {
+    if (!r || !prior || !out || !scope) return RC_REGISTRY_INVALID;
+    RcRegistryBindingReceipt saved = *prior;
+    *out = (RcRegistryBindingReceipt){0};
+    lock_registry(r);
+    int current = binding_observation_current_locked(r, &saved.observation, scope, position);
+    if (current) *out = saved;
+    unlock_registry(r); return current ? RC_REGISTRY_OK : RC_REGISTRY_STALE;
+}
+typedef struct {
+    RcRegistryBindingObservation observation;
+    RcRegistryPosition prior_prefix;
+} BindingRenew;
+static int binding_renew_crossed(RcRegistryPosition writer, RcRegistryPosition prefix, RcRegistryPosition read) {
+    if (!rc_registry_position_valid(writer) || rc_registry_position_compare(writer, prefix) <= 0) return 0;
+    if (writer.ordinal <= 1) return 1;
+    RcRegistryPosition edge = {writer.scene, writer.ordinal - 1};
+    return rc_registry_position_compare(edge, read) <= 0;
+}
+static int binding_renew_visit(RcRegistry *r, uint32_t i, void *data) {
+    BindingRenew *renew = data; Writer *w = &r->writers[i];
+    if (w->state == WRITE_PENDING || w->state == WRITE_SUBMITTED) {
+        if (w->kind == RC_REGISTRY_IMAGE && w->image_count) {
+            // The old receipt reached its sealed edge without crossing a real producer. Only newly exposed
+            // positions can require another actual preparation; prior cancellations need no history scan.
+            for (uint32_t j = image_position_lower(w, renew->prior_prefix); j < w->image_count; ++j) {
+                const ImageProducer *p = &w->image_positions[j];
+                if (rc_registry_position_compare(p->position, renew->prior_prefix) <= 0) continue;
+                if (!binding_renew_crossed(p->position, renew->prior_prefix, renew->observation.position)) break;
+                if (p->active || p->unresolved) return 1;
+            }
+        } else if (binding_renew_crossed(w->position, renew->prior_prefix, renew->observation.position)) return 1;
+    }
+    return binding_interval_visit(r, i, &renew->observation);
+}
+static RcRegistryResult binding_refresh(RcRegistry *r, const RcRegistryBindingReceipt *prior,
+    uint64_t scope, RcRegistryPosition position, RcRegistryBindingReceipt *out, int schedule) {
+    if (!r || !prior || !out || !scope) return RC_REGISTRY_INVALID;
+    RcRegistryBindingObservation old = prior->observation; *out = (RcRegistryBindingReceipt){0};
+    lock_registry(r); Record *e = record_of(r, old.handle);
+    RcRegistryPosition old_end = rc_registry_sealed_deadline(old.sealed_through);
+    if (!e || !e->current || e->finalized || !old.guard || old.guard != r->guard ||
+        old.revision != e->ordered_revision || !rc_range_equal(old.range, e->interval.range) || old.scope != scope ||
+        !rc_registry_position_valid(old.position) || position.scene != old.position.scene ||
+        rc_registry_position_compare(position, old.position) < 0 || !rc_registry_position_valid(old_end) ||
+        rc_registry_position_compare(old.position, old.sealed_through) > 0 ||
+        (rc_registry_position_compare(old.next_read, old_end) &&
+         !(schedule && rc_registry_position_valid(old.next_read) && rc_registry_position_compare(position, old.next_read) < 0)) ||
+        (old.image_binding.image && !image_binding_current_locked(r, old.image_binding, old.range))) {
+        unlock_registry(r); return RC_REGISTRY_STALE;
+    }
+    RcRegistryPosition next_end = rc_registry_sealed_deadline(r->declared);
+    if (r->stats.fail_closed || !read_position_open(r, position) || !rc_registry_position_valid(next_end)) {
+        unlock_registry(r); return RC_REGISTRY_BLOCKED;
+    }
+    if (old.topology_revision && old.topology_revision == e->revision &&
+        (!rc_registry_position_valid(old.next_producer) || rc_registry_position_compare(position, old.next_producer) < 0)) {
+        out->observation = old; out->observation.sealed_through = r->declared;
+        out->observation.next_read = !rc_registry_position_valid(old.next_producer) ||
+            rc_registry_position_compare(next_end, old.next_producer) < 0 ? next_end : old.next_producer;
+        r->stats.binding_renew_fast++;
+        unlock_registry(r); return RC_REGISTRY_OK;
+    }
+    r->stats.binding_renew_queries++;
+    BindingRenew renew = {.observation = {.handle = old.handle, .revision = e->ordered_revision,
+        .topology_revision = e->revision, .scope = scope,
+        .guard = r->guard, .range = old.range, .position = position,
+        .sealed_through = r->declared, .image_binding = old.image_binding}, .prior_prefix = old.sealed_through};
+    if (overlaps(r, &r->authority, r->authority.root, old.range, binding_renew_visit, &renew)) {
+        unlock_registry(r); return RC_REGISTRY_BLOCKED;
+    }
+    renew.observation.next_producer = renew.observation.next_read;
+    if (!rc_registry_position_valid(renew.observation.next_read) ||
+        rc_registry_position_compare(next_end, renew.observation.next_read) < 0) renew.observation.next_read = next_end;
+    renew.observation.position = old.position; // Renewal is not a new preparation of the physical image.
+    renew.observation.provenance |= old.provenance;
+    renew.observation.writer_kinds |= old.writer_kinds;
+    out->observation = renew.observation;
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_binding_renew(RcRegistry *r, const RcRegistryBindingReceipt *prior,
+    uint64_t scope, RcRegistryPosition position, RcRegistryBindingReceipt *out) {
+    return binding_refresh(r, prior, scope, position, out, 0);
+}
+static RcRegistryPosition producer_read_deadline(RcRegistryPosition producer) {
+    if (!rc_registry_position_valid(producer)) return (RcRegistryPosition){0};
+    if (producer.ordinal > 1) producer.ordinal--;
+    return producer;
+}
+RcRegistryResult rc_registry_read_schedule(RcRegistry *r, const RcRegistryReadObservation *prior,
+    uint64_t scope, RcRegistryPosition position, RcRegistryReadSchedule *out) {
+    if (!out) return RC_REGISTRY_INVALID;
+    RcRegistryReadObservation saved = prior ? *prior : (RcRegistryReadObservation){0};
+    *out = (RcRegistryReadSchedule){0};
+    RcRegistryReadObservation fresh;
+    RcRegistryResult result = rc_registry_read_renew(r, prior ? &saved : NULL, scope, position, &fresh);
+    if (result != RC_REGISTRY_OK) return result;
+    lock_registry(r); Record *e = record_of(r, fresh.handle);
+    // The renewal and this snapshot may be separated by another caller. Never acknowledge that caller's
+    // topology epoch with an observation that predates a relevant schedule mutation.
+    if (!read_observation_current_locked(r, &fresh) || !e || e->revision != fresh.topology_revision) {
+        unlock_registry(r); return RC_REGISTRY_STALE;
+    }
+    *out = (RcRegistryReadSchedule){.observation = fresh, .next_read = producer_read_deadline(fresh.next_write),
+        .epoch = __atomic_load_n(&r->authority_epoch, __ATOMIC_RELAXED)};
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_binding_schedule(RcRegistry *r, const RcRegistryBindingReceipt *prior,
+    uint64_t scope, RcRegistryPosition position, RcRegistryBindingSchedule *out) {
+    if (!out) return RC_REGISTRY_INVALID;
+    RcRegistryBindingReceipt saved = prior ? *prior : (RcRegistryBindingReceipt){0};
+    *out = (RcRegistryBindingSchedule){0};
+    RcRegistryBindingReceipt fresh;
+    RcRegistryResult result = binding_refresh(r, prior ? &saved : NULL, scope, position, &fresh, 1);
+    if (result != RC_REGISTRY_OK) return result;
+    lock_registry(r); Record *e = record_of(r, fresh.observation.handle);
+    if (!binding_observation_current_locked(r, &fresh.observation, scope, position) || !e ||
+        e->revision != fresh.observation.topology_revision) {
+        unlock_registry(r); return RC_REGISTRY_STALE;
+    }
+    *out = (RcRegistryBindingSchedule){.receipt = fresh, .next_read = fresh.observation.next_producer,
+        .epoch = __atomic_load_n(&r->authority_epoch, __ATOMIC_RELAXED)};
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_read_commit(RcRegistry *r, const RcRegistryReadObservation *o,
+                                        const RcPreparedInput *input, RcRegistryReadVersion *out) {
+    if (out) *out = (RcRegistryReadVersion){0};
+    if (!r || !o || !input || !out || !rc_input_exact(input)) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    if (!read_observation_current_locked(r, o)) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    Record *e = &r->records[o->handle.index];
+    int reuse = e->version && e->published_revision == o->content_revision && e->content == input->content &&
+                e->representation == input->representation && e->policy == input->policy && e->payload == input->payload &&
+                e->provider_kind == input->kind;
+    uint64_t version = reuse ? e->version : identity(r);
+    if (!version) { unlock_registry(r); return RC_REGISTRY_EXHAUSTED; }
+    *out = (RcRegistryReadVersion){.id = version, .origin = *o, .input = *input};
+    if (reuse) {
+        out->origin.position = e->publication;
+        out->origin.scope = e->publication_scope;
+    } else {
+        r->stats.read_versions++;
+        // An earlier chunk may finish capture after a later chunk. Its exact version remains valid, but it cannot
+        // replace the source's newer published association. Provider ownership lives with the material/captures.
+        if (!e->version || rc_registry_position_compare(o->position, e->publication) >= 0) {
+            e->version = version; e->publication = o->position; e->publication_scope = o->scope;
+            e->published_revision = o->content_revision;
+            e->content = input->content; e->representation = input->representation;
+            e->policy = input->policy; e->payload = input->payload;
+            e->provider_kind = (uint8_t)input->kind;
+        }
+    }
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+
+static uint32_t *writer_state_count(RcRegistry *r, uint8_t state) {
+    switch (state) {
+    case WRITE_PENDING: return &r->stats.writer_pending;
+    case WRITE_SUBMITTED: return &r->stats.writer_submitted;
+    case WRITE_FOREIGN: return &r->stats.writer_foreign;
+    default: return &r->stats.writer_holds;
+    }
+}
+static uint32_t *writer_kind_count(RcRegistry *r, uint8_t kind) {
+    return kind == RC_REGISTRY_IMAGE ? &r->stats.writer_image :
+           kind == RC_REGISTRY_BUFFER ? &r->stats.writer_buffer : &r->stats.writer_unknown;
+}
+static void writer_set_state(RcRegistry *r, Writer *writer, uint8_t state) {
+    if (writer->state) --*writer_state_count(r, writer->state);
+    writer->state = state;
+    ++*writer_state_count(r, state);
+}
+static void free_writer(RcRegistry *r, uint32_t i) {
+    image_positions_clear(r, &r->writers[i]);
+    --*writer_state_count(r, r->writers[i].state);
+    --*writer_kind_count(r, r->writers[i].kind);
+    r->authority.root = erase_node(&r->authority, r->authority.root, i);
+    memset(&r->writers[i], 0, sizeof r->writers[i]);
+    r->writers[i].free_next = r->free_writer; r->free_writer = i; r->stats.writers--;
+}
+static RcRegistryResult write_begin_locked(RcRegistry *r, RcSourceRange range, RcRegistryWriterKind kind,
+                                           RcRegistryPosition position, RcRegistryWrite *out) {
+    if (!rc_range_valid(range) || kind < RC_REGISTRY_IMAGE || kind > RC_REGISTRY_UNKNOWN) {
+        poison(r); return RC_REGISTRY_INVALID;
+    }
+    if (rc_registry_position_valid(position) && rc_registry_position_compare(position, r->declared) <= 0) {
+        r->stats.late_declarations++;
+        poison(r); return RC_REGISTRY_STALE;
+    }
+    if (!r->free_writer) { r->stats.writer_refusals++; poison(r); return RC_REGISTRY_CAPACITY; }
+    uint64_t id = identity(r);
+    if (!id) return RC_REGISTRY_EXHAUSTED;
+    uint32_t i = r->free_writer; Writer *w = &r->writers[i]; r->free_writer = w->free_next;
+    *w = (Writer){.interval = {.range = range, .order = id, .priority = mixed(id)}, .id = id,
+                  .producer_order = id, .state = WRITE_PENDING, .kind = (uint8_t)kind,
+                  .kinds = (uint8_t)(1u << kind), .position = position};
+    r->authority.root = insert_node(&r->authority, r->authority.root, i);
+    r->stats.writers++; *out = (RcRegistryWrite){id, i};
+    r->stats.writer_pending++; ++*writer_kind_count(r, w->kind);
+    if (rc_registry_position_valid(position))
+        invalidate_schedule(r, range, *out, position, RC_REGISTRY_SCHEDULE_ADD);
+    else invalidate(r, range);
+    return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_write_begin(RcRegistry *r, RcSourceRange range, RcRegistryWriterKind kind,
+                                        RcRegistryWrite *out) {
+    if (out) *out = (RcRegistryWrite){0};
+    if (!r || !out) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    RcRegistryResult result = write_begin_locked(r, range, kind, (RcRegistryPosition){0}, out);
+    unlock_registry(r); return result;
+}
+RcRegistryResult rc_registry_write_begin_at(RcRegistry *r, RcSourceRange range, RcRegistryWriterKind kind,
+                                           RcRegistryPosition position, RcRegistryWrite *out) {
+    if (out) *out = (RcRegistryWrite){0};
+    if (!r || !out || !rc_registry_position_valid(position)) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    RcRegistryResult result = write_begin_locked(r, range, kind, position, out);
+    unlock_registry(r); return result;
+}
+RcRegistryResult rc_registry_write_expand(RcRegistry *r, RcRegistryWrite ticket, RcSourceRange added) {
+    if (!r || !rc_range_valid(added)) return RC_REGISTRY_INVALID;
+    lock_registry(r); Writer *w = writer_of(r, ticket);
+    if (!w || w->state != WRITE_PENDING) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    RcSourceRange old = w->interval.range;
+    if (added.backing != old.backing) { unlock_registry(r); return RC_REGISTRY_INVALID; }
+    uint64_t lo = old.offset < added.offset ? old.offset : added.offset;
+    uint64_t old_end = old.offset + old.size, added_end = added.offset + added.size;
+    uint64_t hi = old_end > added_end ? old_end : added_end;
+    if (lo != old.offset || hi != old_end) {
+        r->authority.root = erase_node(&r->authority, r->authority.root, ticket.index);
+        w->interval.range = (RcSourceRange){old.backing, lo, hi - lo};
+        w->interval.left = w->interval.right = 0;
+        r->authority.root = insert_node(&r->authority, r->authority.root, ticket.index);
+    }
+    invalidate_schedule(r, w->interval.range, ticket, w->position, RC_REGISTRY_SCHEDULE_EXPAND);
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_write_submit(RcRegistry *r, RcRegistryWrite ticket, uint64_t submission) {
+    if (!r || !submission) return RC_REGISTRY_INVALID;
+    lock_registry(r); Writer *w = writer_of(r, ticket);
+    if (!w || w->state != WRITE_PENDING) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    RcRegistryPosition last = w->position;
+    for (uint32_t i = w->image_count; i; --i)
+        if (w->image_positions[i - 1].active || w->image_positions[i - 1].unresolved) {
+            last = w->image_positions[i - 1].position; break;
+        }
+    if (rc_registry_position_valid(w->position) && (w->position.scene != submission ||
+        rc_registry_position_compare(last, r->handed) > 0)) {
+        poison(r); unlock_registry(r); return RC_REGISTRY_STALE;
+    }
+    w->submission = submission; writer_set_state(r, w, WRITE_SUBMITTED);
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_write_cancel(RcRegistry *r, RcRegistryWrite ticket) {
+    if (!r) return RC_REGISTRY_INVALID;
+    lock_registry(r); Writer *w = writer_of(r, ticket);
+    if (!w || w->state != WRITE_PENDING) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    invalidate_topology(r, w->interval.range); free_writer(r, ticket.index);
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_hold_begin(RcRegistry *r, RcSourceRange range, RcRegistryWriterKind kind,
+                                       RcRegistryWrite *out) {
+    RcRegistryResult result = rc_registry_write_begin(r, range, kind, out);
+    if (result != RC_REGISTRY_OK) return result;
+    lock_registry(r);
+    Writer *w = writer_of(r, *out);
+    // The reservation has not been handed to another owner yet. It already blocks every intervening observation.
+    if (w && w->state == WRITE_PENDING) writer_set_state(r, w, WRITE_HOLD);
+    else result = RC_REGISTRY_STALE;
+    unlock_registry(r); return result;
+}
+static void finish_writer_locked(RcRegistry *r, uint32_t index, int cpu_visible, int notify);
+RcRegistryResult rc_registry_hold_release(RcRegistry *r, RcRegistryWrite ticket, int cpu_visible) {
+    if (!r) return RC_REGISTRY_INVALID;
+    lock_registry(r); Writer *w = writer_of(r, ticket);
+    if (!w || w->state != WRITE_HOLD) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    if (!cpu_visible) w->diagnostic_flags |= RC_REGISTRY_DIAG_HOLD_RELEASE;
+    finish_writer_locked(r, ticket.index, cpu_visible, 1);
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+typedef struct {
+    uint32_t count, retained;
+    const RcRegistryVisibility *proof;
+    const Writer *merge;
+} Gather;
+static int gather_foreign(RcRegistry *r, uint32_t i, void *data) {
+    Gather *g = data; Writer *w = &r->writers[i];
+    if (w->state != WRITE_FOREIGN) return 0;
+    // Different providers or unordered effects cannot spread their uncertainty into a buffer copy's coverage.
+    // Keep those overlapping intervals independent, so a valid buffer proof can recover bytes outside an image.
+    if (g->merge && (g->merge->kinds != w->kinds || g->merge->unordered != w->unordered)) return 0;
+    const RcRegistryVisibility *p = g->proof;
+    if (p && ((w->kinds & ~p->writer_kinds) || w->producer_order > p->horizon ||
+        (p->mode == RC_REGISTRY_VISIBILITY_COMPLETED ? w->foreign_order > p->horizon :
+         w->unordered || !w->submission || w->submission > p->submission))) {
+        g->retained++;
+        return 0;
+    }
+    r->scratch[g->count++] = i;
+    return 0;
+}
+static void finish_writer_locked(RcRegistry *r, uint32_t index, int cpu_visible, int notify) {
+    Writer *w = &r->writers[index];
+    RcSourceRange range = w->interval.range;
+    if (notify) invalidate(r, range);
+    if (cpu_visible) free_writer(r, index);
+    else {
+        if (w->state == WRITE_SUBMITTED) w->diagnostic_flags |= RC_REGISTRY_DIAG_COMPLETED;
+        diagnose(r, (RcRegistryDiagnosticReason)(RC_REGISTRY_DIAG_FOREIGN_IMAGE + w->kind), index,
+            range, (RcRegistryPosition){0}, (RcRegistryImageBinding){0}, NULL, 0);
+        image_positions_clear(r, w); w->image = 0;
+        w->foreign_order = identity(r);
+        if (!w->foreign_order) w->foreign_order = UINT64_MAX;
+        w->unordered = !w->submission;
+        // Remove before changing bounds. Adjacent foreign spans have identical unknown CPU authority, so their
+        // union is exact too. Pending and held producers retain independent identities and cancellation rights.
+        r->authority.root = erase_node(&r->authority, r->authority.root, index);
+        for (;;) {
+            Gather g = {.merge = w};
+            RcSourceRange touching = range;
+            if (touching.offset) touching.offset--, touching.size++;
+            if (range.offset + range.size < UINT64_MAX) touching.size++;
+            overlaps(r, &r->authority, r->authority.root, touching, gather_foreign, &g);
+            if (!g.count) break;
+            for (uint32_t j = 0; j < g.count; j++) {
+                uint32_t i = r->scratch[j]; Writer *other = &r->writers[i];
+                RcSourceRange prior = other->interval.range;
+                uint64_t end = range.offset + range.size, prior_end = prior.offset + prior.size;
+                if (prior.offset < range.offset) range.offset = prior.offset;
+                if (prior_end > end) end = prior_end;
+                range.size = end - range.offset;
+                if (other->producer_order > w->producer_order) w->producer_order = other->producer_order;
+                if (other->foreign_order > w->foreign_order) w->foreign_order = other->foreign_order;
+                if (other->submission > w->submission) w->submission = other->submission;
+                w->unordered |= other->unordered;
+                w->kinds |= other->kinds;
+                w->diagnostic_flags |= other->diagnostic_flags;
+                if (w->kind != other->kind) {
+                    --*writer_kind_count(r, w->kind);
+                    w->kind = RC_REGISTRY_UNKNOWN;
+                    ++*writer_kind_count(r, w->kind);
+                }
+                free_writer(r, i);
+            }
+        }
+        writer_set_state(r, w, WRITE_FOREIGN);
+        w->interval.range = range; w->interval.left = w->interval.right = 0;
+        r->authority.root = insert_node(&r->authority, r->authority.root, index);
+    }
+}
+RcRegistryResult rc_registry_write_complete(RcRegistry *r, RcRegistryWrite ticket, int cpu_visible) {
+    if (!r) return RC_REGISTRY_INVALID;
+    lock_registry(r); Writer *w = writer_of(r, ticket);
+    if (!w || w->state != WRITE_SUBMITTED) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    finish_writer_locked(r, ticket.index, cpu_visible, 1);
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+static int range_contains(RcSourceRange outer, RcSourceRange inner) {
+    return rc_range_valid(inner) && inner.backing == outer.backing && inner.offset >= outer.offset &&
+        inner.size <= outer.size && inner.offset - outer.offset <= outer.size - inner.size;
+}
+static RcRegistryResult complete_effects(RcRegistry *r, RcRegistryWrite ticket,
+    const RcSourceRange *written, uint32_t written_count, const RcSourceRange *ranges, uint32_t count, int precise) {
+    if (!r || (count && !ranges) || (written_count && !written)) return RC_REGISTRY_INVALID;
+    lock_registry(r); Writer *w = writer_of(r, ticket);
+    if (!w || w->state != WRITE_SUBMITTED) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    Writer original = *w;
+    // Completion partitions retain authority provenance, never live declaration schedules or image ownership.
+    original.image_positions = NULL; original.image_count = original.image_capacity = original.image_dirty = 0;
+    original.image_incomplete = 0; original.image = 0;
+    RcSourceRange whole = original.interval.range;
+    for (uint32_t j = 0; j < written_count; j++) {
+        if (!range_contains(whole, written[j])) { unlock_registry(r); return RC_REGISTRY_INVALID; }
+    }
+    for (uint32_t j = 0; j < count; j++) {
+        RcSourceRange part = ranges[j];
+        if (!range_contains(whole, part)) {
+            unlock_registry(r); return RC_REGISTRY_INVALID;
+        }
+        if (precise) {
+            uint32_t k = 0;
+            while (k < written_count && !range_contains(written[k], part)) k++;
+            if (k == written_count) { unlock_registry(r); return RC_REGISTRY_INVALID; }
+        }
+    }
+    // Reserve pessimistically before changing anything. Coalescence may free more slots, but refusal cannot leave
+    // the broad obligation partially replaced or require observers to infer whether a completion lost coverage.
+    if (count > r->capacity.writers - r->stats.writers + 1) {
+        r->stats.completion_range_refusals++;
+        unlock_registry(r); return RC_REGISTRY_CAPACITY;
+    }
+    if ((uint64_t)count * 2 > UINT64_MAX - r->clock) {
+        poison(r); unlock_registry(r); return RC_REGISTRY_EXHAUSTED;
+    }
+    if (precise) invalidate_topology(r, whole);
+    else invalidate(r, whole);
+    if (precise) for (uint32_t j = 0; j < written_count; j++) invalidate(r, written[j]);
+    free_writer(r, ticket.index);
+    for (uint32_t j = 0; j < count; j++) {
+        uint32_t i = r->free_writer; uint64_t id = identity(r);
+        r->free_writer = r->writers[i].free_next;
+        r->writers[i] = original;
+        r->writers[i].id = id;
+        r->writers[i].interval = (Interval){.range = ranges[j], .order = id, .priority = mixed(id)};
+        r->writers[i].free_next = 0;
+        r->stats.writers++; ++*writer_state_count(r, original.state); ++*writer_kind_count(r, original.kind);
+        r->authority.root = insert_node(&r->authority, r->authority.root, i);
+        // The whole reservation's authorization and all actual content changes were invalidated above.
+        finish_writer_locked(r, i, 0, 0);
+    }
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_write_complete_ranges(RcRegistry *r, RcRegistryWrite ticket,
+                                                  const RcSourceRange *ranges, uint32_t count) {
+    return complete_effects(r, ticket, NULL, 0, ranges, count, 0);
+}
+RcRegistryResult rc_registry_write_complete_effects(RcRegistry *r, RcRegistryWrite ticket,
+    const RcSourceRange *written, uint32_t written_count, const RcSourceRange *uncertain, uint32_t uncertain_count) {
+    return complete_effects(r, ticket, written, written_count, uncertain, uncertain_count, 1);
+}
+RcRegistryResult rc_registry_write_abandon(RcRegistry *r, RcRegistryWrite ticket, int may_have_executed) {
+    if (!r) return RC_REGISTRY_INVALID;
+    lock_registry(r); Writer *w = writer_of(r, ticket);
+    if (!w || (w->state != WRITE_PENDING && (!may_have_executed || w->state != WRITE_SUBMITTED))) {
+        unlock_registry(r); return RC_REGISTRY_STALE;
+    }
+    // The caller already drained possible execution. Keep the exclusion continuously present when its exact
+    // effects are unknown; no spare writer slot, invented submission value or temporarily uncovered range.
+    if (!may_have_executed) {
+        invalidate_topology(r, w->interval.range);
+        free_writer(r, ticket.index);
+    } else {
+        w->diagnostic_flags |= RC_REGISTRY_DIAG_ABANDONED;
+        w->submission = 0;
+        finish_writer_locked(r, ticket.index, 0, 1);
+    }
+    unlock_registry(r); return RC_REGISTRY_OK;
+}
+static RcRegistryResult reconcile_locked(RcRegistry *r, RcSourceRange range, const RcRegistryVisibility *proof) {
+    Gather g = {.proof = proof};
+    overlaps(r, &r->authority, r->authority.root, range, gather_foreign, &g);
+    if (proof) r->stats.visibility_retained += g.retained;
+    uint32_t splits = 0, removed = 0;
+    uint64_t end = range.offset + range.size;
+    for (uint32_t j = 0; j < g.count; j++) {
+        RcSourceRange old = r->writers[r->scratch[j]].interval.range;
+        uint64_t old_end = old.offset + old.size;
+        if (old.offset < range.offset && old_end > end) splits++;
+        else if (range.offset <= old.offset && end >= old_end) removed++;
+    }
+    if (splits > r->capacity.writers - r->stats.writers + removed) {
+        r->stats.reconcile_capacity++;
+        return RC_REGISTRY_CAPACITY;
+    }
+    if (UINT64_MAX - r->clock < splits) { poison(r); return RC_REGISTRY_EXHAUSTED; }
+    // Release completely covered entries first, and erase their scratch indices before split allocation reuses them.
+    for (uint32_t j = 0; j < g.count; j++) {
+        uint32_t i = r->scratch[j]; RcSourceRange old = r->writers[i].interval.range;
+        if (range.offset <= old.offset && end >= old.offset + old.size) {
+            free_writer(r, i); r->scratch[j] = 0;
+        }
+    }
+    for (uint32_t j = 0; j < g.count; j++) {
+        uint32_t i = r->scratch[j];
+        if (!i) continue;
+        Writer *w = &r->writers[i]; RcSourceRange old = w->interval.range;
+        uint64_t old_end = old.offset + old.size;
+        r->authority.root = erase_node(&r->authority, r->authority.root, i);
+        if (old.offset < range.offset && old_end > end) {
+            uint32_t right = r->free_writer; uint64_t id = identity(r);
+            r->free_writer = r->writers[right].free_next;
+            r->writers[right] = (Writer){.interval = {.range = {old.backing, end, old_end - end},
+                .order = id, .priority = mixed(id)}, .id = id, .submission = w->submission,
+                .producer_order = w->producer_order, .foreign_order = w->foreign_order,
+                .state = WRITE_FOREIGN, .kind = w->kind, .unordered = w->unordered, .kinds = w->kinds,
+                .diagnostic_flags = w->diagnostic_flags};
+            r->stats.writers++;
+            r->stats.writer_foreign++; ++*writer_kind_count(r, w->kind);
+            r->authority.root = insert_node(&r->authority, r->authority.root, right);
+            w->interval.range.size = range.offset - old.offset;
+        } else if (old.offset < range.offset) w->interval.range.size = range.offset - old.offset;
+        else w->interval.range = (RcSourceRange){old.backing, end, old_end - end};
+        w->interval.left = w->interval.right = 0;
+        r->authority.root = insert_node(&r->authority, r->authority.root, i);
+    }
+    if (g.count) invalidate(r, range);
+    if (proof) r->stats.visibility_removed += g.count;
+    return RC_REGISTRY_OK;
+}
+RcRegistryResult rc_registry_reconcile_cpu(RcRegistry *r, RcSourceRange range) {
+    if (!r || !rc_range_valid(range)) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    if (overlaps(r, &r->authority, r->authority.root, range, pending_writer, NULL)) {
+        r->stats.reconcile_busy++;
+        unlock_registry(r); return RC_REGISTRY_BUSY;
+    }
+    RcRegistryResult result = reconcile_locked(r, range, NULL);
+    unlock_registry(r); return result;
+}
+RcRegistryResult rc_registry_visibility_begin(RcRegistry *r, RcRegistryVisibilityMode mode,
+                                             RcRegistryVisibility *proof) {
+    if (proof) *proof = (RcRegistryVisibility){0};
+    if (!r || !proof || (mode != RC_REGISTRY_VISIBILITY_ORDERED && mode != RC_REGISTRY_VISIBILITY_COMPLETED))
+        return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    uint64_t horizon = identity(r);
+    if (horizon) {
+        *proof = (RcRegistryVisibility){.horizon = horizon, .mode = mode,
+                                       .writer_kinds = 1u << RC_REGISTRY_BUFFER};
+        r->stats.visibility_proofs++;
+    }
+    unlock_registry(r); return horizon ? RC_REGISTRY_OK : RC_REGISTRY_EXHAUSTED;
+}
+RcRegistryResult rc_registry_visibility_apply(RcRegistry *r, const RcRegistryVisibility *proof,
+                                             RcSourceRange range) {
+    if (!r || !proof || !proof->horizon || !proof->writer_kinds ||
+        (proof->writer_kinds & ~((1u << (RC_REGISTRY_UNKNOWN + 1)) - 1)) || !rc_range_valid(range) ||
+        (proof->mode != RC_REGISTRY_VISIBILITY_COMPLETED &&
+         (proof->mode != RC_REGISTRY_VISIBILITY_ORDERED || !proof->submission))) return RC_REGISTRY_INVALID;
+    lock_registry(r);
+    if (proof->horizon > r->clock) { unlock_registry(r); return RC_REGISTRY_STALE; }
+    RcRegistryResult result = reconcile_locked(r, range, proof);
+    if (result == RC_REGISTRY_OK) r->stats.visibility_applied++;
+    unlock_registry(r); return result;
+}
+void rc_registry_fail_closed(RcRegistry *r) {
+    if (!r) return;
+    lock_registry(r); poison(r); unlock_registry(r);
+}
+
+uint64_t rc_registry_authority_epoch(RcRegistry *r) {
+    return r ? __atomic_load_n(&r->authority_epoch, __ATOMIC_ACQUIRE) : 0;
+}
+uint64_t rc_registry_ordered_epoch(RcRegistry *r) {
+    return r ? __atomic_load_n(&r->ordered_epoch, __ATOMIC_ACQUIRE) : 0;
+}
+
+uint32_t rc_registry_changes(RcRegistry *r, uint64_t *cursor, RcRegistryChange *out, uint32_t capacity, int *overflow) {
+    if (overflow) *overflow = 0;
+    if (!r || !cursor || !out || !capacity || !overflow) return 0;
+    lock_registry(r);
+    uint64_t oldest = r->change_sequence > r->capacity.records ? r->change_sequence - r->capacity.records : 0;
+    if (*cursor < oldest || *cursor > r->change_sequence) {
+        *overflow = 1;
+        *cursor = oldest;
+    }
+    uint32_t n = 0;
+    while (n < capacity && *cursor < r->change_sequence)
+        out[n++] = r->changes[(*cursor)++ % r->capacity.records];
+    unlock_registry(r);
+    return n;
+}
+uint64_t rc_registry_change_position(RcRegistry *r) {
+    if (!r) return 0;
+    lock_registry(r);
+    uint64_t position = r->change_sequence;
+    unlock_registry(r);
+    return position;
+}
+uint32_t rc_registry_schedule_changes(RcRegistry *r, uint64_t *cursor, RcRegistryScheduleChange *out,
+                                      uint32_t capacity, int *overflow) {
+    if (overflow) *overflow = 0;
+    if (!r || !cursor || !out || !capacity || !overflow) return 0;
+    lock_registry(r);
+    uint64_t oldest = r->schedule_sequence > r->capacity.records ? r->schedule_sequence - r->capacity.records : 0;
+    if (*cursor < oldest || *cursor > r->schedule_sequence) { *overflow = 1; *cursor = oldest; }
+    if (r->stats.fail_closed) *overflow = 1;
+    uint32_t n = 0;
+    while (n < capacity && *cursor < r->schedule_sequence)
+        out[n++] = r->schedule_changes[(*cursor)++ % r->capacity.records];
+    unlock_registry(r); return n;
+}
+uint64_t rc_registry_schedule_change_position(RcRegistry *r) {
+    if (!r) return 0;
+    lock_registry(r); uint64_t position = r->schedule_sequence;
+    unlock_registry(r); return position;
+}
+uint32_t rc_registry_collect(RcRegistry *r, uint32_t budget) {
+    if (!r) return 0;
+    lock_registry(r); uint32_t result = collect_locked(r, budget); unlock_registry(r); return result;
+}
+RcRegistryStats rc_registry_stats(RcRegistry *r) {
+    if (!r) return (RcRegistryStats){.fail_closed = 1};
+    lock_registry(r); RcRegistryStats result = r->stats; unlock_registry(r); return result;
+}
+void rc_registry_diagnostics(RcRegistry *r, RcRegistryDiagnostics *out) {
+    if (!out) return;
+    if (!r) { *out = (RcRegistryDiagnostics){0}; return; }
+    lock_registry(r); *out = r->diagnostics; unlock_registry(r);
+}
+const char *rc_registry_diagnostic_name(RcRegistryDiagnosticReason reason) {
+    static const char *const names[] = {
+        "source_pending_image", "source_pending_buffer", "source_pending_unknown",
+        "source_submitted_image", "source_submitted_buffer", "source_submitted_unknown",
+        "source_foreign_image", "source_foreign_buffer", "source_foreign_unknown",
+        "source_held_image", "source_held_buffer", "source_held_unknown", "typed_begin", "typed_ready",
+        "hold_missing", "hold_state", "hold_kind", "hold_forgotten", "hold_unbound", "hold_image", "hold_range",
+        "other_hold", "image_foreign", "image_incomplete", "image_schedule", "image_prefix", "image_identity",
+        "image_edge", "generic_image", "foreign_image", "foreign_buffer", "foreign_unknown", "missing_image"
+    };
+    _Static_assert(sizeof names / sizeof names[0] == RC_REGISTRY_DIAG_COUNT, "diagnostic names");
+    return reason < RC_REGISTRY_DIAG_COUNT ? names[reason] : "invalid";
+}
+void rc_registry_diagnose_missing_image(RcRegistry *r, RcRegistryWrite ticket,
+                                      RcRegistryPosition position, uint32_t prepared_actuals) {
+    if (!r) return;
+    lock_registry(r); Writer *w = writer_of(r, ticket);
+    if (w) {
+        w->diagnostic_flags |= RC_REGISTRY_DIAG_SYNTHETIC;
+        diagnose(r, RC_REGISTRY_DIAG_MISSING_IMAGE, ticket.index, w->interval.range, position,
+            (RcRegistryImageBinding){0}, NULL, prepared_actuals);
+    }
+    unlock_registry(r);
+}

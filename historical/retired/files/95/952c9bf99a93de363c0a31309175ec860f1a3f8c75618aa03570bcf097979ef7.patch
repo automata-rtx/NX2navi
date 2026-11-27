@@ -1,0 +1,46 @@
+diff --git a/tests/resource_core_native_image_check.c b/tests/resource_core_native_image_check.c
+--- a/tests/resource_core_native_image_check.c
++++ b/tests/resource_core_native_image_check.c
+@@ -742,7 +742,8 @@ static void mixed_snapshot_does_not_use_raw_padding_under_bound_image(void) {
+     const RcInterval place = interval(9, 0, 64, 0x1000, 17);
+     const RcInterval demand = interval(9, 32, 16, 0x2040, 18);
+     const RcSourceRange meaningful = {9, 0, 32};
+-    const RcRegistryBufferSpan baseline = {demand, {20, 2, 512}};
++    // A fixed physical pool publishes its allocation once and has no mirror generation.
++    const RcRegistryBufferSpan baseline = {demand, {20, 0, 512}};
+     const RcRegistryImageWriteExtent image = hold(r, 100, place);
+     RcRegistryWrite clear = declare_image(r, place, at(3)), typed;
+     OK(rc_registry_write_begin_at(r, demand.range, RC_REGISTRY_BUFFER, at(5), &typed));
+@@ -758,13 +759,30 @@ static void mixed_snapshot_does_not_use_raw_padding_under_bound_image(void) {
+         RC_REGISTRY_BLOCKED && !count && failure.blocker.id == image.hold.id);
+     OK(rc_registry_native_image_snapshot_mixed(r, &demand, 1, &baseline, 1, at(6), &fragment, 1, &count, &failure));
+     assert(count == 1 && !fragment.fragment.binding.image && fragment.baseline == 0 &&
+-           fragment.fragment.output.ordinal == 5 && fragment.native_buffer.offset == 512);
++           fragment.fragment.output.ordinal == 5 && fragment.native_buffer.allocation == 20 &&
++           fragment.native_buffer.incarnation == 0 && fragment.native_buffer.offset == 512);
+     OK(rc_registry_handoff_through(r, at(7)));
+     OK(rc_registry_write_submit(r, typed, 1));
+     OK(rc_registry_write_complete(r, typed, 0));
+     OK(rc_registry_write_cancel(r, clear));
+     OK(rc_registry_native_image_snapshot_mixed(r, &demand, 1, &baseline, 1, at(8), &fragment, 1, &count, &failure));
+     assert(count == 1 && fragment.fragment.output.ordinal == 5 && fragment.native_buffer.offset == 512);
++    // Reusing an address does not make an issued old fixed-pool writer visible on its replacement.
++    RcRegistryBufferSpan replaced = baseline;
++    replaced.native.allocation++;
++    assert(rc_registry_native_image_snapshot_mixed(r, &demand, 1, &replaced, 1, at(8), &fragment, 1, &count, &failure) ==
++        RC_REGISTRY_BLOCKED && !count && failure.blocker.id == typed.id);
++    replaced = baseline;
++    replaced.native.incarnation++;
++    assert(rc_registry_native_image_snapshot_mixed(r, &demand, 1, &replaced, 1, at(8), &fragment, 1, &count, &failure) ==
++        RC_REGISTRY_BLOCKED && !count && failure.blocker.id == typed.id);
++    replaced = baseline;
++    replaced.interval.mapping++;
++    assert(rc_registry_native_image_snapshot_mixed(r, &demand, 1, &replaced, 1, at(8), &fragment, 1, &count, &failure) ==
++        RC_REGISTRY_BLOCKED && !count);
++    replaced = baseline;
++    replaced.native.allocation = 0;
++    assert(rc_registry_native_image_snapshot_mixed(r, &demand, 1, &replaced, 1, at(8), &fragment, 1, &count, &failure) ==
++        RC_REGISTRY_INVALID && !count);
+     rc_registry_destroy(r);
+ }
+ 

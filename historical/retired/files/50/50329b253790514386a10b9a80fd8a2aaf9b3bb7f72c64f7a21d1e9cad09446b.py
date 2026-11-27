@@ -1,0 +1,361 @@
+"""Exercise actual ordered command ownership, sharing, cancellation and completion without Vulkan."""
+from pathlib import Path
+import os, subprocess, tempfile
+ROOT=Path(__file__).resolve().parents[1]
+CC=Path(os.environ['CC'])
+source=(ROOT/'runtime/resource_command_effects.c').read_text()
+source='\n'.join(line for line in source.splitlines() if not line.startswith('#include'))
+image=(ROOT/'runtime/resource_image_write.c').read_text()
+image='\n'.join(line for line in image.splitlines() if not line.startswith('#include'))
+prefix=r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "resource_command_effects.h"
+#include "resource_image_write.h"
+typedef struct {
+    RcInterval *intervals;
+    RcRegistryWrite *tickets;
+    RcRegistryWrite guard;
+    uint32_t count;
+} ResourceHostWrite;
+static ResourceHostWrite resource_host_write_prepare(RcInterval *i,uint32_t n,RcRegistryWriterKind kind,int declared) {
+    (void)kind;(void)declared;return (ResourceHostWrite){.intervals=i,.count=n};
+}
+static void resource_host_write_dispose(ResourceHostWrite *w,uint64_t fence,int emitted,int visible) {
+    (void)fence;(void)emitted;(void)visible;free(w->intervals);*w=(ResourceHostWrite){0};
+}
+static RcRegistry *registry;
+#define rc_registry_runtime() registry
+typedef int PlatMutex;
+#define PLAT_MUTEX_INIT 0
+static void plat_mutex_lock(PlatMutex *p){assert(!*p);*p=1;}
+static void plat_mutex_unlock(PlatMutex *p){assert(*p);*p=0;}
+static void rt_log(const char *s,...){(void)s;}
+static void rt_fatal(const char *s){fputs(s,stderr);abort();}
+static int nvn_gpu_only(uint64_t a){return a>=UINT64_C(0xf000000000000000);}
+static struct {uint64_t fence;void(*done)(void*);void(*cancel)(void*,int);void *arg;} q[16];
+static unsigned nq;
+static void vk_completion_add_owned(uint64_t f,void(*done)(void*),void(*cancel)(void*,int),void *arg){
+ assert(nq<16);q[nq++]=(typeof(q[0])){f,done,cancel,arg};
+}
+'''
+draw=(ROOT/'runtime/vk_exec_draw.c').read_text()
+start=draw.index('    uint32_t write_class=gfx_shader_guest_writes(shader);')
+end=draw.index('    if(write_class || queried_img)',start)
+fallback=draw[draw.index('compatibility:\n',end):draw.index('\n}',draw.index('compatibility:\n',end))]
+semantic=r'''
+#include "resource_core_effects.h"
+typedef struct {unsigned flags,cbuf_slot;} GfxShaderRes;
+typedef struct {uint32_t classification;GfxShaderRes reflection;} GfxShader;
+typedef struct {ResourceCommandEffects *commands;unsigned image_count;const GfxShader *shader[8];int gpa_unknown;} EffectDeclaration;
+#define GFX_RES_IMG 0
+#define GFX_RES_SSBO 1
+#define VK_GPA_CB_SLOT 0x40
+static struct {unsigned readonly_stages,opaque_stages;} effect_stats;
+static uint32_t gfx_shader_guest_writes(const GfxShader *s){return s->classification;}
+static int gfx_shader_write_inventory_complete(const GfxShader *s){return !s->classification;}
+static void semantic_stage(EffectDeclaration *d,const GfxShader *shader){
+ unsigned first_image=0;int st=0;
+'''+draw[start:end]+'''if(!write_class){effect_stats.readonly_stages++;return;}
+'''+fallback+"}\n"
+
+tests=r'''
+static RcRegistryHandle source(uint64_t a){RcRegistryHandle h;assert(rc_registry_source(registry,a,(RcSourceRange){1,a,8},&h)==RC_REGISTRY_OK);return h;}
+static int visible(RcRegistryHandle h){RcRegistryObservation o;return rc_registry_observe(registry,h,1,&o)==RC_REGISTRY_OK;}
+static ResourceCommandEffects *command(uint64_t scene,uint64_t ordinal){
+ assert(rc_registry_declare_through(registry,(RcRegistryPosition){scene,ordinal-1})==RC_REGISTRY_OK);
+ return resource_effects_create((RcRegistryPosition){scene,ordinal});
+}
+static void seal(uint64_t scene,uint64_t ordinal){assert(rc_registry_declare_through(registry,(RcRegistryPosition){scene,ordinal})==RC_REGISTRY_OK);}
+static void handoff(uint64_t scene,uint64_t ordinal){assert(rc_registry_handoff_through(registry,(RcRegistryPosition){scene,ordinal})==RC_REGISTRY_OK);}
+static void normalized(void){
+ const RcInterval descriptors[]={{0x8000,71,{30,10,64}},{0x8040,72,{31,10,64}}};
+ const RcInterval actuals[]={{0x8010,71,{30,26,12}},{0x8050,72,{31,26,12}}};
+ registry=rc_registry_create((RcRegistryConfig){16,1,4});assert(registry);
+ ResourceCommandEffects *e=command(1,3);
+ assert(resource_effects_add_intervals(e,actuals,2,descriptors,2,RC_REGISTRY_BUFFER)==RC_REGISTRY_CAPACITY);
+ assert(!rc_registry_stats(registry).writers && resource_effects_read_allowed_range(e,actuals[0].range));
+ resource_effects_release(e);rc_registry_destroy(registry);
+
+ registry=rc_registry_create((RcRegistryConfig){16,8,4});assert(registry);
+ RcRegistryHandle first,second,unwritten;
+ assert(rc_registry_source(registry,1,actuals[0].range,&first)==RC_REGISTRY_OK);
+ assert(rc_registry_source(registry,2,actuals[1].range,&second)==RC_REGISTRY_OK);
+ assert(rc_registry_source(registry,3,(RcSourceRange){31,40,8},&unwritten)==RC_REGISTRY_OK);
+ RcRegistryObservation prior;
+ assert(rc_registry_observe(registry,unwritten,1,&prior)==RC_REGISTRY_OK);
+ e=command(1,3);
+ assert(resource_effects_add_intervals(e,actuals,2,descriptors,2,RC_REGISTRY_BUFFER)==RC_REGISTRY_OK);seal(1,3);
+ assert(!resource_effects_read_allowed_range(e,actuals[0].range));
+ assert(resource_effects_read_allowed_range(e,(RcSourceRange){32,26,12}));
+ assert(resource_effects_read_allowed(e,0x8010,12)); // Compatibility observers use their separate producer path.
+ ResourceCommandEffects *old=resource_effects_enter(e);
+ RcInterval replaced[]={actuals[0],actuals[1]};replaced[1].mapping++;
+ assert(!resource_effects_buffer_prepare_intervals(replaced,2,1));
+ resource_effects_buffers_commit();resource_effects_leave(old);
+ resource_effects_release(e);
+ assert(!nq && !rc_registry_stats(registry).writers && visible(first) && visible(second));
+
+ e=command(2,3);
+ assert(resource_effects_add_intervals(e,actuals,2,descriptors,2,RC_REGISTRY_BUFFER)==RC_REGISTRY_OK);seal(2,3);
+ old=resource_effects_enter(e);
+ assert(resource_effects_buffer_prepare_intervals(actuals,2,1));
+ assert(resource_effects_buffer_prepare_intervals(actuals+1,1,0));
+ resource_effects_buffers_commit();resource_effects_emitted();resource_effects_leave(old);
+ resource_effects_release(e);handoff(2,3);
+ assert(nq==1 && !visible(first) && !visible(second));q[0].done(q[0].arg);nq=0;
+ assert(visible(first) && !visible(second) && rc_registry_content_current(registry,&prior));
+ assert(rc_registry_reconcile_cpu(registry,actuals[1].range)==RC_REGISTRY_OK);
+
+ e=command(3,3);
+ assert(resource_effects_add_intervals(e,actuals,2,descriptors,2,RC_REGISTRY_IMAGE)==RC_REGISTRY_OK);seal(3,3);
+ old=resource_effects_enter(e);
+ assert(resource_effects_image_prepare_intervals(133,actuals,2));
+ resource_effects_image_written_interval(133,actuals[0]);
+ resource_effects_image_written_interval(133,actuals[1]);
+ resource_effects_emitted();resource_effects_leave(old);
+ resource_effects_release(e);handoff(3,3);
+ assert(nq==1);q[0].cancel(q[0].arg,1);nq=0;
+ assert(!visible(first) && !visible(second) && visible(unwritten));
+ unsigned foreign=rc_registry_stats(registry).writer_foreign;
+ e=command(4,3);assert(resource_effects_opaque_intervals(e,NULL)==RC_REGISTRY_OK);seal(4,3);
+ assert(!resource_effects_read_allowed_range(e,actuals[0].range) && resource_effects_read_allowed(e,0x8010,12));
+ resource_effects_release(e);assert(!nq && rc_registry_stats(registry).writer_foreign==foreign);
+ e=command(5,3);assert(resource_effects_opaque_intervals(e,NULL)==RC_REGISTRY_OK);seal(5,3);
+ old=resource_effects_enter(e);resource_effects_emitted();
+ RcSourceRange exact={35,0,16};
+ assert(resource_effects_resolve_opaque_intervals(&exact,1,&exact,1)==RC_REGISTRY_OK);
+ resource_effects_leave(old);resource_effects_release(e);handoff(5,3);
+ assert(nq==1);q[0].done(q[0].arg);nq=0;
+ assert(rc_registry_stats(registry).writer_foreign==++foreign && !rc_registry_unresolved_guard(registry).id);
+ for (uint64_t scene=6;scene<12;scene++) {
+  e=command(scene,3);assert(resource_effects_opaque_intervals(e,NULL)==RC_REGISTRY_OK);seal(scene,3);
+  resource_effects_recorded(e,1);resource_effects_release(e);handoff(scene,3);
+  assert(nq==1);q[0].done(q[0].arg);nq=0;
+  assert(rc_registry_stats(registry).writer_foreign==foreign+1 && rc_registry_unresolved_guard(registry).id);
+ }
+ rc_registry_destroy(registry);
+}
+int main(void){
+ registry=rc_registry_create((RcRegistryConfig){64,64,8});assert(registry);
+ RcRegistryHandle image=source(0x1000),buffer=source(0x2010),gap=source(0x2040);
+ ResourceCommandEffects *a=command(1,3);
+ resource_effects_add(a,(RcSourceRange){1,0x1000,128},(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE);seal(1,3);
+ ResourceCommandEffects *b=command(1,5);
+ resource_effects_add(b,(RcSourceRange){1,0x1000,128},(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE);seal(1,5);
+ assert(rc_registry_stats(registry).writers==1 && !visible(image));
+ resource_effects_release(a);assert(!visible(image)); // canceled earlier declaration cannot cancel later owner.
+ ResourceCommandEffects *old=resource_effects_enter(b);
+ assert(resource_effects_image_prepare(7,0x1000,128));resource_effects_image_written(7,0x1000);
+ resource_effects_leave(old);resource_effects_release(b);assert(nq==1);
+ handoff(1,5);q[0].done(q[0].arg);nq=0;assert(!visible(image));
+ assert(rc_registry_reconcile_cpu(registry,(RcSourceRange){1,0x1000,128})==RC_REGISTRY_OK);
+ a=command(2,3);resource_effects_add(a,(RcSourceRange){1,0x1000,128},(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE);seal(2,3);
+ old=resource_effects_enter(a);RcRegistryWrite hold={0};
+ {RESOURCE_IMAGE_SCOPE(scope,2);resource_image_prepare(7,0x1000,128);
+  {RESOURCE_IMAGE_SCOPE(nested,2);resource_image_written(7,0x1000);} // nested helper has no matching own preparation.
+  assert(a->claims->actual && !a->claims->actual->recorded);
+  assert(rc_registry_hold_begin(registry,(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE,&hold)==RC_REGISTRY_OK);
+  assert(rc_registry_image_hold_bind(registry,hold,7)==RC_REGISTRY_OK);
+  resource_image_written(7,0x1000);resource_image_owned(7,0x1000,hold);}
+ resource_effects_leave(old);resource_effects_release(a);assert(!nq && !visible(image));
+ assert(rc_registry_stats(registry).writers==1); // persistent hold, not one pending ticket per draw.
+ assert(rc_registry_hold_release(registry,hold,1)==RC_REGISTRY_OK);assert(visible(image));
+ a=command(3,3);resource_effects_add(a,(RcSourceRange){1,0x2010,16},(RcSourceRange){1,0x2000,128},RC_REGISTRY_BUFFER);seal(3,3);
+ assert(!visible(buffer)&&visible(gap));old=resource_effects_enter(a);
+ assert(resource_effects_buffer_prepare(0x2000,128,1));resource_effects_buffers_commit();resource_effects_leave(old);
+ resource_effects_release(a);handoff(3,3);assert(nq==1);q[0].done(q[0].arg);nq=0;
+ assert(visible(buffer)&&visible(gap));
+ a=command(4,3);resource_effects_add(a,(RcSourceRange){1,0x2010,16},(RcSourceRange){1,0x2000,128},RC_REGISTRY_BUFFER);seal(4,3);
+ old=resource_effects_enter(a);assert(resource_effects_buffer_prepare(0x2000,128,0));resource_effects_leave(old);
+ resource_effects_release(a);assert(!nq && visible(buffer)); // preparation alone is not a recorded write.
+ a=command(5,3);resource_effects_add(a,(RcSourceRange){1,0x2010,16},(RcSourceRange){1,0x2000,128},RC_REGISTRY_BUFFER);seal(5,3);
+ old=resource_effects_enter(a);resource_effects_buffer_prepare(0x2000,128,0);resource_effects_buffers_commit();resource_effects_leave(old);
+ resource_effects_release(a);assert(nq==1);q[0].cancel(q[0].arg,1);nq=0;assert(!visible(buffer));
+ assert(rc_registry_reconcile_cpu(registry,(RcSourceRange){1,0,UINT64_MAX})==RC_REGISTRY_OK);
+ assert(!rc_registry_stats(registry).writers && !shared_images);
+ // Loaded semantics report a write, while carried reflection is empty/readonly. Production consumer selects
+ // unknown authority; only an actual emitted command may retain it beyond cancellation.
+ GfxShader missing={.classification=RC_EFFECT_WRITES_BUFFER,.reflection={0}};
+ a=command(6,3);EffectDeclaration declaration={.commands=a};semantic_stage(&declaration,&missing);seal(6,3);
+ assert(!visible(buffer)&&effect_stats.opaque_stages==1);
+ resource_effects_release(a);assert(!nq&&visible(buffer));
+ a=command(7,3);declaration.commands=a;semantic_stage(&declaration,&missing);seal(7,3);
+ old=resource_effects_enter(a);resource_effects_opaque_commit();resource_effects_leave(old);
+ resource_effects_release(a);handoff(7,3);assert(nq==1);q[0].done(q[0].arg);nq=0;
+ assert(!visible(buffer)&&rc_registry_stats(registry).writer_foreign==1);
+ assert(rc_registry_reconcile_cpu(registry,(RcSourceRange){1,0,UINT64_MAX})==RC_REGISTRY_OK);
+ missing.classification=0;a=command(8,3);declaration.commands=a;semantic_stage(&declaration,&missing);seal(8,3);
+ assert(visible(buffer)&&effect_stats.readonly_stages==1);resource_effects_release(a);assert(!nq);
+ // A 43-byte GPU descriptor may have a 48-byte robust2 write envelope. Its empty marker must never erase
+ // the five-byte tail of the actual claim. Check both the previous marker shape and the aligned owner shape.
+ RcRegistryHandle tail=source(0x402b),outside=source(0x4030);
+ for(unsigned pass=0;pass<4;pass++){
+  uint64_t scene=9+pass;a=command(scene,3);
+  resource_effects_empty(a,(RcSourceRange){1,0x4000,pass?48:43});
+  resource_effects_add(a,(RcSourceRange){1,0x4000,48},(RcSourceRange){1,0x4000,48},RC_REGISTRY_BUFFER);seal(scene,3);
+  assert(!visible(tail)&&visible(outside));old=resource_effects_enter(a);
+  assert(resource_effects_buffer_prepare(0x4000,48,pass==2));
+  if(pass!=1)resource_effects_buffers_commit();
+  resource_effects_leave(old);resource_effects_release(a);
+  if(pass==1)assert(!nq&&visible(tail)); // a prepared-but-canceled command releases the whole envelope.
+  else{
+   assert(nq==1);handoff(scene,3);
+   if(pass==3)q[0].cancel(q[0].arg,1);else q[0].done(q[0].arg);
+   nq=0;assert(visible(tail)==(pass==2)&&visible(outside));
+  }
+  assert(rc_registry_reconcile_cpu(registry,(RcSourceRange){1,0x4000,48})==RC_REGISTRY_OK);
+ }
+ // Frontend enter/leave does not mean a draw was emitted. Its unresolved shared position survives until
+ // actual worker recording, which can certify a subsequent input before the whole group is released.
+ a=command(13,3);resource_effects_add(a,(RcSourceRange){1,0x1000,128},(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE);seal(13,3);
+ b=command(13,9);resource_effects_add(b,(RcSourceRange){1,0x1000,128},(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE);seal(13,9);
+ RcRegistryImageBinding binding={.image=7};
+ assert(rc_registry_hold_begin(registry,(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE,&binding.hold)==RC_REGISTRY_OK);
+ assert(rc_registry_image_hold_bind(registry,binding.hold,7)==RC_REGISTRY_OK);
+ RcRegistryBindingObservation observation;
+ old=resource_effects_enter(a);resource_effects_leave(old);resource_effects_recorded(a,0);
+ assert(rc_registry_binding_begin_image(registry,image,1,(RcRegistryPosition){13,4},binding,&observation)!=RC_REGISTRY_OK);
+ old=resource_effects_enter(a);assert(resource_effects_image_prepare(7,0x1000,128));
+ resource_effects_image_written(7,0x1000);resource_effects_image_owned(7,0x1000,binding.hold);resource_effects_leave(old);
+ assert(rc_registry_binding_begin_image(registry,image,1,(RcRegistryPosition){13,4},binding,&observation)!=RC_REGISTRY_OK);
+ resource_effects_recorded(a,1);
+ assert(rc_registry_binding_begin_image(registry,image,1,(RcRegistryPosition){13,4},binding,&observation)==RC_REGISTRY_OK);
+ assert(observation.next_read.scene==13&&observation.next_read.ordinal==8);
+ resource_effects_release(a);assert(!nq);
+ assert(rc_registry_binding_begin_image(registry,image,1,(RcRegistryPosition){13,4},binding,&observation)==RC_REGISTRY_OK);
+ resource_effects_release(b);assert(!nq);
+ assert(rc_registry_hold_release(registry,binding.hold,1)==RC_REGISTRY_OK);assert(visible(image));
+ // A captured hold can retire before the actual command's finish. That write must retain completion work,
+ // rather than cancel its broad shared claim merely because an earlier notification marked it owned.
+ a=command(14,3);resource_effects_add(a,(RcSourceRange){1,0x1000,128},(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE);seal(14,3);
+ assert(rc_registry_hold_begin(registry,(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE,&binding.hold)==RC_REGISTRY_OK);
+ assert(rc_registry_image_hold_bind(registry,binding.hold,7)==RC_REGISTRY_OK);
+ old=resource_effects_enter(a);assert(resource_effects_image_prepare(7,0x1000,128));
+ resource_effects_image_written(7,0x1000);resource_effects_image_owned(7,0x1000,binding.hold);resource_effects_leave(old);
+ assert(rc_registry_hold_release(registry,binding.hold,1)==RC_REGISTRY_OK);
+ resource_effects_recorded(a,1);resource_effects_recorded(a,0);resource_effects_release(a);assert(nq==1&&!visible(image));
+ handoff(14,3);q[0].done(q[0].arg);nq=0;assert(!visible(image));
+ assert(rc_registry_reconcile_cpu(registry,(RcSourceRange){1,0x1000,128})==RC_REGISTRY_OK);
+ // An actual command with unavailable attachment capture is unknown execution, never cancellation.
+ a=command(15,3);resource_effects_add(a,(RcSourceRange){1,0x1000,128},(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE);seal(15,3);
+ resource_effects_recorded(a,1);resource_effects_recorded(a,0);resource_effects_release(a);assert(nq==1&&!visible(image));
+ handoff(15,3);q[0].done(q[0].arg);nq=0;assert(!visible(image));
+ assert(rc_registry_reconcile_cpu(registry,(RcSourceRange){1,0x1000,128})==RC_REGISTRY_OK);
+ a=command(16,3);resource_effects_add(a,(RcSourceRange){1,0x1000,128},(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE);seal(16,3);
+ old=resource_effects_enter(a);resource_effects_leave(old);resource_effects_recorded(a,0);
+ resource_effects_release(a);assert(!nq&&visible(image));
+ // The attachment hook can retain an actual image with an unavailable ownership hold. Reporting hold zero
+ // cannot discard the real write or certify a typed receipt; it needs ordinary unknown completion.
+ a=command(17,3);resource_effects_add(a,(RcSourceRange){1,0x1000,128},(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE);seal(17,3);
+ old=resource_effects_enter(a);assert(resource_effects_image_prepare(7,0x1000,128));
+ resource_effects_image_written(7,0x1000);resource_effects_image_owned(7,0x1000,(RcRegistryWrite){0});resource_effects_leave(old);
+ resource_effects_recorded(a,1);resource_effects_release(a);assert(nq==1&&!visible(image));
+ handoff(17,3);q[0].done(q[0].arg);nq=0;assert(!visible(image));
+ assert(rc_registry_reconcile_cpu(registry,(RcSourceRange){1,0x1000,128})==RC_REGISTRY_OK);
+ // Losing typed image identity must not erase the still-live broad range owner or manufacture FOREIGN bytes.
+ a=command(18,3);resource_effects_add(a,(RcSourceRange){1,0x1000,128},(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE);seal(18,3);
+ assert(rc_registry_hold_begin(registry,(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE,&binding.hold)==RC_REGISTRY_OK);
+ assert(rc_registry_image_hold_bind(registry,binding.hold,7)==RC_REGISTRY_OK);
+ rc_registry_image_hold_forget(registry,binding.hold);
+ assert(!rc_registry_image_binding_current(registry,binding));
+ assert(rc_registry_image_hold_covers(registry,binding.hold,(RcSourceRange){1,0x1000,128}));
+ old=resource_effects_enter(a);assert(resource_effects_image_prepare(8,0x1000,128));
+ resource_effects_image_written(8,0x1000);resource_effects_image_owned(8,0x1000,binding.hold);
+ resource_effects_emitted();resource_effects_leave(old);resource_effects_recorded(a,0);
+ assert(rc_registry_binding_begin_image(registry,image,1,(RcRegistryPosition){18,4},binding,&observation)!=RC_REGISTRY_OK);
+ resource_effects_release(a);assert(!nq && !visible(image));
+ assert(rc_registry_stats(registry).writer_holds==1 && !rc_registry_stats(registry).writer_foreign);
+ assert(rc_registry_hold_release(registry,binding.hold,1)==RC_REGISTRY_OK);assert(visible(image));
+ // A substituted dispatch declares unknown image coverage but writes one actual output. Omitting its written
+ // notification reproduces whole-domain FOREIGN; forwarding prepare/written/owned retains only the live target.
+ for(unsigned forwarded=0;forwarded<2;forwarded++){
+  uint64_t scene=19+forwarded;
+  a=command(scene,3);resource_effects_add(a,(RcSourceRange){1,0,UINT64_MAX},(RcSourceRange){1,0,UINT64_MAX},RC_REGISTRY_IMAGE);seal(scene,3);
+  assert(rc_registry_hold_begin(registry,(RcSourceRange){1,0x1000,128},RC_REGISTRY_IMAGE,&binding.hold)==RC_REGISTRY_OK);
+  assert(rc_registry_image_hold_bind(registry,binding.hold,7)==RC_REGISTRY_OK);
+  old=resource_effects_enter(a);
+  {RESOURCE_IMAGE_SCOPE(scope,scene);resource_image_prepare(7,0x1000,128);
+   resource_effects_emitted();
+   if(forwarded)resource_image_written(7,0x1000);
+   resource_image_owned(7,0x1000,binding.hold);}
+  resource_effects_leave(old);resource_effects_recorded(a,0);resource_effects_release(a);
+  if(!forwarded){
+   assert(nq==1);handoff(scene,3);q[0].done(q[0].arg);nq=0;
+   assert(!visible(buffer) && rc_registry_stats(registry).writer_foreign==1);
+  }else{
+   assert(!nq && visible(buffer) && !visible(image));
+   assert(rc_registry_stats(registry).writer_holds==1 && !rc_registry_stats(registry).writer_foreign);
+  }
+  assert(rc_registry_hold_release(registry,binding.hold,1)==RC_REGISTRY_OK);
+  assert(rc_registry_reconcile_cpu(registry,(RcSourceRange){1,0,UINT64_MAX})==RC_REGISTRY_OK);
+  assert(visible(buffer)&&visible(image));
+ }
+ // A GPU-only substitution still reports its exact output to the declaration owner, while its scoped legacy
+ // record has no CPU reservation. Its actual completion must not poison unrelated CPU sampled sources.
+ RcRegistryObservation image_before,buffer_before,image_after,buffer_after;
+ assert(rc_registry_observe(registry,image,1,&image_before)==RC_REGISTRY_OK);
+ assert(rc_registry_observe(registry,buffer,1,&buffer_before)==RC_REGISTRY_OK);
+ a=command(21,3);resource_effects_add(a,(RcSourceRange){1,0,UINT64_MAX},(RcSourceRange){1,0,UINT64_MAX},RC_REGISTRY_IMAGE);seal(21,3);
+ old=resource_effects_enter(a);
+ const uint64_t gpu_only=UINT64_C(0xf000000000001000);
+ RcRegistryDiagnostics diagnostic_before,diagnostic_after;
+ rc_registry_diagnostics(registry,&diagnostic_before);
+ {RESOURCE_IMAGE_SCOPE(scope,21);resource_image_prepare(99,gpu_only,128);
+  assert(scope.writes && !scope.writes->ticket.id);
+  resource_effects_emitted();resource_image_written(99,gpu_only);}
+ resource_effects_leave(old);resource_effects_recorded(a,0);resource_effects_release(a);
+ handoff(21,3);for(unsigned i=0;i<nq;i++)q[i].done(q[i].arg);nq=0;
+ assert(visible(buffer)&&visible(image));
+ assert(rc_registry_observe(registry,image,1,&image_after)==RC_REGISTRY_OK);
+ assert(rc_registry_observe(registry,buffer,1,&buffer_after)==RC_REGISTRY_OK);
+ assert(image_after.content_revision==image_before.content_revision && buffer_after.content_revision==buffer_before.content_revision);
+ assert(image_after.revision!=image_before.revision && buffer_after.revision!=buffer_before.revision);
+ assert(rc_registry_stats(registry).writer_foreign==1);
+ rc_registry_diagnostics(registry,&diagnostic_after);
+ assert(diagnostic_after.counts[RC_REGISTRY_DIAG_MISSING_IMAGE]==diagnostic_before.counts[RC_REGISTRY_DIAG_MISSING_IMAGE]);
+ assert(rc_registry_reconcile_cpu(registry,(RcSourceRange){1,gpu_only,128})==RC_REGISTRY_OK);
+ assert(!rc_registry_stats(registry).writers);
+ rc_registry_destroy(registry);
+ registry=rc_registry_create((RcRegistryConfig){16,1,4});assert(registry);
+ a=command(1,3);resource_effects_add(a,(RcSourceRange){1,0x3000,256},(RcSourceRange){1,0x3000,256},RC_REGISTRY_BUFFER);seal(1,3);
+ old=resource_effects_enter(a);resource_effects_buffer_prepare(0x3000,16,0);resource_effects_buffer_prepare(0x3080,16,0);
+ resource_effects_buffers_commit();resource_effects_leave(old);resource_effects_release(a);handoff(1,3);
+ assert(nq==1);q[0].done(q[0].arg);nq=0;
+ RcRegistryStats stats=rc_registry_stats(registry);
+ assert(stats.completion_range_refusals==1 && stats.writer_foreign==1 && !stats.writer_submitted);
+ assert(rc_registry_reconcile_cpu(registry,(RcSourceRange){1,0x3000,256})==RC_REGISTRY_OK);
+ rc_registry_destroy(registry);
+ normalized();
+ puts("ordered command effects: shared images, mapping-aware recording, atomic mixed-backing completion and abandonment passed");
+}
+'''
+env=dict(os.environ,PATH=str(CC.parent)+os.pathsep+os.environ.get('PATH',''))
+with tempfile.TemporaryDirectory(prefix='command-effects-',dir=ROOT/'build/test') as tmp:
+ path=Path(tmp)/'check.c';path.write_text(prefix+source+image+semantic+tests);exe=Path(tmp)/'check.exe'
+ subprocess.run([str(CC),'-std=gnu11','-O1','-Wall','-Wextra','-Werror','-fsanitize=undefined','-fsanitize-trap=all','-DRC_REGISTRY_SINGLE_THREADED','-I',str(ROOT/'runtime'),str(path),str(ROOT/'runtime/resource_core_registry.c'),'-o',str(exe)],env=env,check=True)
+ subprocess.run([str(exe)],env=env,check=True)
+ # Negative control changes only the historical GPU-only early return in this generated host fixture.
+ old_image=image.replace('if (!image_scope || !image || !size) return;',
+     'if (!image_scope || !image || !size || nvn_gpu_only(addr)) return;',1)
+ assert old_image!=image
+ old_tests=tests.replace('assert(scope.writes && !scope.writes->ticket.id);','')
+ path.write_text(prefix+source+old_image+semantic+old_tests)
+ subprocess.run([str(CC),'-std=gnu11','-O1','-Wall','-Wextra','-Werror','-fsanitize=undefined','-fsanitize-trap=all','-DRC_REGISTRY_SINGLE_THREADED','-I',str(ROOT/'runtime'),str(path),str(ROOT/'runtime/resource_core_registry.c'),'-o',str(exe)],env=env,check=True)
+ result=subprocess.run([str(exe)],env=env,capture_output=True,text=True)
+ assert result.returncode and 'visible(buffer)&&visible(image)' in result.stderr, result.stderr
+ print('Negative control: GPU-only early return reproduces unrelated CPU-source exclusion')
+ # The former completion path changed every source in the broad reservation, even when actual writes were
+ # narrowed correctly. Exercise that independently from the notification bug through the real adapter above.
+ registry=(ROOT/'runtime/resource_core_registry.c').read_text()
+ old_registry=registry.replace('if (precise) {\n            invalidate_topology(r, whole);',
+                               'if (precise) {\n            invalidate(r, whole);',1)
+ assert old_registry!=registry
+ old_path=Path(tmp)/'registry.c';old_path.write_text(old_registry)
+ path.write_text(prefix+source+image+semantic+tests)
+ subprocess.run([str(CC),'-std=gnu11','-O1','-Wall','-Wextra','-Werror','-fsanitize=undefined','-fsanitize-trap=all','-DRC_REGISTRY_SINGLE_THREADED','-I',str(ROOT/'runtime'),str(path),str(old_path),'-o',str(exe)],env=env,check=True)
+ result=subprocess.run([str(exe)],env=env,capture_output=True,text=True)
+ assert result.returncode and 'image_after.content_revision==image_before.content_revision' in result.stderr, result.stderr
+ print('Negative control: broad completion reproduces unrelated CPU-content version changes')

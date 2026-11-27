@@ -1,0 +1,16 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -3441,8 +3441,11 @@
+     pool_t rt = {.magic=NVN_POOL_MAGIC,.flags=0x22,.size=0x100000,.mem=guest+0x600000,.game_mem=guest+0x600000};
+     CHECK(backend->pool_init(&mirror,&mirror) && backend->pool_init(&cpu,&cpu) && backend->pool_init(&rt,&rt),
+           "create imported mirror, control, result and texture pools");
+-    CHECK(vk_caps.storage_write_alignment == 16 && vk_gpa_on(),
+-          "test requires stock robust2 alignment 16 and native mapped GPA");
++    const uint64_t device_align = vk_ctx()->props.limits.minStorageBufferOffsetAlignment;
++    const uint64_t writer_align = vk_caps.storage_write_alignment;
++    CHECK(vk_gpa_on() && device_align && writer_align &&
++          !(0x10000 % device_align) && !(0x10000 % writer_align),
++          "native mapped GPA with compatible Vulkan and writer alignment for both aligned fixture bindings");
+     CHECK(vk_mem_mirror_probe((uintptr_t)(mirror.mem+0x20000)), "actual initial coherent mirror allocation");
+     const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv,sizeof hdr_fullscreen_spv/sizeof *hdr_fullscreen_spv,
+         "{\"key\":\"fragment-rmw-fullscreen\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");

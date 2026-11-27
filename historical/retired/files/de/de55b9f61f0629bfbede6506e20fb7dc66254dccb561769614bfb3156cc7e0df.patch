@@ -1,0 +1,255 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -18,6 +18,7 @@
+ #include "tex.h"
+ #include "vk.h"
+ #include "vk_exec.h"
++#include "texture_resource.h"
+ #include "platform/platform.h"
+ #include "hdr_fullscreen_spv.h"
+ #include "sample_restore_probe_spv.h"
+@@ -1805,7 +1806,57 @@
+ 
+ void vk_exec_probe_shader(const uint8_t *control, const GfxShader *shader);
+ 
+-static int test_sample_restore(const GfxBackend *b, uint8_t *guest) {
++static int probe_historical_draws(const GfxBackend *b, tex_t *source, tex_t *output, int slot,
++    uint64_t handle, VkImage previous_image, const uint32_t *old_pixels, uint32_t *pixels,
++    const NVNcopyRegion *region, VkTextureRegistrationScope **history) {
++    tex_t replacement = *source;
++    replacement.serial = nvn_new_serial();
++    const unsigned side = region->width, count = side * side;
++    for (unsigned i = 0; i < count; ++i) pixels[i] = old_pixels[i] ^ UINT32_C(0x00112080);
++    CHECK(!nvn_swizzle(&replacement.d, 0, 0, pixels, side * sizeof *pixels, replacement.mem),
++          "write distinct texture contents at the finalized object's original guest address");
++    b->guest_written((uintptr_t)replacement.mem, replacement.L.size);
++    vk_texture_register(slot, &replacement, NULL);
++
++    uint64_t fence = b->submit(&handle, 1);
++    CHECK(b->fence_wait(fence, UINT64_C(5000000000)), "ordinary current-slot draw completed after slot reuse");
++    b->read_texels(output, NULL, region, (uint8_t *)pixels, side * sizeof *pixels, count * sizeof *pixels);
++    for (unsigned i = 0; i < count; ++i)
++        CHECK(pixels[i] == (old_pixels[i] ^ UINT32_C(0x00112080)), "current registration pixel %u was %08x", i, pixels[i]);
++    const VkTexImage *current = vk_texture_get(&replacement);
++    CHECK(current && current->image && current->image != previous_image, "replacement has its own physical image");
++    const VkImage current_image = current->image;
++    VkTextureRegistrationScope *prior = vk_exec_texture_registration_select(*history);
++    vk_texture_lock();
++    VkTextureSample selected;
++    const VkTextureSampleStatus status = vk_texture_select_sample_locked(slot, 0, &selected);
++    const int exact = status == VK_TEXTURE_SAMPLE_READY && selected.image && selected.image->image == previous_image &&
++        selected.registration && selected.native_slot == -1 && selected.historical == VK_TEXTURE_REGISTRATION_EXACT;
++    const uint64_t registration = selected.registration;
++    vk_texture_unlock();
++    vk_exec_texture_registration_select(prior);
++    CHECK(exact, "held horizon selected the finalized registration's actual physical image");
++
++    // This is the same actual recorder and submit path as backend submit_sync_capture, with the owned
++    // earlier scope already established. Release it as soon as the recorded command owns its own use.
++    vk_texture_new_submit();
++    prior = vk_exec_texture_registration_select(*history);
++    fence = vk_sync_submit(&handle, 1);
++    vk_exec_texture_registration_select(prior);
++    vk_texture_registration_scope_end(*history);
++    *history = NULL;
++    CHECK(b->fence_wait(fence, UINT64_C(5000000000)), "historical sampled command completed after scope release");
++    b->read_texels(output, NULL, region, (uint8_t *)pixels, side * sizeof *pixels, count * sizeof *pixels);
++    for (unsigned i = 0; i < count; ++i)
++        CHECK(pixels[i] == old_pixels[i], "historical registration pixel %u was %08x, expected %08x", i, pixels[i], old_pixels[i]);
++    b->texture_release(&replacement);
++    printf("probe-vkexec: exact historical texture registration %llu used old VkImage %p instead of current %p; "
++           "%u exact current and %u exact historical pixels after actual scope release\n",
++           (unsigned long long)registration, (void *)previous_image, (void *)current_image, count, count);
++    return 0;
++}
++
++static int test_sample_restore(const GfxBackend *b, uint8_t *guest, int history_only) {
+     enum { SIDE = 32, TEX_SLOT = 17, SAMP_SLOT = 3 };
+     const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv, sizeof hdr_fullscreen_spv / sizeof *hdr_fullscreen_spv,
+         "{\"key\":\"sample-restore-vs\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
+@@ -1867,6 +1918,19 @@
+     b->read_texels(&output, NULL, &full, (uint8_t *)warm, SIDE * sizeof *warm, sizeof warm);
+     for (unsigned i = 0; i < SIDE * SIDE; ++i)
+         CHECK(warm[i] == expected[i], "warm sample pixel %u was %08x, expected %08x", i, warm[i], expected[i]);
++
++    if (history_only) {
++        const VkTexImage *old = vk_texture_get(&source);
++        CHECK(old && old->image, "ordinary warm source has a selected native image");
++        const VkImage previous = old->image;
++        VkTextureRegistrationScope *history = vk_texture_registration_scope_begin();
++        b->texture_release(&source);
++        int bad = probe_historical_draws(b, &source, &output, TEX_SLOT, handle, previous, expected, cold, &full, &history);
++        vk_texture_registration_scope_end(history);
++        b->texture_release(&output);
++        b->pool_fini(&pool);
++        return bad;
++    }
+ 
+     const op_hdr empty[2] = {{OP_BEGIN, sizeof(op_hdr)}, {OP_END, sizeof(op_hdr)}};
+     uint64_t advance = (uint64_t)(uintptr_t)empty;
+@@ -2485,7 +2549,8 @@
+ static int test_current_alias_sample(const GfxBackend *b, pool_t *output_pool, tex_t *source,
+                                      const uint8_t *expected, int mode, VkImage predecessor) {
+     enum { LEFT = 17, RIGHT = 18, SAMPLER = 3, KIND = 2 };
+-    int finite = mode == 4 || mode == 22, dynamic = mode == 5 || mode == 19 || mode == 20;
++    const int raw_only = mode == 30 || mode == 31;
++    int finite = mode == 4 || mode == 22, dynamic = mode == 5 || mode == 19 || mode == 20 || mode == 31;
+     const int source_width = source->d.width, source_height = source->d.height;
+     const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv, sizeof hdr_fullscreen_spv / sizeof *hdr_fullscreen_spv,
+         "{\"key\":\"current-alias-vs\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
+@@ -2532,10 +2597,11 @@
+     output.d.height = source_height;
+     nvn_tex_layout(&output.d, &output.L);
+     const NVNcopyRegion full = {0, 0, 0, source_width, source_height, 1};
+-    const VkTexImage *old = predecessor ? NULL : vk_texture_get(source);
+-    CHECK(predecessor ? !vk_texture_alias_probe_receiver_image(source) : old && old->image,
++    const int cold = predecessor != VK_NULL_HANDLE || raw_only;
++    const VkTexImage *old = cold ? NULL : vk_texture_get(source);
++    CHECK(cold ? !vk_texture_alias_probe_receiver_image(source) : old && old->image,
+           "sampled receiver starts truly cold or keeps its explicitly tested earlier VkImage");
+-    const VkImage old_image = predecessor ? predecessor : old->image;
++    const VkImage old_image = cold ? predecessor : old->image;
+     uint64_t writes, composed, confirmed_writes, confirmed_composed;
+     vk_texture_alias_probe_counts(&writes, &composed);
+     uint64_t finite_binds = vk_exec_pool_probe_finite_bindings();
+@@ -2578,6 +2644,75 @@
+         (unsigned long long)confirmed_composed, (unsigned long long)observed_finite, (void *)old_image,
+         (void *)used, (void *)other);
+     return 0;
++}
++
++static int probe_raw_samples(const GfxBackend *b, pool_t *physical, pool_t *imported, tex_t source[2]) {
++    enum { SIDE = 64, COUNT = SIDE * SIDE, GUARDS = 32 };
++    uint8_t expected[2][COUNT];
++    uint8_t *staging[2], *observed[2];
++    uint64_t writes, compositions, after_writes, after_compositions;
++    vk_texture_alias_probe_counts(&writes, &compositions);
++    _Alignas(8) uint8_t stream[4096];
++    uint8_t *op = put(stream, OP_BEGIN, NULL, 0);
++    for (unsigned i = 0; i < 2; ++i) {
++        init_tex(&source[i], physical, 0x20000 + i * 0x20000, NVN_FORMAT_R8);
++        source[i].serial = nvn_new_serial();
++        source[i].d.width = source[i].d.height = SIDE;
++        nvn_tex_layout(&source[i].d, &source[i].L);
++        CHECK(source[i].L.size == COUNT, "raw-only R8 fixture uses precisely the mapped producer extent");
++        for (unsigned p = 0; p < COUNT; ++p)
++            expected[i][p] = (uint8_t)(31 + 47 * i + 3 * (p % SIDE) + 5 * (p / SIDE));
++        staging[i] = imported->mem + i * 0x10000;
++        observed[i] = imported->mem + 0xb0000 + i * 0x10000;
++        CHECK(!nvn_swizzle(&source[i].d, 0, 0, expected[i], SIDE, staging[i]), "tile actual input bytes");
++        for (unsigned j = 0; j < GUARDS; ++j) staging[i][COUNT + j] = (uint8_t)(0x9b ^ i ^ j);
++        b->guest_written((uintptr_t)staging[i], COUNT + GUARDS);
++        const p_copy_b2b seed = {(uintptr_t)staging[i], (uintptr_t)source[i].mem, COUNT + GUARDS};
++        op = put(op, OP_COPY_B2B, &seed, sizeof seed);
++    }
++    CHECK(xf_submit(b, stream, op), "real GPU B2B initializes both physical raw-only sources");
++    for (unsigned i = 0; i < 2; ++i) {
++        CHECK(!vk_texture_alias_probe_receiver_image(&source[i]), "no image has supplied the prospective raw receiver");
++        memset(staging[i], 0xE3, COUNT + GUARDS);
++        b->guest_written((uintptr_t)staging[i], COUNT + GUARDS);
++    }
++    CHECK(!test_current_alias_sample(b, imported, &source[0], expected[0], 30, VK_NULL_HANDLE),
++          "ordinary no-UBO direct raw-only sampled draw");
++    CHECK(!test_current_alias_sample(b, imported, &source[1], expected[1], 31, VK_NULL_HANDLE),
++          "ordinary no-UBO per-invocation pool raw-only sampled draw");
++    vk_texture_alias_probe_counts(&after_writes, &after_compositions);
++    CHECK(after_writes == writes && after_compositions >= compositions + 2,
++          "raw-only preparation emitted no guest image writer");
++    op = put(stream, OP_BEGIN, NULL, 0);
++    for (unsigned i = 0; i < 2; ++i) {
++        const p_copy_b2b copy = {(uintptr_t)source[i].mem + COUNT, (uintptr_t)observed[i], GUARDS};
++        op = put(op, OP_COPY_B2B, &copy, sizeof copy);
++    }
++    CHECK(xf_submit(b, stream, op), "native post-draw readback of the raw source guards");
++    for (unsigned i = 0; i < 2; ++i) {
++        b->guest_read((uintptr_t)observed[i], GUARDS);
++        for (unsigned j = 0; j < GUARDS; ++j)
++            CHECK(observed[i][j] == (uint8_t)(0x9b ^ i ^ j), "unchanged source guard %u/%u", i, j);
++    }
++    printf("probe-vkexec: no-UBO direct and per-invocation pool, two distinct raw-only B2B sources, "
++           "%u sampled pixels each, %u exact raw guards and unchanged image writer count\n", COUNT, 2 * GUARDS);
++    return 0;
++}
++
++static int test_retained_textures(const GfxBackend *b, uint8_t *guest) {
++    if (test_sample_restore(b, guest, 1)) return 1;
++    pool_t physical = {.magic = NVN_POOL_MAGIC, .flags = 0x189,
++        .mem = (uint8_t *)(uintptr_t)RT_GPU_VA_BASE, .size = 0x100000, .game_mem = guest + 0xa00000};
++    pool_t imported = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0x800000,
++        .size = 0x100000, .game_mem = guest + 0x800000};
++    CHECK(b->pool_init(&physical, &physical) && b->pool_init(&imported, &imported), "physical-only and host staging pools");
++    tex_t sources[2] = {0};
++    const int bad = probe_raw_samples(b, &physical, &imported, sources);
++    for (unsigned i = 0; i < 2; ++i)
++        if (sources[i].serial) b->texture_release(&sources[i]);
++    b->pool_fini(&imported);
++    b->pool_fini(&physical);
++    return bad;
+ }
+ 
+ static int test_current_image_alias(const GfxBackend *b, uint8_t *guest, int mode) {
+@@ -3166,6 +3301,7 @@
+     int bc_only = bc_probe && !strcmp(bc_probe, "1");
+     const char *sample_probe = cfg_get("NX2NAVI_PROBE_SAMPLE_RESTORE");
+     int sample_only = sample_probe && !strcmp(sample_probe, "1");
++    const int retained_textures_only = rt_knob("PROBE_RETAINED_TEXTURES", "0") == 1;
+     const char *pool_probe = cfg_get("NX2NAVI_PROBE_POOL_RESTORE");
+     int finite_pool = rt_knob("PROBE_POOL_FINITE", "0") == 1;
+     int pool_only = finite_pool || (pool_probe && !strcmp(pool_probe, "1"));
+@@ -3195,7 +3331,9 @@
+     char *alias_end = NULL;
+     const long current_alias = alias_setting ? strtol(alias_setting, &alias_end, 10) : 0;
+     const int current_alias_only = alias_end && !*alias_end && (current_alias >= 1 && current_alias <= 22);
+-    if (current_alias_only && current_alias == 20) {
++    if (retained_textures_only) {
++        bad = test_retained_textures(b, guest);
++    } else if (current_alias_only && current_alias == 20) {
+         bad = test_current_bound_d32_alias(b, guest);
+     } else if (current_alias_only) {
+         bad = current_alias == 17 ? test_current_image_ordered_prior_writer(b, guest) :
+@@ -3217,7 +3355,7 @@
+     } else if (pool_only) {
+         bad = test_pool_restore(b, guest, finite_pool);
+     } else if (sample_only) {
+-        bad = test_sample_restore(b, guest);
++        bad = test_sample_restore(b, guest, 0);
+     } else if (bc_only) {
+         bad = test_bc_pass(b, guest);
+     } else if (present_only) {
+@@ -3235,7 +3373,7 @@
+         if (!bad) bad = test_pinned_clear(b, guest);
+     }
+     b->finish();
+-    if (fallback_only) {
++    if (fallback_only || retained_textures_only) {
+         vk_pipeline_stop_preparation();
+         vk_exec_draw_mfb_stop();
+         vk_sync_shutdown();
+@@ -3246,6 +3384,11 @@
+     vk_exec_xfer_shutdown();
+     vk_backend_shutdown();
+     long errors = vk_validation_errors_total();
++    if (retained_textures_only) {
++        printf("probe-vkexec: retained historical and raw-only textures %s (%ld validation errors)\n",
++               bad || errors ? "FAILED" : "passed", errors);
++        return !!(bad || errors);
++    }
+     if (segmented_only) {
+         printf("probe-vkexec: ordered segmented buffer transfer %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -9035,10 +9035,12 @@
+                                source->layout.count, regions);
+     }
+     const char *probe = alias->buffer_count ? cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS") : NULL;
++    const char *retained_probe = alias->buffer_count ? cfg_get("NX2NAVI_PROBE_RETAINED_TEXTURES") : NULL;
+     for (uint32_t i = 0; i < alias->buffer_count; i++) {
+         const ImageAliasBufferCopy *copy = &alias->buffer_copies[i];
+         vkCmdCopyBuffer(cb, copy->buffer, alias->staging.buffer, 1, &copy->region);
+-        if (probe && (!strcmp(probe, "24") || !strcmp(probe, "25") || !strcmp(probe, "26"))) {
++        if ((retained_probe && !strcmp(retained_probe, "1")) ||
++            (probe && (!strcmp(probe, "24") || !strcmp(probe, "25") || !strcmp(probe, "26")))) {
+             const RcRegistryNativeImageSnapshotFragment *f = &alias->fragments[copy->fragment];
+             rt_log("vk: alias raw fragment demand %u baseline %u read %llu/%llu output %llu/%llu "
+                    "VkBuffer %p allocation %llu incarnation %llu offset %#llx size %#llx "

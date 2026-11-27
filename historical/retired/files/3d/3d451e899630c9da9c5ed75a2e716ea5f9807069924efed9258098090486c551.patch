@@ -1,0 +1,139 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -1500,6 +1500,107 @@
+ void nvnp_nvnCommandBufferDownsample(Cpu *);
+ uint64_t vk_exec_texture_to_texture_probe_count(uint64_t *staged);
+ 
++static int test_mirrored_color_t2t(const GfxBackend *b, uint8_t *guest) {
++    enum { TEXELS = 16, ROW = 128, GUARD = 16, SIBLINGS = 2, PHASES = 2 };
++    static _Alignas(16) NVNcommandBuffer command;
++    static _Alignas(8) uint8_t control[PHASES][4096];
++    pool_t cpu = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0xA00000,
++        .size = 0x100000, .game_mem = guest + 0xA00000};
++    pool_t device = {.magic = NVN_POOL_MAGIC, .flags = 0x189, .mem = (uint8_t *)(uintptr_t)RT_GPU_VA_BASE,
++        .size = 0x100000, .game_mem = guest + 0xB00000};
++    CHECK(b->pool_init(&cpu, &cpu) && b->pool_init(&device, &device), "mirrored color T2T pools");
++    tex_t sources[SIBLINGS], targets[SIBLINGS];
++    const float contents[SIBLINGS][4] = {{0.125f,-4.0f,1.25f,0.5f},{8.0f,0.25f,2.5f,-0.75f}};
++    const NVNcopyRegion box = {0,0,0,1,1,1};
++    const view_t identity = {.set_format = 1, .format = NVN_FORMAT_RGBA32F, .set_levels = 1, .nlevels = 1};
++    uint8_t *native[SIBLINGS], *raw[SIBLINGS], *uploads[SIBLINGS];
++    VkImage target_images[SIBLINGS] = {0};
++    for (unsigned i = 0; i < SIBLINGS; ++i) {
++        init_tex(&sources[i], &device, (i + 1) * 0x4000, NVN_FORMAT_RGBA32F);
++        init_tex(&targets[i], &cpu, (i + 1) * 0x10000, NVN_FORMAT_RGBA32F);
++        sources[i].d.width = sources[i].d.height = targets[i].d.width = targets[i].d.height = 1;
++        sources[i].serial = nvn_new_serial();
++        targets[i].serial = nvn_new_serial();
++        targets[i].d.flags = NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET;
++        nvn_tex_layout(&sources[i].d, &sources[i].L);
++        nvn_tex_layout(&targets[i].d, &targets[i].L);
++        CHECK(sources[i].L.size == 512 && targets[i].L.size == ROW, "mirrored T2T guest row and tiled source");
++        raw[i] = targets[i].mem;
++        uploads[i] = cpu.mem + 0x30000 + i * 0x4000;
++        native[i] = cpu.mem + 0x50000 + i * 0x4000;
++        memcpy(uploads[i], contents[i], TEXELS);
++        memset(raw[i] - GUARD, 0x81 + i, ROW + 2 * GUARD);
++        memset(native[i] - GUARD, 0x5B + i, ROW + 2 * GUARD);
++        b->guest_written((uintptr_t)uploads[i], TEXELS);
++        b->guest_written((uintptr_t)raw[i] - GUARD, ROW + 2 * GUARD);
++        b->guest_written((uintptr_t)native[i] - GUARD, ROW + 2 * GUARD);
++    }
++    uint64_t scratch, copies = vk_exec_texture_to_texture_probe_count(&scratch);
++    const uint64_t scratch_start = scratch;
++#define COLOR_COPY(proc, ...) pinned_clear_proc(nvnp_##proc, (const uint64_t[8]){(uintptr_t)&command, __VA_ARGS__})
++    CHECK(COLOR_COPY(nvnCommandBufferInitialize, 0), "mirrored color T2T command buffer");
++    COLOR_COPY(nvnCommandBufferAddCommandMemory, (uintptr_t)&cpu, 0x70000, 0x4000);
++    for (unsigned phase = 0; phase < PHASES; ++phase) {
++        COLOR_COPY(nvnCommandBufferAddControlMemory, (uintptr_t)control[phase], sizeof control[phase]);
++        COLOR_COPY(nvnCommandBufferBeginRecording, 0);
++        for (unsigned i = 0; i < SIBLINGS; ++i) {
++            if (!phase)
++                COLOR_COPY(nvnCommandBufferCopyBufferToTexture, (uintptr_t)uploads[i], (uintptr_t)&sources[i],
++                    0, (uintptr_t)&box, 0);
++            COLOR_COPY(nvnCommandBufferCopyTextureToTexture, (uintptr_t)&sources[i ^ phase], 0, (uintptr_t)&box,
++                (uintptr_t)&targets[i], (uintptr_t)&identity, (uintptr_t)&box, 0);
++            COLOR_COPY(nvnCommandBufferSetCopyRowStride, ROW);
++            COLOR_COPY(nvnCommandBufferCopyTextureToBuffer, (uintptr_t)&targets[i], 0, (uintptr_t)&box,
++                (uintptr_t)native[i], 0);
++            COLOR_COPY(nvnCommandBufferSetCopyRowStride, 0);
++        }
++        const uint64_t handle = COLOR_COPY(nvnCommandBufferEndRecording, 0);
++        CHECK(handle && b->fence_wait(b->submit(&handle, 1), UINT64_C(5000000000)), "mirrored T2T phase %u", phase);
++        CHECK(vk_exec_texture_to_texture_probe_count(&scratch) == copies + (phase + 1) * SIBLINGS &&
++            scratch == scratch_start, "mirrored color phase %u selected native transfer count", phase);
++        for (unsigned i = 0; i < SIBLINGS; ++i) {
++            const VkTexImage *entry = vk_texture_get(&targets[i]);
++            CHECK(entry && entry->image && entry->gpu_owned && entry->mirrored && !entry->bound,
++                "mirrored color phase %u sibling %u independent GPU owner", phase, i);
++            if (!phase) target_images[i] = entry->image;
++            else CHECK(entry->image == target_images[i], "mirrored color warm sibling %u owner changed", i);
++            CHECK(memcmp(native[i], contents[i ^ phase], TEXELS) == 0,
++                "mirrored color phase %u sibling %u native copy bytes", phase, i);
++            for (int byte = -GUARD; byte < ROW + GUARD; ++byte)
++                if (byte < 0 || byte >= TEXELS)
++                    CHECK(native[i][byte] == (uint8_t)(0x5B + i), "native sibling %u padding or guard %d", i, byte);
++        }
++        CHECK(target_images[0] != target_images[1], "mirrored color siblings have distinct native allocations");
++    }
++    for (unsigned i = 0; i < SIBLINGS; ++i) {
++        uint8_t observed[TEXELS + 2 * GUARD];
++        memset(observed, 0x63 + i, sizeof observed);
++        b->read_texels(&targets[i], NULL, &box, observed + GUARD, TEXELS, TEXELS);
++        CHECK(memcmp(observed + GUARD, contents[i ^ 1], TEXELS) == 0, "mirrored color public ReadTexels sibling %u", i);
++        for (unsigned guard = 0; guard < GUARD; ++guard)
++            CHECK(observed[guard] == (uint8_t)(0x63 + i) && observed[TEXELS + GUARD + guard] == (uint8_t)(0x63 + i),
++                "mirrored color CPU ReadTexels guard sibling %u byte %u", i, guard);
++        b->guest_read((uintptr_t)raw[i], ROW);
++        CHECK(memcmp(raw[i], contents[i ^ 1], TEXELS) == 0, "mirrored color raw host write-back sibling %u", i);
++        for (int byte = -GUARD; byte < ROW + GUARD; ++byte)
++            if (byte < 0 || byte >= TEXELS)
++                CHECK(raw[i][byte] == (uint8_t)(0x81 + i), "mirrored color raw padding or guard sibling %u byte %d", i, byte);
++    }
++    COLOR_COPY(nvnCommandBufferFinalize, 0);
++#undef COLOR_COPY
++    for (unsigned i = 0; i < SIBLINGS; ++i) {
++        b->texture_release(&targets[i]);
++        b->texture_release(&sources[i]);
++    }
++    b->pool_fini(&device);
++    b->pool_fini(&cpu);
++    printf("mirrored-color-t2t: cold=2 warm=2 distinct-owners=2 native-bytes=64 cpu-texel-bytes=32 host-bytes=32 "
++           "guest-padding=224 graphics-copy=4 scratch=0\n");
++    return 0;
++}
++
++
++
+ static int test_ordered_texture_copy(const GfxBackend *b, uint8_t *guest) {
+     enum { SIDE = 32, SMALL = 16, PASSES = 7, TEXTURES = 7, PLANE = SIDE * SIDE };
+     static _Alignas(16) NVNcommandBuffer command;
+@@ -3189,6 +3290,7 @@
+     int storage_plan_only = storage_plan_probe && !strcmp(storage_plan_probe, "1");
+     const char *t2t_probe = cfg_get("NX2NAVI_PROBE_ORDERED_T2T");
+     int t2t_only = t2t_probe && !strcmp(t2t_probe, "1");
++    const int mirrored_t2t_only = rt_knob("PROBE_MIRRORED_COLOR_T2T", "0") == 1;
+     const char *segmented_probe = cfg_get("NX2NAVI_PROBE_SEGMENTED_BUFFER_TRANSFER");
+     int segmented_only = segmented_probe && !strcmp(segmented_probe,"1");
+     uint64_t first = 0, last = 0;
+@@ -3212,6 +3314,8 @@
+         bad = test_required_fallbacks(b, guest);
+     } else if (storage_write_only || storage_plan_only || storage_dirty_only) {
+         bad = test_storage_first_write(b, guest, storage_plan_only && !storage_dirty_only, storage_dirty_only);
++    } else if (mirrored_t2t_only) {
++        bad = test_mirrored_color_t2t(b, guest);
+     } else if (t2t_only) {
+         bad = test_ordered_texture_copy(b, guest);
+     } else if (b2t_only) {
+@@ -3267,6 +3371,11 @@
+     if (storage_write_only || storage_plan_only) {
+         printf("probe-vkexec: ordered storage %s %s (%ld validation errors)\n",
+                storage_plan_only ? "write plan" : "first write", bad || errors ? "FAILED" : "passed", errors);
++        return bad || errors;
++    }
++    if (mirrored_t2t_only) {
++        printf("probe-vkexec: mirrored color T2T %s (%ld validation errors)\n",
++            bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
+     }
+     if (t2t_only) {

@@ -1,0 +1,1149 @@
+--- a/runtime/texture_resource.h
++++ b/runtime/texture_resource.h
+@@ -78,6 +78,13 @@
+     int canonical;
+ } VkTextureSample;
+ 
++typedef struct VkTextureAliasRead VkTextureAliasRead;
++int vk_texture_alias_sample_capture_locked(int logical, VkTextureAliasRead **, VkTextureSample *, VkTexImage *shape, int force);
++int vk_texture_alias_sample_current_locked(int logical, VkTextureAliasRead *);
++int vk_texture_alias_published_current_locked(int logical, VkTextureAliasRead *, RcRegistryPosition read);
++VkTextureAliasRead *vk_texture_publication_alias_locked(const TextureImagePublication *, uint32_t descriptor, VkImage);
++int vk_texture_publication_retain_alias_locked(TextureImagePublication *, uint32_t descriptor, VkImage, VkTextureAliasRead *);
++
+ // Query never allocates, uploads, revives an entry or changes its lifetime. A ready result remains valid only
+ // while the caller holds the texture lock; recording use is explicit and must precede releasing that lock.
+ VkTextureSampleStatus vk_texture_sample_query_locked(int id, VkTextureSample *out);
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -784,6 +784,9 @@
+ void vk_texture_alias_read_record(VkTextureAliasRead *, VkCommandBuffer, uint64_t);
+ const VkTexImage *vk_texture_alias_read_upload(VkTextureAliasRead *, VkCommandBuffer, uint64_t);
+ void vk_texture_alias_read_cancel(VkTextureAliasRead *);
++VkTextureAliasRead *vk_texture_alias_read_retain(VkTextureAliasRead *);
++void vk_texture_alias_read_use(VkTextureAliasRead *, uint64_t fence);
++VkImageView vk_texture_alias_read_view_locked(VkTextureAliasRead *, const VkImageViewCreateInfo *);
+ const VkTexImage *vk_texture_get_target(const tex_t *t);
+ struct ResourceCommandEffects;
+ int vk_texture_declare_pin_write(const tex_t *, struct ResourceCommandEffects *);
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -4670,31 +4670,35 @@
+     return vk_exec_restore_copy_current(source->operation, source->copy);
+ }
+ 
+-static VkExecRestoreResult prepare_alias_texture_read(VkExec *ex, const p_copy_b2t *op, VkExecRestoreCopy *copy) {
+-    // Closing an active attachment is legal before this read only if no present or block-copy hook
++VkExecRestoreResult vk_exec_prepare_alias_texture_read(VkExec *ex, VkTextureAliasRead *const *aliases, uint32_t count,
++                                                      int (*current)(void *), void *scope, const VkTexImage **image) {
++    // Closing an active attachment is legal before these reads only if no present or block-copy hook
+     // could publish new source bytes between the proof and the actual readback.
+     if (vk_sync_stopping() || vk_device_is_lost()) return VK_EXEC_RESTORE_STOPPED;
++    if (!count || count > VK_EXEC_ALIAS_READ_LIMIT) return VK_EXEC_RESTORE_FAILED;
+     if (ex->tonemap_extent.width || ex->bc_written_mask || vk_contact_pending() ||
+         !rc_registry_provisional_read_current(rc_registry_runtime(), vk_exec_resource_position()) ||
+-        !vk_exec_restore_copy_current(op, copy)) return VK_EXEC_RESTORE_STALE;
+-    RcVmaDependency dependency = {0};
+-    VkResult allocated = vk_texture_alias_read_allocate(copy->alias, &dependency);
+-    if (allocated != VK_SUCCESS) {
++        !current(scope)) return VK_EXEC_RESTORE_STALE;
++    for (uint32_t i = 0; i < count; ++i) {
++        RcVmaDependency dependency = {0};
++        VkResult allocated = vk_texture_alias_read_allocate(aliases[i], &dependency);
+         if (allocated == VK_ERROR_DEVICE_LOST) vk_device_lost_check(allocated, "allocating an exact image-alias read");
+-        return vk_sync_stopping() || vk_device_is_lost() ? VK_EXEC_RESTORE_STOPPED : VK_EXEC_RESTORE_FAILED;
++        if (allocated != VK_SUCCESS)
++            return vk_sync_stopping() || vk_device_is_lost() ? VK_EXEC_RESTORE_STOPPED : VK_EXEC_RESTORE_FAILED;
+     }
+     vk_exec_barrier(ex);
+-    if (!vk_exec_restore_copy_current(op, copy)) return VK_EXEC_RESTORE_STALE;
+-    vk_texture_alias_read_record(copy->alias, ex->cb, ex->fence);
++    if (!current(scope)) return VK_EXEC_RESTORE_STALE;
++    for (uint32_t i = 0; i < count; ++i) vk_texture_alias_read_record(aliases[i], ex->cb, ex->fence);
+     ex->recorded++;
+     VkSyncProgressResult progress = vk_exec_graphics_pool_progress(ex, 0);
+     if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
+         return VK_EXEC_RESTORE_STOPPED;
+-    if (progress != VK_SYNC_PROGRESS_COMPLETE || !vk_exec_restore_copy_current(op, copy))
+-        return VK_EXEC_RESTORE_STALE;
+-    copy->image = vk_texture_alias_read_upload(copy->alias, ex->cb, ex->fence);
+-    if (!copy->image) return VK_EXEC_RESTORE_STALE;
+-    ex->recorded++;
++    if (progress != VK_SYNC_PROGRESS_COMPLETE || !current(scope)) return VK_EXEC_RESTORE_STALE;
++    for (uint32_t i = 0; i < count; ++i) {
++        image[i] = vk_texture_alias_read_upload(aliases[i], ex->cb, ex->fence);
++        if (!image[i]) return VK_EXEC_RESTORE_STALE;
++        ex->recorded++;
++    }
+     return VK_EXEC_RESTORE_READY;
+ }
+ 
+@@ -4706,7 +4710,9 @@
+         rt_fatal("vk: texture copy input prefix could not be sealed");
+     int captured = vk_exec_restore_copy_capture(ex, op, copy);
+     if (captured < 0 || (captured > 0 && copy->alias)) {
+-        VkExecRestoreResult result = captured < 0 ? VK_EXEC_RESTORE_STALE : prepare_alias_texture_read(ex, op, copy);
++        RestoreCopySource source = {op, copy};
++        VkExecRestoreResult result = captured < 0 ? VK_EXEC_RESTORE_STALE :
++            vk_exec_prepare_alias_texture_read(ex, &copy->alias, 1, restore_copy_current, &source, &copy->image);
+         ex->resource_op = 0;
+         if (result == VK_EXEC_RESTORE_READY) return 1;
+         vk_exec_restore_copy_cancel(copy);
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -390,6 +390,9 @@
+ typedef enum {
+     VK_EXEC_RESTORE_READY, VK_EXEC_RESTORE_STOPPED, VK_EXEC_RESTORE_STALE, VK_EXEC_RESTORE_FAILED
+ } VkExecRestoreResult;
++enum { VK_EXEC_ALIAS_READ_LIMIT = 8 };
++VkExecRestoreResult vk_exec_prepare_alias_texture_read(VkExec *, VkTextureAliasRead *const *, uint32_t,
++                                                      int (*current)(void *), void *scope, const VkTexImage **);
+ VkExecRestoreResult vk_exec_prepare_texture_restore(VkExec *, VkTextureRestore *,
+     int (*current)(void *), void *context, const VkTexImage **image, VkResult *failure);
+ VkSyncProgressResult vk_exec_texture_capacity(VkExec *, const RcVmaDependency *, VkResult,
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -2158,6 +2158,18 @@
+     return view;
+ }
+ 
++static VkImageView alias_sample_view_locked(VkTextureAliasRead *alias, const VkTexImage *image, const view_t *view,
++                                            int has_view, uint16_t type) {
++    ViewKey key;
++    if (!texture_view_key(image, view, has_view, type, 0, &key)) return VK_NULL_HANDLE;
++    const VkImageViewCreateInfo create = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++        .image = key.image, .viewType = key.type, .format = key.format,
++        .components = {swz_of(key.swz & 0xff), swz_of(key.swz >> 8 & 0xff),
++                       swz_of(key.swz >> 16 & 0xff), swz_of(key.swz >> 24)},
++        .subresourceRange = {key.aspect, key.level0, key.levels, key.layer0, key.layers}};
++    return vk_texture_alias_read_view_locked(alias, &create);
++}
++
+ // Callers without substitution-sensitive ownership use the ordinary image-view result.
+ static VkImageView get_view(VkExec *ex, const VkTexImage *img, const view_t *v, int hv, uint16_t rtype, int storage) {
+     return get_view_actual(ex, img, v, hv, rtype, storage, NULL, 0, (VkTextureReadKey){0});
+@@ -4348,7 +4360,9 @@
+     return (resource->type & 0x400) && !resource->separate &&
+         (type == VK_IMAGE_VIEW_TYPE_2D || type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+ }
+-static const VkTextureSample *graphics_sample(const GfxShaderRes *resource, uint64_t handle, VkTextureSample *out);
++static const VkTextureSample *graphics_sample(VkExec *, const GfxShaderRes *, uint64_t, VkTextureSample *,
++                                               VkTextureAliasRead **);
++static VkImageView alias_sample_view_locked(VkTextureAliasRead *, const VkTexImage *, const view_t *, int, uint16_t);
+ static int graphics_samples_active(void);
+ 
+ // Returns whether the image bound was made without its top mip levels (texture detail, VkTexImage.skip).
+@@ -4362,6 +4376,7 @@
+     VkImageView view = VK_NULL_HANDLE;
+     VkSampler samp = VK_NULL_HANDLE;
+     VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
++    VkTextureAliasRead *alias = NULL;
+     if (h) {
+         view_t v = {0};
+         int hv = 0;
+@@ -4388,7 +4403,7 @@
+                 *cache = (VkTextureSample){0};
+                 cache = NULL;
+             }
+-            if (graphics_sample(r, h, &sample)) {
++            if (graphics_sample(ex, r, h, &sample, &alias)) {
+                 status = VK_TEXTURE_SAMPLE_READY;
+             } else if (cache && cache->canonical) {
+                 sample = *cache;
+@@ -4431,11 +4446,18 @@
+         if (img && storage && (r->flags & 4)) img = vk_texture_writable_locked(img);
+         reduced = img && img->skip;
+         VkTextureReadKey key = {.registration = registration, .native_slot = native, .canonical = canonical};
+-        if (img) view = get_view_actual(ex, img, &v, hv, r->type, storage, image,
+-                                        demanded || flat3d_pool_consuming, key);
++        if (img && alias) {
++            view = alias_sample_view_locked(alias, img, &v, hv, r->type);
++            if (view) *image = img->image;
++            else {
++                vk_exec_required_graphics_unavailable(ex, 0, "reconstructed sample view unavailable");
++                return 0;
++            }
++        } else if (img) view = get_view_actual(ex, img, &v, hv, r->type, storage, image,
++                                               demanded || flat3d_pool_consuming, key);
+         if (view && !storage && *image == img->image)
+             twin_capture_view(img, &v, hv, h, r, key, historical, out);
+-        if (view && !storage && !historical) {
++        if (view && !storage && !historical && !alias) {
+             if (*image == img->image) vk_texture_registration_note_locked(native, img, &v, hv);
+             if (selected && registration && (*image == img->image || vk_texture_flat3d_selected_current_locked(key, *image)))
+                 *selected = key;
+@@ -4526,12 +4548,27 @@
+ };
+ 
+ typedef struct {
++    VkTextureAliasRead *read;
++    VkTextureSample sample;
++    VkTexImage image;
++    uint32_t slot, kinds;
++    int installed;
++} PoolAliasMember;
++
++typedef struct {
++    PoolAliasMember members[VK_EXEC_ALIAS_READ_LIMIT];
++    uint32_t count;
++    int refused;
++} PoolAliases;
++
++typedef struct {
+     VkTextureRestore *restore;
+     VkExec *ex;
+     RcRegistryPosition read;
+     VkExecPoolGrant base;
+     uint32_t logical, kinds, restored_kinds;
+     const VkExecPoolIndices *indices;
++    PoolAliases *aliases;
+     int target_set;
+ } GraphicsPoolRestore;
+ 
+@@ -4544,6 +4581,16 @@
+         if (request->indices->entries[i].slot==slot) return request->indices->entries[i].kinds;
+     return 0;
+ }
++static PoolAliasMember *pool_alias_member(PoolAliases *aliases, uint32_t slot) {
++    if (aliases) for (uint32_t i = 0; i < aliases->count; ++i)
++        if (aliases->members[i].slot == slot) return &aliases->members[i];
++    return NULL;
++}
++
++static void pool_aliases_cancel(PoolAliases *aliases) {
++    for (uint32_t i = 0; i < aliases->count; ++i) vk_texture_alias_read_cancel(aliases->members[i].read);
++}
++
+ #define POOL_SETS VK_POOL_SETS
+ #define POOL_LOG (1u << 20)   // entries of the change log: binding * VK_POOL_TEX + id, one per write
+ static struct {
+@@ -5106,15 +5153,48 @@
+     return VK_TEXTURE_BINDING_SOURCE;
+ }
+ 
++static int pool_need_alias_locked(GraphicsPoolRestore *request, uint32_t id, uint32_t kind, int force) {
++    if (!request->aliases) return 0;
++    PoolAliasMember *member = pool_alias_member(request->aliases, id);
++    if (member) return member->kinds >> kind & 1 ? -1 : 0;
++    PoolAliasMember selected = {.slot = id};
++    int status = vk_texture_alias_sample_capture_locked((int)id, &selected.read, &selected.sample, &selected.image, force);
++    if (status <= 0) {
++        request->aliases->refused |= status < 0;
++        return status;
++    }
++    const uint32_t kinds = pool_request_kinds(request, id);
++    for (uint32_t k = 0; k < VK_POOL_KINDS; ++k) if (kinds >> k & 1) {
++        ViewKey key;
++        if (texture_view_key(&selected.image, &selected.sample.view, selected.sample.has_view, pool_kind_type(k), 0, &key))
++            selected.kinds |= 1u << k;
++    }
++    if (!(selected.kinds >> kind & 1) || request->aliases->count == VK_EXEC_ALIAS_READ_LIMIT) {
++        vk_texture_alias_read_cancel(selected.read);
++        request->aliases->refused = 1;
++        return -1;
++    }
++    request->aliases->members[request->aliases->count++] = selected;
++    return -1;
++}
++
+ // A live GPU producer can have no immutable CPU material. Claim this as a distinct native provider only
+ // for the synchronized descriptor and receiver view; the ordinary scope and source proofs still run.
+ static int pool_gpu_binding(uint32_t id, uint32_t kind, VkImage expected, RcRegistryPosition *until) {
+     if (!graphics_pool_restore || !(pool_request_kinds(graphics_pool_restore,id) >> kind & 1)) return 0;
+     TextureImagePublication *images = pool_member_installed_images();
+-    if (!images || !view_of.klen) return 0;
++    if (!images) return 0;
++    const uint32_t index = kind * VK_POOL_TEX + id;
++    RcRegistryPosition read = vk_exec_resource_position();
++    VkTextureAliasRead *alias = vk_texture_publication_alias_locked(images, index, expected);
++    if (alias && vk_texture_alias_published_current_locked((int)id, alias, read)) {
++        *until = (RcRegistryPosition){read.scene, read.ordinal + 1};
++        return 1;
++    }
++    if (pool_need_alias_locked(graphics_pool_restore, id, kind, alias != NULL) < 0 || alias) return -1;
++    if (!view_of.klen) return 0;
+     VkTextureSample sample;
+     int status = vk_texture_pool_gpu_sample_locked(id, expected, &sample);
+-    const uint32_t index = kind * VK_POOL_TEX + id;
+     int retained = vk_texture_publication_contains_native_locked(images, index, expected);
+     if (status <= 0) return retained ? -1 : 0;
+     if (in_fbl(graphics_pool_restore->ex, expected)) return -1;
+@@ -5122,7 +5202,6 @@
+     if (!texture_view_key(sample.image, &sample.view, sample.has_view, pool_kind_type(kind), 0, &key) ||
+         (VkImageView)nvn_hm_get(&view_of, &key) != PL.view[index] ||
+         !vk_texture_pool_gpu_hold_locked(images, index, &sample)) return -1;
+-    RcRegistryPosition read = vk_exec_resource_position();
+     *until = (RcRegistryPosition){read.scene, read.ordinal + 1};
+     return 1;
+ }
+@@ -5524,7 +5603,14 @@
+         if (!PL.publication[owner])
+             PL.publication[owner] = vk_texture_publication_create_indexed(VK_POOL_KINDS * VK_POOL_TEX);
+         uint32_t entry = binding * VK_POOL_TEX + id;
+-        vk_texture_publication_update(PL.publication[owner], entry, PL.image[entry]);
++        VkImage image = PL.image[entry];
++        PoolAliasMember *member = graphics_pool_restore ? pool_alias_member(graphics_pool_restore->aliases, id) : NULL;
++        VkTextureAliasRead *alias = member && member->image.image == image ? member->read : NULL;
++        if (!alias) alias = vk_texture_publication_alias_locked(PL.publication[PL.cur], entry, image);
++        if (!alias) alias = vk_texture_publication_alias_locked(pool_transfer_images, entry, image);
++        vk_texture_publication_update(PL.publication[owner], entry, image);
++        if (alias && !vk_texture_publication_retain_alias_locked(PL.publication[owner], entry, image, alias))
++            rt_fatal("vk: reconstructed pool descriptor has no owner");
+         PL.publication_updates |= 1u << owner;
+     }
+     pool_ii[pool_nw] = (VkDescriptorImageInfo){samp, view, VK_IMAGE_LAYOUT_GENERAL};
+@@ -8878,6 +8964,7 @@
+     VkTextureSample sample;
+     VkTexImage image;
+     VkTexturePresentSource *hold;
++    VkTextureAliasRead *alias;
+     int stage, member, seen;
+ } GraphicsSample;
+ 
+@@ -9522,8 +9609,22 @@
+ static int graphics_pool_grant_read_current(const VkExecPoolGrant *grant) {
+     if (!grant->finite) return pool_order_current();
+     RcRegistryPosition read=vk_exec_resource_position();
+-    return !rc_registry_position_compare(read,grant->read) &&
+-        rc_registry_position_open(rc_registry_runtime(),read);
++    if (rc_registry_position_compare(read, grant->read) ||
++        !rc_registry_position_open(rc_registry_runtime(), read)) return 0;
++    const TextureImagePublication *images = PL.publication[grant->index];
++    int current = 1;
++    vk_texture_lock();
++    for (uint32_t i = 0; current && i < grant->indices.count; ++i) {
++        uint32_t id = grant->indices.entries[i].slot;
++        uint32_t kinds = grant->indices.entries[i].kinds;
++        for (uint32_t k = 0; current && k < VK_POOL_KINDS; ++k) if (kinds >> k & 1) {
++            uint32_t at = k * VK_POOL_TEX + id;
++            VkTextureAliasRead *alias = vk_texture_publication_alias_locked(images, at, PL.image[at]);
++            if (alias) current = vk_texture_alias_published_current_locked((int)id, alias, read);
++        }
++    }
++    vk_texture_unlock();
++    return current;
+ }
+ 
+ int vk_exec_pool_grant_current(const VkExec *ex, const VkExecPoolGrant *grant) {
+@@ -9985,6 +10086,8 @@
+ }
+ 
+ static int graphics_sample_shape_current(const GraphicsSample *sample) {
++    if (sample->alias)
++        return vk_texture_alias_sample_current_locked(NVN_HANDLE_TEX(sample->handle), sample->alias);
+     if (sample->sample.registration) {
+         VkTextureReadKey key = {.registration = sample->sample.registration, .native_slot = sample->sample.native_slot,
+                                 .canonical = sample->sample.canonical};
+@@ -10021,6 +10124,11 @@
+         return 0;
+     }
+     return 1;
++}
++
++static void graphics_sample_release(GraphicsSample *sample) {
++    vk_texture_alias_read_cancel(sample->alias);
++    vk_texture_present_release(sample->hold);
+ }
+ 
+ static int graphics_prune_samples(VkExecGraphicsDraw *draw, int invalidated) {
+@@ -10034,7 +10142,7 @@
+             vk_texture_unlock();
+         }
+         if (keep) draw->samples[kept++] = *sample;
+-        else vk_texture_present_release(sample->hold);
++        else graphics_sample_release(sample);
+     }
+     int changed = kept != draw->sample_count;
+     draw->sample_count = kept;
+@@ -10095,7 +10203,7 @@
+     vk_mem_span_capture_release(&draw->index_hold);
+     vk_mem_span_capture_release(&draw->indirect_hold);
+     vk_exec_graphics_vertices_release(&draw->vertices);
+-    for (uint32_t i = 0; i < draw->sample_count; i++) vk_texture_present_release(draw->samples[i].hold);
++    for (uint32_t i = 0; i < draw->sample_count; i++) graphics_sample_release(&draw->samples[i]);
+     free(draw->samples);
+     draw->samples = NULL;
+     draw->sample_count = 0;
+@@ -10147,7 +10255,8 @@
+     return 1;
+ }
+ 
+-static const VkTextureSample *graphics_sample(const GfxShaderRes *resource, uint64_t handle, VkTextureSample *out) {
++static const VkTextureSample *graphics_sample(VkExec *ex, const GfxShaderRes *resource, uint64_t handle,
++                                               VkTextureSample *out, VkTextureAliasRead **alias) {
+     const VkExecGraphicsDraw *draw = graphics_current;
+     if (!draw || draw->compatibility) return NULL;
+     for (uint32_t i = 0; i < draw->sample_count; i++) {
+@@ -10155,6 +10264,10 @@
+         if (sample->resource != resource || sample->handle != handle) continue;
+         *out = sample->sample;
+         out->image = &sample->image;
++        if (sample->alias) {
++            *alias = sample->alias;
++            vk_texture_alias_read_use(*alias, ex->fence);
++        }
+         return out;
+     }
+     return NULL;
+@@ -10216,6 +10329,53 @@
+     }
+     vk_exec_gpa_sample_cancel(scope);
+     return 0;
++}
++
++static GraphicsSample *graphics_keep_sample(VkExecGraphicsDraw *draw, GraphicsSample sample) {
++    uint32_t count = draw->sample_count;
++    GraphicsSample *grown = realloc(draw->samples, ((size_t)count + 1) * sizeof *grown);
++    if (!grown) rt_fatal("vk: allocating graphics sample selection");
++    draw->samples = grown;
++    sample.sample.image = NULL;
++    grown[count] = sample;
++    draw->sample_count++;
++    return &grown[count];
++}
++
++static int graphics_alias_samples_current(void *opaque) {
++    vk_texture_lock();
++    int current = graphics_sample_prefix_current(opaque);
++    vk_texture_unlock();
++    return current;
++}
++
++static VkExecGraphicsResult graphics_prepare_alias_samples(VkExec *ex, VkExecGraphicsDraw *draw) {
++    VkTextureAliasRead *aliases[VK_EXEC_ALIAS_READ_LIMIT];
++    const VkTexImage *images[VK_EXEC_ALIAS_READ_LIMIT];
++    GraphicsSample *pending[VK_EXEC_ALIAS_READ_LIMIT];
++    uint32_t count = 0;
++    for (uint32_t i = 0; i < draw->sample_count; ++i) {
++        GraphicsSample *sample = &draw->samples[i];
++        if (!sample->seen || !sample->alias || sample->image.image) continue;
++        if (count == VK_EXEC_ALIAS_READ_LIMIT) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        pending[count] = sample;
++        aliases[count++] = sample->alias;
++    }
++    if (!count) return VK_EXEC_GRAPHICS_READY;
++    vk_texture_unlock();
++    VkExecRestoreResult outcome = vk_exec_prepare_alias_texture_read(ex, aliases, count,
++        graphics_alias_samples_current, draw, images);
++    vk_texture_lock();
++    if (outcome == VK_EXEC_RESTORE_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
++    if (outcome != VK_EXEC_RESTORE_READY) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    for (uint32_t i = 0; i < count; ++i) {
++        GraphicsSample *sample = pending[i];
++        sample->image = *images[i];
++        if (!alias_sample_view_locked(sample->alias, &sample->image, &sample->sample.view,
++                                      sample->sample.has_view, sample->resource->type)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    }
++    return draw->pass && !vk_exec_graphics_pass_current(ex, draw->pass)
++        ? VK_EXEC_GRAPHICS_INVALIDATED : VK_EXEC_GRAPHICS_READY;
+ }
+ 
+ static VkExecGraphicsResult graphics_stage_samples(VkExec *ex, VkExecGraphicsDraw *draw,
+@@ -10244,6 +10404,21 @@
+                 int native = registered_slot_locked(logical);
+                 if (!restoring && (historical == VK_TEXTURE_REGISTRATION_ABSENT || (!historical && native < 0)))
+                     continue;
++                VkTextureAliasRead *alias = NULL;
++                VkTexImage alias_shape;
++                int composed = restoring || historical ? 0 :
++                    vk_texture_alias_sample_capture_locked(logical, &alias, &sample, &alias_shape, 0);
++                if (composed < 0) return ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                if (composed > 0) {
++                    if (!ordered) {
++                        vk_texture_alias_read_cancel(alias);
++                        return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++                    }
++                    graphics_keep_sample(draw, (GraphicsSample){.shader = shader, .resource = resource, .stage = stage,
++                        .member = k, .handle = handle, .token = token_of(handle), .sample = sample,
++                        .alias = alias, .image = alias_shape, .seen = 1});
++                    continue;
++                }
+                 VkTextureSampleStatus status = VK_TEXTURE_SAMPLE_FALLBACK;
+                 if (!restoring && !historical && !resource->exact) status = graphics_sample_query_locked(native, &sample);
+                 if (!draw->sample_restore && status == VK_TEXTURE_SAMPLE_PREPARE && !historical && !resource->exact) {
+@@ -10307,14 +10482,7 @@
+                     }
+                     return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+                 }
+-                uint32_t i = draw->sample_count;
+-                GraphicsSample *grown = realloc(draw->samples, ((size_t)i + 1) * sizeof *grown);
+-                if (!grown) rt_fatal("vk: allocating graphics sample selection");
+-                draw->samples = grown;
+-                selected.sample.image = NULL;
+-                kept = &grown[i];
+-                *kept = selected;
+-                draw->sample_count++;
++                kept = graphics_keep_sample(draw, selected);
+                 if (restoring) {
+                     // Keep the installed native owner after retiring this operation's restore.
+                     VkTextureRestore *installed = draw->sample_restore;
+@@ -10326,7 +10494,7 @@
+                 }
+             }
+             ViewKey key;
+-            if (nvn_stage == NVN_STAGE_FS && vk_ctx()->feedback != VK_FEEDBACK_OFF &&
++            if (!kept->alias && nvn_stage == NVN_STAGE_FS && vk_ctx()->feedback != VK_FEEDBACK_OFF &&
+                 texture_view_key(&kept->image, &kept->sample.view, kept->sample.has_view, resource->type, 0, &key)) {
+                 SubRange range = {key.image, key.level0, key.level0 + key.levels, key.layer0, key.layer0 + key.layers};
+                 *overlap |= feedback_overlap(shape->color, &shape->depth, shape->pass_ncolor, &range);
+@@ -10353,6 +10521,8 @@
+         outcome = graphics_stage_samples(ex, draw, shape, shaders[stage], stage, stages[stage], ordered,
+                                          attempted, pending, &overlap);
+     }
++    if (outcome == VK_EXEC_GRAPHICS_READY)
++        outcome = graphics_prepare_alias_samples(ex, draw);
+     if (outcome == VK_EXEC_GRAPHICS_READY && !graphics_sample_prefix_current(draw))
+         outcome = VK_EXEC_GRAPHICS_INVALIDATED;
+     vk_texture_unlock();
+@@ -10550,7 +10720,8 @@
+             if (!vk_texture_publication_contains_image_locked(images,at,image)) return POOL_EXACT_OWNER;
+             continue;
+         }
+-        if (address_advanced || PL.finite_reconcile) {
++        VkTextureAliasRead *alias = vk_texture_publication_alias_locked(images, at, image);
++        if (!alias && (address_advanced || PL.finite_reconcile)) {
+             // A prior finite update may have kept an unselected view. Verify the current receiver's
+             // actual typed interpretation before using it, even if another kind advanced the slot token.
+             VkTexImage source;
+@@ -10611,6 +10782,83 @@
+     }
+     PL.set_prepare_refs[base.index]++;
+     return grant;
++}
++
++static int graphics_pool_alias_reads_current(void *opaque) {
++    const PoolAliases *aliases = opaque;
++    vk_texture_lock();
++    int exact = !aliases->refused;
++    for (uint32_t i = 0; exact && i < aliases->count; ++i)
++        exact = vk_texture_alias_sample_current_locked((int)aliases->members[i].slot, aliases->members[i].read);
++    vk_texture_unlock();
++    return exact;
++}
++
++static VkExecGraphicsResult graphics_pool_alias_prepare(VkExec *ex, PoolAliases *aliases) {
++    VkTextureAliasRead *reads[VK_EXEC_ALIAS_READ_LIMIT];
++    const VkTexImage *images[VK_EXEC_ALIAS_READ_LIMIT];
++    PoolAliasMember *members[VK_EXEC_ALIAS_READ_LIMIT];
++    uint32_t count = 0;
++    if (aliases->refused) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    for (uint32_t i = 0; i < aliases->count; ++i) {
++        PoolAliasMember *member = &aliases->members[i];
++        if (member->image.image) continue;
++        members[count] = member;
++        reads[count++] = member->read;
++    }
++    if (!count) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    VkExecRestoreResult result = vk_exec_prepare_alias_texture_read(ex, reads, count, graphics_pool_alias_reads_current,
++                                                                   aliases, images);
++    if (result == VK_EXEC_RESTORE_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
++    if (result != VK_EXEC_RESTORE_READY) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    for (uint32_t i = 0; i < count; i++) members[i]->image = *images[i];
++    return VK_EXEC_GRAPHICS_READY;
++}
++
++static int graphics_pool_alias_pending(const PoolAliases *aliases) {
++    for (uint32_t i = 0; i < aliases->count; ++i)
++        if (!aliases->members[i].installed) return 1;
++    return 0;
++}
++
++static int graphics_pool_alias_install(GraphicsPoolRestore *request) {
++    PoolAliases *aliases = request->aliases;
++    if (PL.sealed || PL.registration_bound || PL.set_prepare_refs[PL.cur]) return 0;
++    vk_texture_lock();
++    int exact = 1;
++    VkImageView views[VK_EXEC_ALIAS_READ_LIMIT][VK_POOL_KINDS] = {{0}};
++    for (uint32_t i = 0; exact && i < aliases->count; ++i) {
++        PoolAliasMember *member = &aliases->members[i];
++        if (!member->image.image || !vk_texture_alias_sample_current_locked((int)member->slot, member->read)) {
++            exact = 0;
++            break;
++        }
++        for (uint32_t k = 0; exact && k < VK_POOL_KINDS; ++k) if (member->kinds >> k & 1) {
++            views[i][k] = alias_sample_view_locked(member->read, &member->image, &member->sample.view,
++                                                  member->sample.has_view, pool_kind_type(k));
++            exact = views[i][k] != VK_NULL_HANDLE;
++        }
++    }
++    if (exact) for (uint32_t i = 0; i < aliases->count; ++i) {
++        PoolAliasMember *member = &aliases->members[i];
++        const uint32_t id = member->slot;
++        pool_association_detach(id);
++        pool_member_invalidate(id);
++        PL.ps[id].stamp = PL.ps[id].fmask = 0;
++        PL.ps[id].selected = (VkTextureReadKey){.registration = member->sample.registration,
++                                               .native_slot = member->sample.native_slot};
++        PL.ps[id].selected_kinds = member->kinds;
++        PL.tok[id] = pool_slot_token((int)id);
++        for (uint32_t k = 0; k < VK_POOL_KINDS; ++k)
++            if (views[i][k]) pool_set_image(k, id, member->image.image, views[i][k]);
++        member->installed = 1;
++    }
++    if (exact) {
++        pool_flush();
++        PL.set_synced[PL.cur] = PL.logn;
++    }
++    vk_texture_unlock();
++    return exact;
+ }
+ 
+ static VkExecGraphicsResult pool_prepare_indices(VkExec *ex, uint32_t kinds, VkExecPoolGrant **out,
+@@ -10628,6 +10876,7 @@
+     uint64_t waited_scene = 0;
+     uint32_t restored = 0, last = UINT32_MAX;
+     int covered_prefix = 0;
++    PoolAliases aliases __attribute__((cleanup(pool_aliases_cancel))) = {0};
+     for (;;) {
+         if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
+         RcRegistryPosition read = vk_exec_resource_position();
+@@ -10635,10 +10884,10 @@
+         plat_mutex_lock(&pool_mt);
+         // A still installed physical set can answer these exact members even when an unrelated
+         // member prevents the aggregate order certificate.
+-        if (indices && !vk_texture_deferred() && PL.cur_fence == ex->fence) {
++        if (indices && !graphics_pool_alias_pending(&aliases) && !vk_texture_deferred() && PL.cur_fence == ex->fence) {
+             VkExecPoolGrant base = graphics_pool_snapshot(ex, kinds);
+             if (graphics_pool_identity_locked(ex, &base)) {
+-                GraphicsPoolRestore exact = {.ex = ex, .read = read, .kinds = kinds, .indices = indices};
++                GraphicsPoolRestore exact = {.ex = ex, .read = read, .kinds = kinds, .indices = indices, .aliases = &aliases};
+                 graphics_pool_restore = &exact;
+                 int members_current = pool_selected_members_current(indices, read);
+                 graphics_pool_restore = NULL;
+@@ -10649,9 +10898,11 @@
+                 }
+             }
+         }
+-        int current = PL.cur_fence == ex->fence && pool_current();
++        int aliases_pending = graphics_pool_alias_pending(&aliases);
++        int current = !aliases_pending && PL.cur_fence == ex->fence && pool_current();
+         if (!current && PL.cur_fence == ex->fence && (PL.registration_bound || PL.set_prepare_refs[PL.cur])) PL.sealed = 1;
+-        int next = pool_can_stay(ex) ? PL.cur : pool_next_set(ex);
++        int stay = pool_can_stay(ex) && !(aliases_pending && PL.sealed);
++        int next = stay ? PL.cur : pool_next_set(ex);
+         uint64_t prior = next >= 0 && PL.set_fence[next] < ex->fence ? PL.set_fence[next] : 0;
+         if (next < 0 || (prior && prior > vk_sync_fence_done())) {
+             int useful = prior && prior != waited_scene;
+@@ -10671,10 +10922,13 @@
+             continue;
+         }
+ 
+-        GraphicsPoolRestore request = {.ex = ex, .kinds = kinds, .read = read, .target_set = next, .indices = indices};
++        GraphicsPoolRestore request = {.ex = ex, .kinds = kinds, .read = read, .target_set = next,
++                                       .indices = indices, .aliases = &aliases};
+         graphics_pool_restore = &request;
+-        if (!current) {
+-            pool_sync(ex);
++        if (!current) pool_sync(ex);
++        if (aliases_pending && aliases.count && aliases.members[aliases.count - 1].image.image) {
++            aliases.refused |= !graphics_pool_alias_install(&request);
++            if (!aliases.refused && !indices) pool_order_publish();
+         }
+         request.base = graphics_pool_snapshot(ex, kinds);
+         uint32_t missing = PL.set_registration_gone[PL.cur];
+@@ -10703,9 +10957,17 @@
+         int ready=!request.restore && !missing && eligible && !vk_texture_deferred() &&
+             (indices ? pool_selected_members_current(indices,read) : pool_order_current());
+         graphics_pool_restore = NULL;
+-        if (ready) *out = pool_hold_grant_locked(request.base, indices, read);
++        if (ready && !aliases.refused && !graphics_pool_alias_pending(&aliases))
++            *out = pool_hold_grant_locked(request.base, indices, read);
+         plat_mutex_unlock(&pool_mt);
+         if (*out) return VK_EXEC_GRAPHICS_READY;
++        if (aliases.refused || graphics_pool_alias_pending(&aliases)) {
++            vk_texture_restore_cancel(request.restore);
++            if (!allow_prefix) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            VkExecGraphicsResult prepared = graphics_pool_alias_prepare(ex, &aliases);
++            if (prepared != VK_EXEC_GRAPHICS_READY) return prepared;
++            continue;
++        }
+         if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) {
+             vk_texture_restore_cancel(request.restore);
+             return VK_EXEC_GRAPHICS_STOPPED;
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -1910,7 +1910,7 @@
+ static int probe_sample_draw(const GfxBackend *b, const prog_t *program, tex_t *target, uint64_t bound_handle,
+                              uint64_t pool_indices, const p_copy_b2b *seed, const p_bind_buf *storage) {
+     _Alignas(8) uint8_t stream[4096];
+-    uint32_t side = target->d.width;
++    uint32_t width = target->d.width, height = target->d.height;
+     uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
+     if (seed) next = put(next, OP_COPY_B2B, seed, sizeof *seed);
+     const p_set_rt attachments = {.n = 1, .color = {target}};
+@@ -1918,10 +1918,11 @@
+     const p_clear_color clear = {0, 0xf, {0, 0, 0, 1}};
+     next = put(next, OP_CLEAR_COLOR, &clear, sizeof clear);
+     p_viewports viewport = {.n = 1};
+-    viewport.v[0][2] = viewport.v[0][3] = (float)side;
++    viewport.v[0][2] = (float)width;
++    viewport.v[0][3] = (float)height;
+     viewport.v[0][5] = 1.0f;
+     next = put(next, OP_VIEWPORTS, &viewport, sizeof viewport);
+-    const p_scissor scissor = {0, 0, side, side};
++    const p_scissor scissor = {0, 0, width, height};
+     next = put(next, OP_SCISSOR, &scissor, sizeof scissor);
+     const p_bind_program bind = {program, 3};
+     next = put(next, OP_BIND_PROGRAM, &bind, sizeof bind);
+@@ -2448,7 +2449,93 @@
+ 
+ void vk_texture_alias_probe_counts(uint64_t *producers, uint64_t *assembled);
+ 
+-static int test_current_image_alias(const GfxBackend *b, uint8_t *guest) {
++static int test_current_alias_sample(const GfxBackend *b, pool_t *output_pool, tex_t *source,
++                                     const uint8_t *expected, int mode) {
++    enum { LEFT = 17, RIGHT = 18, SAMPLER = 3, KIND = 2 };
++    int finite = mode == 4, dynamic = mode == 5;
++    const int source_width = source->d.width, source_height = source->d.height;
++    const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv, sizeof hdr_fullscreen_spv / sizeof *hdr_fullscreen_spv,
++        "{\"key\":\"current-alias-vs\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
++    const GfxShader *fs = NULL;
++    if (finite || dynamic) {
++        char reflection[512];
++        snprintf(reflection, sizeof reflection,
++            "{\"key\":\"current-alias-%s\",\"stage\":\"ps\",\"cbufs\":[%s],\"sbufs\":[],\"images\":[],\"textures\":["
++            "{\"binding\":1,\"type\":3,\"array\":32768,\"pool\":1,\"separate\":true},"
++            "{\"binding\":2,\"array\":4096,\"pool\":2,\"separate\":true}]}",
++            finite ? "finite" : "dynamic", finite ? "{\"binding\":3,\"slot\":4}" : "");
++        const uint32_t *words = finite ? pool_finite_probe_spv : pool_restore_probe_spv;
++        size_t bytes = finite ? sizeof pool_finite_probe_spv : sizeof pool_restore_probe_spv;
++        fs = gfx_shader_own(words, bytes / sizeof *words, reflection);
++    } else {
++        fs = gfx_shader_own(sample_restore_probe_spv,
++            sizeof sample_restore_probe_spv / sizeof *sample_restore_probe_spv,
++            "{\"key\":\"current-alias-direct\",\"stage\":\"ps\",\"cbufs\":[],\"sbufs\":[],\"images\":[],"
++            "\"textures\":[{\"binding\":1,\"cbuf_slot\":2,\"handle\":8,\"type\":3}]}");
++    }
++    CHECK(vs && fs && !!gfx_shader_has_pool_index_plan(fs) == finite, "own actual alias sample shaders");
++    ProbeSampleProgram program = {0};
++    probe_sample_program(&program, vs, fs);
++    const samp_par native_sampler = {.minf = NVN_MIN_FILTER_NEAREST, .magf = NVN_MAG_FILTER_NEAREST,
++        .ws = NVN_WRAP_MODE_CLAMP_TO_EDGE, .wt = NVN_WRAP_MODE_CLAMP_TO_EDGE,
++        .wr = NVN_WRAP_MODE_CLAMP_TO_EDGE, .lod_max = 1};
++    vk_sampler_register(SAMPLER, &native_sampler);
++    const view_t view = {.set_swizzle = 1, .swz = {NVN_TEXTURE_SWIZZLE_ZERO, NVN_TEXTURE_SWIZZLE_R,
++                                                    NVN_TEXTURE_SWIZZLE_R, NVN_TEXTURE_SWIZZLE_ONE}};
++    vk_texture_register(LEFT, source, &view);
++    if (dynamic) vk_texture_register(RIGHT, source, &view);
++
++    uint64_t indices = 0;
++    if (finite) {
++        const uint32_t choice[4] = {LEFT, LEFT, 19, UINT32_MAX};
++        indices = (uintptr_t)(output_pool->mem + 0x70000);
++        memcpy((void *)(uintptr_t)indices, choice, sizeof choice);
++        b->guest_written(indices, sizeof choice);
++    }
++    tex_t output;
++    init_tex(&output, output_pool, 0x80000, NVN_FORMAT_RGBA8);
++    output.serial = nvn_new_serial();
++    output.d.width = source_width;
++    output.d.height = source_height;
++    nvn_tex_layout(&output.d, &output.L);
++    const NVNcopyRegion full = {0, 0, 0, source_width, source_height, 1};
++    const VkTexImage *old = vk_texture_get(source);
++    CHECK(old && old->image, "old independently placed texture remains physically real");
++    const VkImage old_image = old->image;
++    uint64_t writes, composed, confirmed_writes, confirmed_composed;
++    vk_texture_alias_probe_counts(&writes, &composed);
++    uint64_t finite_binds = vk_exec_pool_probe_finite_bindings();
++    uint64_t handle = finite || dynamic ? 0 : LEFT | ((uint64_t)SAMPLER << 20);
++    CHECK(probe_sample_draw(b, &program.program, &output, handle, indices, NULL, NULL), "native alias sample draw completed");
++    vk_texture_alias_probe_counts(&confirmed_writes, &confirmed_composed);
++    CHECK(confirmed_writes == writes && confirmed_composed > composed,
++          "drawing composed exact reads created no fabricated image writer");
++    CHECK(vk_exec_pool_probe_finite_bindings() == finite_binds + (unsigned)finite, "actual scoped native bound set");
++    if (finite || dynamic) {
++        VkImage used = vk_exec_pool_probe_member(KIND, LEFT, 0);
++        CHECK(used && used != old_image, "actual indexed Vulkan image is the reconstruction");
++        if (dynamic) {
++            VkImage other = vk_exec_pool_probe_member(KIND, RIGHT, 0);
++            CHECK(other && other != old_image, "all per-invocation selected members use reconstructed bytes");
++        }
++    }
++    const size_t count = (size_t)source_width * source_height;
++    uint32_t *pixels = malloc(count * sizeof *pixels);
++    CHECK(pixels, "alias sample readback pixels");
++    b->read_texels(&output, NULL, &full, (uint8_t *)pixels, source_width * 4, count * sizeof *pixels);
++    for (size_t i = 0; i < count; ++i) {
++        uint32_t target = UINT32_C(0xff000000) | ((uint32_t)expected[i] << 16) | ((uint32_t)expected[i] << 8);
++        CHECK(pixels[i] == target, "current alias sample pixel %llu was %08x, expected %08x",
++              (unsigned long long)i, pixels[i], target);
++    }
++    free(pixels);
++    b->texture_release(&output);
++    printf("probe-vkexec: exact current alias %s sampled %llu correctly swizzled native pixels\n",
++        finite ? "finite pool" : dynamic ? "per-invocation pool" : "direct", (unsigned long long)count);
++    return 0;
++}
++
++static int test_current_image_alias(const GfxBackend *b, uint8_t *guest, int mode) {
+     enum { OLD_WIDTH = 128, OLD_HEIGHT = 64, OLD_BYTES = OLD_WIDTH * OLD_HEIGHT,
+            NEW_WIDTH = 16, NEW_HEIGHT = 8, NEW_BYTES = NEW_WIDTH * NEW_HEIGHT * 4 };
+     pool_t physical = {.magic = NVN_POOL_MAGIC, .flags = 0x189,
+@@ -2510,6 +2597,10 @@
+     const VkTexImage *a = vk_texture_get(&old), *c = vk_texture_get(&newer);
+     CHECK(a && c && a->image && c->image && a->image != c->image && !a->bound && !c->bound,
+           "two actually separate native image placements at the same guest address");
++    if (mode >= 3) {
++        int bad = test_current_alias_sample(b, &imported, &old, expected, mode);
++        if (bad) return bad;
++    }
+     b->texture_release(&old);
+     b->texture_release(&newer);
+     b->pool_fini(&physical);
+@@ -2558,9 +2649,10 @@
+     int w = 0, h = 0, inside = 0, xfer_bytes = 0;
+     int bad, sync_bad = 0, draw_bad = 0, drawn = 0, tries = 0, dispatched = 0;
+     int zero_bytes = 0, nvnx_bytes = 0, mirror_bytes = 0;
+-    const int current_alias_only = rt_knob("PROBE_CURRENT_IMAGE_ALIAS", "0") == 1;
++    const int current_alias = rt_knob("PROBE_CURRENT_IMAGE_ALIAS", "0");
++    const int current_alias_only = current_alias == 1 || (current_alias >= 3 && current_alias <= 5);
+     if (current_alias_only) {
+-        bad = test_current_image_alias(b, guest);
++        bad = test_current_image_alias(b, guest, current_alias);
+     } else if (segmented_only) {
+         bad = test_segmented_buffer_transfer(b, guest);
+     } else if (fallback_only) {
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -7568,6 +7568,7 @@
+     const tex_t *receiver;
+     TexKey key;
+     RcRegistryPosition read;
++    uint64_t receiver_registration;
+     VkTexImage result;
+     ImgKey placement;
+     VkTextureAliasLayout receiver_layout;
+@@ -7581,6 +7582,11 @@
+     VmaAllocation allocation;
+     RcBudgetTicket workspace_ticket;
+     uint8_t *workspace;
++    struct ImageAliasView {
++        VkImageViewCreateInfo create;
++        VkImageView view;
++    } views[VK_POOL_KINDS];
++    uint32_t view_count;
+ };
+ 
+ static int image_alias_guest_mapping_current(uint64_t address, uint64_t bytes, const RcInterval *expected,
+@@ -7603,23 +7609,29 @@
+             e->image_private_mapping, e->image_private_mapping_count);
+ }
+ 
++static void image_alias_stage_release(VkTextureAliasRead *alias) {
++    vk_staging_prepare_cancel(&alias->staging);
++    if (alias->workspace) {
++        resource_core_budget_retire(&alias->workspace_ticket);
++        free(alias->workspace);
++        alias->workspace = NULL;
++        resource_core_budget_destroyed(&alias->workspace_ticket);
++    } else if (alias->workspace_ticket.token.ledger) resource_core_budget_cancel(&alias->workspace_ticket);
++}
++
+ static void image_alias_release(void *opaque) {
+     VkTextureAliasRead *alias = opaque;
+     if (__atomic_sub_fetch(&alias->owners, 1, __ATOMIC_ACQ_REL)) return;
+     for (uint32_t i = 0; i < alias->source_count; i++) vk_mem_image_release(alias->sources[i].hold);
++    for (uint32_t i = 0; i < alias->view_count; i++) vkDestroyImageView(vk_ctx()->device, alias->views[i].view, NULL);
+     if (alias->result.image)
+         resource_core_vma_destroy_image(vk_ctx()->vma, alias->result.image, alias->allocation);
+-    vk_staging_prepare_cancel(&alias->staging);
++    image_alias_stage_release(alias);
+     free(alias->demands);
+     free(alias->receiver_mapping);
+     free(alias->fragments);
+     free(alias->current);
+     free(alias->slices);
+-    if (alias->workspace) {
+-        resource_core_budget_retire(&alias->workspace_ticket);
+-        free(alias->workspace);
+-        resource_core_budget_destroyed(&alias->workspace_ticket);
+-    } else if (alias->workspace_ticket.token.ledger) resource_core_budget_cancel(&alias->workspace_ticket);
+     nvn_texture_pin_release(alias->receiver);
+     free(alias);
+ }
+@@ -7629,8 +7641,46 @@
+     image_alias_release(opaque);
+ }
+ 
++static void image_alias_upload_completed(void *opaque) {
++    VkTextureAliasRead *alias = opaque;
++    image_alias_stage_release(alias);
++    image_alias_release(alias);
++}
++
++static void image_alias_upload_canceled(void *opaque, int may_have_executed) {
++    (void)may_have_executed;
++    image_alias_upload_completed(opaque);
++}
++
+ void vk_texture_alias_read_cancel(VkTextureAliasRead *alias) {
+     if (alias) image_alias_release(alias);
++}
++
++VkTextureAliasRead *vk_texture_alias_read_retain(VkTextureAliasRead *alias) {
++    if (alias && __atomic_add_fetch(&alias->owners, 1, __ATOMIC_RELAXED) == 0)
++        rt_fatal("vk: image alias read owner count exhausted");
++    return alias;
++}
++
++void vk_texture_alias_read_use(VkTextureAliasRead *alias, uint64_t fence) {
++    vk_texture_alias_read_retain(alias);
++    vk_completion_add_owned(fence, image_alias_release, image_alias_cancel, alias);
++}
++
++VkImageView vk_texture_alias_read_view_locked(VkTextureAliasRead *alias, const VkImageViewCreateInfo *create) {
++    if (create->image != alias->result.image || create->pNext || create->flags) return VK_NULL_HANDLE;
++    for (uint32_t i = 0; i < alias->view_count; ++i) {
++        const struct ImageAliasView *view = &alias->views[i];
++        if (view->create.viewType == create->viewType && view->create.format == create->format &&
++            !memcmp(&view->create.components, &create->components, sizeof create->components) &&
++            !memcmp(&view->create.subresourceRange, &create->subresourceRange, sizeof create->subresourceRange))
++            return view->view;
++    }
++    if (alias->view_count == VK_POOL_KINDS) return VK_NULL_HANDLE;
++    VkImageView view;
++    if (vkCreateImageView(vk_ctx()->device, create, NULL, &view) != VK_SUCCESS) return VK_NULL_HANDLE;
++    alias->views[alias->view_count++] = (struct ImageAliasView){*create, view};
++    return view;
+ }
+ 
+ static int image_alias_capture_sources(VkTextureAliasRead *alias) {
+@@ -7663,20 +7713,16 @@
+     return alias->source_count != 0;
+ }
+ 
+-int vk_texture_alias_read_capture(const tex_t *t, VkTextureAliasRead **out, VkTexImage *shape) {
+-    if (!t || !t->mem || !t->serial || !nvn_gpu_only((uintptr_t)t->mem)) return 0;
++static int image_alias_read_capture_locked(const tex_t *t, const Tex *e, VkTextureAliasRead **out,
++                                           VkTexImage *shape, int force) {
++    if (!e || !e->alias_fragment_owner) return 0;
+     RcRegistryPosition read = vk_exec_resource_position();
+-    if (!rc_registry_position_valid(read)) return 0;
+-    TexKey key;
+-    make_key(t, &key);
+-    lock();
+-    const Tex *e = nvn_hm_get(&by_key, &key);
+-    if (!e || e->t.serial != t->serial || !e->alias_fragment_owner) { unlock(); return 0; }
++    if (!rc_registry_position_valid(read)) return -1;
+     VkTextureAliasRead *alias = calloc(1, sizeof *alias);
+-    if (!alias) { unlock(); return -1; }
++    if (!alias) return -1;
+     alias->owners = 1;
+     alias->read = read;
+-    alias->key = key;
++    alias->key = e->key;
+     alias->receiver = nvn_texture_pin_acquire(t);
+     alias->result = e->pub;
+     alias->result.image = VK_NULL_HANDLE;
+@@ -7700,11 +7746,10 @@
+                 alias->fragments, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->fragment_count) == RC_REGISTRY_OK;
+     }
+     // The original live texture path is sufficient when that very VkImage supplies every demanded byte.
+-    int reconstruct = 0;
++    int reconstruct = force;
+     for (uint32_t i = 0; current && i < alias->fragment_count; i++)
+         reconstruct |= alias->fragments[i].binding.image != (uint64_t)(uintptr_t)e->pub.image;
+     if (current && reconstruct) current = image_alias_capture_sources(alias);
+-    unlock();
+     if (!current || !reconstruct) {
+         image_alias_release(alias);
+         return current ? 0 : -1;
+@@ -7721,8 +7766,18 @@
+     return 1;
+ }
+ 
+-int vk_texture_alias_read_current(VkTextureAliasRead *alias) {
+-    if (rc_registry_position_compare(alias->read, vk_exec_resource_position())) return 0;
++int vk_texture_alias_read_capture(const tex_t *t, VkTextureAliasRead **out, VkTexImage *shape) {
++    if (!t || !t->mem || !t->serial || !nvn_gpu_only((uintptr_t)t->mem)) return 0;
++    TexKey key;
++    make_key(t, &key);
++    lock();
++    const Tex *e = nvn_hm_get(&by_key, &key);
++    int captured = e && e->t.serial == t->serial ? image_alias_read_capture_locked(t, e, out, shape, 0) : 0;
++    unlock();
++    return captured;
++}
++
++static int image_alias_read_current_at(VkTextureAliasRead *alias, RcRegistryPosition read) {
+     lock();
+     const Tex *destination = nvn_hm_get(&by_key, &alias->key);
+     int exact = destination && destination->t.serial == alias->receiver->serial &&
+@@ -7733,7 +7788,7 @@
+         exact = image_alias_source_current(e) && !vk_mem_image_hold_retired(source->hold);
+     }
+     uint32_t received = 0;
+-    if (exact) exact = rc_registry_native_image_fragments(rc_registry_runtime(), alias->demands, alias->demand_count, alias->read,
++    if (exact) exact = rc_registry_native_image_fragments(rc_registry_runtime(), alias->demands, alias->demand_count, read,
+         alias->current, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &received) == RC_REGISTRY_OK && received == alias->fragment_count;
+     for (uint32_t i = 0; exact && i < received; i++) {
+         const RcRegistryNativeImageFragment *a = &alias->fragments[i], *b = &alias->current[i];
+@@ -7744,6 +7799,11 @@
+     }
+     unlock();
+     return exact;
++}
++
++int vk_texture_alias_read_current(VkTextureAliasRead *alias) {
++    return !rc_registry_position_compare(alias->read, vk_exec_resource_position()) &&
++        image_alias_read_current_at(alias, alias->read);
+ }
+ 
+ VkResult vk_texture_alias_read_allocate(VkTextureAliasRead *alias, RcVmaDependency *dependency) {
+@@ -7841,7 +7901,7 @@
+     if (!vk_texture_alias_read_current(alias)) return NULL;
+     // The read prefix and the copy tail are independent native owners, even when they share the scene.
+     __atomic_add_fetch(&alias->owners, 1, __ATOMIC_RELAXED);
+-    vk_completion_add_owned(fence, image_alias_release, image_alias_cancel, alias);
++    vk_completion_add_owned(fence, image_alias_upload_completed, image_alias_upload_canceled, alias);
+     VkImageMemoryBarrier2 initialize = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_NONE, .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+@@ -8953,6 +9013,48 @@
+     image->image = expected;
+     slot_result_view(slot, entry, view, has_view);
+     return 1;
++}
++
++int vk_texture_alias_sample_capture_locked(int logical, VkTextureAliasRead **alias, VkTextureSample *sample,
++                                           VkTexImage *shape, int force) {
++    const TextureRegistration *history;
++    int native;
++    if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT || native < 0) return 0;
++    const TexSlot *slot = &tslots[native];
++    const TextureRegistration *record = slot->registration;
++    const Tex *entry = texture_binding_entry(slot, native);
++    if (!record || slot->finalized || !entry || !entry->alias_fragment_owner) return 0;
++    TexKey receiver;
++    make_key(&record->descriptor, &receiver);
++    if (!same_but_swizzle(&receiver, &entry->key) || entry->t.L.size != record->descriptor.L.size ||
++        !(entry->pub.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || entry->released || entry->retiring ||
++        entry->superseded || entry->overwritten) return -1;
++    int status = image_alias_read_capture_locked(&entry->t, entry, alias, shape, force);
++    if (status <= 0) return status;
++    (*alias)->receiver_registration = record->handle.id;
++    *sample = (VkTextureSample){.registration = record->handle.id, .native_slot = native};
++    slot_result_view(slot, entry, &sample->view, &sample->has_view);
++    return 1;
++}
++
++static int image_alias_sample_receiver_locked(int logical, const VkTextureAliasRead *alias) {
++    const TextureRegistration *history;
++    int native;
++    if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT || native < 0)
++        return 0;
++    const TexSlot *slot = &tslots[native];
++    const Tex *entry = texture_binding_entry(slot, native);
++    return slot->registration && !slot->finalized && slot->registration->handle.id == alias->receiver_registration &&
++        entry && entry->t.serial == alias->receiver->serial;
++}
++
++int vk_texture_alias_sample_current_locked(int logical, VkTextureAliasRead *alias) {
++    return image_alias_sample_receiver_locked(logical, alias) && vk_texture_alias_read_current(alias);
++}
++
++int vk_texture_alias_published_current_locked(int logical, VkTextureAliasRead *alias, RcRegistryPosition read) {
++    return image_alias_sample_receiver_locked(logical, alias) &&
++        rc_registry_position_compare(read, alias->read) >= 0 && image_alias_read_current_at(alias, read);
+ }
+ 
+ int vk_texture_pool_gpu_sample_locked(int logical, VkImage expected, VkTextureSample *sample) {
+@@ -11465,6 +11567,9 @@
+     for (int i = 0; i < n; i++) drop_tex(list[i], DROP_SHUTDOWN);
+     free(list);
+     content_shutdown();
++    if (alias_fragment_owners.n) rt_fatal("vk: native alias producers remain at texture shutdown");
++    free(alias_fragment_owners.keys), free(alias_fragment_owners.vals);
++    alias_fragment_owners = (nvn_hmap){.klen = sizeof(VkImage)};
+     for (uint32_t i = 0; i < samplers.cap; i++)
+         if (samplers.vals[i] && c) vkDestroySampler(c->device, (VkSampler)samplers.vals[i], NULL);
+     free(by_key.keys), free(by_key.vals), free(by_addr.keys), free(by_addr.vals), free(samplers.keys), free(samplers.vals);
+--- a/runtime/vk_texture_uses.h
++++ b/runtime/vk_texture_uses.h
+@@ -25,6 +25,7 @@
+     VkMemoryImageHold *hold;
+     VkImage image;
+     uint32_t descriptor;
++    VkTextureAliasRead *alias;
+ } TextureNativeUse;
+ 
+ struct TextureUseBatch {
+@@ -167,7 +168,8 @@
+     while (*head) {
+         TextureNativeUse *use = *head;
+         *head = use->next;
+-        vk_mem_image_release(use->hold);
++        if (use->alias) vk_texture_alias_read_cancel(use->alias);
++        else vk_mem_image_release(use->hold);
+         free(use);
+         texture_uses.nodes--;
+     }
+@@ -175,11 +177,13 @@
+ 
+ static void texture_native_use_batch(TextureUseBatch *batch, const TextureNativeUse *choice) {
+     for (const TextureNativeUse *use = batch->native; use; use = use->next)
+-        if (use->hold == choice->hold) return;
++        if (use->image == choice->image) return;
+     if (texture_uses.nodes >= TEXTURE_USE_LIMIT) rt_fatal("vk: recorded native image-use capacity exhausted");
+     TextureNativeUse *use = malloc(sizeof *use);
+     if (!use) rt_fatal("vk: allocating native recording image use");
+-    *use = (TextureNativeUse){batch->native, vk_mem_image_hold_retain(choice->hold), choice->image, 0};
++    *use = (TextureNativeUse){.next = batch->native, .image = choice->image,
++        .hold = choice->hold ? vk_mem_image_hold_retain(choice->hold) : NULL,
++        .alias = vk_texture_alias_read_retain(choice->alias)};
+     batch->native = use;
+     texture_uses.nodes++;
+ }
+@@ -269,20 +273,39 @@
+         vk_texture_publication_contains_native_locked(set, descriptor, expected);
+ }
+ 
++VkTextureAliasRead *vk_texture_publication_alias_locked(const TextureImagePublication *set,
++                                                        uint32_t descriptor, VkImage expected) {
++    for (const TextureNativeUse *use = set ? set->native : NULL; use; use = use->next)
++        if (use->descriptor == descriptor && use->image == expected) return use->alias;
++    return NULL;
++}
++
+ // The producer adapter supplies a live GPU-only image and real synchronized descriptor selection.
+ // Deduplicate across views only on actual recording use, while every indexed entry owns its own replacement edge.
+-static int texture_publication_native_retain_locked(TextureImagePublication *set, uint32_t descriptor, VkImage image) {
++static int texture_publication_native_retain(TextureImagePublication *set, uint32_t descriptor,
++                                             VkImage image, VkTextureAliasRead *alias) {
+     if (!set || descriptor >= set->entry_limit || !image || texture_uses.nodes >= TEXTURE_USE_LIMIT) return 0;
+     for (const TextureNativeUse *p = set->native; p; p = p->next)
+-        if (p->descriptor == descriptor) return p->image == image && !vk_mem_image_hold_retired(p->hold);
++        if (p->descriptor == descriptor)
++            return p->image == image && p->alias == alias && (alias || !vk_mem_image_hold_retired(p->hold));
+     TextureNativeUse *use = malloc(sizeof *use);
+     if (!use) return 0;
+-    *use = (TextureNativeUse){set->native, vk_mem_image_hold(image), image, descriptor};
++    *use = (TextureNativeUse){.next = set->native, .image = image, .descriptor = descriptor,
++        .hold = alias ? NULL : vk_mem_image_hold(image), .alias = vk_texture_alias_read_retain(alias)};
+     set->native = use;
+     texture_uses.nodes++;
+     TextureUseBatch *batch = texture_use_active(vk_exec_recording_fence(), 0);
+     if (batch && set->last_batch == batch->id) texture_native_use_batch(batch, use);
+     return 1;
++}
++
++static int texture_publication_native_retain_locked(TextureImagePublication *set, uint32_t descriptor, VkImage image) {
++    return texture_publication_native_retain(set, descriptor, image, NULL);
++}
++
++int vk_texture_publication_retain_alias_locked(TextureImagePublication *set, uint32_t descriptor,
++                                               VkImage image, VkTextureAliasRead *alias) {
++    return alias && texture_publication_native_retain(set, descriptor, image, alias);
+ }
+ 
+ static void texture_publication_native_replaced(TextureImagePublication *set, uint32_t index, VkImage image) {
+@@ -473,7 +496,7 @@
+     for (TextureUseNode *p = publication->head; p; p = p->next)
+         if (p->use.instance->queued) { retired = 1; break; }
+     for (const TextureNativeUse *use = publication->native; !retired && use; use = use->next)
+-        retired = vk_mem_image_hold_retired(use->hold);
++        retired = use->alias || vk_mem_image_hold_retired(use->hold);
+     unlock();
+     return retired;
+ }

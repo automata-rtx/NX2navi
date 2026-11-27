@@ -1,0 +1,1921 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -3556,7 +3556,26 @@
+     uint32_t kreg, stamp, fmask, selected_kinds;
+     VkTextureReadKey selected;
+ } PoolSlot;
+-enum { POOL_MISSING_HISTORY = 1, POOL_SOURCE_REFUSED };
++enum { POOL_MISSING_HISTORY = 1, POOL_SOURCE_REFUSED, POOL_SOURCE_RESTORE };
++
++struct VkExecPoolGrant {
++    VkDescriptorSet set;
++    uint64_t scene, generation, pool, scope, publication;
++    uint32_t index, kinds;
++    int held;
++};
++
++typedef struct {
++    VkTextureRestore *restore;
++    VkExec *ex;
++    RcRegistryPosition read;
++    VkExecPoolGrant base;
++    uint32_t logical, kinds, restored_kinds;
++    int target_set;
++} GraphicsPoolRestore;
++
++// Only the ordered graphics preflight opts into required restoration while walking changed slots.
++static GraphicsPoolRestore *graphics_pool_restore;
+ #define POOL_SETS VK_POOL_SETS
+ #define POOL_LOG (1u << 20)   // entries of the change log: binding * VK_POOL_TEX + id, one per write
+ static struct {
+@@ -3568,7 +3587,10 @@
+     uint8_t set_rebuild[POOL_SETS];
+     uint8_t registration_gone[VK_POOL_TEX];
+     uint32_t set_registration_gone[POOL_SETS];  // first missing logical slot plus one
+-    uint8_t set_registration_source_refused[POOL_SETS];
++    uint8_t set_registration_missing[POOL_SETS];
++    uint8_t set_prefix_complete[POOL_SETS];
++    uint32_t set_prepare_refs[POOL_SETS];
++    uint64_t set_generation[POOL_SETS];
+     uint32_t registration_gone_count;
+     uint32_t publication_updates;      // owners with descriptor writes queued for pool_flush
+     int wanted_reconcile;              // pressure retired a cached manifest; revalidate wanted raw handles
+@@ -4083,10 +4105,17 @@
+     return PL.publication[set];
+ }
+ 
++// The outgoing set owns its indexed images until normal catch-up transfers each unchanged entry to the
++// destination set. This borrow is confined to pool_sync under the ordered owner or pool_mt.
++static const TextureImagePublication *pool_transfer_images;
++
+ static int pool_selected_schedule(const PoolSlot *slot, uint32_t descriptor, RcRegistryPosition *next) {
+     VkImage image = PL.image[descriptor];
+     const TextureImagePublication *installed = slot->selected.canonical ? pool_member_installed_images() : NULL;
+     if (installed && vk_texture_published_sample_schedule_locked(installed, descriptor, slot->selected, image, next))
++        return VK_TEXTURE_BINDING_SOURCE;
++    if (slot->selected.canonical && pool_transfer_images &&
++        vk_texture_published_sample_schedule_locked(pool_transfer_images, descriptor, slot->selected, image, next))
+         return VK_TEXTURE_BINDING_SOURCE;
+     // Before catch-up this validates only a currently resident exact image. Detached cached descriptors
+     // can renew their read permission only at their actual indexed native publication.
+@@ -4195,10 +4224,25 @@
+     return pool_slot_binding_receipt(id,kinds,NULL);
+ }
+ 
++static uint32_t pool_transfer_selected_kinds(uint32_t id, uint32_t kinds) {
++    const PoolSlot *slot = &PL.ps[id];
++    if (!pool_transfer_images || !slot->selected.canonical) return 0;
++    kinds &= slot->selected_kinds;
++    uint32_t retained = 0;
++    for (uint32_t k = 0; k < VK_POOL_KINDS; k++) if (kinds >> k & 1) {
++        uint32_t descriptor = k * VK_POOL_TEX + id;
++        if (vk_texture_published_sample_schedule_locked(pool_transfer_images, descriptor, slot->selected,
++                PL.image[descriptor], NULL)) retained |= 1u << k;
++    }
++    return retained;
++}
++
+ static int pool_keep_selected(uint32_t id, uint32_t kinds) {
+     const PoolSlot *slot = &PL.ps[id];
+-    return kinds && slot->selected.canonical && (slot->selected_kinds & kinds) == kinds &&
+-        pool_member_installed_images() && pool_slot_binding_current(id, kinds);
++    if (!kinds || !slot->selected.canonical || (slot->selected_kinds & kinds) != kinds) return 0;
++    // A cached receipt may describe the outgoing or desired table. Transfer verifies each actual index.
++    if (pool_transfer_images) return pool_transfer_selected_kinds(id, kinds) == kinds;
++    return pool_member_installed_images() && pool_slot_binding_current(id, kinds);
+ }
+ // Ordinary advancement visits only the members whose proof expired. Failed members remain in the frontier,
+ // without making all other table members repeat resolution. Lost history and broad metadata changes rebuild.
+@@ -4383,6 +4427,7 @@
+     if (PL.completed_generation == UINT64_MAX) PL.publication_exhausted = 1;
+     if (!PL.publication_exhausted) PL.completed_generation++;
+     else PL.completed_generation = 0;
++    PL.set_generation[PL.cur] = PL.completed_generation;
+     pool_order_publish();
+     __atomic_store_n(&pool_ready_authority, PL.authority, __ATOMIC_RELEASE);
+     __atomic_store_n(&pool_ready_generation, PL.completed_generation, __ATOMIC_RELEASE);
+@@ -4484,23 +4529,41 @@
+ static int pool_current(void);
+ static volatile uint64_t pool_takes;   // sets taken (vk_pool_takes): counted once the take's pool_sync is done
+ 
++static int pool_can_stay(const VkExec *ex) {
++    return !PL.set_rebuild[PL.cur] && PL.cur_fence == ex->fence && (!PL.sealed || pool_current());
++}
++
++static int pool_next_set(const VkExec *ex) {
++    for (int n = 1; n <= PL.nsets; n++) {
++        int i = (PL.cur + n) % PL.nsets;
++        if (PL.set_prepare_refs[i]) continue;
++        if (PL.set_fence[i] != ex->fence ||
++            (PL.nsets == 1 && !PL.registration_bound && !PL.set_prefix_complete[i])) return i;
++    }
++    return -1;
++}
++
+ static int pool_take_set(VkExec *ex, uint64_t *from) {
+     // a sealed set stays bound while it is current: reading it is what the pending part does too
+-    if (!PL.set_rebuild[PL.cur] && PL.cur_fence == ex->fence && (!PL.sealed || pool_current())) return 0;
+-    int i = (PL.cur + 1) % PL.nsets;
+-    if (PL.cur_fence == ex->fence && PL.sealed && (PL.registration_bound || PL.nsets > 1)) {
+-        int next = i;
+-        while (PL.set_fence[i] == ex->fence) {
+-            i = (i + 1) % PL.nsets;
+-            if (i == next) rt_fatal("vk: one submission exceeds the bindless registration publication capacity");
+-        }
+-    }
+-    if (PL.nsets > 1) {
++    const GraphicsPoolRestore *request = graphics_pool_restore;
++    int i;
++    if (request) {
++        i = request->target_set;
++        // The required path already selected a quiescent set under the same lock before any scope or table
++        // mutation. An external registration event cannot divert it into a different ring occupant here.
++        if (i == PL.cur && PL.cur_fence == ex->fence && !PL.set_rebuild[i]) return 0;
++    } else {
++        if (pool_can_stay(ex)) return 0;
++        i = pool_next_set(ex);
++    }
++    if (i < 0) rt_fatal("vk: one submission exceeds the bindless registration publication capacity");
++    if (!request && PL.nsets > 1) {
+         const GfxBackend *b = gfx_backend();
+         if (b->fence_done() < PL.set_fence[i]) PL.waits++, b->fence_wait(PL.set_fence[i], UINT64_MAX);
+     }
+     *from = PL.set_synced[i];
+     PL.cur = i, PL.set = PL.sets[i], PL.cur_fence = ex->fence, PL.set_fence[i] = ex->fence, PL.sealed = 0;
++    PL.set_prefix_complete[i] = 0;
+     PL.registration_bound = 0;
+     return PL.nsets > 1 || PL.set_rebuild[i];
+ }
+@@ -4508,7 +4571,9 @@
+ int vk_exec_pool_split(uint64_t fence) {
+     if (PL.cur_fence != fence || PL.sealed) return 1;   // no part of this submission has the current set unsealed
+     // pool_take_set moves to the next set of the ring: it must not be bound by this submission's earlier parts too
+-    if (PL.nsets < 2 || PL.set_fence[(PL.cur + 1) % PL.nsets] == fence) return 0;
++    if (PL.nsets < 2) return 0;
++    int next = (PL.cur + 1) % PL.nsets;
++    if (PL.set_fence[next] == fence || PL.set_prepare_refs[next]) return 0;
+     PL.sealed = 1;
+     return 1;
+ }
+@@ -4525,14 +4590,21 @@
+ 
+ // The owner's successful native prefix completion covers every earlier recording through this fence so far.
+ // Keep the manifest and image owners: the remaining guest scene still has its original final fence.
+-void vk_exec_pool_registration_prefix_complete(uint64_t fence) {
+-    for (int i = 0; i < PL.nsets; i++)
+-        if (PL.set_fence[i] == fence) PL.set_fence[i] = 0;
+-    if (PL.cur_fence == fence) {
++static void pool_release_completed_set(int index) {
++    PL.set_fence[index] = 0;
++    PL.set_prefix_complete[index] = 0;
++    if (PL.cur == index) {
+         PL.cur_fence = 0;
+         PL.sealed = PL.registration_bound = 0;
+-    }
+-    __atomic_store_n(&pool_ready_generation, 0, __ATOMIC_RELEASE);
++        __atomic_store_n(&pool_ready_generation, 0, __ATOMIC_RELEASE);
++    }
++}
++
++void vk_exec_pool_registration_prefix_complete(uint64_t fence) {
++    for (int i = 0; i < PL.nsets; i++) if (PL.set_fence[i] == fence) {
++        if (PL.set_prepare_refs[i]) PL.set_prefix_complete[i] = 1;
++        else pool_release_completed_set(i);
++    }
+ }
+ 
+ uint64_t vk_pool_takes(void) { return __atomic_load_n(&pool_takes, __ATOMIC_ACQUIRE); }
+@@ -4699,9 +4771,82 @@
+     PL.registration_gone[id] = missing;
+ }
+ 
++// Used only by the native probe after its fence. Drop the optional activity selection while leaving the
++// committed native set and its indexed physical owner intact, so ordinary residency can be evicted.
++VkImage vk_exec_pool_probe_member(uint32_t kind, uint32_t logical, int release_activity) {
++    if (kind >= VK_POOL_KINDS || logical >= VK_POOL_TEX) return VK_NULL_HANDLE;
++    plat_mutex_lock(&pool_mt);
++    VkImage image = VK_NULL_HANDLE;
++    if (PL.ready && PL.publication[PL.cur] && !PL.set_rebuild[PL.cur] &&
++        !PL.wanted_reconcile && PL.set_synced[PL.cur] == PL.logn && !PL.publication_updates) {
++        image = PL.image[(size_t)kind * VK_POOL_TEX + logical];
++        if (image && release_activity) {
++            vk_texture_lock();
++            pool_hold(logical, 0);
++            vk_texture_unlock();
++        }
++    }
++    plat_mutex_unlock(&pool_mt);
++    return image;
++}
++
++static int pool_need_restore(uint32_t id, uint32_t mask) {
++    GraphicsPoolRestore *request = graphics_pool_restore;
++    uint32_t kinds = request ? request->kinds & mask : 0;
++    if (!kinds) return 0;
++    VkTextureRestoreShape shape;
++    if (!vk_texture_sample_restore_plan_locked((int)id, &shape, NULL)) return 0;
++    uint32_t compatible = 0;
++    for (uint32_t k = 0; k < VK_POOL_KINDS; k++) if (kinds >> k & 1) {
++        ViewKey key;
++        if (texture_view_key(&shape.image, &shape.view, shape.has_view, pool_kind_type(k), 0, &key)) compatible |= 1u << k;
++    }
++    if (!compatible) return 0;
++    uint8_t missing = POOL_SOURCE_RESTORE;
++    if (!request->restore) {
++        request->restore = vk_texture_sample_restore_capture_locked((int)id);
++        request->logical = id;
++        request->restored_kinds = compatible;
++        if (!request->restore) missing = POOL_SOURCE_REFUSED;
++    }
++    // This unbound table remains incomplete. Queue the specific member on the existing refill frontier.
++    // Do not call the optional preparation path on a member now owned by the staged restore.
++    pool_sample_availability(id, missing);
++    pool_member_invalidate(id);
++    for (uint32_t k = 0; k < VK_POOL_KINDS; k++) if (mask >> k & 1) {
++        int dummy = dummy_index(res_view_type(pool_kind_type(k)), 0);
++        pool_set_image(k, id, VK_NULL_HANDLE, Z.img[dummy].view);
++    }
++    return 1;
++}
++
++static uint32_t pool_required_previous_kinds(uint32_t id, uint32_t offered) {
++    const GraphicsPoolRestore *request = graphics_pool_restore;
++    const PoolSlot *slot = &PL.ps[id];
++    if (!request || !slot->selected.canonical) return 0;
++    // The completed publication is synchronized at this same pool and registration horizon. Previously
++    // installed ordinary kinds are known members even if their finite source proof now needs renewal.
++    const TextureImagePublication *issued = pool_transfer_images ? pool_transfer_images : pool_member_installed_images();
++    if (!issued) return 0;
++    uint32_t kinds = request->kinds & offered & slot->selected_kinds;
++    uint32_t known = 0;
++    for (uint32_t k = 0; k < VK_POOL_KINDS; k++) if (kinds >> k & 1) {
++        uint32_t descriptor = k * VK_POOL_TEX + id;
++        if (vk_texture_publication_contains_image_locked(issued, descriptor, PL.image[descriptor]))
++            known |= 1u << k;
++    }
++    return known;
++}
++
+ static int pool_fill(VkExec *ex, uint32_t id, uint32_t mask, uint64_t tok) {
+     int status = tok ? vk_texture_registration_expected_locked((int)id, NULL) : VK_TEXTURE_REGISTRATION_ABSENT;
+     int historical = tok && status != VK_TEXTURE_REGISTRATION_CURRENT;
++    if (tok && !historical && pool_transfer_images) {
++        mask &= ~pool_transfer_selected_kinds(id, mask);
++        if (!mask) return 1;
++    }
++    if (tok && !historical && pool_need_restore(id, mask)) return 0;
++    uint32_t previously_issued = tok && !historical ? pool_required_previous_kinds(id, mask) : 0;
+     pool_sample_availability(id, status == VK_TEXTURE_REGISTRATION_GONE ? POOL_MISSING_HISTORY : 0);
+     if (!tok || historical) pool_association_detach(id);
+     pool_member_invalidate(id); // Replaced images/views must obtain a receipt for their new exact association.
+@@ -4726,8 +4871,13 @@
+     // cheap identity mismatch before asking the source adapter to revalidate an unrelated memo entry.
+     int memo_current=authority && m && m->authority==authority && m->kh==kh && m->agen==ag &&
+         m->egen==vk_texture_entry_gen() && (m->mask&mask)==mask;
+-    if(memo_current)for(uint32_t k=0;k<VK_POOL_KINDS;k++)if((mask>>k&1) && m->image[k] &&
+-        !vk_texture_binding_current_locked(native,m->image[k])){memo_current=0;break;}
++    if (memo_current) for (uint32_t k = 0; k < VK_POOL_KINDS; k++) if (mask >> k & 1) {
++        VkImage image = m->image[k];
++        if (image ? !vk_texture_binding_current_locked(native, image) : previously_issued >> k & 1) {
++            memo_current = 0;
++            break;
++        }
++    }
+     if (memo_current) {
+         pool_memo_hits++;
+         pool_unres(id, (int)m->got);
+@@ -4753,7 +4903,8 @@
+         VkImage img;
+         VkTextureReadKey selected;
+         tex_info_full_sample(ex, &r, tok ? id | 1ull << 63 : 0, 0, 1, &ii, &img, 0, &selected, &current_sample);
+-        if (selected.refused) pool_sample_availability(id, POOL_SOURCE_REFUSED);
++        if (selected.refused || (!img && (previously_issued >> k & 1)))
++            pool_sample_availability(id, POOL_SOURCE_REFUSED);
+         if (selected.registration) {
+             if (ps->selected.registration != selected.registration || ps->selected.native_slot != selected.native_slot ||
+                 ps->selected.canonical != selected.canonical) ps->selected_kinds = 0;
+@@ -4818,7 +4969,10 @@
+     plat_mutex_lock(&pool_mt);
+     for (int i = 0; i < PL.nsets; i++) {
+         if (!PL.publication[i] || !vk_texture_publication_has_retired(PL.publication[i])) continue;
+-        if (PL.set_fence[i] > completed || PL.set_fence[i] >= incoming_fence) { again = 1; continue; }
++        if (PL.set_prepare_refs[i] || PL.set_fence[i] > completed || PL.set_fence[i] >= incoming_fence) {
++            again = 1;
++            continue;
++        }
+         TextureImagePublication *old = PL.publication[i];
+         PL.publication[i] = NULL;
+         PL.set_rebuild[i] = 1;
+@@ -4901,7 +5055,7 @@
+     for (int i = 0; i < PL.nsets; i++) if (PL.sets[i] == set) {
+         if (PL.set_registration_gone[i]) {
+             int missing = (int)PL.set_registration_gone[i];
+-            int source_refused = PL.set_registration_source_refused[i];
++            int source_refused = PL.set_registration_missing[i] == POOL_SOURCE_REFUSED;
+             if (locked) plat_mutex_unlock(&pool_mt);
+             if (source_refused) {
+                 vk_texture_lock();
+@@ -4958,6 +5112,9 @@
+     if (!PL.layout) vk_pool_set_layout();
+     uint64_t scope = vk_texture_registration_scope_token();
+     int changed_pool = ex->tex_pool != PL.registration_pool;
++    int outgoing_index = PL.cur;
++    const TextureImagePublication *outgoing_images = PL.ready && !changed_pool &&
++        PL.registration_publication == vk_texture_registration_publication() ? pool_member_installed_images() : NULL;
+     if (!PL.marks_owner_valid) {
+         PL.marks_owner = ex->tex_pool;
+         PL.marks_owner_valid = 1;
+@@ -4973,6 +5130,7 @@
+     PL.registration_target = vk_texture_registration_publication();
+     PL.registration_refresh = (scope || PL.registration_scope) &&
+                               PL.registration_target != PL.registration_publication;
++    if (PL.cur_fence == ex->fence && PL.set_prepare_refs[PL.cur]) PL.sealed = 1;
+     if (PL.registration_refresh || changed_pool) {
+         if (PL.registration_bound && PL.cur_fence == ex->fence) PL.sealed = 1;
+     }
+@@ -4991,6 +5149,8 @@
+     }
+     uint64_t t0 = kern_now_ns(), f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+     if (f != PL.frame) PL.frame = f, PL.frame_ns = 0;
++    if (switched && outgoing_index != PL.cur && (PL.set_rebuild[PL.cur] || from != pre))
++        pool_transfer_images = outgoing_images;
+     pool_sync_entries(ex);
+     uint64_t t1 = kern_now_ns();
+     PL.sync_ns += t1 - t0;
+@@ -5002,14 +5162,15 @@
+         vk_texture_unlock();
+         PL.catch_ns += kern_now_ns() - t1;
+     }
++    pool_transfer_images = NULL;
+     PL.set_synced[PL.cur] = PL.logn;
+     PL.registration_publication = PL.registration_target;
+     PL.set_registration_gone[PL.cur] = 0;
+-    PL.set_registration_source_refused[PL.cur] = 0;
++    PL.set_registration_missing[PL.cur] = 0;
+     if (PL.registration_gone_count)
+         for (uint32_t id = 0; id < (uint32_t)PL.registration_live; id++) if (PL.registration_gone[id]) {
+             PL.set_registration_gone[PL.cur] = id + 1;
+-            PL.set_registration_source_refused[PL.cur] = PL.registration_gone[id] == POOL_SOURCE_REFUSED;
++            PL.set_registration_missing[PL.cur] = PL.registration_gone[id];
+             break;
+         }
+     // A set taken and up to date (with one set, the refresh above wrote into it directly), counted only when this sync
+@@ -5039,7 +5200,9 @@
+     if(diagnostic){pool_diag.attempts++;pool_diag.skip_attempts+=(uint64_t)after_skip;}
+     uint32_t mark = (uint32_t)PL.frame + 1;
+     if (!vk_pool_retry_attempt(&pool_retry, id)) return 0;   // this sync already left the slot pending
+-    if (spent && pool_defer[id] == mark) {
++    if (spent && pool_defer[id] == mark && (!t || !pool_required_previous_kinds(id, used))) {
++        // The optional frame budget cannot hide an exact staged member from a required draw.
++        if (t && graphics_pool_restore) pool_need_restore(id, used);
+         vk_pool_retry_add(&pool_retry, id);
+         if (pool_retry.count > pool_retry_peak) __atomic_store_n(&pool_retry_peak, pool_retry.count, __ATOMIC_RELAXED);
+         return PL.n_defer_skips++, 0;
+@@ -5220,6 +5383,7 @@
+     RWT_REGION(work_current, RWT_REGION_POOL_CURRENT);
+     uint64_t authority = rc_registry_authority_epoch(rc_registry_runtime());
+     return !PL.registration_refresh && PL.registration_scope==vk_texture_registration_scope_token() &&
++           PL.registration_publication==vk_texture_registration_publication() &&
+            PL.registration_pool==vk_exec_texture_pool() &&
+            !PL.wanted_reconcile && !PL.set_rebuild[PL.cur] && PL.publication[PL.cur] && pool_order_current() && authority && authority == PL.authority && PL.ready && !PL.retry && __atomic_load_n(&vk_pool_kinds_used, __ATOMIC_RELAXED) == PL.kinds &&
+            vk_texture_slots_gen() == PL.gen && vk_texture_epoch() == PL.epoch && vk_sampler_gen() == PL.sgen;
+@@ -5364,7 +5528,7 @@
+     // re-resolving members whose per-source revision and actual prepared material remain valid.
+     if (!PL.registration_refresh && !PL.wanted_reconcile && !authority_changed && !order_changed && PL.ready && !PL.retry && used == PL.kinds && gen == PL.gen && ep == PL.epoch && sg == PL.sgen) return;
+     int spent = pool_create_ns() && PL.frame_ns >= pool_create_ns();   // this frame creates nothing more
+-    if (!PL.registration_refresh && !PL.wanted_reconcile && !authority_changed && !order_changed && spent && PL.ready && used == PL.kinds && gen == PL.gen && ep == PL.epoch && sg == PL.sgen) return;
++    if (!graphics_pool_restore && !PL.registration_refresh && !PL.wanted_reconcile && !authority_changed && !order_changed && spent && PL.ready && used == PL.kinds && gen == PL.gen && ep == PL.epoch && sg == PL.sgen) return;
+     RWT_REGION_CALL(RWT_REGION_TEXTURE_LOCK, vk_texture_lock());
+     vk_texture_pool_ctx(1);   // these lookups are the pool's own: a texture evicted by disuse keeps its stand-in
+     vk_pool_retry_begin(&pool_retry);
+@@ -5768,7 +5932,14 @@
+     vk_texture_publication_commit_updates(ex->dc->bind_manifest);
+ }
+ 
+-static int binding_manifest_prepare_pool(VkExec *ex, VkDescriptorSet *out) {
++static int graphics_pool_bind(VkExec *ex, const VkPipeInfo *info, VkDescriptorSet *out);
++
++static int binding_manifest_prepare_pool(VkExec *ex, const VkPipeInfo *info, VkDescriptorSet *out) {
++    if (graphics_pool_bind(ex, info, out)) {
++        if (*out) return 1;
++        binding_manifest_cancel(ex);
++        return 0;
++    }
+     int saved_flat3d = flat3d_pool_consuming;
+     flat3d_pool_consuming = ex->dc->flat3d_pool_ready;
+     *out = pool_sync_draw(ex);
+@@ -6422,7 +6593,7 @@
+     if (info->pool) {
+         PC_COUNT(cx, PC_POOL);
+         uint64_t prep_pool_start = PC_NOW(cx);
+-        int ready = binding_manifest_prepare_pool(ex, &pool);
++        int ready = binding_manifest_prepare_pool(ex, info, &pool);
+         PC_TIME(cx, PCT_POOL, prep_pool_start);
+         if (!ready) {
+             PC_END(cx, prep_bind_start);
+@@ -7235,6 +7406,7 @@
+     uint64_t restore_handle;
+     int restore_stage, restore_member;
+     VkGraphicsPipelineUse use;
++    VkExecPoolGrant *pool_grant;
+     VkGraphicsPipelineWait *wait;
+     VkExecGraphicsScratch *scratch;
+     VkMemSpan index, indirect;
+@@ -7244,6 +7416,71 @@
+ };
+ 
+ static _Thread_local VkExecGraphicsDraw *graphics_current;
++static _Thread_local VkExecPoolBindScope pool_binding;
++
++static int graphics_pool_identity_locked(const VkExec *ex, const VkExecPoolGrant *grant) {
++    if (!grant->generation || grant->index >= (uint32_t)PL.nsets || grant->scene != ex->fence ||
++        grant->pool != ex->tex_pool || grant->scope != vk_texture_registration_scope_token() ||
++        grant->publication != vk_texture_registration_publication()) return 0;
++    uint32_t i = grant->index;
++    return PL.cur == (int)i && PL.sets[i] == grant->set && PL.cur_fence == grant->scene &&
++        PL.set_fence[i] == grant->scene && PL.set_generation[i] == grant->generation &&
++        PL.registration_pool == grant->pool && PL.registration_scope == grant->scope &&
++        PL.registration_publication == grant->publication && PL.publication[i] &&
++        !PL.set_rebuild[i] && !PL.wanted_reconcile && PL.set_synced[i] == PL.logn && !pool_nw &&
++        (PL.kinds & grant->kinds) == grant->kinds;
++}
++
++int vk_exec_pool_grant_current(const VkExec *ex, const VkExecPoolGrant *grant) {
++    if (!grant || !grant->held) return 0;
++    plat_mutex_lock(&pool_mt);
++    int current = graphics_pool_identity_locked(ex, grant) && pool_order_current();
++    plat_mutex_unlock(&pool_mt);
++    return current;
++}
++
++static void graphics_pool_release_locked(VkExecPoolGrant *grant) {
++    uint32_t i = grant->index;
++    if (i >= (uint32_t)PL.nsets || !PL.set_prepare_refs[i] || PL.set_generation[i] != grant->generation)
++        rt_fatal("vk: prepared bindless publication lifetime changed");
++    if (!--PL.set_prepare_refs[i] && PL.set_prefix_complete[i]) pool_release_completed_set((int)i);
++    grant->held = 0;
++}
++
++void vk_exec_pool_grant_release(VkExecPoolGrant **out) {
++    VkExecPoolGrant *grant = *out;
++    if (!grant) return;
++    *out = NULL;
++    if (grant->held) {
++        plat_mutex_lock(&pool_mt);
++        graphics_pool_release_locked(grant);
++        plat_mutex_unlock(&pool_mt);
++    }
++    free(grant);
++}
++
++VkExecPoolBindScope vk_exec_pool_bind_enter(VkExecPoolBindScope scope) {
++    VkExecPoolBindScope old = pool_binding;
++    pool_binding = scope;
++    return old;
++}
++
++static int graphics_pool_bind(VkExec *ex, const VkPipeInfo *info, VkDescriptorSet *out) {
++    if (!pool_binding.info) return 0;
++    *out = VK_NULL_HANDLE;
++    VkExecPoolGrant *grant = pool_binding.grant;
++    plat_mutex_lock(&pool_mt);
++    if (pool_binding.info == info && grant && grant->held && graphics_pool_identity_locked(ex, grant) &&
++        !PL.set_registration_gone[grant->index]) {
++        vk_texture_publication_use(PL.publication[grant->index]);
++        PL.sealed = PL.registration_bound = 1;
++        PL.set_prefix_complete[grant->index] = 0;
++        *out = grant->set;
++    }
++    plat_mutex_unlock(&pool_mt);
++    if (!*out) vk_exec_required_graphics_unavailable(ex, pool_binding.opcode, "prepared bindless descriptor publication changed");
++    return 1;
++}
+ 
+ static int graphics_samples_active(void) {
+     return graphics_current && !graphics_current->compatibility && graphics_current->sample_count;
+@@ -7516,6 +7753,7 @@
+         graphics_log_pass(ex, draw, "Ready pass revalidation");
+         return 0;
+     }
++    if (draw->use.info->pool && !vk_exec_pool_grant_current(ex, draw->pool_grant)) return 0;
+     int index_current = !draw->index_hold || vk_mem_span_capture_current(draw->index_hold, &draw->index);
+     int indirect_current = !draw->indirect_hold || vk_mem_span_capture_current(draw->indirect_hold, &draw->indirect);
+     if (!index_current || !indirect_current) {
+@@ -7532,6 +7770,7 @@
+ 
+ void vk_exec_graphics_draw_release_gpa_inputs(VkExecGraphicsDraw *draw) {
+     if (!draw) return;
++    vk_exec_pool_grant_release(&draw->pool_grant);
+     vk_exec_draw_graphics_scratch_finish(&draw->scratch);
+     if (draw->fallback) {
+         vk_exec_draw_graphics_scratch_finish(&draw->fallback->mesh.scratch);
+@@ -7566,6 +7805,8 @@
+ 
+     int pass_stale = draw->pass && !vk_exec_graphics_pass_current(ex, draw->pass);
+     int samples_stale = graphics_prune_samples(draw, 1);
++    if (draw->pool_grant && !vk_exec_pool_grant_current(ex, draw->pool_grant))
++        vk_exec_pool_grant_release(&draw->pool_grant);
+     if (!draw->fallback && !pass_stale && !samples_stale) return 1;
+     vk_exec_draw_graphics_scratch_finish(&draw->scratch);
+     if (draw->fallback) {
+@@ -7851,6 +8092,206 @@
+     return VK_EXEC_GRAPHICS_UNAVAILABLE;
+ }
+ 
++uint32_t vk_exec_pool_shader_kinds(const GfxShader *shader) {
++    if (!shader) return 0;
++    const GfxShaderRes *resources;
++    int count = gfx_shader_resources(shader, GFX_RES_TEX, &resources);
++    uint32_t kinds = 0;
++    for (int i = 0; i < count; i++) if (resources[i].pool == 1)
++        for (uint32_t k = 0; k < VK_POOL_KINDS; k++)
++            if (resources[i].type == pool_kind_type(k)) kinds |= 1u << k;
++    return kinds;
++}
++
++static VkExecPoolGrant graphics_pool_snapshot(VkExec *ex, uint32_t kinds) {
++    return (VkExecPoolGrant){.set = PL.set, .scene = ex->fence, .generation = PL.set_generation[PL.cur],
++        .pool = ex->tex_pool, .scope = PL.registration_scope, .publication = PL.registration_publication,
++        .index = (uint32_t)PL.cur, .kinds = kinds};
++}
++
++static int graphics_pool_restore_current(void *opaque) {
++    GraphicsPoolRestore *request = opaque;
++    plat_mutex_lock(&pool_mt);
++    int current = graphics_pool_identity_locked(request->ex, &request->base) &&
++        !rc_registry_position_compare(request->read, vk_exec_resource_position()) &&
++        PL.registration_gone[request->logical] == POOL_SOURCE_RESTORE &&
++        vk_texture_sample_restore_current(request->restore);
++    plat_mutex_unlock(&pool_mt);
++    return current;
++}
++
++static VkExecGraphicsResult graphics_pool_restore_member(GraphicsPoolRestore *request) {
++    VkExec *ex = request->ex;
++    const VkTexImage *staged = NULL;
++    VkResult failure = VK_SUCCESS;
++    VkExecRestoreResult result = vk_exec_prepare_texture_restore(ex, request->restore, graphics_pool_restore_current,
++        request, &staged, &failure);
++    if (result == VK_EXEC_RESTORE_STOPPED) return VK_EXEC_GRAPHICS_STOPPED;
++    if (result != VK_EXEC_RESTORE_READY) {
++        rt_log("vk: staged bindless sample unavailable: pool %llu member %u, status %d (VkResult %d)",
++               (unsigned long long)request->base.pool, request->logical, result, failure);
++        return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    }
++    plat_mutex_lock(&pool_mt);
++    vk_texture_lock();
++    uint32_t id = request->logical;
++    VkTextureSample sample;
++    int ready = graphics_pool_identity_locked(ex, &request->base) &&
++        !rc_registry_position_compare(request->read, vk_exec_resource_position()) &&
++        vk_texture_sample_restore_install_locked(request->restore, &sample) == VK_TEXTURE_SAMPLE_READY &&
++        sample.image->image == staged->image;
++    if (ready) {
++        uint64_t token = pool_slot_token((int)id);
++        vk_texture_pool_ctx(1);
++        ready = pool_fill(ex, id, PL.kinds, token) && !vk_texture_deferred();
++        vk_texture_pool_ctx(0);
++        for (uint32_t k = 0; ready && k < VK_POOL_KINDS; k++) if (request->restored_kinds >> k & 1)
++            ready = PL.image[(size_t)k * VK_POOL_TEX + id] == staged->image;
++        if (ready) {
++            PL.tok[id] = token;
++            pool_defer[id] = 0;
++            vk_pool_retry_remove(&pool_retry, id);
++        }
++        // No draw has this publication yet. If an exact view failed, settle the queued writes for cleanup
++        // while still withholding the grant from the required draw.
++        pool_flush();
++        PL.set_synced[PL.cur] = PL.logn;
++    }
++    vk_texture_unlock();
++    plat_mutex_unlock(&pool_mt);
++    return ready ? VK_EXEC_GRAPHICS_READY : VK_EXEC_GRAPHICS_UNAVAILABLE;
++}
++
++static VkExecGraphicsResult graphics_pool_missing(VkExec *ex, uint32_t id, uint8_t reason,
++                                                 RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
++    if (reason == POOL_SOURCE_REFUSED) {
++        if (pending) {
++            VkExecGpaSampleScope *scope = vk_exec_gpa_sample_enter(ex, attempted);
++            vk_texture_lock();
++            vk_texture_sample_wait_gpa_locked(ex, (int)id);
++            vk_texture_unlock();
++            if (vk_exec_gpa_sample_leave(scope)) {
++                *pending = scope;
++                return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++            }
++            vk_exec_gpa_sample_cancel(scope);
++        } else {
++            // A regular compatibility draw reaches the exact key after its unrecorded declaration. The
++            // enclosing ordered walker may already own a positioned GPA preparation scope for that op.
++            vk_texture_lock();
++            int waiting = vk_texture_sample_wait_gpa_locked(ex, (int)id);
++            vk_texture_unlock();
++            if (waiting) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        }
++        vk_exec_sample_source_refused(ex, -(int)(id + 1));
++    } else if (reason == POOL_MISSING_HISTORY) {
++        vk_exec_registration_gone(ex, -(int)(id + 1));
++    }
++    return VK_EXEC_GRAPHICS_UNAVAILABLE;
++}
++
++VkExecGraphicsResult vk_exec_pool_prepare_info(VkExec *ex, uint32_t kinds, VkExecPoolGrant **out,
++    int ordered, int allow_prefix, RcRegistryPosition attempted, VkExecGpaSampleScope **pending,
++    VkExecGraphicsPass *pass) {
++    if (*out && ((*out)->kinds & kinds) == kinds && vk_exec_pool_grant_current(ex, *out)) return VK_EXEC_GRAPHICS_READY;
++    if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++    vk_exec_pool_grant_release(out);
++    fixed_require();
++    VkDescriptorSetLayout layout = vk_pool_set_layout();
++    if (!layout || !PL.nsets) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    uint64_t waited_scene = 0;
++    uint32_t restored = 0, last = UINT32_MAX;
++    int covered_prefix = 0;
++    for (;;) {
++        if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
++        RcRegistryPosition read = vk_exec_resource_position();
++        if (!rc_registry_position_valid(read)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        plat_mutex_lock(&pool_mt);
++        int current = PL.cur_fence == ex->fence && pool_current();
++        if (!current && PL.cur_fence == ex->fence && (PL.registration_bound || PL.set_prepare_refs[PL.cur])) PL.sealed = 1;
++        int next = pool_can_stay(ex) ? PL.cur : pool_next_set(ex);
++        uint64_t prior = next >= 0 && PL.set_fence[next] < ex->fence ? PL.set_fence[next] : 0;
++        if (next < 0 || (prior && prior > vk_sync_fence_done())) {
++            int useful = prior && prior != waited_scene;
++            if (next < 0 && allow_prefix && !covered_prefix) {
++                for (int i = 0; i < PL.nsets; i++)
++                    if (!PL.set_prepare_refs[i] && PL.set_fence[i] == ex->fence) useful = 1;
++            }
++            plat_mutex_unlock(&pool_mt);
++            if (!useful) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            VkSyncProgressResult progress = vk_exec_graphics_pool_progress(ex, prior);
++            if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
++                return VK_EXEC_GRAPHICS_STOPPED;
++            if (progress != VK_SYNC_PROGRESS_COMPLETE) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++            if (prior) waited_scene = prior;
++            else covered_prefix = 1;
++            if (pass && !vk_exec_graphics_pass_current(ex, pass)) return VK_EXEC_GRAPHICS_INVALIDATED;
++            continue;
++        }
++
++        GraphicsPoolRestore request = {.ex = ex, .kinds = kinds, .read = read, .target_set = next};
++        if (!current) {
++            graphics_pool_restore = &request;
++            pool_sync(ex);
++            graphics_pool_restore = NULL;
++        }
++        request.base = graphics_pool_snapshot(ex, kinds);
++        uint32_t missing = PL.set_registration_gone[PL.cur];
++        uint8_t reason = PL.set_registration_missing[PL.cur];
++        int eligible = graphics_pool_identity_locked(ex, &request.base);
++        uint32_t count = (uint32_t)PL.registration_live;
++        if (reason == POOL_SOURCE_RESTORE) for (uint32_t id = missing; id < count; id++) {
++            if (PL.registration_gone[id] && PL.registration_gone[id] != POOL_SOURCE_RESTORE) {
++                missing = id + 1;
++                reason = PL.registration_gone[id];
++                break;
++            }
++        }
++        if (!request.restore && !missing && eligible && !vk_texture_deferred() && pool_order_current()) {
++            if (PL.set_prepare_refs[PL.cur] == UINT32_MAX) rt_fatal("vk: prepared bindless set reference overflow");
++            VkExecPoolGrant *grant = malloc(sizeof *grant);
++            if (!grant) rt_fatal("vk: allocating bindless preparation receipt");
++            *grant = request.base;
++            grant->held = 1;
++            PL.set_prepare_refs[PL.cur]++;
++            *out = grant;
++        }
++        plat_mutex_unlock(&pool_mt);
++        if (*out) return VK_EXEC_GRAPHICS_READY;
++        if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) {
++            vk_texture_restore_cancel(request.restore);
++            return VK_EXEC_GRAPHICS_STOPPED;
++        }
++        if (missing && reason != POOL_SOURCE_RESTORE) {
++            vk_texture_restore_cancel(request.restore);
++            return graphics_pool_missing(ex, missing - 1, reason, attempted, pending);
++        }
++        if (!request.restore) return missing ? graphics_pool_missing(ex, missing - 1, reason, attempted, pending)
++                                             : VK_EXEC_GRAPHICS_UNAVAILABLE;
++        if (!eligible || request.logical == last || restored == count) {
++            vk_texture_restore_cancel(request.restore);
++            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        }
++        VkExecGraphicsResult result = graphics_pool_restore_member(&request);
++        vk_texture_restore_cancel(request.restore);
++        if (result != VK_EXEC_GRAPHICS_READY) return result;
++        last = request.logical;
++        restored++;
++    }
++}
++
++static VkExecGraphicsResult graphics_pool_prepare(VkExec *ex, VkExecGraphicsDraw *draw, int ordered,
++                                                 int allow_prefix, RcRegistryPosition attempted,
++                                                 VkExecGpaSampleScope **pending) {
++    if (!draw->use.info->pool) return VK_EXEC_GRAPHICS_READY;
++    uint32_t kinds = vk_exec_pool_shader_kinds(draw->state.vs) | vk_exec_pool_shader_kinds(draw->state.fs) |
++                     vk_exec_pool_shader_kinds(draw->state.ts);
++    // A late 3D view can depend on the compatibility path's actual flat-to-3D copy.
++    if (!allow_prefix) for (uint32_t k = 0; k < VK_POOL_KINDS; k++)
++        if ((kinds >> k & 1) && (pool_kind_type(k) & 0xff) == 4) return VK_EXEC_GRAPHICS_READY;
++    return vk_exec_pool_prepare_info(ex, kinds, &draw->pool_grant, ordered, allow_prefix, attempted, pending, draw->pass);
++}
++
+ static VkExecGraphicsResult graphics_scratch_ready(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
+     if (draw->scratch) return VK_EXEC_GRAPHICS_READY;
+     VkDrawScratchWaitContext wait = {.ex = ex};
+@@ -7972,6 +8413,8 @@
+     }
+     result = graphics_pipeline_ready(ex, draw, ordered);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
++    result = graphics_pool_prepare(ex, draw, ordered, 1, attempted, pending);
++    if (result != VK_EXEC_GRAPHICS_READY) return result;
+     return graphics_scratch_ready(ex, draw, ordered);
+ }
+ 
+@@ -8037,7 +8480,11 @@
+     {
+         uint64_t bt = bt_now();
+         VkExecGraphicsScratch *old = draw ? vk_exec_draw_graphics_scratch_enter(draw->scratch) : NULL;
++        int scoped_pool = draw && info->pool && (!draw->compatibility || draw->pool_grant);
++        VkExecPoolBindScope old_pool = {0};
++        if (scoped_pool) old_pool = vk_exec_pool_bind_enter((VkExecPoolBindScope){info, draw->pool_grant, draw->opcode});
+         bind_resources(ex, info);
++        if (scoped_pool) vk_exec_pool_bind_enter(old_pool);
+         if (draw) vk_exec_draw_graphics_scratch_enter(old);
+         vk_exec_frame.bind_ns += (uint64_t)(bt_now() - bt);
+         vk_exec_frame.bind_calls++;
+@@ -8226,9 +8673,12 @@
+     if (draw) {
+         draw->state = s;
+         VkExecGraphicsResult result = graphics_pipeline_ready(ex, draw, 1);
++        if (result == VK_EXEC_GRAPHICS_READY && !flat_needed)
++            result = graphics_pool_prepare(ex, draw, 1, 0, (RcRegistryPosition){0}, NULL);
+         if (result == VK_EXEC_GRAPHICS_READY) result = graphics_scratch_ready(ex, draw, 1);
+         if (result != VK_EXEC_GRAPHICS_READY) {
+-            if (result != VK_EXEC_GRAPHICS_STOPPED && result != VK_EXEC_GRAPHICS_NOOP)
++            int ordered_gpa = result == VK_EXEC_GRAPHICS_NEEDS_ORDERED && vk_texture_deferred();
++            if (result != VK_EXEC_GRAPHICS_STOPPED && result != VK_EXEC_GRAPHICS_NOOP && !ordered_gpa)
+                 vk_exec_required_graphics_unavailable(ex, draw->opcode, "required graphics pipeline or bindings unavailable");
+             return 0;
+         }
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -5233,29 +5233,40 @@
+                  .source_copy = source->bytes};
+ }
+ 
+-static VkTextureRestore *restore_capture_locked(Tex *e, uint64_t serial) {
++static int restore_plan_locked(Tex *e, uint64_t serial, TextureRecoveryCopy *copy, TextureSourceStamp *stamp) {
+     TextureMaterial *m = e ? e->material : NULL;
+     MaterialSource *p = m ? m->provider : NULL;
+-    VkTextureRestore *restore = NULL;
+-    if (p && m->ready && !m->retired && !m->resident.image && rc_input_exact(&m->input) && !e->pub.image &&
+-        !e->released && e->t.serial == serial && e->source_canonical && content_image_eligible(e)) {
+-        Tex recipe = restore_recipe(p, &m->key);
+-        TextureRecoveryCopy copy = {0};
+-        TextureSourceObservation observation;
+-        if (recovery_copy_layout(&recipe, &copy) && source_observe(e, &e->source_stamp, &observation) == TEX_SOURCE_CLEAN) {
+-            restore = calloc(1, sizeof *restore);
+-            if (!restore || p->restore_refs == UINT32_MAX) rt_fatal("vk: texture restoration receipt capacity exhausted");
+-            texture_material_acquire(m, 0);
+-            p->restore_refs++;
+-            restore->source = p;
+-            restore->material = m;
+-            restore->copy = copy;
+-            restore->picture = p->representation;
+-            restore->picture.addr = (uintptr_t)e->t.mem;
+-            restore->sample_stamp = observation.stamp;
+-        }
+-    }
++    if (!p || !m->ready || m->retired || m->resident.image || !rc_input_exact(&m->input) || e->pub.image ||
++        e->released || e->t.serial != serial || !e->source_canonical || !content_image_eligible(e)) return 0;
++    Tex recipe = restore_recipe(p, &m->key);
++    TextureSourceObservation observation;
++    *copy = (TextureRecoveryCopy){0};
++    if (!recovery_copy_layout(&recipe, copy) || source_observe(e, &e->source_stamp, &observation) != TEX_SOURCE_CLEAN)
++        return 0;
++    *stamp = observation.stamp;
++    return 1;
++}
++
++static VkTextureRestore *restore_take_plan_locked(Tex *e, const TextureRecoveryCopy *copy, const TextureSourceStamp *stamp) {
++    TextureMaterial *m = e->material;
++    MaterialSource *p = m->provider;
++    VkTextureRestore *restore = calloc(1, sizeof *restore);
++    if (!restore || p->restore_refs == UINT32_MAX) rt_fatal("vk: texture restoration receipt capacity exhausted");
++    texture_material_acquire(m, 0);
++    p->restore_refs++;
++    restore->source = p;
++    restore->material = m;
++    restore->copy = *copy;
++    restore->picture = p->representation;
++    restore->picture.addr = (uintptr_t)e->t.mem;
++    restore->sample_stamp = *stamp;
+     return restore;
++}
++
++static VkTextureRestore *restore_capture_locked(Tex *e, uint64_t serial) {
++    TextureRecoveryCopy copy;
++    TextureSourceStamp stamp;
++    return restore_plan_locked(e, serial, &copy, &stamp) ? restore_take_plan_locked(e, &copy, &stamp) : NULL;
+ }
+ 
+ VkTextureRestore *vk_texture_restore_capture(const tex_t *t, VkTexImage *shape) {
+@@ -8192,22 +8203,39 @@
+ }
+ // RESOURCE_SAMPLE_END
+ 
+-VkTextureRestore *vk_texture_sample_restore_capture_locked(int logical) {
++int vk_texture_sample_restore_plan_locked(int logical, VkTextureRestoreShape *shape, VkTextureRestore **out) {
++    if (out) *out = NULL;
+     const TextureRegistration *record;
+     int native;
+     if (texture_registration_resolve(logical, &record, &native) != VK_TEXTURE_REGISTRATION_CURRENT ||
+-        native < 0 || native >= ntslots || !sample_slot_eligible(&tslots[native])) return NULL;
++        native < 0 || native >= ntslots || !sample_slot_eligible(&tslots[native])) return 0;
+     const TexSlot *slot = &tslots[native];
+     Tex *e = texture_registration_source(slot);
+     RcRegistryPosition read = vk_exec_resource_position();
+     if (!slot->registration || !rc_registry_position_valid(read) || !sample_entry_eligible(e) ||
+-        !source_private_sample(e)) return NULL;
+-    VkTextureRestore *restore = restore_capture_locked(e, slot->registration->descriptor.serial);
+-    if (!restore) return NULL;
+-    restore->sample_read = read;
+-    restore->sample_logical = logical;
+-    restore->sample_native = native;
+-    restore->sample_registration = texture_slot_registration(native);
++        !source_private_sample(e)) return 0;
++    TextureRecoveryCopy copy;
++    TextureSourceStamp stamp;
++    if (!restore_plan_locked(e, slot->registration->descriptor.serial, &copy, &stamp)) return 0;
++    if (shape) {
++        const MaterialSource *source = e->material->provider;
++        shape->image = source->representation;
++        slot_result_view(slot, e, &shape->view, &shape->has_view);
++    }
++    if (out) {
++        VkTextureRestore *restore = restore_take_plan_locked(e, &copy, &stamp);
++        restore->sample_read = read;
++        restore->sample_logical = logical;
++        restore->sample_native = native;
++        restore->sample_registration = texture_slot_registration(native);
++        *out = restore;
++    }
++    return 1;
++}
++
++VkTextureRestore *vk_texture_sample_restore_capture_locked(int logical) {
++    VkTextureRestore *restore;
++    vk_texture_sample_restore_plan_locked(logical, NULL, &restore);
+     return restore;
+ }
+ 
+--- a/runtime/vk_texture_uses.h
++++ b/runtime/vk_texture_uses.h
+@@ -225,6 +225,11 @@
+     return owner->use.instance;
+ }
+ 
++int vk_texture_publication_contains_image_locked(const TextureImagePublication *set, uint32_t descriptor,
++                                                  VkImage expected) {
++    return texture_publication_image_locked(set, descriptor, expected) != NULL;
++}
++
+ static void texture_publication_entry_reserve(TextureImagePublication *publication) {
+     if (publication->entry_count < publication->entry_capacity / 2) return;
+     uint32_t capacity = publication->entry_capacity ? publication->entry_capacity * 2 : 16;
+--- a/runtime/texture_resource.h
++++ b/runtime/texture_resource.h
+@@ -95,6 +95,13 @@
+ // A current registered ordinary material can borrow the same exact staged reconstruction as texture-to-buffer.
+ // Capture and install hold the texture lock. The recorder waits outside it at the original input position.
+ VkTextureRestore *vk_texture_sample_restore_capture_locked(int logical);
++typedef struct {
++    VkTexImage image;
++    view_t view;
++    int has_view;
++} VkTextureRestoreShape;
++// Inspect an exact ordinary nonresident recipe and its view. A requested receipt retains this same proof.
++int vk_texture_sample_restore_plan_locked(int logical, VkTextureRestoreShape *, VkTextureRestore **);
+ int vk_texture_sample_restore_current(void *);
+ VkTextureSampleStatus vk_texture_sample_restore_install_locked(VkTextureRestore *, VkTextureSample *);
+ // Validate a retained descriptor at the current logical read position. This is a source/instance check, not a
+@@ -120,3 +127,5 @@
+ // held by that descriptor can renew its scoped source permission after logical residency is detached.
+ int vk_texture_published_sample_schedule_locked(const TextureImagePublication *set_images, uint32_t descriptor,
+                                                VkTextureReadKey key, VkImage expected, RcRegistryPosition *next_read);
++// Indexed physical ownership only. The caller must still prove the selected source at its read position.
++int vk_texture_publication_contains_image_locked(const TextureImagePublication *, uint32_t descriptor, VkImage expected);
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -296,6 +296,21 @@
+     VK_EXEC_GRAPHICS_UNAVAILABLE,
+     VK_EXEC_GRAPHICS_INVALIDATED,
+ } VkExecGraphicsResult;
++
++typedef struct VkExecPoolGrant VkExecPoolGrant;
++typedef struct {
++    const VkPipeInfo *info;
++    VkExecPoolGrant *grant;
++    uint32_t opcode;
++} VkExecPoolBindScope;
++uint32_t vk_exec_pool_shader_kinds(const GfxShader *shader);
++VkExecGraphicsResult vk_exec_pool_prepare_info(VkExec *ex, uint32_t required_kinds, VkExecPoolGrant **grant,
++    int ordered, int allow_prefix, RcRegistryPosition attempted, struct VkExecGpaSampleScope **pending,
++    VkExecGraphicsPass *pass);
++int vk_exec_pool_grant_current(const VkExec *ex, const VkExecPoolGrant *grant);
++// A bind captures native use for that recording part. The operation retains its grant until explicit release.
++void vk_exec_pool_grant_release(VkExecPoolGrant **grant);
++VkExecPoolBindScope vk_exec_pool_bind_enter(VkExecPoolBindScope scope);
+ 
+ // Workers receive a Ready manifest. An initial group-front probe never grows or records; the submitting
+ // thread resumes any retained manifest on the original draw if an ordered dependency is needed.
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -21,6 +21,7 @@
+ #include "platform/platform.h"
+ #include "hdr_fullscreen_spv.h"
+ #include "sample_restore_probe_spv.h"
++#include "pool_restore_probe_spv.h"
+ 
+ #define SUBMITS 100
+ #define TAIL 10
+@@ -1487,6 +1488,131 @@
+     return 0;
+ }
+ 
++VkImage vk_exec_pool_probe_member(uint32_t kind, uint32_t logical, int release_activity);
++
++typedef struct {
++    uint8_t control[2][0x880], code[2][0x80];
++    prog_t program;
++} ProbeSampleProgram;
++
++static void probe_sample_program(ProbeSampleProgram *definition, const GfxShader *vs, const GfxShader *fs) {
++    definition->program = (prog_t){.magic = NVN_PROG_MAGIC, .serial = nvn_new_serial(), .nstage = 2};
++    for (uint32_t stage = 0; stage < 2; stage++) {
++        uint8_t *control = definition->control[stage];
++        uint32_t size = sizeof definition->code[stage];
++        memcpy(control + 0x704, &size, sizeof size);
++        memcpy(control + 0x714, &stage, sizeof stage);
++        definition->program.sd[stage] = (NVNshaderData){.data = (uintptr_t)definition->code[stage], .control = control};
++        vk_exec_probe_shader(control, stage ? fs : vs);
++    }
++}
++
++static int probe_sample_draw(const GfxBackend *b, const prog_t *program, tex_t *target, uint64_t bound_handle) {
++    _Alignas(8) uint8_t stream[4096];
++    uint32_t side = target->d.width;
++    uint8_t *next = put(stream, OP_BEGIN, NULL, 0);
++    const p_set_rt attachments = {.n = 1, .color = {target}};
++    next = put(next, OP_SET_RT, &attachments, sizeof attachments);
++    const p_clear_color clear = {0, 0xf, {0, 0, 0, 1}};
++    next = put(next, OP_CLEAR_COLOR, &clear, sizeof clear);
++    p_viewports viewport = {.n = 1};
++    viewport.v[0][2] = viewport.v[0][3] = (float)side;
++    viewport.v[0][5] = 1.0f;
++    next = put(next, OP_VIEWPORTS, &viewport, sizeof viewport);
++    const p_scissor scissor = {0, 0, side, side};
++    next = put(next, OP_SCISSOR, &scissor, sizeof scissor);
++    const p_bind_program bind = {program, 3};
++    next = put(next, OP_BIND_PROGRAM, &bind, sizeof bind);
++    if (bound_handle) {
++        const p_bind_handles sample = {.stage = NVN_STAGE_FS, .n = 1, .h = {bound_handle}};
++        next = put(next, OP_BIND_TEX, &sample, sizeof sample);
++    }
++    const p_draw draw = {NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 0, 0};
++    next = put(next, OP_DRAW, &draw, sizeof draw);
++    put(next, OP_END, NULL, 0);
++    uint64_t handle = (uint64_t)(uintptr_t)stream;
++    return b->fence_wait(b->submit(&handle, 1), UINT64_C(5000000000));
++}
++
++static int test_pool_restore(const GfxBackend *b, uint8_t *guest) {
++    enum { SIDE = 32, LEFT_SLOT = 17, RIGHT_SLOT = 18, SAMP_SLOT = 3, KIND_2D = 2 };
++    const uint32_t left = 0xff285010, right = 0xff705020, replacement = 0xff2840db;
++    const GfxShader *vs = gfx_shader_own(hdr_fullscreen_spv, sizeof hdr_fullscreen_spv / sizeof *hdr_fullscreen_spv,
++        "{\"key\":\"pool-restore-vs\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
++    const GfxShader *pooled = gfx_shader_own(pool_restore_probe_spv, sizeof pool_restore_probe_spv / sizeof *pool_restore_probe_spv,
++        "{\"key\":\"pool-restore-fs\",\"stage\":\"ps\",\"cbufs\":[],\"sbufs\":[],\"images\":[],\"textures\":["
++        "{\"binding\":1,\"type\":3,\"array\":32768,\"pool\":1,\"separate\":true},"
++        "{\"binding\":2,\"array\":4096,\"pool\":2,\"separate\":true}]}");
++    const GfxShader *direct = gfx_shader_own(sample_restore_probe_spv, sizeof sample_restore_probe_spv / sizeof *sample_restore_probe_spv,
++        "{\"key\":\"pool-restore-direct-fs\",\"stage\":\"ps\",\"cbufs\":[],\"sbufs\":[],\"images\":[],"
++        "\"textures\":[{\"binding\":1,\"cbuf_slot\":2,\"handle\":8,\"type\":3}]}");
++    CHECK(vs && pooled && direct, "owned fullscreen and real dynamically indexed shaders");
++    ProbeSampleProgram pool_program = {0}, direct_program = {0};
++    probe_sample_program(&pool_program, vs, pooled);
++    probe_sample_program(&direct_program, vs, direct);
++
++    pool_t pool = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0xC00000,
++                   .size = 0x100000, .game_mem = guest + 0xC00000};
++    CHECK(b->pool_init(&pool, &pool), "imported source and output pool");
++    tex_t textures[3];
++    for (unsigned i = 0; i < 3; i++) {
++        init_tex(&textures[i], &pool, i * 0x10000, NVN_FORMAT_RGBA8);
++        textures[i].serial = nvn_new_serial();
++        textures[i].d.width = textures[i].d.height = SIDE;
++        nvn_tex_layout(&textures[i].d, &textures[i].L);
++    }
++    uint32_t pixels[SIDE * SIDE];
++    for (unsigned i = 0; i < 2; i++) {
++        for (unsigned p = 0; p < SIDE * SIDE; p++) pixels[p] = i ? right : left;
++        CHECK(!nvn_swizzle(&textures[i].d, 0, 0, pixels, SIDE * 4, textures[i].mem), "initialize sampled source %u", i);
++        b->guest_written((uintptr_t)textures[i].mem, textures[i].L.size);
++        vk_texture_register(LEFT_SLOT + i, &textures[i], NULL);
++    }
++    const samp_par sampler = {.minf = NVN_MIN_FILTER_NEAREST, .magf = NVN_MAG_FILTER_NEAREST,
++        .ws = NVN_WRAP_MODE_REPEAT, .wt = NVN_WRAP_MODE_REPEAT, .wr = NVN_WRAP_MODE_REPEAT, .lod_max = 1};
++    vk_sampler_register(SAMP_SLOT, &sampler);
++    const NVNcopyRegion full = {0, 0, 0, SIDE, SIDE, 1};
++    CHECK(probe_sample_draw(b, &pool_program.program, &textures[2], 0), "first actual bindless draw completed");
++    b->read_texels(&textures[2], NULL, &full, (uint8_t *)pixels, SIDE * 4, sizeof pixels);
++    for (unsigned i = 0; i < SIDE * SIDE; i++) {
++        uint32_t expected = i % SIDE < SIDE / 2 ? left : right;
++        CHECK(pixels[i] == expected, "warm pool pixel %u was %08x, expected %08x", i, pixels[i], expected);
++    }
++    VkImage old_left = vk_exec_pool_probe_member(KIND_2D, LEFT_SLOT, 1);
++    VkImage old_right = vk_exec_pool_probe_member(KIND_2D, RIGHT_SLOT, 1);
++    CHECK(old_left && old_right && old_left != old_right, "outgoing set holds both exact native images");
++
++    // Overwrite only RIGHT_SLOT's backing and materialize its current immutable source outside the bindless set.
++    for (unsigned i = 0; i < SIDE * SIDE; i++) pixels[i] = replacement;
++    b->write_texels(&textures[1], NULL, &full, (const uint8_t *)pixels, SIDE * 4, sizeof pixels);
++    uint64_t right_handle = RIGHT_SLOT | ((uint64_t)SAMP_SLOT << 20);
++    CHECK(probe_sample_draw(b, &direct_program.program, &textures[2], right_handle), "new right source completed an exact direct draw");
++    b->read_texels(&textures[2], NULL, &full, (uint8_t *)pixels, SIDE * 4, sizeof pixels);
++    for (unsigned i = 0; i < SIDE * SIDE; i++)
++        CHECK(pixels[i] == replacement, "updated right source pixel %u was %08x, expected %08x", i, pixels[i], replacement);
++
++    const op_hdr empty[2] = {{OP_BEGIN, sizeof(op_hdr)}, {OP_END, sizeof(op_hdr)}};
++    uint64_t advance = (uint64_t)(uintptr_t)empty;
++    CHECK(b->fence_wait(b->submit(&advance, 1), UINT64_C(5000000000)), "advance past both actual uses before detaching residency");
++    CHECK(vk_texture_restore_probe_evict(&textures[0]), "detach left residency while outgoing set owns the old native image");
++    CHECK(vk_texture_restore_probe_evict(&textures[1]), "evict unpublished replacement right residency");
++    uint64_t before = vk_texture_restore_probe_count();
++    CHECK(probe_sample_draw(b, &pool_program.program, &textures[2], 0), "required bindless draw completed after detaching both sources");
++    CHECK(vk_texture_restore_probe_count() == before + 1, "exactly one staged restoration for the newly required right member");
++    CHECK(vk_exec_pool_probe_member(KIND_2D, LEFT_SLOT, 0) == old_left &&
++          vk_exec_pool_probe_member(KIND_2D, RIGHT_SLOT, 0) != old_right, "incoming set carries the old left image and new right version");
++    b->read_texels(&textures[2], NULL, &full, (uint8_t *)pixels, SIDE * 4, sizeof pixels);
++    for (unsigned i = 0; i < SIDE * SIDE; i++) {
++        uint32_t expected = i % SIDE < SIDE / 2 ? left : replacement;
++        CHECK(pixels[i] == expected, "restored pool pixel %u was %08x, expected %08x", i, pixels[i], expected);
++    }
++    for (unsigned i = 0; i < 3; i++) b->texture_release(&textures[i]);
++    b->pool_fini(&pool);
++    printf("probe-vkexec: dynamic sampled pool carried the same left VkImage and restored the updated right member once (%u exact pixels per draw)\n",
++           SIDE * SIDE);
++    return 0;
++}
++
+ int probe_vkexec(void) {
+     vk_hdr_off();   // the present checks read 8-bit swapchain pixels
+     layouts_equal = 0;
+@@ -1501,11 +1627,15 @@
+     int bc_only = bc_probe && !strcmp(bc_probe, "1");
+     const char *sample_probe = cfg_get("NX2NAVI_PROBE_SAMPLE_RESTORE");
+     int sample_only = sample_probe && !strcmp(sample_probe, "1");
++    const char *pool_probe = cfg_get("NX2NAVI_PROBE_POOL_RESTORE");
++    int pool_only = pool_probe && !strcmp(pool_probe, "1");
+     uint64_t first = 0, last = 0;
+     int w = 0, h = 0, inside = 0, xfer_bytes = 0;
+     int bad, sync_bad = 0, draw_bad = 0, drawn = 0, tries = 0, dispatched = 0;
+     int zero_bytes = 0, nvnx_bytes = 0, mirror_bytes = 0;
+-    if (sample_only) {
++    if (pool_only) {
++        bad = test_pool_restore(b, guest);
++    } else if (sample_only) {
+         bad = test_sample_restore(b, guest);
+     } else if (bc_only) {
+         bad = test_bc_pass(b, guest);
+@@ -1530,6 +1660,10 @@
+     vk_exec_xfer_shutdown();
+     vk_backend_shutdown();
+     long errors = vk_validation_errors_total();
++    if (pool_only) {
++        printf("probe-vkexec: ordered pool restore %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
++        return bad || errors;
++    }
+     if (sample_only) {
+         printf("probe-vkexec: ordered sample restore %s (%ld validation errors)\n", bad || errors ? "FAILED" : "passed", errors);
+         return bad || errors;
+--- a/tools/build_shaders.py
++++ b/tools/build_shaders.py
+@@ -41,7 +41,7 @@
+ ASM_TARGET = 'vulkan1.3'
+ # header name -> the script beside this one that assembles it; the script's HEADER is the header's text
+ ASSEMBLED = {'dlaa_mask': 'make_dlaa_mask.py', 'mvobj_fs': 'make_mvobj_fs.py',
+-             'sample_restore_probe': 'make_sample_restore_probe.py'}
++             'sample_restore_probe': 'make_sample_restore_probe.py', 'pool_restore_probe': 'make_pool_restore_probe.py'}
+ # a file below runtime/ the runtime embeds -> the header of its bytes, below runtime/ too (git ignores it)
+ EMBEDDED = {'ui/fonts/Roboto-Medium.ttf': 'ui/roboto_ttf.h',
+             'third_party/smaa/AreaTex.bin': 'smaa_area_tex.h', 'third_party/smaa/SearchTex.bin': 'smaa_search_tex.h'}
+--- /dev/null
++++ b/tools/make_pool_restore_probe.py
+@@ -0,0 +1,74 @@
++"""Emit the fragment shader for the exact bindless texture restoration probe."""
++from make_dlaa_mask import Asm, string
++
++
++a = Asm()
++main = a.id()
++void, fn, boolean, u32, f32, vec2, vec4 = (a.id() for _ in range(7))
++image, sampler, sampled = (a.id() for _ in range(3))
++image_count, sampler_count, left, right, sample_slot, half = (a.id() for _ in range(6))
++image_array, sampler_array, image_array_ptr, sampler_array_ptr, image_ptr, sampler_ptr = (a.id() for _ in range(6))
++input_uv, output_color, uv, color, textures, samplers = (a.id() for _ in range(6))
++start, coord, x, is_left, index, tex_address, selected_image = (a.id() for _ in range(7))
++samp_address, selected_sampler, combined, texel = (a.id() for _ in range(4))
++
++for capability in (1, 5301, 5307):  # Shader, ShaderNonUniform, SampledImageArrayNonUniformIndexing
++    a.op('cap', 17, capability)
++a.op('cap', 10, *string('SPV_EXT_descriptor_indexing'))
++a.op('mem', 14, 0, 1)  # Logical GLSL450
++a.op('entry', 15, 4, main, *string('main'), uv, color)
++a.op('exec', 16, main, 7)  # OriginUpperLeft
++for variable in (uv, color):
++    a.op('dec', 71, variable, 30, 0)  # Location 0
++for binding, variable in enumerate((textures, samplers), 1):
++    a.op('dec', 71, variable, 34, 0)  # DescriptorSet, rewritten by spirv_pool_rebind
++    a.op('dec', 71, variable, 33, binding)  # Binding
++for varied in (index, tex_address, selected_image, combined):
++    a.op('dec', 71, varied, 5300)  # NonUniform
++
++a.op('types', 19, void)
++a.op('types', 33, fn, void)
++a.op('types', 20, boolean)
++a.op('types', 21, u32, 32, 0)
++a.op('types', 22, f32, 32)
++a.op('types', 23, vec2, f32, 2)
++a.op('types', 23, vec4, f32, 4)
++a.op('types', 25, image, f32, 1, 0, 0, 0, 1, 0)  # 2D sampled image
++a.op('types', 26, sampler)
++a.op('types', 27, sampled, image)
++# Mirror the translator's pool lengths and the registration slots used by the native probe.
++for ident, value in ((image_count, 32768), (sampler_count, 4096), (left, 17), (right, 18), (sample_slot, 3)):
++    a.op('types', 43, u32, ident, value)
++a.op('types', 43, f32, half, 0x3f000000)
++a.op('types', 28, image_array, image, image_count)
++a.op('types', 28, sampler_array, sampler, sampler_count)
++for ident, item, storage in ((image_array_ptr, image_array, 0), (sampler_array_ptr, sampler_array, 0),
++                            (image_ptr, image, 0), (sampler_ptr, sampler, 0),
++                            (input_uv, vec2, 1), (output_color, vec4, 3)):
++    a.op('types', 32, ident, storage, item)
++for typ, ident, storage in ((image_array_ptr, textures, 0), (sampler_array_ptr, samplers, 0),
++                            (input_uv, uv, 1), (output_color, color, 3)):
++    a.op('types', 59, typ, ident, storage)
++
++a.op('func', 54, void, main, 0, fn)
++a.op('func', 248, start)
++a.op('func', 61, vec2, coord, uv)
++a.op('func', 81, f32, x, coord, 0)  # OpCompositeExtract
++a.op('func', 184, boolean, is_left, x, half)  # OpFOrdLessThan
++a.op('func', 169, u32, index, is_left, left, right)  # OpSelect
++a.op('func', 65, image_ptr, tex_address, textures, index)
++a.op('func', 61, image, selected_image, tex_address)
++a.op('func', 65, sampler_ptr, samp_address, samplers, sample_slot)
++a.op('func', 61, sampler, selected_sampler, samp_address)
++a.op('func', 86, sampled, combined, selected_image, selected_sampler)
++a.op('func', 87, vec4, texel, combined, coord)  # OpImageSampleImplicitLod
++a.op('func', 62, color, texel)
++a.op('func', 253)
++a.op('func', 56)
++
++words = a.words()
++lines = ['// Generated by tools/make_pool_restore_probe.py. Do not edit.', '#pragma once', '#include <stdint.h>',
++         'static const uint32_t pool_restore_probe_spv[] = {']
++for index in range(0, len(words), 8):
++    lines.append('    ' + ', '.join(f'0x{word:08x}' for word in words[index:index + 8]) + ',')
++HEADER = '\n'.join([*lines, '};', ''])
+--- /dev/null
++++ b/tests/ordered_pool_draw_check.py
+@@ -0,0 +1,324 @@
++"""Exercise the production ordered pool grant, exact restore and native lifetime handoff."""
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++
++from bind_recipe_check import function
++
++ROOT = Path(__file__).resolve().parents[1]
++SOURCE = (ROOT / 'runtime/vk_exec_draw.c').read_text()
++CC = Path(os.environ['CC'])
++
++PREFIX = r'''
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <limits.h>
++#define VK_POOL_TEX 4
++#define VK_POOL_KINDS 16
++#define POOL_SETS 2
++#define VK_NULL_HANDLE 0
++#define GFX_RES_TEX 0
++#define VK_SUCCESS 0
++#define VK_NOT_READY 1
++#define RWT_REGION_CALL(t, code) (code)
++typedef uint64_t VkDescriptorSet, VkDescriptorSetLayout, VkImage, VkImageView;
++typedef int VkResult;
++typedef struct {uint64_t scene, ordinal;} RcRegistryPosition;
++typedef struct {uint64_t fence, tex_pool;} VkExec;
++typedef struct {int type; VkImage image;} VkTexImage;
++typedef struct {int target;} view_t;
++typedef struct {VkTexImage image; view_t view; int has_view;} VkTextureRestoreShape;
++typedef struct {const VkTexImage *image;} VkTextureSample;
++typedef struct {int unused;} ViewKey;
++typedef struct {int logical; uint64_t observed;} VkTextureRestore;
++typedef struct {int pool, type;} GfxShaderRes;
++typedef struct {GfxShaderRes resources[2]; int count;} GfxShader;
++typedef struct {const GfxShader *vs, *fs, *ts;} VkPipeState;
++typedef struct {int pool;} VkPipeInfo;
++typedef struct VkExecPoolGrant VkExecPoolGrant;
++typedef struct {const VkPipeInfo *info; VkExecPoolGrant *grant; uint32_t opcode;} VkExecPoolBindScope;
++typedef struct {VkImage installed[VK_POOL_KINDS * VK_POOL_TEX];} TextureImagePublication;
++typedef int VkExecGraphicsPass;
++typedef int VkExecGpaSampleScope;
++typedef enum {VK_EXEC_GRAPHICS_NOOP,VK_EXEC_GRAPHICS_READY,VK_EXEC_GRAPHICS_NEEDS_ORDERED,
++ VK_EXEC_GRAPHICS_STOPPED,VK_EXEC_GRAPHICS_UNAVAILABLE,VK_EXEC_GRAPHICS_INVALIDATED} VkExecGraphicsResult;
++typedef enum {VK_EXEC_RESTORE_READY,VK_EXEC_RESTORE_STOPPED,VK_EXEC_RESTORE_STALE,VK_EXEC_RESTORE_FAILED} VkExecRestoreResult;
++typedef enum {VK_SYNC_PROGRESS_UNAVAILABLE,VK_SYNC_PROGRESS_COMPLETE,VK_SYNC_PROGRESS_STOPPED,
++ VK_SYNC_PROGRESS_STOPPED_AFTER_CUT} VkSyncProgressResult;
++enum {VK_TEXTURE_SAMPLE_READY, VK_TEXTURE_SAMPLE_UNAVAILABLE};
++static unsigned pool_mt, texture_lock;
++static uint64_t publication,scope,readable,done,pool_ready_generation,refused_at;
++static RcRegistryPosition position;
++static int pass_current, stop_request, ordered_current, mapping_changed, restore_stop, scope_useful, record_failed;
++static unsigned captures, cancels, native_restores, native_effects, prefix_cuts, prior_waits, refused_reports, history_reports;
++static unsigned native_part, native_part_uses[2];
++static int available[VK_POOL_TEX], actual_kinds[VK_POOL_TEX], missing_reason[VK_POOL_TEX];
++static VkTexImage resident[VK_POOL_TEX];
++static TextureImagePublication installed[POOL_SETS];
++static int pool_retry;
++static uint32_t pool_defer[VK_POOL_TEX],pool_nw;
++static struct { struct {VkImageView view;} img[8]; } Z;
++static struct {
++ VkDescriptorSet set,sets[POOL_SETS];
++ TextureImagePublication *publication[POOL_SETS];
++ uint64_t cur_fence,set_fence[POOL_SETS],set_generation[POOL_SETS],set_synced[POOL_SETS],logn,
++  registration_pool,registration_scope,registration_publication;
++ uint32_t set_prepare_refs[POOL_SETS],set_registration_gone[POOL_SETS],kinds,registration_gone_count;
++ uint64_t tok[VK_POOL_TEX];
++ VkImage image[VK_POOL_KINDS*VK_POOL_TEX];
++ uint8_t registration_gone[VK_POOL_TEX],set_rebuild[POOL_SETS],set_prefix_complete[POOL_SETS],set_registration_missing[POOL_SETS];
++ int cur,nsets,sealed,registration_bound,wanted_reconcile,registration_live;
++} PL;
++static void plat_mutex_lock(unsigned *lock){assert(!*lock);(*lock)++;}
++static void plat_mutex_unlock(unsigned *lock){assert(*lock);(*lock)--;}
++static void vk_texture_lock(void){assert(!texture_lock);texture_lock++;}
++static void vk_texture_unlock(void){assert(texture_lock);texture_lock--;}
++static uint64_t vk_texture_registration_scope_token(void){return scope;}
++static uint64_t vk_texture_registration_publication(void){return publication;}
++static RcRegistryPosition vk_exec_resource_position(void){return position;}
++static int rc_registry_position_valid(RcRegistryPosition p){return p.scene&&p.ordinal;}
++static int rc_registry_position_compare(RcRegistryPosition a,RcRegistryPosition b){return a.scene!=b.scene||a.ordinal!=b.ordinal;}
++static int vk_texture_deferred(void){return 0;}
++static int vk_sync_stopping(void){return stop_request;}
++static int vk_device_is_lost(void){return 0;}
++static int vk_exec_recording_failed(void){return record_failed;}
++static uint64_t vk_sync_fence_done(void){return done;}
++static int pool_current(void){return ordered_current&&PL.cur_fence==position.scene&&PL.registration_publication==publication;}
++static int pool_order_current(void){return ordered_current;}
++static void fixed_require(void){}
++static VkDescriptorSetLayout vk_pool_set_layout(void){return 1;}
++static int vk_exec_graphics_pass_current(VkExec *ex,VkExecGraphicsPass *pass){(void)ex;return pass&&pass_current;}
++static void rt_fatal(const char *reason){fputs(reason,stderr);abort();}
++static void rt_log(const char *format,...){(void)format;}
++static void vk_exec_required_graphics_unavailable(VkExec *ex,unsigned opcode,const char *reason){
++ (void)ex;(void)opcode;(void)reason;record_failed=1;
++}
++static unsigned res_view_type(uint16_t k){return k&255;}
++static unsigned dummy_index(unsigned k,int ms){assert(!ms);return k;}
++static uint64_t pool_slot_token(int id){return id+21;}
++static void pool_member_invalidate(uint32_t id){assert(id<VK_POOL_TEX);}
++static void pool_set_image(uint32_t kind,uint32_t id,VkImage image,VkImageView view){
++ (void)view;PL.image[kind*VK_POOL_TEX+id]=image;installed[PL.cur].installed[kind*VK_POOL_TEX+id]=image;
++}
++static int gfx_shader_resources(const GfxShader*s,int k,const GfxShaderRes **r){assert(k==GFX_RES_TEX);*r=s->resources;return s->count;}
++static int texture_view_key(const VkTexImage *s,const view_t*v,int hv,uint16_t rtype,int storage,ViewKey *o){
++ (void)v;(void)hv;(void)o;assert(!storage);return s->type==rtype;
++}
++static int vk_texture_sample_restore_plan_locked(int id,VkTextureRestoreShape *shape,VkTextureRestore **out){
++ assert(texture_lock&&pool_mt);if(!available[id])return 0;
++ *shape=(VkTextureRestoreShape){.image={.type=actual_kinds[id]}};
++ if(out){*out=malloc(sizeof **out);**out=(VkTextureRestore){id,readable};captures++;}return 1;
++}
++static VkTextureRestore *vk_texture_sample_restore_capture_locked(int id){
++ VkTextureRestoreShape shape;VkTextureRestore *restore=NULL;
++ vk_texture_sample_restore_plan_locked(id,&shape,&restore);return restore;
++}
++static void vk_texture_restore_cancel(VkTextureRestore *restore){if(restore){cancels++;free(restore);}}
++static int vk_texture_sample_restore_current(void *input){
++ VkTextureRestore *restore=input;return restore->observed==readable;
++}
++static int vk_texture_sample_restore_install_locked(VkTextureRestore *restore,VkTextureSample *sample){
++ assert(texture_lock&&pool_mt);if(restore->observed!=readable)return VK_TEXTURE_SAMPLE_UNAVAILABLE;
++ available[restore->logical]=0;sample->image=&resident[restore->logical];return VK_TEXTURE_SAMPLE_READY;
++}
++static VkExecRestoreResult vk_exec_prepare_texture_restore(VkExec *ex,VkTextureRestore *restore,
++ int(*current)(void *),void *ctx,const VkTexImage **out,VkResult *failure){
++ (void)failure;assert(ex->fence==position.scene&&!pool_mt&&!texture_lock);native_restores++;
++ assert(current(ctx));
++ if (restore_stop) return VK_EXEC_RESTORE_STOPPED;
++ if (mapping_changed) readable++;
++ if (!current(ctx)) return VK_EXEC_RESTORE_STALE;
++ resident[restore->logical]=(VkTexImage){actual_kinds[restore->logical],100+restore->logical};
++ *out=&resident[restore->logical];return VK_EXEC_RESTORE_READY;
++}
++static void vk_texture_pool_ctx(int active){(void)active;assert(texture_lock);}
++static void vk_pool_retry_remove(int *r,uint32_t id){(void)r;(void)id;}
++static void pool_flush(void){assert(texture_lock&&pool_mt);}
++static void vk_texture_publication_use(TextureImagePublication *images){
++ assert(pool_mt&&images&&native_part<2);native_effects++;native_part_uses[native_part]++;
++}
++static VkExecGpaSampleScope wait_scope;
++static VkExecGpaSampleScope *vk_exec_gpa_sample_enter(VkExec *ex,RcRegistryPosition attempted){
++ (void)ex;(void)attempted;assert(!pool_mt&&!texture_lock);return &wait_scope;
++}
++static int vk_texture_sample_wait_gpa_locked(VkExec *ex,int id){(void)ex;assert(texture_lock);refused_at=id+1;return scope_useful;}
++static int vk_exec_gpa_sample_leave(VkExecGpaSampleScope *p){assert(p==&wait_scope);return scope_useful;}
++static void vk_exec_gpa_sample_cancel(VkExecGpaSampleScope *p){assert(p==&wait_scope);}
++static void vk_exec_sample_source_refused(VkExec *ex,int id){(void)ex;assert(id<0);refused_reports++;}
++static void vk_exec_registration_gone(VkExec *ex,int id){(void)ex;assert(id<0);history_reports++;}
++'''
++
++STRUCTS = r'''
++typedef struct {
++ VkPipeState state; struct {const VkPipeInfo *info;} use; VkExecPoolGrant *pool_grant;
++ VkExecGraphicsPass *pass; uint32_t opcode; int compatibility;
++} VkExecGraphicsDraw;
++static VkExecPoolBindScope pool_binding;
++'''
++
++NATIVE = r'''
++static int pool_fill(VkExec *ex,uint32_t id,uint32_t kinds,uint64_t token){
++ (void)ex;(void)token;assert(!available[id]&&texture_lock&&pool_mt);
++ for(uint32_t k=0;k<VK_POOL_KINDS;k++)if((kinds>>k&1)&&resident[id].type==pool_kind_type(k))
++  pool_set_image(k,id,resident[id].image,resident[id].image);
++ pool_sample_availability(id,0);return 1;
++}
++static void pool_sync(VkExec *ex){
++ assert(pool_mt&&graphics_pool_restore);int n=graphics_pool_restore->target_set;
++ assert(n>=0&&n<PL.nsets&&!PL.set_prepare_refs[n]);
++ assert(!PL.set_fence[n]||PL.set_fence[n]==ex->fence||PL.set_fence[n]<=done);
++ if (PL.cur != n) PL.sealed=PL.registration_bound=0;
++ PL.cur=n;PL.set=PL.sets[n];PL.cur_fence=PL.set_fence[n]=ex->fence;PL.set_generation[n]++;
++ PL.registration_pool=ex->tex_pool;PL.registration_scope=scope;PL.registration_publication=publication;
++ PL.set_synced[n]=PL.logn;PL.set_registration_gone[n]=PL.set_registration_missing[n]=0;
++ vk_texture_lock();
++ for(uint32_t id=0;id<VK_POOL_TEX;id++) {
++  if(missing_reason[id])pool_sample_availability(id,missing_reason[id]);
++  else if(!pool_need_restore(id,PL.kinds))pool_sample_availability(id,0);
++  if(PL.registration_gone[id]&&!PL.set_registration_gone[n]){
++   PL.set_registration_gone[n]=id+1;PL.set_registration_missing[n]=PL.registration_gone[id];
++  }
++ }
++ vk_texture_unlock();
++ ordered_current=!PL.set_registration_gone[n];
++}
++static VkSyncProgressResult vk_exec_graphics_pool_progress(VkExec *ex,uint64_t prior){
++ assert(!texture_lock&&!pool_mt);
++ if(prior){prior_waits++;done=prior;}
++ else {prefix_cuts++;vk_exec_pool_registration_prefix_complete(ex->fence);pass_current=0;}
++ return VK_SYNC_PROGRESS_COMPLETE;
++}
++'''
++
++MAIN = r'''
++static const GfxShader vs={{{1,3},{2,0}},2}, fs={{{1,0x103},{0,0}},1};
++static const VkPipeInfo pooled={1}, unpooled={0};
++static const RcRegistryPosition none={0};
++static void reset(VkExec *ex,VkExecGraphicsDraw *draw){
++ memset(&PL,0,sizeof PL);memset(installed,0,sizeof installed);memset(resident,0,sizeof resident);
++ memset(available,0,sizeof available);memset(missing_reason,0,sizeof missing_reason);
++ available[1]=available[2]=1;actual_kinds[1]=3;actual_kinds[2]=4;
++ PL.nsets=2;PL.sets[0]=11;PL.sets[1]=22;PL.publication[0]=&installed[0];PL.publication[1]=&installed[1];
++ PL.kinds=(1u<<2)|(1u<<3)|(1u<<4);PL.registration_live=VK_POOL_TEX;
++ *ex=(VkExec){7,91};*draw=(VkExecGraphicsDraw){.state={.vs=&vs,.fs=&fs},.use={&pooled},.opcode=25};
++ pool_binding=(VkExecPoolBindScope){0};position=(RcRegistryPosition){7,8};publication=17;scope=18;readable=19;done=0;
++ pass_current=1;stop_request=ordered_current=mapping_changed=restore_stop=scope_useful=record_failed=0;
++ captures=cancels=native_restores=native_effects=prefix_cuts=prior_waits=refused_reports=history_reports=0;refused_at=0;
++ native_part=0;memset(native_part_uses,0,sizeof native_part_uses);
++}
++int main(void){
++ VkExec ex;
++ VkExecGraphicsDraw draw;
++ reset(&ex,&draw);
++ assert((vk_exec_pool_shader_kinds(draw.state.vs)|vk_exec_pool_shader_kinds(draw.state.fs))==((1u<<2)|(1u<<3)));
++ assert(graphics_pool_prepare(&ex,&draw,0,1,none,NULL)==VK_EXEC_GRAPHICS_NEEDS_ORDERED);
++ assert(!captures&&!native_restores&&!native_effects);
++ assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL)==VK_EXEC_GRAPHICS_READY);
++ assert(captures==1&&cancels==1&&native_restores==1&&available[2]);
++ assert((draw.pool_grant&&draw.pool_grant->held)&&vk_exec_pool_grant_current(&ex,draw.pool_grant)&&!native_effects);
++ int i=draw.pool_grant->index;assert(installed[i].installed[2*VK_POOL_TEX+1]==101);
++ assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL)==VK_EXEC_GRAPHICS_READY&&PL.set_prepare_refs[i]==1);
++ vk_exec_pool_registration_prefix_complete(ex.fence);
++ assert(PL.set_fence[i]==ex.fence&&PL.set_prefix_complete[i]&&vk_exec_pool_grant_current(&ex,draw.pool_grant));
++ VkDescriptorSet set=0;
++ assert(!graphics_pool_bind(&ex,&unpooled,&set)&&!native_effects);
++ VkExecPoolBindScope old_scope=vk_exec_pool_bind_enter((VkExecPoolBindScope){&pooled,draw.pool_grant,25});
++ assert(graphics_pool_bind(&ex,&pooled,&set)&&set==PL.sets[i]);
++ assert(native_effects==1&&draw.pool_grant->held&&!PL.set_prefix_complete[i]&&PL.set_fence[i]==ex.fence&&PL.sealed);
++ vk_exec_pool_registration_prefix_complete(ex.fence);
++ assert(PL.set_fence[i]==ex.fence&&PL.set_prefix_complete[i]);
++ native_part=1;
++ assert(vk_exec_pool_grant_current(&ex,draw.pool_grant));
++ assert(graphics_pool_bind(&ex,&pooled,&set)&&set==PL.sets[i]);
++ assert(draw.pool_grant->held&&native_part_uses[0]==1&&native_part_uses[1]==1);
++ vk_exec_pool_bind_enter(old_scope);
++ vk_exec_pool_grant_release(&draw.pool_grant);
++ assert(native_effects==2&&PL.set_fence[i]==ex.fence&&!PL.set_prepare_refs[i]);
++
++ reset(&ex,&draw);
++ assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL)==VK_EXEC_GRAPHICS_READY);i=draw.pool_grant->index;
++ old_scope=vk_exec_pool_bind_enter((VkExecPoolBindScope){&pooled,draw.pool_grant,25});
++ assert(graphics_pool_bind(&ex,&pooled,&set)&&set==PL.sets[i]);
++ vk_exec_pool_bind_enter(old_scope);
++ vk_exec_pool_grant_release(&draw.pool_grant);
++ assert(native_effects==1&&PL.set_fence[i]==ex.fence&&!PL.set_prepare_refs[i]);
++ vk_exec_pool_registration_prefix_complete(ex.fence);
++ assert(!PL.set_fence[i]);
++
++ reset(&ex,&draw);
++ assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL)==VK_EXEC_GRAPHICS_READY);i=draw.pool_grant->index;
++ publication++;
++ assert(!vk_exec_pool_grant_current(&ex,draw.pool_grant));
++ vk_exec_pool_registration_prefix_complete(ex.fence);assert(PL.set_fence[i]==ex.fence);
++ vk_exec_pool_grant_release(&draw.pool_grant);
++ assert(!PL.set_fence[i]&&!PL.set_prepare_refs[i]&&!native_effects&&native_restores==1);
++
++ reset(&ex,&draw);mapping_changed=1;
++ assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL)==VK_EXEC_GRAPHICS_UNAVAILABLE);
++ assert(captures==1&&cancels==1&&native_restores==1&&!native_effects&&!(draw.pool_grant&&draw.pool_grant->held));
++ reset(&ex,&draw);restore_stop=1;
++ assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL)==VK_EXEC_GRAPHICS_STOPPED);
++ assert(captures==1&&cancels==1&&native_restores==1&&!native_effects&&!(draw.pool_grant&&draw.pool_grant->held));
++
++ reset(&ex,&draw);missing_reason[3]=POOL_MISSING_HISTORY;
++ assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL)==VK_EXEC_GRAPHICS_UNAVAILABLE);
++ assert(history_reports==1&&captures==1&&cancels==1&&!native_restores&&!native_effects);
++ reset(&ex,&draw);missing_reason[3]=POOL_SOURCE_REFUSED;scope_useful=1;
++ VkExecGpaSampleScope *pending=NULL;
++ assert(graphics_pool_prepare(&ex,&draw,1,1,none,&pending)==VK_EXEC_GRAPHICS_NEEDS_ORDERED);
++ assert(pending==&wait_scope&&refused_at==4&&!refused_reports&&captures==cancels&&!native_restores&&!native_effects);
++ reset(&ex,&draw);missing_reason[3]=POOL_SOURCE_REFUSED;scope_useful=1;
++ assert(graphics_pool_prepare(&ex,&draw,1,0,none,NULL)==VK_EXEC_GRAPHICS_NEEDS_ORDERED);
++ assert(refused_at==4&&!refused_reports&&captures==cancels&&!native_restores&&!native_effects);
++
++
++ reset(&ex,&draw);PL.set_fence[1]=6;
++ assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL)==VK_EXEC_GRAPHICS_READY&&prior_waits==1&&!prefix_cuts);
++ vk_exec_pool_grant_release(&draw.pool_grant);
++ reset(&ex,&draw);VkExecGraphicsPass pass=1;draw.pass=&pass;
++ PL.cur_fence=PL.set_fence[0]=PL.set_fence[1]=ex.fence;PL.registration_bound=1;
++ assert(vk_exec_pool_prepare_info(&ex,1u<<2,&draw.pool_grant,1,0,none,NULL,&pass)==VK_EXEC_GRAPHICS_UNAVAILABLE);
++ assert(!prefix_cuts&&!native_effects);
++ assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL)==VK_EXEC_GRAPHICS_INVALIDATED);
++ assert(prefix_cuts==1&&!PL.set_fence[0]&&!PL.set_fence[1]&&!native_restores&&!native_effects);
++ draw.pass=NULL;
++ assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL)==VK_EXEC_GRAPHICS_READY&&prefix_cuts==1);
++ vk_exec_pool_grant_release(&draw.pool_grant);
++ puts("ordered pool grant: relevant staged member, exact generation, abort, GPA, prior and covered set lifetime passed");
++}
++'''
++
++names = (
++    'pool_kind_type', 'pool_can_stay', 'pool_next_set', 'pool_release_completed_set',
++    'vk_exec_pool_registration_prefix_complete', 'pool_sample_availability', 'pool_need_restore',
++    'graphics_pool_identity_locked', 'vk_exec_pool_grant_current', 'graphics_pool_release_locked',
++    'vk_exec_pool_grant_release', 'vk_exec_pool_bind_enter', 'graphics_pool_bind', 'vk_exec_pool_shader_kinds',
++    'graphics_pool_snapshot', 'graphics_pool_restore_current', 'graphics_pool_restore_member', 'graphics_pool_missing',
++    'vk_exec_pool_prepare_info', 'graphics_pool_prepare',
++)
++
++def definition(name):
++    import re
++    declaration = re.search(r'^[a-zA-Z_0-9 ]+ ' + name + r'\([^;{]*\)\s*\{', SOURCE, re.M)
++    assert declaration, name
++    return function(SOURCE[declaration.start():], name)
++
++draw_pool = SOURCE[SOURCE.index('enum { POOL_MISSING_HISTORY'):SOURCE.index('#define POOL_SETS VK_POOL_SETS')]
++text = PREFIX + draw_pool + STRUCTS
++text += '\n'.join(definition(name) for name in names[:7])
++text += NATIVE
++text += '\n'.join(definition(name) for name in names[7:])
++text += MAIN
++
++with tempfile.TemporaryDirectory(prefix='ordered-pool-', dir=ROOT / 'build/test') as tmp:
++    cfile = Path(tmp) / 'ordered_pool.c'
++    cfile.write_text(text)
++    exe = cfile.with_suffix('.exe')
++    env = dict(os.environ, PATH=str(CC.parent) + os.pathsep + os.environ.get('PATH', ''))
++    subprocess.run([str(CC), '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
++                    '-fsanitize-trap=all', str(cfile), '-o', str(exe)], env=env, check=True)
++    subprocess.run([str(exe)], env=env, check=True)
+--- a/tests/resource_pool_receipts_check.py
++++ b/tests/resource_pool_receipts_check.py
+@@ -7,7 +7,7 @@
+ CC=Path(os.environ["CC"])
+ source=(ROOT/"runtime/vk_exec_draw.c").read_text()
+ def extract(name):
+-    m=re.search(r"^(?:static )?(?:void|int|uint64_t) "+name+r"\([^;{]*\)\s*\{",source,re.M)
++    m=re.search(r"^(?:static )?(?:void|int|uint32_t|uint64_t) "+name+r"\([^;{]*\)\s*\{",source,re.M)
+     assert m,name
+     return function(source[m.start():],name)
+ prefix=r'''
+@@ -35,6 +35,8 @@
+ typedef struct {uint64_t registration;int native_slot,canonical;} VkTextureReadKey;
+ typedef struct {VkTextureReadKey selected;uint32_t selected_kinds;} PoolSlot;
+ typedef struct {VkImage images[8];} TextureImagePublication;
++typedef struct {uint32_t kinds;} GraphicsPoolRestore;
++static GraphicsPoolRestore *graphics_pool_restore;
+ static PoolSlot selected_slots[VK_POOL_TEX];
+ static struct {VkImage image[8];uint32_t kinds;uint64_t registration_scope,registration_pool;
+                int cur,wanted_reconcile;uint8_t set_registration_gone[2],registration_gone[VK_POOL_TEX],set_rebuild[2];
+@@ -148,19 +150,23 @@
+  return vk_texture_binding_schedule_locked(key.native_slot,image,next);
+ }
+ static unsigned published_checks[8];
++static int published_permission=1;
++static int vk_texture_publication_contains_image_locked(const TextureImagePublication *set,uint32_t descriptor,VkImage image){
++ return image&&set->images[descriptor]==image;
++}
+ static int vk_texture_published_sample_schedule_locked(const TextureImagePublication *set,uint32_t descriptor,
+                                                        VkTextureReadKey key,VkImage image,RcRegistryPosition *next){
+  assert(key.registration==812&&key.native_slot==0&&key.canonical&&descriptor<8);
+  published_checks[descriptor]++;
+- if(set->images[descriptor]!=image)return 0;
+- *next=(RcRegistryPosition){position.scene,descriptor==0?31:29};
++ if(!published_permission||set->images[descriptor]!=image)return 0;
++ if(next)*next=(RcRegistryPosition){position.scene,descriptor==0?31:29};
+  return VK_TEXTURE_BINDING_SOURCE;
+ }
+ '''
+ start=source.index("typedef struct {\n    uint64_t generation,authority,token,legacy_authority;")
+ end=source.index("static void pool_order_publish(",start)
+ order_declaration=re.search(r"static struct \{[^\n]+\} pool_order;",source).group(0)
+-member=prefix+order_declaration+source[start:end]+extract("pool_association_current")+extract("pool_association_member")+extract("pool_order_publish")+extract("pool_order_current")+r'''
++member=prefix+order_declaration+source[start:end]+extract("pool_association_current")+extract("pool_association_member")+extract("pool_order_publish")+extract("pool_order_current")+extract("pool_required_previous_kinds")+r'''
+ static uint64_t pool_ready_generation,pool_ready_authority;
+ '''+extract("vk_exec_pool_generation")+r'''
+ static void publish_order(void){pool_order_publish();pool_ready_authority=rc_registry_authority_epoch(NULL);}
+@@ -500,6 +506,21 @@
+  assert(!pool_keep_selected(0,3)); // Indexed mismatch in the set actually selected.
+  PL.cur=0;PL.set_synced[0]=2;
+  assert(pool_keep_selected(0,3));
++ // A new native set can carry the outgoing exact image, while the actual member and source still match.
++ PL.cur=1;PL.set_synced[1]=0;pool_transfer_images=&installed;
++ GraphicsPoolRestore request={.kinds=1};graphics_pool_restore=&request;
++ assert(pool_keep_selected(0,3)&&pool_slot_binding_receipt(0,3,&edge)&&edge.ordinal==29);
++ PL.image[VK_POOL_TEX]=56;
++ assert(!pool_keep_selected(0,3)&&pool_transfer_selected_kinds(0,3)==1);
++ PL.image[VK_POOL_TEX]=67;published_permission=0;
++ assert(!pool_keep_selected(0,3)&&!pool_slot_binding_receipt(0,3,&edge));
++ assert(pool_required_previous_kinds(0,3)==1&&pool_required_previous_kinds(1,3)==0);
++ PL.image[0]=44;assert(!pool_required_previous_kinds(0,3));PL.image[0]=11;
++ published_permission=1;pool_transfer_images=NULL;
++ assert(!pool_required_previous_kinds(0,3));
++ assert(!pool_keep_selected(0,3)); // Once the transfer ends, ownership must exist on the selected set.
++ PL.publication[1]=&installed;PL.set_synced[1]=PL.logn;
++ assert(pool_keep_selected(0,3));
+  puts("pool member receipts: exact producer cutoff, selective revalidation, external guards and replacement passed");
+ }
+ '''
+@@ -564,6 +585,9 @@
+ static int pool_slot_binding_receipt(uint32_t id,uint32_t kinds,void *edge){(void)edge;return pool_slot_binding_current(id,kinds);}
+ static int selected_ready[VK_POOL_TEX];
+ static int pool_keep_selected(uint32_t id,uint32_t kinds){(void)kinds;return selected_ready[id];}
++static void *graphics_pool_restore;
++static int pool_need_restore(uint32_t id,uint32_t kinds){(void)id;(void)kinds;return 0;}
++static uint32_t pool_required_previous_kinds(uint32_t id,uint32_t kinds){(void)id;(void)kinds;return 0;}
+ static void pool_member_schedule(uint32_t id){if(slot_current[id])vk_pool_frontier_remove(&pool_frontier,id);else vk_pool_frontier_set(&pool_frontier,id,0);}
+ '''
+ base+=source[source.index('#define POOL_DIAG_GROUPS '):source.index('#include "vk_pool_frontier.h"')]
+--- a/tests/pool_pressure_publication_check.py
++++ b/tests/pool_pressure_publication_check.py
+@@ -27,12 +27,14 @@
+  int nsets,cur,ready,sealed,wanted_reconcile,registration_bound;
+  uint64_t cur_fence,set_fence[3],set_synced[3],sets[3],set,logn,last[16],log[16];
+  TextureImagePublication *publication[3];
+- uint32_t publication_updates;unsigned char set_rebuild[3];
++ uint32_t publication_updates,set_prepare_refs[3];unsigned char set_rebuild[3],set_prefix_complete[3];
+  uint64_t tok[VK_POOL_TEX],frame,dirty_pos;
+  uint64_t image[VK_POOL_KINDS*VK_POOL_TEX],view[VK_POOL_KINDS*VK_POOL_TEX];
+  int ps_storage[VK_POOL_TEX],*ps;
+  uint64_t switches,waits,rewrites,catchup,written;
+ } PL;
++typedef struct {int target_set;} GraphicsPoolRestore;
++static GraphicsPoolRestore *graphics_pool_restore;
+ static uint32_t pool_reclaim_requested,pool_defer[VK_POOL_TEX];
+ static uint64_t pool_reclaim_sets,pool_reclaim_sweeps,pool_ready_generation,pool_ready_authority;
+ static struct {uint64_t scene;} pool_order;
+@@ -75,8 +77,10 @@
+ }
+ '''
+ for name in ("vk_exec_texture_publications_request_reclaim", "vk_exec_texture_publications_reclaim",
+-             "pool_take_set", "pool_catch_up", "pool_reconcile_wanted"):
+-    selected = function(source[source.index(("void " if name.startswith("vk_") else "static int " if name == "pool_take_set" else "static void ") + name + "("):], name)
++             "pool_can_stay", "pool_next_set", "pool_take_set", "pool_catch_up", "pool_reconcile_wanted"):
++    signature = "void " if name.startswith("vk_") else "static int " if name in {
++        "pool_can_stay", "pool_next_set", "pool_take_set"} else "static void "
++    selected = function(source[source.index(signature + name + "("):], name)
+     if name == "pool_catch_up":
+         # The trailing diagnostic log reads unrelated profiling counters; retain all descriptor/cursor operations.
+         selected = selected[:selected.index("    if (PL.switches % 3600")] + "}\n"
+--- a/tests/pool_publication_lifetime_check.py
++++ b/tests/pool_publication_lifetime_check.py
+@@ -49,12 +49,17 @@
+  uint64_t completed_generation,authority,cur_fence;
+  VkDescriptorSet sets[3],set;
+  TextureImagePublication *publication[3];
+- uint32_t publication_updates,set_registration_gone[3];uint8_t set_rebuild[3],set_registration_source_refused[3];
++ uint32_t publication_updates,set_registration_gone[3],set_prepare_refs[3];
++ uint8_t set_rebuild[3],set_registration_missing[3],set_prefix_complete[3];
++ uint64_t set_generation[3];
+  uint64_t set_fence[3],set_synced[3],logn,last[VK_POOL_KINDS*VK_POOL_TEX+VK_POOL_SAMP];
+  uint32_t log[POOL_LOG];
+  VkImage image[VK_POOL_KINDS*VK_POOL_TEX];VkImageView view[VK_POOL_KINDS*VK_POOL_TEX];VkSampler samp[VK_POOL_SAMP];
+  uint64_t switches,waits,catchup,written,rewrites,writes;
+ } PL;
++typedef struct {int target_set;} GraphicsPoolRestore;
++static GraphicsPoolRestore *graphics_pool_restore;
++enum {POOL_SOURCE_REFUSED=2};
+ static VkWriteDescriptorSet pool_w[POOL_WBATCH];
+ static VkDescriptorImageInfo pool_ii[POOL_WBATCH];
+ static uint32_t pool_nw;
+@@ -121,11 +126,13 @@
+ static int fence_wait(uint64_t f,uint64_t timeout){assert(timeout==UINT64_MAX);waits++;completed=f;return 1;}
+ static const GfxBackend *gfx_backend(void){static const GfxBackend b={fence_done,fence_wait};return &b;}
+ '''
+-for name in ("pool_flush", "pool_write_to", "pool_write", "pool_set_image", "pool_entry_to", "pool_take_set",
++for name in ("pool_flush", "pool_write_to", "pool_write", "pool_set_image", "pool_entry_to",
++             "pool_can_stay", "pool_next_set", "pool_take_set",
+              "vk_exec_pool_split", "pool_catch_up", "pool_sync_complete", "pool_sync_draw", "vk_exec_texture_publications_clear"):
+     prefix = "void " if name == "vk_exec_texture_publications_clear" else "int " if name == "vk_exec_pool_split" else "static "
+     if prefix == "static ":
+-        prefix += "VkDescriptorSet " if name == "pool_sync_draw" else "int " if name == "pool_take_set" else "void "
++        prefix += "VkDescriptorSet " if name == "pool_sync_draw" else "int " if name in {
++            "pool_can_stay", "pool_next_set", "pool_take_set"} else "void "
+     signature = prefix + name + ("(void) {" if name == "vk_exec_texture_publications_clear" else "(")
+     selected = function(source[source.index(signature):], name)
+     if name == "pool_catch_up":
+@@ -189,7 +196,7 @@
+  deferred=0;
+  PL.set_registration_gone[2]=1;
+  chosen=3;assert(!pool_sync_draw(&ex)&&used==PL.publication[0]->id&&registration_failures==1&&!locked);
+- PL.set_registration_source_refused[2]=1;
++ PL.set_registration_missing[2]=POOL_SOURCE_REFUSED;
+  assert(!pool_sync_draw(&ex)&&registration_failures==5&&!locked);
+  prefix_candidate=1;
+  assert(!pool_sync_draw(&ex)&&registration_failures==5&&prefix_requests==1&&deferred&&!locked);
+--- a/tests/pool_sealed_generation_check.py
++++ b/tests/pool_sealed_generation_check.py
+@@ -28,7 +28,8 @@
+         return function(source[match.start():], name)
+     selected = "\n".join(definition(name) for name in
+                          ("pool_order_current", "vk_exec_pool_generation", "pool_sync_complete", "pool_current",
+-                          "pool_take_set", "vk_exec_pool_registration_needs_prefix",
++                          "pool_can_stay", "pool_next_set", "pool_take_set", "vk_exec_pool_registration_needs_prefix",
++                          "pool_release_completed_set",
+                           "vk_exec_pool_registration_prefix_complete", "pool_sync"))
+     replay = (ROOT / "runtime/vk_exec.c").read_text()
+     selected += "\n" + function(replay[replay.index("static void cont_registration_select("):], "cont_registration_select")
+--- a/tests/pool_sealed_generation_check.c
++++ b/tests/pool_sealed_generation_check.c
+@@ -31,8 +31,14 @@
+     uint64_t authority, registration_scope, registration_publication, registration_target, registration_pool, marks_owner;
+     int registration_limit, registration_live, marks_owner_valid, marks_mixed;
+     uint32_t registration_gone_count, set_registration_gone[2];
+-    uint8_t registration_gone[VK_POOL_TEX], set_registration_source_refused[2];
++    uint8_t registration_gone[VK_POOL_TEX], set_registration_missing[2], set_prefix_complete[2];
++    uint32_t set_prepare_refs[2];
++    uint64_t set_generation[2];
+ } PL;
++typedef struct { int target_set; } GraphicsPoolRestore;
++static GraphicsPoolRestore *graphics_pool_restore;
++static const TextureImagePublication *pool_transfer_images;
++static const TextureImagePublication *pool_member_installed_images(void) { return PL.publication[PL.cur]; }
+ static uint64_t pool_ready_generation, pool_ready_authority, authority, pool_takes, ticks;
+ static void *rc_registry_runtime(void) {return NULL;}
+ static uint64_t rc_registry_authority_epoch(void *r) {(void)r;return authority;}
+@@ -49,6 +55,7 @@
+ static uint32_t vk_pool_kinds_used, gen, ep, sg;
+ static struct { uint64_t frames; } gfx_counters;
+ static unsigned refreshes, catches, fence_waits;
++static const TextureImagePublication *expected_transfer;
+ typedef struct { uint64_t (*fence_done)(void); void (*fence_wait)(uint64_t, uint64_t); } GfxBackend;
+ static uint64_t fence_done(void) { return 100; }
+ static void fence_wait(uint64_t f, uint64_t timeout) {
+@@ -93,6 +100,7 @@
+ static void pool_catch_up(uint64_t from, uint64_t to) {
+     (void)from; (void)to;
+     assert(!pool_ready_generation);
++    if (expected_transfer) assert(pool_transfer_images == expected_transfer);
+     PL.set_rebuild[PL.cur] = 0;
+     catches++;
+ }
+@@ -109,7 +117,6 @@
+ enum {VK_SUCCESS, PW_SPLIT, VK_EXEC_DIRTY_ALL = 15};
+ static int split_stage, split_draws, part_start, n_parts;
+ static int vk_exec_recording_failed(void) {return 0;}
+-enum { POOL_SOURCE_REFUSED = 2 };
+ static uint64_t part_t0;
+ static void group_drain(VkExec *ex,int why) {assert(why==PW_SPLIT&&ex->registration_scope&&split_stage++==0);}
+ static void vk_exec_pass_end(VkExec *ex) {(void)ex;assert(split_stage++==1);}
+@@ -191,6 +198,11 @@
+     reset(); ex.fence = 8; PL.sealed = 0;
+     pool_sync(&ex);
+     assert(refreshes == 1 && !catches && vk_exec_pool_generation() == 11);
++    reset(); ex.fence = 9; PL.logn = PL.set_synced[0] = 1;
++    expected_transfer = PL.publication[0];
++    pool_sync(&ex);
++    assert(PL.cur == 1 && catches == 1 && !pool_transfer_images);
++    expected_transfer = NULL; ex.fence = 8;
+     reset(); PL.sealed = 0; PL.registration_bound = 1; registration_scope = 77;
+     TextureImagePublication *earlier = PL.publication[0];
+     pool_sync(&ex);
+--- a/tests/resource_core_scene_check.c
++++ b/tests/resource_core_scene_check.c
+@@ -222,6 +222,9 @@
+     assert(texture_publication_image_locked(p,32768+4,601)==a);
+     assert(!texture_publication_image_locked(p,5,601));
+     assert(!texture_publication_image_locked(p,4,602));
++    assert(vk_texture_publication_contains_image_locked(p,4,601));
++    assert(!vk_texture_publication_contains_image_locked(p,5,601));
++    assert(!vk_texture_publication_contains_image_locked(p,4,602));
+     assert(p->entry_capacity==16&&p->entry_count==2);
+     vk_texture_publication_use(p);
+     uint64_t batch=p->last_batch,alloc_before=publication_allocations,free_before=publication_frees;
+@@ -309,6 +312,31 @@
+     vk_texture_uses_complete(61,13);assert(instance->lifetime.captures==1);
+     vk_texture_uses_complete(62,13);destroy(instance,&material);
+ }
++static void indexed_publication_repeat_across_parts(void) {
++    TextureMaterialLedger ledger = {0};
++    TextureMaterial material;
++    init(&material, &ledger, 703, 0);
++    TextureMaterialInstance *instance = material.resident.instance;
++    TextureImagePublication *set = vk_texture_publication_create_indexed(4);
++    recording_fence = 63;
++    vk_texture_publication_update(set, 2, 703);
++    vk_texture_publication_use(set);
++    TextureUseBatch *first = vk_texture_uses_seal(63, 0);
++    assert(first && instance->lifetime.captures == 2);
++    vk_texture_uses_handed(first);
++    vk_texture_publication_use(set);
++    lock();
++    TextureUseBatch *tail = texture_use_active(63, 0);
++    unlock();
++    assert(tail && tail != first && instance->lifetime.captures == 3);
++    vk_texture_publication_release(set);
++    vk_texture_uses_cancel(63);
++    assert(instance->lifetime.captures == 1);
++    assert(retire(&material) == instance);
++    vk_texture_uses_complete(63, 0);
++    destroy(instance, &material);
++}
++
+ static void sparse_index_churn(void) {
+     enum {N=257,M=7};TextureMaterialLedger ledger={0};TextureMaterial materials[M];
+     for(unsigned i=0;i<M;i++)init(&materials[i],&ledger,800+i,0);
+@@ -441,6 +469,7 @@
+     indexed_publication_updates();
+     queued_descriptor_write_holds();
+     empty_indexed_first_use();
++    indexed_publication_repeat_across_parts();
+     sparse_index_churn();
+     prepared_manifest_exact_handoff();
+     pinned_target_native_handoff();
+--- a/tests/binding_manifest_check.py
++++ b/tests/binding_manifest_check.py
+@@ -17,12 +17,16 @@
+ #undef main
+ typedef struct { TextureImagePublication *images; } CbRes;
+ typedef unsigned VkDescriptorSet;
++typedef int VkPipeInfo;
+ typedef struct { TextureImagePublication *bind_manifest; CbRes *res; int flat3d_pool_ready; } DrawCtx;
+ typedef struct { DrawCtx *dc; } VkExec;
+ enum { MAX_DESC=1024 };
+ static int deferred, failed, pool_will_defer, flat3d_pool_consuming;
+ static int vk_texture_deferred(void) { return deferred; }
+ static int vk_exec_recording_failed(void) { return failed; }
++static int graphics_pool_bind(VkExec *ex,const VkPipeInfo *info,VkDescriptorSet *out) {
++    (void)ex; (void)info; (void)out; return 0;
++}
+ static VkDescriptorSet pool_sync_draw(VkExec *ex) {
+     assert(flat3d_pool_consuming == ex->dc->flat3d_pool_ready);
+     deferred = pool_will_defer;
+@@ -43,7 +47,7 @@
+     assert(ia->lifetime.captures==1);
+     assert(retire(&a)==ia); // A source can lose residency after selection and before descriptor installation.
+     VkDescriptorSet pool=0;
+-    assert(binding_manifest_prepare_pool(&ex,&pool)&&pool==23&&ia->lifetime.captures==1);
++    assert(binding_manifest_prepare_pool(&ex,NULL,&pool)&&pool==23&&ia->lifetime.captures==1);
+     binding_manifest_publish(&ex);
+     assert(ia->lifetime.captures==2 && !dc.bind_manifest->head && !dc.bind_manifest->entry_count);
+     TextureUseBatch *first=vk_texture_uses_seal(80,0);assert(first);
+@@ -55,13 +59,13 @@
+     binding_manifest_begin(&ex);binding_manifest_select(&ex,9,1002);
+     assert(ib->lifetime.captures==1);assert(retire(&b)==ib);
+     pool_will_defer=1;
+-    assert(!binding_manifest_prepare_pool(&ex,&pool)&&deferred&&!pool&&!flat3d_pool_consuming);
++    assert(!binding_manifest_prepare_pool(&ex,NULL,&pool)&&deferred&&!pool&&!flat3d_pool_consuming);
+     pool_will_defer=deferred=0;
+     assert(!ib->lifetime.captures&&!dc.bind_manifest->head&&!dc.bind_manifest->pending);
+     assert(ia->lifetime.captures==3);destroy(ib,&b);
+     failed=1;
+     binding_manifest_begin(&ex);binding_manifest_select(&ex,3,1001);
+-    assert(!binding_manifest_prepare_pool(&ex,&pool)&&!pool&&ia->lifetime.captures==3);
++    assert(!binding_manifest_prepare_pool(&ex,NULL,&pool)&&!pool&&ia->lifetime.captures==3);
+     failed=0;
+     vk_texture_publication_release(dc.bind_manifest);dc.bind_manifest=NULL;
+     vk_texture_publication_release(native.images);native.images=NULL;
+@@ -82,7 +86,7 @@
+         "binding_manifest_prepare_pool"))
+     bind = function(draw, "bind_resources")
+     motion = function(draw, "mo_desc")
+-    assert bind.index("binding_manifest_prepare_pool(ex, &pool)") < bind.index("prepared_publish_images(")
++    assert bind.index("binding_manifest_prepare_pool(ex, info, &pool)") < bind.index("prepared_publish_images(")
+     for body in (bind, motion):
+         assert "binding_manifest_select(" in body and "binding_manifest_publish(ex)" in body
+         assert "binding_manifest_cancel(ex)" in body
+--- a/tests/ordered_graphics_feedback_check.py
++++ b/tests/ordered_graphics_feedback_check.py
+@@ -521,12 +521,13 @@
+     start = draw.index("typedef struct {\n    uint32_t sampled, dirty, learn, layouts;")
+     feedback = draw[start:draw.index("// By-region barrier inside the pass:", start)]
+     compiler_at = draw.index("typedef struct {\n    VkExecGraphicsDraw *draw;")
+-    compiler = draw[compiler_at:draw.index("static VkExecGraphicsResult graphics_draw_select(", compiler_at)]
++    compiler = draw[compiler_at:draw.index("uint32_t vk_exec_pool_shader_kinds(", compiler_at)]
+     return "\n".join((
+         STUBS, function(draw, "feedback_overlap"), function(draw, "attached_as"), SEAM, pass_mask,
+         "    (void)wasp;\n    return fbl;\n}",
+         ADAPTERS, feedback, function(dlaa, "vk_dlaa_hud_attachment"),
+-        function(hud, "vk_hud_alpha_pipeline"), READY_STUBS, compiler, function(draw, "graphics_draw_activate"),
++        function(hud, "vk_hud_alpha_pipeline"), READY_STUBS, compiler, function(draw, "graphics_scratch_ready"),
++        function(draw, "graphics_draw_activate"),
+         READY_TESTS, sample_identity(draw, texture), TESTS,
+     ))
+ 
+--- a/tests/ordered_sample_restore_check.py
++++ b/tests/ordered_sample_restore_check.py
+@@ -45,6 +45,7 @@
+ typedef struct { unsigned id; } VkExecGpaSampleScope;
+ typedef struct { int live; } VkExecGraphicsPass, VkExecGraphicsScratch, VkGraphicsPipelineWait;
+ typedef struct { int revision; } VkGraphicsPipelineUse;
++typedef struct { int current; } VkExecPoolGrant;
+ typedef struct { int input; } VkMemSpan, VkMemSpanCapture;
+ typedef struct { unsigned image; } VkTexturePresentSource;
+ typedef struct { unsigned logical; } VkTextureRestore;
+@@ -98,6 +99,7 @@
+     VkExecGraphicsScratch *scratch;
+     VkGraphicsPipelineWait *wait;
+     VkGraphicsPipelineUse use;
++    VkExecPoolGrant *pool_grant;
+     VkMemSpan index, indirect;
+     VkMemSpanCapture *index_hold, *indirect_hold;
+     VkPipeState state;
+@@ -128,6 +130,12 @@
+ static int vk_exec_graphics_pass_current(const VkExec *ex, const VkExecGraphicsPass *pass) {
+     assert(ex); return pass->live;
+ }
++#if POOL_REPLAN
++static int vk_exec_pool_grant_current(const VkExec *ex, const VkExecPoolGrant *grant) {
++    assert(ex && grant); return grant->current;
++}
++static void vk_exec_pool_grant_release(VkExecPoolGrant **grant) { assert(*grant); *grant = NULL; }
++#endif
+ static void vk_exec_graphics_pass_cancel(VkExecGraphicsPass **pass) { assert(*pass); *pass = NULL; pass_finished++; }
+ static void vk_exec_draw_graphics_scratch_finish(VkExecGraphicsScratch **scratch) {
+     if (*scratch) { scratch_finished++; *scratch = NULL; }
+@@ -308,6 +316,14 @@
+         draw.scratch=&scratch; draw.use.revision=2;
+         assert(vk_exec_graphics_draw_replan(&ex,draw.opcode,&ex,&draw));
+         assert(draw.scratch==&scratch && draw.use.revision==2 && scratch_finished==1 && pipeline_released==1);
++#if POOL_REPLAN
++        VkExecPoolGrant grant={1};draw.pool_grant=&grant;
++        assert(vk_exec_graphics_draw_replan(&ex,draw.opcode,&ex,&draw));
++        assert(draw.pool_grant==&grant && draw.sample_count==4);
++        grant.current=0;
++        assert(vk_exec_graphics_draw_replan(&ex,draw.opcode,&ex,&draw));
++        assert(!draw.pool_grant && draw.sample_count==4 && draw.use.revision==2);
++#endif
+         VkMemSpanCapture invalid_span={2};
+         draw.index_hold=&invalid_span;
+         pass.live=0;
+@@ -379,7 +395,9 @@
+ if real_replan:
+     names += ["graphics_retained_sample", "graphics_sample_wait"]
+ names += ["graphics_stage_samples", "graphics_feedback_select"]
+-source = f"#define REAL_REPLAN {int(real_replan)}\n" + PREFIX + "\n".join(function(DRAW, name) for name in names) + CASES
++pool_replan = real_replan and 'vk_exec_pool_grant_current' in function(DRAW, 'vk_exec_graphics_draw_replan')
++source = (f"#define REAL_REPLAN {int(real_replan)}\n#define POOL_REPLAN {int(pool_replan)}\n" + PREFIX +
++          "\n".join(function(DRAW, name) for name in names) + CASES)
+ cc = Path(os.environ["CC"])
+ env = dict(os.environ, PATH=str(cc.parent) + os.pathsep + os.environ.get("PATH", ""))
+ with tempfile.TemporaryDirectory(prefix="ordered-sample-restore-") as directory:

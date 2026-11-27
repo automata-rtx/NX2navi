@@ -1,0 +1,174 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -12032,11 +12032,20 @@
+ }
+ 
+ 
++static int mfb_phase_trace(void) {
++    const char *flag = cfg_get("NX2NAVI_PROBE_MFB_STORAGE_PHASES");
++    return flag && !strcmp(flag, "1");
++}
++
+ static VkExecGraphicsResult mfb_dependencies_ready(VkExec *ex, VkExecGraphicsDraw *draw,
+                                                     RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+     MfbDraw *mfb = draw->fallback;
+     const int early_final = !mfb->final_mode && !mfb->final_disabled;
+     const VkPipeInfo *infos[] = {mfb->task.info, mfb->mesh.info, early_final ? draw->use.info : NULL};
++    if (mfb_phase_trace())
++        rt_log("vk: MFB dependency inputs final %d early %d disabled %d roles %d/%d/%d pooled %d/%d/%d",
++               mfb->final_mode, early_final, mfb->final_disabled, infos[0] != NULL, infos[1] != NULL, infos[2] != NULL,
++               infos[0] && infos[0]->pool, infos[1] && infos[1]->pool, infos[2] && infos[2]->pool);
+     if (!infos[1] || (mfb->ts && !infos[0]) || (early_final && !infos[2])) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+     const GfxShader *shaders[] = {mfb->task.shader, mfb->mesh.shader, draw->state.fs};
+     uint32_t kinds = 0;
+@@ -12044,7 +12053,10 @@
+     for (unsigned i = 0; i < 3; ++i) {
+         if (!infos[i]) continue;
+         VkExecGraphicsResult ready = graphics_standins_ready(ex, infos[i], 1);
+-        if (ready != VK_EXEC_GRAPHICS_READY) return ready;
++        if (ready != VK_EXEC_GRAPHICS_READY) {
++            if (mfb_phase_trace()) rt_log("vk: MFB stand-in phase %u result %d", i, ready);
++            return ready;
++        }
+         if (infos[i]->pool) {
+             needs_pool = 1;
+             kinds |= vk_exec_pool_shader_kinds(shaders[i]);
+@@ -12054,10 +12066,12 @@
+         // Sampler-only pipelines still need set 2. One grant covers all actual phase bindings.
+         VkExecGraphicsResult ready = vk_exec_pool_prepare_info(ex, kinds, &draw->pool_grant, 1, 1,
+             attempted, pending, draw->pass);
++        if (mfb_phase_trace()) rt_log("vk: MFB pool result %d kinds %#x", ready, kinds);
+         if (ready == VK_EXEC_GRAPHICS_COMPAT) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+         if (ready != VK_EXEC_GRAPHICS_READY) return ready;
+     }
+     VkExecGraphicsResult result = mfb_scratch_cohort_ready(ex, draw);
++    if (mfb_phase_trace()) rt_log("vk: MFB scratch result %d retained storage %d", result, draw->storage != NULL);
+     if (result != VK_EXEC_GRAPHICS_READY || draw->storage) return result;
+     // A missing task or disabled final is absent. A final layout chosen only after the
+     // transform dispatches stays on the explicit compatibility path.
+@@ -12068,6 +12082,7 @@
+     };
+     result = vk_exec_storage_phase_prepare(ex, draw->opcode, storage,
+         mfb->final_mode != MFB_FINAL_EXACT && !mfb->final_disabled ? 2 : 3, 1, &draw->storage);
++    if (mfb_phase_trace()) rt_log("vk: MFB storage phase result %d prepared %d", result, draw->storage != NULL);
+     return result == VK_EXEC_GRAPHICS_COMPAT ? VK_EXEC_GRAPHICS_UNAVAILABLE : result;
+ }
+ 
+@@ -16262,6 +16277,9 @@
+     if (!sampled && binding->kind != GFX_RES_IMG) return 1;
+     const int written = !sampled && !!(r->flags & 4);
+     if (writes != written) return 1;
++    if (mfb_phase_trace())
++        rt_log("vk: MFB storage binding stage %d nvn %d kind %d type %d slot %d flags %#x count %u",
++               override, nvn_stage_of(binding->stage), binding->kind, binding->type, r->slot, r->flags, binding->count);
+     if (r->pool || (sampled && (r->type & 0x600)) ||
+         (sampled && binding->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                     binding->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) ||
+@@ -16272,6 +16290,8 @@
+         const int64_t slot = (int64_t)r->slot + i;
+         if (slot < 0 || slot >= (sampled ? 128 : 32)) return 0;
+         const uint64_t handle = sampled ? ex->tex[stage][slot] : ex->img[stage][slot];
++        if (mfb_phase_trace()) rt_log("vk: MFB storage handle stage %d slot %lld value %#llx",
++                                      stage, (long long)slot, (unsigned long long)handle);
+         if (!handle) continue;
+         uint32_t first = phase_first;
+         while (first < selection->image_count &&
+@@ -16299,6 +16319,10 @@
+                 capture->owns_write = 1;
+                 effect_write_plan_add(&selection->write_plan, capture->write_target);
+             }
++            if (mfb_phase_trace()) rt_log("vk: MFB storage projection logical %d status %d addr %#llx image %p usage %#x "
++                                         "format %d size %#llx first write %d",
++                logical, result, (unsigned long long)capture->image.addr, (void *)capture->image.image, capture->image.usage,
++                capture->image.format, (unsigned long long)capture->size, capture->write_target != NULL);
+             if (result == VK_TEXTURE_STORAGE_GONE || !effect_ordered_image_supported(capture)) return 0;
+         }
+     }
+@@ -16329,7 +16353,12 @@
+             const EffectImageCapture *capture = &selection->images[i];
+             if (!capture->written) continue;
+             const RcSourceRange storage = {RC_GUEST_COMPATIBILITY_BACKING, capture->image.addr, capture->size};
+-            if (!rc_range_valid(render) || !rc_range_valid(storage) || rc_range_overlap(render, storage)) return 1;
++            if (!rc_range_valid(render) || !rc_range_valid(storage) || rc_range_overlap(render, storage)) {
++                if (mfb_phase_trace()) rt_log("vk: MFB storage attachment direct overlap target %#llx+%#llx storage %#llx+%#llx",
++                    (unsigned long long)render.offset, (unsigned long long)render.size,
++                    (unsigned long long)storage.offset, (unsigned long long)storage.size);
++                return 1;
++            }
+             if (nvn_gpu_only(render.offset)) continue;
+             MemBackingCapture *render_backing = NULL, *storage_backing = NULL;
+             mem_backing_capture(render.offset, render.size, &render_backing);
+@@ -16345,7 +16374,11 @@
+                 }
+             mem_backing_release(&storage_backing);
+             mem_backing_release(&render_backing);
+-            if (conflict) return 1;
++            if (conflict) {
++                if (mfb_phase_trace()) rt_log("vk: MFB storage attachment canonical overlap render count %u storage count %u",
++                                             rn, sn);
++                return 1;
++            }
+         }
+     }
+     return 0;
+@@ -16359,7 +16392,11 @@
+     for (uint32_t i = 0; i < phases; ++i) writes |= storage_phase_writes(inputs[i].info);
+     if (!writes) return VK_EXEC_GRAPHICS_READY;
+     if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+-    if (ex->tonemap_extent.width || vk_dlaa_swap_img) return VK_EXEC_GRAPHICS_COMPAT;
++    if (ex->tonemap_extent.width || vk_dlaa_swap_img) {
++        if (mfb_phase_trace()) rt_log("vk: MFB storage active temporal substitution %u/%d",
++                                     ex->tonemap_extent.width, vk_dlaa_swap_img != NULL);
++        return VK_EXEC_GRAPHICS_COMPAT;
++    }
+     const RcRegistryPosition read = vk_exec_resource_position();
+     if (!ex->prog || !rc_registry_position_valid(read)) return VK_EXEC_GRAPHICS_INVALIDATED;
+     VkExecStoragePhase *owner = calloc(1, sizeof *owner);
+@@ -16376,31 +16413,44 @@
+         phase->first = phase->end = selection.image_count;
+         const VkPipeInfo *info = phase->input.info;
+         if (!info) continue;
+-        if (info->pool) goto compatibility_locked;
++        if (info->pool) {
++            if (mfb_phase_trace()) rt_log("vk: MFB storage phase %u rejected pool layout", i);
++            goto compatibility_locked;
++        }
+         // Writable views establish the backing of every binding within this phase. Earlier reads retain the
+         // native image that existed before this phase's first write.
+         for (int pass = 1; pass >= 0; --pass)
+             for (uint32_t j = 0; j < info->n_bindings; ++j)
+                 if (!storage_phase_binding(&selection, ex, &info->bindings[j], phase->input.stage_override,
+-                                           pass, phase->first)) goto compatibility_locked;
++                                           pass, phase->first)) {
++                    if (mfb_phase_trace()) rt_log("vk: MFB storage phase %u rejected binding %u write pass %d", i, j, pass);
++                    goto compatibility_locked;
++                }
+         phase->end = selection.image_count;
+     }
+     vk_texture_unlock();
+ 
+     if (!effect_command_images_compatible(&selection) || !vk_texture_write_plan_independent(&selection.write_plan) ||
+-        storage_phase_attachment_conflicts(ex, &selection)) goto cancel;
++        storage_phase_attachment_conflicts(ex, &selection)) {
++        if (mfb_phase_trace()) rt_log("vk: MFB storage rejected packed images %u write targets %u", selection.image_count,
++                                     selection.write_plan.count);
++        goto cancel;
++    }
+     for (uint32_t i = 0; i < selection.image_count; ++i) {
+         const EffectImageCapture *image = &selection.images[i];
+         if (image->pinned.pin && !vk_texture_write_plan_disjoint_pin(&selection.write_plan, &image->pinned))
+             goto cancel;
+     }
+     result = dispatch_first_write_prepare(ex, &selection.write_plan);
++    if (mfb_phase_trace()) rt_log("vk: MFB storage allocation result %d images %u write targets %u", result,
++                                  selection.image_count, selection.write_plan.count);
+     if (result != VK_EXEC_GRAPHICS_READY) goto cancel;
+     if (!storage_phase_position_current(ex, owner)) {
+         result = VK_EXEC_GRAPHICS_INVALIDATED;
+         goto cancel;
+     }
+     if (!storage_phase_views(&selection, ex)) {
++        if (mfb_phase_trace()) rt_log("vk: MFB storage view preparation refused");
+         result = VK_EXEC_GRAPHICS_COMPAT;
+         goto cancel;
+     }

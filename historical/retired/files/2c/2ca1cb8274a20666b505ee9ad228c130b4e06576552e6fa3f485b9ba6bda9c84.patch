@@ -1,0 +1,215 @@
+--- a/tests/ordered_buffer_transfer_check.py
++++ b/tests/ordered_buffer_transfer_check.py
+@@ -12,7 +12,7 @@
+ args = parser.parse_args()
+ xfer = args.source.read_text(encoding="utf-8")
+ begin = xfer.index("typedef struct {\n    VkMemSpan source, destination;")
+-end = xfer.index("static void copy_b2b(", begin)
++end = xfer.index("// ---- texture clears", begin)
+ 
+ STUBS = r'''
+ #include <assert.h>
+@@ -29,8 +29,8 @@
+ typedef struct { uint64_t addr,size; uint32_t value; } p_clear_buf;
+ typedef struct { uint64_t fence,cb,recorded,resource_op; } VkExec;
+ typedef struct {
+-    uint64_t addr,size,fence;
+-    int back,gpu_only,cpu_visible;
++    uint64_t addr,size;
++    int back,gpu_only;
+     void *provider;
+     VkBuffer buffer;
+ } Range;
+@@ -77,9 +77,10 @@
+ static int vk_mem_lookup(uint64_t address,uint64_t size,VkMemSpan *out) {
+     assert(size==1&&out);native_lookups++;return lookup(address)!=NULL;
+ }
+-static RcRegistryResult vk_mem_span_native_input(uint64_t address,uint64_t size,int clamp,VkMemSpan *out,
+-                                                 VkMemSpanCapture **capture) {
+-    assert(clamp&&size&&!*capture);
++enum { VK_MEM_MIRROR_IMPORT = 1 };
++static RcRegistryResult vk_mem_span_prepare_native_input(uint64_t address,uint64_t size,int clamp,int mirror_policy,
++                                                         VkMemSpan *out,VkMemSpanCapture **capture) {
++    assert(clamp&&size&&!*capture&&mirror_policy==VK_MEM_MIRROR_IMPORT);
+     Window *w=lookup(address);
+     if(!w||!w->supported)return RC_REGISTRY_UNSUPPORTED;
+     uint64_t offset=address-w->addr,available=w->size-offset;
+@@ -88,8 +89,9 @@
+     **capture=(VkMemSpanCapture){w,w->mapping,address,0};w->refs++;
+     return RC_REGISTRY_OK;
+ }
+-static RcRegistryResult vk_texture_alias_buffer_capture(const VkMemSpan *span, uint64_t address, uint64_t size,
+-    VkTextureAliasRead **out, VkTextureAliasFailure *failure) {
++static RcRegistryResult vk_texture_alias_buffer_capture(const VkMemSpanCapture *capture, const VkMemSpan *span,
++    uint64_t address, uint64_t size, VkTextureAliasRead **out, VkTextureAliasFailure *failure) {
++    assert(capture->recorded==0 && capture->window->buffer==span->buffer && capture->address==address);
+     assert(span->buffer && !*out && size == 4 && failure);
+     if (!(gather_density & (1u << ((address - 16) / 4)))) return RC_REGISTRY_OK;
+     *out=malloc(sizeof **out);assert(*out);
+@@ -174,7 +176,7 @@
+     scope->raw++;
+ }
+ int resource_effects_buffer_prepare_intervals(const RcInterval *parts,uint32_t count,int visible) {
+-    assert(count==1&&(visible==0||visible==1));
++    assert(count==1 && visible==!lookup(parts->address)->mirror);
+     for(unsigned i=0;i<effects.count;i++)
+         if(parts->mapping==effects.parts[i].mapping&&rc_range_equal(parts->range,effects.parts[i].range)) {
+             effects.prepared++;return 1;
+@@ -182,7 +184,7 @@
+     return 0;
+ }
+ int resource_effects_buffer_prepare(uint64_t address,uint64_t count,int visible) {
+-    assert(effects.raw&&address>=64&&count&&(visible==0||visible==1));return 1;
++    assert(effects.raw&&address>=64&&count&&visible==!lookup(address)->mirror);return 1;
+ }
+ void resource_effects_buffers_commit(void) { effects.commits++; }
+ static void vk_exec_required_graphics_unavailable(VkExec *ex,uint32_t opcode,const char *reason) {
+@@ -216,7 +218,7 @@
+ }
+ static void vk_mem_gpu_wrote(const VkMemSpan *span,uint64_t size) { assert(span->pool&&size); }
+ static void guest_written_cb(void *p) {
+-    Range *r=p;assert(r->provider&&r->fence==7&&r->size&&!r->gpu_only);done++;free(r);
++    Range *r=p;assert(r->provider&&r->size&&!r->gpu_only);done++;free(r);
+ }
+ static void guest_written_cancel(void *p,int may_have_executed) { assert(!may_have_executed);free(p); }
+ static void vk_completion_add_owned(uint64_t fence,void (*done_fn)(void *),void (*cancel)(void *,int),void *p) {
+@@ -251,22 +253,23 @@
+     const p_clear_buf clear={64,16,0x12345678};
+     VkExecBufferTransfer *plan=NULL;
+     VkExec ex={.fence=7,.cb=71,.resource_op=4};
++    const RcRegistryPosition read={7,8}, output={7,9};
+     vk_exec_buffer_transfer_probe_arm(1);
+-    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,&plan)==RC_REGISTRY_OK);
++    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,read,&plan)==RC_REGISTRY_OK);
+     assert(plan->count==3&&plan->missing&&plan->missing_address==76&&native_lookups==1);
+-    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK&&effects.count==3&&effects.raw==3);
++    assert(vk_exec_buffer_transfer_declare(plan,&effects,output)==RC_REGISTRY_OK&&effects.count==3&&effects.raw==3);
+     buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+     assert(emitted_size==12&&emitted==3&&completion_count==3&&pending==3&&batches==6);
+     assert(barrier_calls==1&&pass_ends==1&&native_lookups==2&&warnings==1&&!failures&&effects.commits==1&&effects.native==3);
+     for(unsigned i=0;i<completion_count;i++)
+-        assert(callbacks[i].range->cpu_visible==(i==0)&&callbacks[i].range->back==(i!=0));
++        assert(callbacks[i].range->back==(i!=0));
+     finish(1);assert(done==3);
+     VkBufferTransferProbeStats stats=vk_exec_buffer_transfer_probe_stats();
+     assert(stats.copies==1 && !stats.clears && stats.legs==3 && stats.bytes==12 && stats.partial==1 && !stats.mirror_twin);
+ 
+     reset();
+-    assert(vk_exec_buffer_transfer_prepare(OP_CLEAR_BUF,&clear,&plan)==RC_REGISTRY_OK&&plan->count==2);
+-    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK&&effects.count==2);
++    assert(vk_exec_buffer_transfer_prepare(OP_CLEAR_BUF,&clear,read,&plan)==RC_REGISTRY_OK&&plan->count==2);
++    assert(vk_exec_buffer_transfer_declare(plan,&effects,output)==RC_REGISTRY_OK&&effects.count==2);
+     buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+     assert(emitted==3&&emitted_size==12&&pending==2&&batches==2&&completion_count==2&&!failures&&effects.native==2);
+     finish(0);assert(!done);
+@@ -274,21 +277,21 @@
+     assert(stats.copies==1 && stats.clears==1 && stats.legs==5 && stats.bytes==24 && stats.partial==2 && stats.mirror_twin==1);
+ 
+     reset();windows[3].supported=0;
+-    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,&plan)==RC_REGISTRY_UNSUPPORTED&&!plan);
++    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,read,&plan)==RC_REGISTRY_UNSUPPORTED&&!plan);
+     assert(!emitted&&!pending&&!effects.count);finish(0);
+     windows[3].supported=1;
+ 
+     reset();
+-    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,&plan)==RC_REGISTRY_OK);
+-    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK);
++    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,read,&plan)==RC_REGISTRY_OK);
++    assert(vk_exec_buffer_transfer_declare(plan,&effects,output)==RC_REGISTRY_OK);
+     windows[4].size=4;
+     buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+     assert(failures==1&&!emitted&&!pending&&!effects.commits&&!batches);
+     finish(0);windows[4].size=0;
+ 
+     reset();
+-    assert(vk_exec_buffer_transfer_prepare(OP_CLEAR_BUF,&clear,&plan)==RC_REGISTRY_OK);
+-    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK);
++    assert(vk_exec_buffer_transfer_prepare(OP_CLEAR_BUF,&clear,read,&plan)==RC_REGISTRY_OK);
++    assert(vk_exec_buffer_transfer_declare(plan,&effects,output)==RC_REGISTRY_OK);
+     windows[3].mapping++;
+     buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+     assert(failures==1&&!emitted&&!pending&&!effects.commits&&!batches);
+@@ -299,10 +302,10 @@
+ 
+     reset();
+     gather_density=3; // First two segments use a single prefix, the third still uses the original clean VkBuffer.
+-    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,&plan)==RC_REGISTRY_OK);
++    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,read,&plan)==RC_REGISTRY_OK);
+     assert(vk_exec_buffer_transfer_sources_prepare(&ex,plan)==RC_REGISTRY_OK);
+     assert(alias_prefixes==1&&alias_owners==2&&!effects.count);
+-    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK&&effects.count==3);
++    assert(vk_exec_buffer_transfer_declare(plan,&effects,output)==RC_REGISTRY_OK&&effects.count==3);
+     buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+     assert(alias_copies==2&&aliases_issued==2&&alias_owners==2&&emitted==3&&!failures);
+     finish(0);
+@@ -310,7 +313,7 @@
+ 
+     reset();
+     gather_density=2;alias_overlap=30; // The second source would have to consume the first leg's own write.
+-    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,&plan)==RC_REGISTRY_OK);
++    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,read,&plan)==RC_REGISTRY_OK);
+     assert(vk_exec_buffer_transfer_sources_prepare(&ex,plan)==RC_REGISTRY_BLOCKED);
+     vk_exec_buffer_transfer_release(plan);plan=NULL;
+     assert(alias_prefixes==1&&!alias_owners&&!effects.count&&!emitted);
+@@ -319,7 +322,7 @@
+ 
+     reset();
+     gather_density=1;alias_stop=1;
+-    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,&plan)==RC_REGISTRY_OK);
++    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,read,&plan)==RC_REGISTRY_OK);
+     assert(vk_exec_buffer_transfer_sources_prepare(&ex,plan)==RC_REGISTRY_BUSY);
+     vk_exec_buffer_transfer_release(plan);plan=NULL;
+     assert(alias_prefixes==2&&!alias_owners&&!effects.count&&!emitted);
+@@ -327,9 +330,9 @@
+     finish(0);
+ 
+     reset();
+-    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,&plan)==RC_REGISTRY_OK);
++    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,read,&plan)==RC_REGISTRY_OK);
+     assert(vk_exec_buffer_transfer_sources_prepare(&ex,plan)==RC_REGISTRY_OK);
+-    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK);
++    assert(vk_exec_buffer_transfer_declare(plan,&effects,output)==RC_REGISTRY_OK);
+     alias_stale=1;
+     buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+     assert(alias_prefixes==3&&!alias_owners&&!aliases_issued&&!emitted&&failures==1);
+@@ -338,17 +341,35 @@
+ 
+     const p_copy_b2b overlap={16,18,4};
+     reset();
+-    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&overlap,&plan)==RC_REGISTRY_OK&&plan->stop==BUFFER_TRANSFER_OVERLAP);
+-    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK&&!effects.count);
++    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&overlap,read,&plan)==RC_REGISTRY_OK&&plan->stop==BUFFER_TRANSFER_OVERLAP);
++    assert(vk_exec_buffer_transfer_declare(plan,&effects,output)==RC_REGISTRY_OK&&!effects.count);
+     buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+     assert(warnings==1&&!emitted&&!batches&&!failures);finish(0);
+     reset();
+     const p_copy_b2b empty={16,64,0};
+-    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&empty,&plan)==RC_REGISTRY_OK&&!plan->count);
+-    assert(vk_exec_buffer_transfer_declare(plan,&effects)==RC_REGISTRY_OK);
++    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&empty,read,&plan)==RC_REGISTRY_OK&&!plan->count);
++    assert(vk_exec_buffer_transfer_declare(plan,&effects,output)==RC_REGISTRY_OK);
+     buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
+     assert(!emitted&&!warnings&&!batches&&!native_lookups);finish(0);
+-    puts("Ordered buffer transfer: issued prefix, retained mappings, mirror twin, handoff and cancellation passed");
++    reset();
++    const p_clear_buf unaligned={65,4,0x12345678};
++    assert(vk_exec_buffer_transfer_prepare(OP_CLEAR_BUF,&unaligned,read,&plan)==RC_REGISTRY_OK);
++    assert(plan->stop==BUFFER_TRANSFER_UNALIGNED&&!plan->count&&!native_lookups);
++    assert(vk_exec_buffer_transfer_declare(plan,&effects,(RcRegistryPosition){7,11})==RC_REGISTRY_STALE);
++    assert(!effects.count&&!effects.raw&&!emitted);
++    assert(vk_exec_buffer_transfer_declare(plan,&effects,output)==RC_REGISTRY_OK);
++    buffer_transfer_record(&ex,plan);vk_exec_buffer_transfer_release(plan);plan=NULL;
++    assert(!effects.count&&!effects.raw&&!effects.commits&&!pass_ends&&!pending&&!emitted&&!batches&&warnings==1);
++    finish(0);
++
++    reset();
++    assert(vk_exec_buffer_transfer_prepare(OP_COPY_B2B,&copy,read,&plan)==RC_REGISTRY_OK);
++    ex.resource_op++;
++    assert(vk_exec_buffer_transfer_sources_prepare(&ex,plan)==RC_REGISTRY_STALE);
++    assert(!effects.count&&!emitted&&!alias_owners);
++    vk_exec_buffer_transfer_release(plan);plan=NULL;
++    finish(0);
++    puts("Ordered buffer transfer: exact position, typed no-op, issued prefix, retained mappings, mirror twin, handoff and cancellation passed");
+ }
+ '''
+ 

@@ -1,0 +1,353 @@
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -441,6 +441,12 @@
+                                                       uint32_t count, RcRegistryWrite *);
+ RcRegistryResult rc_registry_image_hold_release_extents(RcRegistry *, const RcRegistryWrite *, uint32_t count,
+                                                         int cpu_visible);
++// A native-bound image owns these precise device extents after an actual recorded write. The read checks
++// this output and all overlapping live writers at its own position. A positionless write revokes eligibility.
++int rc_registry_native_image_written(RcRegistry *, uint64_t image, const RcInterval *, const RcRegistryWrite *,
++                                      uint32_t count, RcRegistryPosition output);
++int rc_registry_native_image_read_current(RcRegistry *, uint64_t image, const RcInterval *, const RcRegistryWrite *,
++                                           uint32_t count, RcRegistryPosition output, RcRegistryPosition read);
+ // Retire only the matching image hold set after a readback. Visible spans are sorted nonoverlapping guest byte
+ // ranges actually transferred to the captured destinations. Uncovered parts retain foreign authority.
+ RcRegistryResult rc_registry_image_hold_readback(RcRegistry *, uint64_t image, const RcRegistryImageWriteExtent *,
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -44,6 +44,8 @@
+     uint8_t state, kind, unordered, kinds;
+     uint64_t image;
+     uint64_t image_address, image_mapping;
++    RcRegistryPosition native_output;
++    int native_conflict;
+     ForeignCoverage *foreign_coverage;
+     uint64_t foreign_address;
+     ImageProducer *image_positions;
+@@ -82,6 +84,7 @@
+     GpuVisibility *gpu_visibility;
+     uint64_t gpu_visible_sequence;
+     uint32_t active_gpu_captures;
++    uint32_t native_image_outputs;
+     uint32_t *keys, *scratch;
+     uint32_t key_capacity, free_record, free_writer, free_scope, free_capture, retired_head, retired_scan;
+     uint32_t guards, unresolved_guard;
+@@ -1400,7 +1403,26 @@
+ 
+ // Keep only visibility transitions relevant to an outstanding copy. The live writer tree remains the
+ // authority for pending and foreign bytes, and finished history never consumes recording capacity.
++typedef struct { RcRegistryPosition output; uint64_t image; } NativeImageOutput;
++
++static int native_image_conflict(RcRegistry *r, uint32_t i, void *data) {
++    const NativeImageOutput *output = data;
++    Writer *held = &r->writers[i];
++    if (held->state == WRITE_HOLD && held->image && held->image != output->image &&
++        rc_registry_position_valid(held->native_output) &&
++        (!rc_registry_position_valid(output->output) ||
++         rc_registry_position_compare(output->output, held->native_output) >= 0))
++        held->native_conflict = 1;
++    return 0;
++}
++
+ static void gpu_visibility_note(RcRegistry *r, RcSourceRange range, RcRegistryPosition producer) {
++    if (r->native_image_outputs && range.backing != RC_GUEST_COMPATIBILITY_BACKING) {
++        // Completing an actual visible overwrite removes its writer from the tree. A live bound image keeps
++        // the evidence of that overwrite until its next recorded write; a new read cannot resurrect it.
++        NativeImageOutput output = {producer, 0};
++        authority_overlaps(r, range, native_image_conflict, &output);
++    }
+     if (!r->active_gpu_captures || range.backing == RC_GUEST_COMPATIBILITY_BACKING) return;
+     uint32_t i = r->active_gpu_captures;
+     for (; i; i = r->gpu_captures[i].next)
+@@ -2464,6 +2486,94 @@
+     return result;
+ }
+ 
++static int native_image_hold_exact(RcRegistry *r, const Writer *w, RcRegistryWrite hold, uint64_t image,
++                                   const RcInterval *interval) {
++    return w && image_binding_current_locked(r, (RcRegistryImageBinding){image, hold}, interval->range) &&
++        w->image_address == interval->address && w->image_mapping == interval->mapping &&
++        rc_range_equal(w->interval.range, interval->range);
++}
++
++int rc_registry_native_image_written(RcRegistry *r, uint64_t image, const RcInterval *intervals,
++    const RcRegistryWrite *holds, uint32_t count, RcRegistryPosition output) {
++    if (!r || !image || !intervals || !holds || !count) return 0;
++    lock_registry(r);
++    NativeImageOutput written = {output, image};
++    int exact = rc_registry_position_valid(output) && (output.ordinal & 1) && !r->stats.fail_closed &&
++        read_position_open(r, output);
++    for (uint32_t i = 0; i < count; ++i) {
++        Writer *w = writer_of(r, holds[i]);
++        if (!native_image_hold_exact(r, w, holds[i], image, &intervals[i])) {
++            exact = 0;
++            continue;
++        }
++        if (rc_registry_position_valid(w->native_output)) {
++            r->native_image_outputs--;
++            w->native_output = (RcRegistryPosition){0};
++        }
++        authority_overlaps(r, intervals[i].range, native_image_conflict, &written);
++    }
++    if (exact) for (uint32_t i = 0; i < count; ++i) {
++        Writer *w = writer_of(r, holds[i]);
++        w->native_output = output;
++        w->native_conflict = 0;
++        r->native_image_outputs++;
++    }
++    unlock_registry(r);
++    return exact;
++}
++
++typedef struct {
++    RcRegistryPosition output, read;
++    RcRegistryImageBinding binding;
++} NativeImageRead;
++
++static int native_image_read_blocker(RcRegistry *r, uint32_t i, void *data) {
++    const NativeImageRead *state = data;
++    const Writer *w = &r->writers[i];
++    if (i == state->binding.hold.index && w->id == state->binding.hold.id) return 0;
++    if (w->state == WRITE_HOLD)
++        return !rc_registry_position_valid(w->native_output) ||
++            rc_registry_position_compare(w->native_output, state->output) >= 0;
++    RcRegistryPosition first = w->position;
++    if (w->state == WRITE_PENDING && rc_registry_position_valid(first) &&
++        rc_registry_position_compare(first, state->read) > 0) return 0;
++    if (w->guard) return 1;
++    if (w->state == WRITE_FOREIGN) {
++        return !rc_registry_position_valid(w->visibility_position) ||
++            rc_registry_position_compare(w->visibility_position, state->output) >= 0;
++    }
++    if (!rc_registry_position_valid(first)) return 1;
++    if (w->kind != RC_REGISTRY_IMAGE)
++        return rc_registry_position_compare(first, state->output) >= 0;
++    if (w->image_incomplete || !w->image_count) return 1;
++    for (uint32_t at = image_position_lower(w, state->output); at < w->image_count; ++at) {
++        const ImageProducer *p = &w->image_positions[at];
++        if (rc_registry_position_compare(p->position, state->read) >= 0) break;
++        if (p->unresolved || p->unknown ||
++            (p->active && !image_binding_equal(p->image, state->binding))) return 1;
++    }
++    return 0;
++}
++
++int rc_registry_native_image_read_current(RcRegistry *r, uint64_t image, const RcInterval *intervals,
++    const RcRegistryWrite *holds, uint32_t count, RcRegistryPosition output, RcRegistryPosition read) {
++    if (!r || !image || !intervals || !holds || !count || !rc_registry_position_valid(output) ||
++        !rc_registry_position_valid(read) ||
++        rc_registry_position_compare(output, read) >= 0) return 0;
++    lock_registry(r);
++    int exact = !r->stats.fail_closed && read_position_open(r, read) &&
++        (output.scene == read.scene || rc_registry_position_compare(output, r->handed) <= 0);
++    for (uint32_t i = 0; exact && i < count; ++i) {
++        Writer *w = writer_of(r, holds[i]);
++        NativeImageRead state = {output, read, {image, holds[i]}};
++        exact = native_image_hold_exact(r, w, holds[i], image, &intervals[i]) && !w->native_conflict &&
++            !rc_registry_position_compare(w->native_output, output) &&
++            !authority_overlaps(r, intervals[i].range, native_image_read_blocker, &state);
++    }
++    unlock_registry(r);
++    return exact;
++}
++
+ static void finish_writer_locked(RcRegistry *r, uint32_t index, int cpu_visible, int notify);
+ RcRegistryResult rc_registry_image_hold_release_extents(RcRegistry *r, const RcRegistryWrite *holds, uint32_t count,
+                                                         int cpu_visible) {
+@@ -2535,6 +2645,10 @@
+ }
+ static void finish_writer_locked(RcRegistry *r, uint32_t index, int cpu_visible, int notify) {
+     Writer *w = &r->writers[index];
++    if (rc_registry_position_valid(w->native_output)) {
++        r->native_image_outputs--;
++        w->native_output = (RcRegistryPosition){0};
++    }
+     RcSourceRange range = w->interval.range;
+     if (notify) invalidate(r, range);
+     if (cpu_visible) {
+--- a/runtime/vk.h
++++ b/runtime/vk.h
+@@ -553,6 +553,8 @@
+ void vk_exec_host_input_cancel(VkExecHostInputRead *);
+ // Texture lock held. Bind and retain the exact physical pool provider selected by the span.
+ int vk_mem_bind_image_alias(VkImage image, uint64_t addr, uint64_t size, const VkMemSpan *selected);
++int vk_mem_image_alias_current(VkImage image, uint64_t addr, uint64_t size, VmaAllocation allocation,
++                               const RcInterval *intervals, uint32_t count);
+ typedef struct VkMemoryImageHold VkMemoryImageHold;
+ VkMemoryImageHold *vk_mem_image_hold(VkImage image);
+ VkMemoryImageHold *vk_mem_image_hold_retain(VkMemoryImageHold *);
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -5951,6 +5951,33 @@
+     return 1;
+ }
+ 
++int vk_mem_image_alias_current(VkImage image, uint64_t addr, uint64_t size, VmaAllocation allocation,
++                               const RcInterval *intervals, uint32_t count) {
++    if (!image || !size || !allocation || !intervals || !count) return 0;
++    // Never nest pool_lock and cmd_lock. The pool reference from the existing image keeps that
++    // allocation alive, and this query holds a transient ref on the currently mapped candidate.
++    VkMemSpan span = {0};
++    PoolRec *provider = NULL;
++    plat_mutex_lock_shared(&pool_lock);
++    const pidx_ent *entry = pidx_find(&pool_index, addr, size);
++    PoolRec *window = entry ? entry->buf : NULL;
++    if (window && (window->kind == POOL_PHYS || window->kind == POOL_VIRT) &&
++        pool_device_span(window, addr, size, &span, &provider) && span.alloc == allocation &&
++        rc_backing_map_intervals_current(pool_backings, window->map, intervals, count, addr, size))
++        pool_native_acquire(provider);
++    else
++        provider = NULL;
++    plat_mutex_unlock_shared(&pool_lock);
++    if (!provider) return 0;
++
++    plat_rmutex_lock(&cmd_lock);
++    const VkMemoryImageHold *hold = nvn_hm_get(&image_holds, &image);
++    int current = hold && !hold->detached && hold->pool == provider;
++    plat_rmutex_unlock(&cmd_lock);
++    destroy_rec(vk_ctx(), provider);
++    return current;
++}
++
+ VkMemoryImageHold *vk_mem_image_hold(VkImage image) {
+     plat_once(&cmd_once, cmd_init, NULL);
+     plat_rmutex_lock(&cmd_lock);
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -131,6 +131,7 @@
+     uint64_t image_host_cutoff;
+     RcInterval *image_device_intervals;
+     uint32_t image_device_count;
++    uint64_t image_device_size;
+     TextureSourceAuthority source_authority;
+     TextureSourceStamp source_authority_stamp;
+     uint8_t source_blocked;       // Mixed/unknown GPU authority uses the compatibility renderer, never a CPU proof.
+@@ -1056,6 +1057,7 @@
+     if (!pool_fits(c, e, &req, guest_size, &sp)) return 0;
+     if (!vk_mem_bind_image_alias(img, e->pub.addr, req.size, &sp)) return 0;
+     e->bound_to = sp.alloc;
++    e->image_device_size = req.size;
+     e->image_device_count = vk_mem_device_intervals(&sp, e->pub.addr, req.size, &e->image_device_intervals);
+     return 1;
+ }
+@@ -1658,6 +1660,14 @@
+     if (e->image_mapped_holds)
+         resource_image_owned_mapped((uint64_t)(uintptr_t)e->pub.image, e->pub.addr, intervals,
+                                     e->image_mapped_holds, e->image_mapped_hold_count);
++}
++
++static void image_bound_written(Tex *e) {
++    if (!e->bound_to || !e->image_device_count || e->image_mapped_hold_count != e->image_device_count) return;
++    RcRegistryPosition output = e->native_write;
++    if (rc_registry_position_valid(output) && !(output.ordinal & 1)) output.ordinal++;
++    rc_registry_native_image_written(rc_registry_runtime(), (uint64_t)(uintptr_t)e->pub.image,
++                                     e->image_device_intervals, e->image_mapped_holds, e->image_device_count, output);
+ }
+ 
+ static void own_add(Tex *e) {
+@@ -6964,6 +6974,7 @@
+     // Nonmirrored CPU-address images also exclude overlapping stale CPU material reuse. Only mirrored dirty
+     // images enter the write-back path; all CPU-address GPU owners participate in the authority overlap index.
+     own_add(e);
++    image_bound_written(e);
+ }
+ 
+ struct VkTextureWriteTarget {
+@@ -8479,18 +8490,31 @@
+     const TexSlot *slot = &tslots[native];
+     const TextureRegistration *record = slot->registration;
+     const Tex *entry = texture_binding_entry(slot, native);
+-    if (!record || slot->finalized || !entry || entry->t.serial != record->descriptor.serial ||
+-        entry->t.L.size != record->descriptor.L.size || entry->pub.image != expected || !entry->pub.gpu_owned ||
+-        entry->material || !entry->alloc || entry->bound_to || entry->image_device_count || from_storage(entry) ||
+-        entry->pub.gone || entry->released || entry->retiring || entry->superseded || entry->overwritten ||
++    if (!record || slot->finalized || !entry || entry->pub.image != expected || !entry->pub.gpu_owned ||
++        entry->material || from_storage(entry)) return 0;
++    if (entry->t.L.size != record->descriptor.L.size || entry->pub.gone || entry->released ||
++        entry->retiring || entry->superseded || entry->overwritten ||
+         !(entry->pub.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || entry->pub.skip ||
+-        (entry->image_host_backing && !mem_backing_current(entry->image_host_backing))) return 0;
++        (entry->image_host_backing && !mem_backing_current(entry->image_host_backing))) return -1;
+     TexKey receiver;
+     make_key(&record->descriptor, &receiver);
+-    if (!same_but_swizzle(&receiver, &entry->key)) return 0;
+-    const RcRegistryPosition producer = entry->native_write;
++    // The receiver and supplying Tex need not be the same registration. Use the current cached
++    // receiver-to-image binding only when their byte layout agrees. The caller checks the exact native view.
++    if (!same_but_swizzle(&receiver, &entry->key) ||
++        (entry->t.serial != record->descriptor.serial && entry != slot->ce)) return -1;
++    RcRegistryPosition producer = entry->native_write;
+     if (!rc_registry_position_valid(producer) || rc_registry_position_compare(producer, read) >= 0 ||
+-        (producer.scene != read.scene && !rc_registry_position_handed(rc_registry_runtime(), producer))) return 0;
++        (producer.scene != read.scene && !rc_registry_position_handed(rc_registry_runtime(), producer))) return -1;
++    if (entry->bound_to) {
++        if (producer.ordinal & 1) return -1;
++        producer.ordinal++;
++        if (!entry->image_device_count || entry->image_mapped_hold_count != entry->image_device_count ||
++            !vk_mem_image_alias_current(expected, entry->pub.addr, entry->image_device_size, entry->bound_to,
++                                        entry->image_device_intervals, entry->image_device_count) ||
++            !rc_registry_native_image_read_current(rc_registry_runtime(), (uint64_t)(uintptr_t)expected,
++                entry->image_device_intervals, entry->image_mapped_holds, entry->image_device_count, producer, read))
++            return -1;
++    } else if (!entry->alloc || entry->image_device_count) return -1;
+     *sample = (VkTextureSample){.image = &entry->pub, .registration = record->handle.id, .native_slot = native};
+     slot_result_view(slot, entry, &sample->view, &sample->has_view);
+     return 1;
+@@ -10294,6 +10318,7 @@
+     // every texel the shader wrote. These mixed-authority images and their overlapping aliases stay outside the
+     // immutable source/material path until that finer ownership is represented explicitly.
+     own_add(e);
++    image_bound_written(e);
+ }
+ 
+ // A draw retains only value identifiers while preparing other bindings. A pool can retire its texture meanwhile;
+--- a/runtime/texture_resource.h
++++ b/runtime/texture_resource.h
+@@ -136,3 +136,4 @@
+ int vk_texture_pool_gpu_layout_current(const TextureImagePublication *, const VkImage *feedback, uint32_t count);
+ // Indexed physical ownership only. The caller must still prove the selected source at its read position.
+ int vk_texture_publication_contains_image_locked(const TextureImagePublication *, uint32_t descriptor, VkImage expected);
++int vk_texture_publication_contains_native_locked(const TextureImagePublication *, uint32_t descriptor, VkImage expected);
+--- a/runtime/vk_texture_uses.h
++++ b/runtime/vk_texture_uses.h
+@@ -256,12 +256,17 @@
+     return owner->use.instance;
+ }
+ 
+-int vk_texture_publication_contains_image_locked(const TextureImagePublication *set, uint32_t descriptor,
+-                                                  VkImage expected) {
+-    if (texture_publication_image_locked(set, descriptor, expected)) return 1;
++int vk_texture_publication_contains_native_locked(const TextureImagePublication *set, uint32_t descriptor,
++                                                   VkImage expected) {
+     for (const TextureNativeUse *use = set ? set->native : NULL; use; use = use->next)
+         if (use->descriptor == descriptor && use->image == expected) return 1;
+     return 0;
++}
++
++int vk_texture_publication_contains_image_locked(const TextureImagePublication *set, uint32_t descriptor,
++                                                  VkImage expected) {
++    return texture_publication_image_locked(set, descriptor, expected) ||
++        vk_texture_publication_contains_native_locked(set, descriptor, expected);
+ }
+ 
+ // The producer adapter supplies a live GPU-only image and real synchronized descriptor selection.
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4456,11 +4456,14 @@
+ // for the synchronized descriptor and receiver view; the ordinary scope and source proofs still run.
+ static int pool_gpu_binding(uint32_t id, uint32_t kind, VkImage expected, RcRegistryPosition *until) {
+     if (!graphics_pool_restore) return 0;
++    TextureImagePublication *images = pool_member_installed_images();
++    if (!images || !view_of.klen) return 0;
+     VkTextureSample sample;
+-    if (!vk_texture_pool_gpu_sample_locked(id, expected, &sample)) return 0;
+-    TextureImagePublication *images = pool_member_installed_images();
+-    if (!images || !view_of.klen || in_fbl(graphics_pool_restore->ex, expected)) return -1;
++    int status = vk_texture_pool_gpu_sample_locked(id, expected, &sample);
+     const uint32_t index = kind * VK_POOL_TEX + id;
++    int retained = vk_texture_publication_contains_native_locked(images, index, expected);
++    if (status <= 0) return retained ? -1 : 0;
++    if (in_fbl(graphics_pool_restore->ex, expected)) return -1;
+     ViewKey key;
+     if (!texture_view_key(sample.image, &sample.view, sample.has_view, pool_kind_type(kind), 0, &key) ||
+         (VkImageView)nvn_hm_get(&view_of, &key) != PL.view[index] ||

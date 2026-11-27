@@ -1,0 +1,301 @@
+diff --git a/runtime/vk_usnap.c b/runtime/vk_usnap.c
+index c81750a..20f9cc7 100644
+--- a/runtime/vk_usnap.c
++++ b/runtime/vk_usnap.c
+@@ -636,23 +636,6 @@ static VkResult arena_create(const VkBufferCreateInfo *bi, VmaAllocationCreateIn
+     return VK_SUCCESS;
+ }
+ 
+-static Arena *arena_try_get(uint64_t need, VkResult *result, RcAdmissionVector *refused_peak) {
+-    *refused_peak = (RcAdmissionVector){{0}};
+-    int host = vk_dlaa_available();
+-    Arena *a;
+-    *result = arena_take_reusable(need, host, &a);
+-    if (*result != VK_SUCCESS) return NULL;
+-    if (a) {
+-        *result = arena_fill_shadow(a, NULL, refused_peak);
+-        if (*result == VK_SUCCESS) return a;
+-        arena_return(a, ARENA_RESERVED);
+-        return NULL;
+-    }
+-    VkBufferCreateInfo buffer = arena_buffer_info(need);
+-    *result = arena_create(&buffer, arena_allocation_info(), host, NULL, refused_peak, &a);
+-    return a;
+-}
+-
+ typedef struct {
+     VkBufferCreateInfo buffer;
+     VmaAllocationCreateInfo placement;
+@@ -675,20 +658,10 @@ static VkResult arena_queue_placement(QueuedArenaPlan *plan, VmaMemoryUsage usag
+     return VK_SUCCESS;
+ }
+ 
+-static VkResult arena_queue_plan(VkUsnapCapture *t, QueuedArenaPlan *plan, const RcAdmissionVector *scratch,
+-                                 const RcBudgetReadiness *before, RcAdmissionVector *peak) {
+-    if (!t || !t->total) return VK_SUCCESS;
+-    plan->host = vk_dlaa_available();
+-    VkResult result = arena_take_reusable(t->total, plan->host, &t->arena);
+-    if (result != VK_SUCCESS) return result;
+-    if (t->arena) {
+-        if (!plan->host || t->arena->cpu) return VK_SUCCESS;
+-        RcAdmissionVector shadow = arena_host_cost(t->arena->size);
+-        return peak_sum(peak, scratch, &shadow) ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+-    }
+-    plan->buffer = arena_buffer_info(t->total);
++static VkResult arena_queue_growth_plan(QueuedArenaPlan *plan, const RcAdmissionVector *scratch,
++                                        const RcBudgetReadiness *before, RcAdmissionVector *peak) {
+     RcAdmissionVector native_and_shadow;
+-    result = arena_queue_placement(plan, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, &native_and_shadow);
++    VkResult result = arena_queue_placement(plan, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, &native_and_shadow);
+     if (result != VK_SUCCESS) return result;
+     if (!peak_sum(peak, scratch, &native_and_shadow)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+     int gpu_blocked = 0;
+@@ -707,6 +680,66 @@ static VkResult arena_queue_plan(VkUsnapCapture *t, QueuedArenaPlan *plan, const
+     return VK_SUCCESS;
+ }
+ 
++static VkResult arena_queue_plan(VkUsnapCapture *t, QueuedArenaPlan *plan, const RcAdmissionVector *scratch,
++                                 const RcBudgetReadiness *before, RcAdmissionVector *peak) {
++    if (!t || !t->total) return VK_SUCCESS;
++    plan->host = vk_dlaa_available();
++    VkResult result = arena_take_reusable(t->total, plan->host, &t->arena);
++    if (result != VK_SUCCESS) return result;
++    if (t->arena) {
++        if (!plan->host || t->arena->cpu) return VK_SUCCESS;
++        RcAdmissionVector shadow = arena_host_cost(t->arena->size);
++        return peak_sum(peak, scratch, &shadow) ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
++    }
++    plan->buffer = arena_buffer_info(t->total);
++    return arena_queue_growth_plan(plan, scratch, before, peak);
++}
++
++// After the full shadow of a reusable arena was refused, a smaller fresh arena may still fit.
++// Price its header, placement and shadow together while the reusable arena remains charged.
++static int arena_reserve_smaller_shadow(const Arena *a, uint64_t need, const RcAdmissionVector *scratch,
++                                        QueuedArenaPlan *plan, RcAdmissionVector *peak, RcBudgetTicket *joint) {
++    if (!a || !a->cpu_needed || a->cpu) return 0;
++    QueuedArenaPlan smaller = {.buffer = arena_buffer_info(need), .host = 1};
++    if (smaller.buffer.size >= a->size) return 0;
++    RcBudgetReadiness now;
++    resource_core_budget_readiness(1, &now);
++    RcAdmissionVector smaller_peak;
++    if (arena_queue_growth_plan(&smaller, scratch, &now, &smaller_peak) != VK_SUCCESS ||
++        !resource_core_budget_peak_ready(&smaller_peak, &now) ||
++        resource_core_budget_reserve(RC_BUDGET_SNAPSHOT, 1, &smaller_peak, joint) != RC_ADMISSION_OK) return 0;
++    *plan = smaller;
++    *peak = smaller_peak;
++    return 1;
++}
++
++static Arena *arena_try_get(uint64_t need, VkResult *result, RcAdmissionVector *refused_peak) {
++    *refused_peak = (RcAdmissionVector){{0}};
++    int host = vk_dlaa_available();
++    Arena *a;
++    *result = arena_take_reusable(need, host, &a);
++    if (*result != VK_SUCCESS) return NULL;
++    if (a) {
++        *result = arena_fill_shadow(a, NULL, refused_peak);
++        if (*result == VK_SUCCESS) return a;
++        QueuedArenaPlan smaller;
++        RcBudgetTicket joint = {0};
++        RcAdmissionVector no_scratch = {{0}};
++        int replace = *result == VK_NOT_READY &&
++            arena_reserve_smaller_shadow(a, need, &no_scratch, &smaller, refused_peak, &joint);
++        arena_return(a, ARENA_RESERVED);
++        if (!replace) return NULL;
++        a = NULL;
++        *result = arena_create(&smaller.buffer, smaller.placement, smaller.host, &joint, refused_peak, &a);
++        if (joint.token.ledger && resource_core_budget_cancel(&joint) != RC_ADMISSION_OK)
++            rt_fatal("vk_usnap: smaller arena lost its capacity reservation");
++        return a;
++    }
++    VkBufferCreateInfo buffer = arena_buffer_info(need);
++    *result = arena_create(&buffer, arena_allocation_info(), host, NULL, refused_peak, &a);
++    return a;
++}
++
+ static VkResult arena_queue_materialize(VkUsnapCapture *t, const QueuedArenaPlan *plan, RcBudgetTicket *joint) {
+     if (!t || !t->total) return VK_SUCCESS;
+     RcAdmissionVector attempted;
+@@ -714,8 +747,8 @@ static VkResult arena_queue_materialize(VkUsnapCapture *t, const QueuedArenaPlan
+     return arena_create(&plan->buffer, plan->placement, plan->host, joint, &attempted, &t->arena);
+ }
+ 
+-// The dedicated peak was refused. Try only existing backing of the default arena placement. Its
+-// heap and commit are already held; reserve the incremental working set together with scratch.
++// The dedicated peak was refused. Try an existing block in the default arena placement when
++// its heap or commit is already held. Reserve the incremental working set together with scratch.
+ static VkResult arena_queue_try_compatible(VkUsnapCapture *t, const QueuedArenaPlan *plan,
+                                            const RcAdmissionVector *scratch, RcAdmissionVector *peak,
+                                            RcBudgetTicket *joint) {
+@@ -724,7 +757,8 @@ static VkResult arena_queue_try_compatible(VkUsnapCapture *t, const QueuedArenaP
+     int heap_blocked = 0;
+     for (unsigned d = RC_BUDGET_GPU_FIRST; d < RC_ADMISSION_MAX_DOMAINS; d++)
+         heap_blocked |= peak->amount[d] && (!(now.usable_mask & (1u << d)) || peak->amount[d] > now.available.amount[d]);
+-    if (!heap_blocked) return VK_INCOMPLETE;
++    int commit_blocked = peak->amount[RC_BUDGET_COMMIT] > now.available.amount[RC_BUDGET_COMMIT];
++    if (!heap_blocked && !commit_blocked) return VK_INCOMPLETE;
+ 
+     QueuedArenaPlan compatible = *plan;
+     VmaAllocationCreateInfo preferred = arena_allocation_info();
+@@ -740,6 +774,8 @@ static VkResult arena_queue_try_compatible(VkUsnapCapture *t, const QueuedArenaP
+     if (!peak_sum(&reuse_peak, scratch, &dependency.reuse) ||
+         !peak_sum(&reuse_peak, &reuse_peak, &host) ||
+         !peak_sum(&reuse_peak, &reuse_peak, &header)) return VK_INCOMPLETE;
++    if (!heap_blocked && (reuse_peak.amount[RC_BUDGET_COMMIT] >= peak->amount[RC_BUDGET_COMMIT] ||
++        !resource_core_budget_peak_ready(&reuse_peak, &now))) return VK_INCOMPLETE;
+ 
+     RcAdmissionStatus admitted = resource_core_budget_reserve(RC_BUDGET_SNAPSHOT, 1, &reuse_peak, joint);
+     if (admitted == RC_ADMISSION_UNSUPPORTED) return VK_INCOMPLETE;
+@@ -1427,8 +1463,14 @@ VkResult vk_usnap_queue_bundle(const VkUsnapInputs *inputs, uint64_t max_update_
+         if (needs_growth) {
+             RcAdmissionStatus admitted = resource_core_budget_reserve(RC_BUDGET_SNAPSHOT, 1, &wait->peak, &joint);
+             if (admitted != RC_ADMISSION_OK) result = arena_admission_failure(admitted);
+-            if ((admitted == RC_ADMISSION_REFUSED || admitted == RC_ADMISSION_UNSUPPORTED) &&
+-                owned.snapshot && owned.snapshot->total && !owned.snapshot->arena) {
++            if (admitted == RC_ADMISSION_REFUSED && owned.snapshot &&
++                arena_reserve_smaller_shadow(owned.snapshot->arena, owned.snapshot->total, &scratch_peak,
++                                             &plan, &wait->peak, &joint)) {
++                arena_return(owned.snapshot->arena, ARENA_RESERVED);
++                owned.snapshot->arena = NULL;
++                result = VK_SUCCESS;
++            } else if ((admitted == RC_ADMISSION_REFUSED || admitted == RC_ADMISSION_UNSUPPORTED) &&
++                       owned.snapshot && owned.snapshot->total && !owned.snapshot->arena) {
+                 VkResult reuse = arena_queue_try_compatible(owned.snapshot, &plan, &scratch_peak, &wait->peak, &joint);
+                 if (reuse != VK_INCOMPLETE) {
+                     result = reuse;
+diff --git a/tests/usnap_lease_check.c b/tests/usnap_lease_check.c
+index 775904c..b9ac3b7 100644
+--- a/tests/usnap_lease_check.c
++++ b/tests/usnap_lease_check.c
+@@ -56,6 +56,7 @@ static unsigned scratch_materializations, scratch_ready;
+ static int queue_reuse_model, queue_compatible, queue_existing_scratch, queue_scratch_failure;
+ static unsigned compatible_probes, queued_growth_attempts;
+ static int joint_testing, expect_scratch_ready, drain_older;
++static const Arena *expect_reusable_at_copy;
+ static VmaAllocation joint_native;
+ static RcBudgetTicket joint_native_ticket;
+ static RcAdmissionVector joint_native_cost;
+@@ -182,7 +183,7 @@ int vk_mem_lookup(uint64_t addr, uint64_t n, VkMemSpan *out) {
+ }
+ int vk_mem_resolve(uint64_t a, uint64_t n, VkMemSpan *out) { return vk_mem_lookup(a, n, out); }
+ int mem_read_hold(uint64_t addr, uint64_t n) {
+-    if (joint_testing) assert(scratch_ready == (unsigned)expect_scratch_ready && joint_native && free_arenas == NULL);
++    if (joint_testing) assert(scratch_ready == (unsigned)expect_scratch_ready && joint_native && free_arenas == expect_reusable_at_copy);
+     VkMemSpan span;
+     if (!vk_mem_lookup(addr, n, &span) || (reject_first_hold && addr == (uintptr_t)guest)) {
+         failed_holds++;
+@@ -922,9 +923,36 @@ static void check_queue_compatible_arena(const VkUsnapInputs *inputs) {
+     known_heaps = both_heaps;
+     assert(vk_usnap_queue_bundle(inputs, ARENA_MIN, &bundle, &wait) == VK_SUCCESS);
+     assert(queued_growth_attempts == ++grows && compatible_probes == probes);
++    uint64_t metadata = capture_metadata_bytes(bundle.snapshot) + sizeof(VkDrawScratchCredit);
+     vk_usnap_queue_bundle_cancel(&bundle);
+     assert(vk_usnap_reclaim_reusable() == 1);
+ 
++    // Both heaps have room. Only the native arena's new commit would exceed the limit.
++    uint64_t reuse_commit = 2 * ARENA_MIN + sizeof(Arena);
++    budget.domain[RC_BUDGET_COMMIT].limit = gather + metadata + reuse_commit;
++    queue_compatible = 1;
++    assert(vk_usnap_queue_bundle(inputs, ARENA_MIN, &bundle, &wait) == VK_SUCCESS);
++    assert(compatible_probes == ++probes && queued_growth_attempts == grows);
++    assert(!wait.peak.amount[arena_heap] && wait.peak.amount[scratch_heap] == ARENA_MIN);
++    assert(wait.peak.amount[RC_BUDGET_COMMIT] == reuse_commit);
++    vk_usnap_queue_bundle_cancel(&bundle);
++    assert(vk_usnap_reclaim_reusable() == 1);
++
++    // A miss preserves the original dedicated wait. With even less commit, skip the probe.
++    queue_compatible = 0;
++    assert(vk_usnap_queue_bundle(inputs, ARENA_MIN, &bundle, &wait) == VK_NOT_READY);
++    assert(compatible_probes == ++probes && queued_growth_attempts == grows);
++    assert(wait.kind == VK_REPLAY_CAPTURE_WAIT_BUDGET && wait.peak.amount[arena_heap] == ARENA_MIN);
++    assert(wait.peak.amount[RC_BUDGET_COMMIT] == metadata + reuse_commit + ARENA_MIN);
++    assert(!bundle.snapshot && !bundle.scratch && !joint_native && !scratch_ready);
++    budget.domain[RC_BUDGET_COMMIT].limit--;
++    queue_compatible = 1;
++    assert(vk_usnap_queue_bundle(inputs, ARENA_MIN, &bundle, &wait) == VK_NOT_READY);
++    assert(compatible_probes == probes && queued_growth_attempts == grows);
++    assert(!bundle.snapshot && !bundle.scratch && !joint_native && !scratch_ready);
++    assert(!budget.reserved.amount[RC_BUDGET_COMMIT] && budget.retained.amount[RC_BUDGET_COMMIT] == gather);
++    budget.domain[RC_BUDGET_COMMIT].limit = UINT64_MAX;
++
+     // Existing host-preferred dedicated placement remains available when its full peak fits.
+     budget.domain[arena_heap].limit = 0;
+     unsigned alternatives = alternate_creates;
+@@ -991,6 +1019,68 @@ static void check_queue_compatible_arena(const VkUsnapInputs *inputs) {
+     known_heaps = 0;
+ }
+ 
++static void check_oversized_shadow(const VkUsnapInputs *inputs) {
++    assert(!free_arenas && !joint_native);
++    VkResult result;
++    RcAdmissionVector refused;
++    VkUsnapCapture *capture = NULL;
++    temporal = 0;
++    Arena *large = arena_try_get(4 * ARENA_MIN, &result, &refused);
++    assert(result == VK_SUCCESS && large && large->size == 4 * ARENA_MIN && !large->cpu);
++    assert(!large->native_cost.amount[RC_BUDGET_RAM]);
++    arena_return(large, ARENA_RESERVED);
++
++    temporal = joint_testing = 1;
++    expect_scratch_ready = 0;
++    uint64_t retained = gather_bytes() + sizeof(Arena);
++    uint64_t previous_ram = budget.domain[RC_BUDGET_RAM].limit;
++    unsigned before_alloc = allocations, before_grow = queued_growth_attempts;
++    budget.domain[RC_BUDGET_RAM].limit = retained + ARENA_MIN;
++    VkReplayCaptureWait wait;
++    assert(vk_usnap_preflight(inputs, &capture, &wait) == VK_NOT_READY);
++    assert(wait.kind == VK_REPLAY_CAPTURE_WAIT_BUDGET &&
++           wait.peak.amount[RC_BUDGET_RAM] >= large->size);
++    assert(!capture && free_arenas == large && allocations == before_alloc && !joint_native);
++
++    // The old native arena has no releasable RAM here, but a new minimum arena and shadow fit.
++    budget.domain[RC_BUDGET_RAM].limit = retained + 3 * ARENA_MIN;
++    assert(vk_usnap_preflight(inputs, &capture, &wait) == VK_SUCCESS);
++    assert(capture && capture->arena != large && capture->arena->size == ARENA_MIN && capture->arena->cpu);
++    assert(free_arenas == large && !large->cpu && allocations == before_alloc + 1);
++    assert(queued_growth_attempts == before_grow + 1 && !budget.reserved.amount[RC_BUDGET_RAM]);
++    vk_usnap_cancel(capture);
++    assert(vk_usnap_reclaim_reusable() == 2 && !joint_native);
++
++    temporal = 0;
++    large = arena_try_get(4 * ARENA_MIN, &result, &refused);
++    assert(result == VK_SUCCESS && large && !large->cpu);
++    arena_return(large, ARENA_RESERVED);
++    temporal = expect_scratch_ready = 1;
++    budget.domain[RC_BUDGET_RAM].limit = retained + 4 * ARENA_MIN;
++    before_alloc = allocations;
++    before_grow = queued_growth_attempts;
++    VkReplayCaptureBundle bundle = {0};
++    queue_scratch_failure = 1;
++    assert(vk_usnap_queue_bundle(inputs, ARENA_MIN, &bundle, &wait) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
++    assert(!bundle.snapshot && !bundle.scratch && !scratch_ready && !budget.reserved.amount[RC_BUDGET_RAM]);
++    assert(free_arenas == large && allocations == before_alloc && !joint_native);
++
++    queue_scratch_failure = 0;
++    expect_reusable_at_copy = large;
++    assert(vk_usnap_queue_bundle(inputs, ARENA_MIN, &bundle, &wait) == VK_SUCCESS);
++    expect_reusable_at_copy = NULL;
++    assert(bundle.snapshot && bundle.snapshot->arena != large && bundle.snapshot->arena->size == ARENA_MIN);
++    assert(bundle.snapshot->arena->cpu && bundle.scratch && scratch_ready);
++    assert(free_arenas == large && !large->cpu && allocations == before_alloc + 1);
++    assert(wait.peak.amount[RC_BUDGET_RAM] == 3 * ARENA_MIN + sizeof(Arena));
++    assert(queued_growth_attempts == before_grow + 1 && !budget.reserved.amount[RC_BUDGET_RAM]);
++    vk_usnap_queue_bundle_cancel(&bundle);
++    assert(vk_usnap_reclaim_reusable() == 2 && !joint_native && !scratch_ready);
++    assert(budget.retained.amount[RC_BUDGET_RAM] == gather_bytes());
++    budget.domain[RC_BUDGET_RAM].limit = previous_ram;
++    temporal = joint_testing = expect_scratch_ready = 0;
++}
++
+ static void check_adjacent_imported_pools(void) {
+     imported_pool_boundary = 8192;
+     uint8_t *left = guest + imported_pool_boundary - ALIGN;
+@@ -1659,6 +1749,7 @@ int main(void) {
+     check_projected_snapshot();
+     check_queue_bundle(&inputs);
+     check_queue_compatible_arena(&inputs);
++    check_oversized_shadow(&inputs);
+     check_adjacent_imported_pools();
+     check_device_offset_alignment();
+     check_pool_gap();

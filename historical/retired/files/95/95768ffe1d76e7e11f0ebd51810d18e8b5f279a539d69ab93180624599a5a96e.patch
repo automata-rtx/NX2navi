@@ -1,0 +1,109 @@
+diff --git a/tests/ordered_graphics_feedback_check.py b/tests/ordered_graphics_feedback_check.py
+index e372821..70b98b3 100644
+--- a/tests/ordered_graphics_feedback_check.py
++++ b/tests/ordered_graphics_feedback_check.py
+@@ -58,6 +58,10 @@ typedef struct {
+     uint64_t fence;
+     uint32_t pass_ncolor, pass_layers, fb_dirty, fbl_mask;
+     int in_pass;
++#if REAL_MESH_RMW
++    VkCommandBuffer cb;
++    unsigned recorded;
++#endif
+     VkExtent2D tonemap_extent;
+ } VkExec;
+ typedef struct { VkImage image; uint32_t l0, l1, a0, a1; } SubRange;
+@@ -183,6 +187,15 @@ typedef struct { int placeholder; } VkExecPoolRequirement;
+ typedef struct { int buffer; uint64_t offset; } VkMemSpan;
+ typedef struct { int placeholder; } VkMemSpanCapture;
+ typedef struct { uint64_t ind; } p_draw_mesh_ind;
++#if REAL_MESH_RMW
++typedef struct { int *rmw; } SelectedStorageWriters;
++static int selected_word, rmw_barriers;
++static int vk_mem_native_rmw_word_order(const int *rmw, VkCommandBuffer cb) {
++    assert(rmw == &selected_word && cb == (VkCommandBuffer)(uintptr_t)4);
++    rmw_barriers++;
++    return 1;
++}
++#endif
+ typedef struct { int selected; } RcVmaDependency;
+ typedef struct { int placeholder; } RcBudgetReadiness;
+ typedef struct { VkExec *ex; uint64_t bytes; } VkDrawScratchWaitContext;
+@@ -192,6 +205,9 @@ typedef struct {
+     VkGraphicsPipelineWait *wait;
+     VkExecGraphicsScratch *scratch;
+     VkExecGraphicsPass *pass;
++#if REAL_MESH_RMW
++    SelectedStorageWriters *selected_writers;
++#endif
+ #if REAL_UBO_PASS_SPLIT
+     VkTextureAliasRead *attachment_seeds[8];
+ #endif
+@@ -867,11 +883,43 @@ static void test_hud_shape(void) {
+     assert(!vk_dlaa_hud_attachment(&ex, &extra) && incomplete == 1);
+ }
+ 
++#if REAL_MESH_RMW
++static void test_rmw_pass_order(void) {
++    VkExec ex = {.fence = 7, .in_pass = 1, .cb = (VkCommandBuffer)(uintptr_t)4};
++    VkExecGraphicsPass prior = {.fence = 7, .rt.target_registration = 17, .shape = {
++        .in_pass = 1, .pass_w = 128, .pass_h = 128, .pass_layers = 1, .pass_scale = 1, .pass_samples = 1,
++    }};
++    SelectedStorageWriters writers = {.rmw = &selected_word};
++    VkExecGraphicsDraw draw = {.pass = &prior, .selected_writers = &writers, .attachment_seeds = {&attachment_seed}};
++    reopen_shape = prior.shape;
++    reopen_shape.in_pass = 0;
++    reopen_rt = prior.rt;
++    reopen_withheld = 0;
++    const unsigned ends = end_count;
++    assert(graphics_native_rmw_order_for_draw(&ex, &draw));
++    assert(!ex.in_pass && draw.pass == &reopened && rmw_barriers == 1 && ex.recorded == 1 && end_count == ends + 1);
++
++    ex.in_pass = 1;
++    draw.pass = &prior;
++    prior.shape.hud_alpha_attachment = 1;
++    assert(!graphics_native_rmw_order_for_draw(&ex, &draw));
++    assert(ex.in_pass && draw.pass == &prior && rmw_barriers == 1 && end_count == ends + 1);
++
++    prior.shape.hud_alpha_attachment = 0;
++    draw.opcode = OP_DRAW_MESH_IND;
++    assert(graphics_native_rmw_order_for_draw(&ex, &draw));
++    assert(ex.in_pass && draw.pass == &prior && rmw_barriers == 1 && end_count == ends + 1);
++}
++#endif
++
+ int main(void) {
+     test_feedback();
+     test_hud_shape();
+ #if REAL_UBO_PASS_SPLIT
+     test_ubo_pass_split();
++#endif
++#if REAL_MESH_RMW
++    test_rmw_pass_order();
+ #endif
+     test_required_one_shot();
+ #if REAL_FIXED_INDIRECT
+@@ -903,6 +951,7 @@ def fixture(sources, draw_source):
+     byte_index = "static VkExecGraphicsResult graphics_widen_route(" in draw
+     ubo_merge = "static int graphics_ubo_merges_current(" in draw
+     activate = function(draw, "graphics_draw_activate")
++    mesh_rmw = "graphics_native_rmw_order_for_draw(" in activate
+     ubo_pass_split = "graphics_ubo_merge_record_for_draw(" in activate
+     pass_shape, pass_match = "", ""
+     ubo_reopen_match = ubo_reopen_allowed = False
+@@ -937,6 +986,7 @@ def fixture(sources, draw_source):
+         f"#define REAL_HUD_SOURCE {int('VkDlaaHudSource *use = hud_sources.open' in function(dlaa,'vk_dlaa_hud_attachment'))}",
+         f"#define REAL_BYTE_INDEX {int(byte_index)}",
+         f"#define REAL_UBO_MERGE {int(ubo_merge)}",
++        f"#define REAL_MESH_RMW {int(mesh_rmw)}",
+         f"#define REAL_UBO_PASS_SPLIT {int(ubo_pass_split)}",
+         f"#define REAL_UBO_REOPEN_MATCH {int(ubo_reopen_match)}",
+         f"#define REAL_UBO_REOPEN_ALLOWED {int(ubo_reopen_allowed)}",
+@@ -957,6 +1007,7 @@ def fixture(sources, draw_source):
+         function(draw, "graphics_indirect_select") if "graphics_indirect_select(" in draw else "",
+         function(draw, "graphics_ubo_merge_has_native") if ubo_pass_split else "",
+         function(draw, "graphics_ubo_merge_record_for_draw") if ubo_pass_split else "",
++        function(draw, "graphics_native_rmw_order_for_draw") if mesh_rmw else "",
+         activate,
+         READY_TESTS, sample_identity(draw, texture), TESTS,
+     ))

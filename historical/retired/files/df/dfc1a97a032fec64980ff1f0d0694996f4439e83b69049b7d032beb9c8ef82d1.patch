@@ -1,0 +1,11 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -3991,7 +3991,7 @@
+                 (unsigned long long)failure->range.mapping, (unsigned long long)failure->range.range.backing,
+                 (unsigned long long)failure->range.range.offset, (unsigned long long)failure->range.range.size,
+                 (unsigned long long)failure->peer.mapping, (unsigned long long)failure->peer.range.backing,
+-                (unsigned long long)failure->peer.range.offset, (unsigned long long)failure->peer.range.range.size);
++                (unsigned long long)failure->peer.range.offset, (unsigned long long)failure->peer.range.size);
+             reason = details;
+         }
+         vk_exec_required_graphics_unavailable(ex, op->op, reason);

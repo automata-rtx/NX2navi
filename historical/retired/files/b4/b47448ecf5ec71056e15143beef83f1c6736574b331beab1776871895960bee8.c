@@ -1,0 +1,249 @@
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define RC_REGISTRY_SINGLE_THREADED 1
+#include "../runtime/resource_core_registry.c"
+
+enum { VK_POOL_TEX = 8, VK_IMAGE_TYPE_2D = 2, NVN_TEXTURE_TARGET_1D, NVN_TEXTURE_TARGET_1D_ARRAY,
+       NVN_TEXTURE_TARGET_3D, NVN_TEXTURE_TARGET_BUFFER, NVN_TEXTURE_TARGET_2D };
+enum { NVN_MEMORY_POOL_FLAGS_PHYSICAL = 1, NVN_MEMORY_POOL_FLAGS_VIRTUAL = 2 };
+#define VK_NULL_HANDLE 0
+enum { VK_TEXTURE_REGISTRATION_CURRENT = 0, VK_TEXTURE_REGISTRATION_EXACT = 1,
+       VK_TEXTURE_REGISTRATION_ABSENT = -1, VK_TEXTURE_REGISTRATION_GONE = -2 };
+
+typedef uint64_t VkImage;
+typedef struct { VkImage image; int gpu_owned, skip, type; } VkTexImage;
+typedef struct { uint64_t view; } view_t;
+typedef struct {
+    void *mem;
+    uint64_t serial;
+    struct { uint64_t size; } L;
+    struct { int samples, target; } d;
+    unsigned pool_flags;
+} tex_t;
+typedef struct {
+    tex_t t;
+    int uploaded, up_retry;
+    void *material;
+    struct { uint64_t id; } material_version;
+    VkTexImage pub;
+} Tex;
+typedef struct TextureRegistration TextureRegistration;
+typedef struct VkTextureRegistrationScope VkTextureRegistrationScope;
+typedef struct {
+    tex_t t;
+    uint32_t cgen;
+    int used, sample_owned, chas_view;
+    view_t cview;
+    Tex *ce;
+    TextureRegistration *registration;
+    uint64_t pool_owner;
+    int logical_id, free_slot;
+} TexSlot;
+typedef struct { uint64_t images[VK_POOL_TEX * 2 + 1]; } TextureImagePublication;
+
+static TexSlot tslots[32];
+static int ntslots = 32, pool_slots;
+static uint32_t agen[1] = {1}, slots_gen;
+static uint64_t sinfo[32];
+static int locked, holds[4], scene_uses[4];
+static VkTextureRegistrationScope *selected;
+static uint64_t selected_pool;
+
+static void lock(void) { assert(!locked); locked = 1; }
+static void unlock(void) { assert(locked); locked = 0; }
+static _Noreturn void rt_fatal(const char *message) { puts(message); abort(); }
+static int nvn_gpu_only(uintptr_t addr) { return addr > UINT32_MAX; }
+static int tex_mirrored(const tex_t *t) { return t->mem != NULL; }
+static int content_use_image_find(uint64_t image) { return image && image < 4; }
+static VkTextureRegistrationScope *vk_exec_texture_registration_scope(void) { return selected; }
+static uint64_t vk_exec_texture_pool(void) { return selected_pool; }
+
+static TextureImagePublication *vk_texture_publication_create_indexed(size_t count) {
+    assert(count == VK_POOL_TEX * 2 + 1);
+    return calloc(1, sizeof(TextureImagePublication));
+}
+static void vk_texture_publication_update(TextureImagePublication *publication, size_t index, uint64_t image) {
+    uint64_t old = publication->images[index];
+    if (old) holds[old]--;
+    publication->images[index] = image;
+    if (image) holds[image]++;
+}
+static void vk_texture_publication_commit_updates(TextureImagePublication *publication) { assert(publication); }
+static void vk_texture_publication_release(TextureImagePublication *publication) {
+    if (!publication) return;
+    for (size_t i = 0; i < VK_POOL_TEX * 2 + 1; ++i)
+        vk_texture_publication_update(publication, i, 0);
+    free(publication);
+}
+static void vk_texture_use_images(const uint64_t *image, size_t count) {
+    assert(count == 1 && *image && holds[*image]);
+    scene_uses[*image]++;
+}
+
+#include "../runtime/nvn_hmap.h"
+#include "../runtime/vk_texture_pool_names.h"
+#include "../runtime/vk_texture_registrations.h"
+
+static void slot_unplace(int id) { assert(id >= 0 && id < ntslots); }
+static void dirty_push(uint32_t id) { assert(id < (uint32_t)ntslots); }
+
+typedef struct { const void *at; VkTextureRegistrationScope *registration_scope; } Cont;
+#include "registration_resume_under_test.h"
+
+static tex_t descriptor(uint64_t serial) {
+    return (tex_t){.mem = (void *)(uintptr_t)4096, .serial = serial, .L.size = 64,
+                   .d.target = NVN_TEXTURE_TARGET_2D, .d.samples = 1};
+}
+static int publish_pool(uint64_t owner, int logical, const tex_t *t, const view_t *view, Tex *ready) {
+    lock();
+    int id = texture_pool_claim(owner, logical);
+    TexSlot *slot = &tslots[id];
+    slot->pool_owner = owner;
+    slot->logical_id = logical;
+    texture_registration_publish(slot, id, t, view);
+    assert(slot->registration->descriptor.serial == t->serial);
+    slot->t = slot->registration->descriptor;
+    slot->used = 1;
+    slot->ce = ready;
+    slot->sample_owned = ready != NULL;
+    slot->cgen = 1;
+    slot->chas_view = view != NULL;
+    slot->cview = view ? *view : (view_t){0};
+    unlock();
+    return id;
+}
+static void finalize(int id) {
+    lock();
+    texture_registration_finalize(&tslots[id], id);
+    unlock();
+}
+static int resolve(int id, uint64_t expected_image, uint64_t expected_view) {
+    const VkTexImage *image = NULL;
+    view_t view = {0};
+    int has_view = 0;
+    uint64_t bytes = 0;
+    lock();
+    int result = vk_texture_registration_image_locked(id, &image, &view, &has_view, &bytes);
+    VkImage expected = 0;
+    assert(vk_texture_registration_expected_locked(id, &expected) == result);
+    assert(expected == expected_image);
+    if (result > 0) assert(image->image == expected_image && view.view == expected_view && has_view && bytes == 64);
+    else assert(!image && !has_view && !bytes);
+    unlock();
+    return result;
+}
+
+static void visited(int slot, void *arg) {
+    assert(slot >= 0 && slot < VK_POOL_TEX);
+    *(uint32_t *)arg |= 1u << slot;
+}
+
+int main(void) {
+    tex_t old = descriptor(1), replacement = descriptor(2);
+    view_t original_view = {101}, replacement_view = {102};
+    Tex first = {.t = old, .uploaded = 1, .material = &old, .material_version = {201}, .pub = {1,0,0,VK_IMAGE_TYPE_2D}};
+    Tex second = {.t = replacement, .uploaded = 1, .material = &replacement, .material_version = {202},
+                  .pub = {2,0,0,VK_IMAGE_TYPE_2D}};
+    publish_pool(0, 3, &old, &original_view, &first);
+    publish_pool(0, 4, &old, &original_view, NULL);
+
+    VkTextureRegistrationScope *enqueue = vk_texture_registration_scope_begin();
+    VkTextureRegistrationScope *same_registrations = vk_texture_registration_scope_begin();
+    selected = enqueue;
+    assert(!vk_texture_registration_scope_token() && !resolve(3, 0, 0));
+    Cont paused = {.registration_scope = vk_texture_registration_scope_retain(enqueue)};
+    vk_texture_registration_scope_end(enqueue);
+
+    publish_pool(0, 3, &replacement, &replacement_view, &second); // Same guest address, new registration/material.
+    publish_pool(0, 4, &replacement, &replacement_view, &second);
+    publish_pool(0, 5, &replacement, &replacement_view, &second);
+    assert(holds[1] == 1 && !holds[2]);
+    assert(cont_registration_resume(&paused) == selected); // Queued, but no wait operation was reached.
+    uint64_t exact_registrations = vk_texture_registration_scope_token();
+    assert(exact_registrations);
+    selected = same_registrations;
+    // Distinct queue owners with identical command-visible registrations use the same selector publication.
+    assert(vk_texture_registration_scope_token() == exact_registrations);
+    selected = paused.registration_scope;
+    vk_texture_registration_scope_end(same_registrations);
+    assert(vk_texture_registration_publication() == exact_registrations);
+    uint64_t current_registrations = texture_registration_publication;
+    uint32_t changed = 0;
+    lock();
+    assert(vk_texture_registration_changes_locked(0, current_registrations, exact_registrations, visited, &changed));
+    assert(changed == ((1u << 3) | (1u << 4) | (1u << 5)));
+    changed = 0;
+    assert(vk_texture_registration_changes_locked(0, exact_registrations, current_registrations, visited, &changed));
+    assert(changed == ((1u << 3) | (1u << 4) | (1u << 5)));
+    unlock();
+    assert(resolve(3, 1, 101) == 1 && scene_uses[1] == 1);
+    assert(resolve(4, 0, 0) == VK_TEXTURE_REGISTRATION_GONE); // An old registration cannot reread new bytes.
+    assert(resolve(5, 0, 0) == VK_TEXTURE_REGISTRATION_ABSENT);
+
+    paused.at = &paused;
+    selected = cont_registration_resume(&paused);
+    paused.at = NULL;
+    assert(!vk_texture_registration_scope_token() && !resolve(3, 0, 0));
+    assert(!holds[1] && scene_uses[1] == 1); // Registration retirement discharges its hold, while submitted use remains.
+    assert(!resolve(5, 0, 0));
+
+    assert(rc_registry_retire_registration(texture_registrations, texture_registration_key(0, 3), old.serial) ==
+           RC_REGISTRY_STALE);
+    assert(!resolve(3, 0, 0)); // Late finalization of the old owner did not retire the replacement.
+    finalize(3);
+    assert(holds[2] == 1 && resolve(3, 2, 102) == 1);
+    VkTextureRegistrationScope *after_finalize = vk_texture_registration_scope_begin();
+    selected = after_finalize;
+    assert(resolve(3, 0, 0) == VK_TEXTURE_REGISTRATION_ABSENT);
+    vk_texture_registration_scope_end(after_finalize);
+    selected = NULL;
+    vk_texture_registration_scope_end(paused.registration_scope); // Cancellation also discharges history.
+    assert(!holds[2] && scene_uses[2] == 1);
+
+    int a = publish_pool(10, 3, &old, &original_view, &first);
+    int b = publish_pool(20, 3, &replacement, &replacement_view, &second);
+    assert(a != b && a >= VK_POOL_TEX && b >= VK_POOL_TEX);
+    assert(vk_texture_pool_count_locked(10) == 4 && vk_texture_pool_count_locked(20) == 4);
+    assert(vk_texture_pool_logical_locked(10, b) == -1 && vk_texture_pool_logical_locked(20, b) == 3);
+    selected = vk_texture_registration_scope_begin();
+    selected_pool = 10;
+    tslots[a].sample_owned = 0; // Actual bindless selection can retain an old provider without the direct marker.
+    lock();
+    vk_texture_registration_note_locked(3, first.pub.image);
+    unlock();
+    uint64_t first_pool_horizon = vk_texture_registration_publication();
+    vk_texture_pool_release(10);
+    assert(holds[1] == 1 && vk_texture_pool_slot_locked(10, 3) == -1);
+    int reincarnated = publish_pool(11, 3, &replacement, &replacement_view, &second);
+    assert(reincarnated == a && vk_texture_pool_slot_locked(20, 3) == b);
+    assert(resolve(3, 1, 101) == VK_TEXTURE_REGISTRATION_EXACT);
+    selected_pool = 20;
+    assert(resolve(3, 0, 0) == VK_TEXTURE_REGISTRATION_CURRENT);
+    selected_pool = 11;
+    assert(resolve(3, 0, 0) == VK_TEXTURE_REGISTRATION_ABSENT);
+    lock();
+    changed = 0;
+    assert(vk_texture_registration_changes_locked(20, first_pool_horizon, texture_registration_publication,
+                                                visited, &changed));
+    assert(!changed); // Pool 10 retirement and pool 11 publication never invalidate pool 20's slot 3.
+    unlock();
+    vk_texture_registration_scope_end(selected);
+    assert(!holds[1]);
+    selected = NULL;
+    vk_texture_pool_release(11);
+    vk_texture_pool_release(20);
+    assert(slots_gen == 3 && !pool_slots);
+
+    lock();
+    for (int i = 0; i < TEXTURE_REGISTRATION_CHANGES; ++i) texture_registration_changed(0, 7);
+    changed = 0;
+    assert(!vk_texture_registration_changes_locked(0, exact_registrations, texture_registration_publication, visited, &changed));
+    assert(!changed); // History loss never supplies a partial repair.
+    unlock();
+    texture_registration_shutdown();
+    texture_pool_names_shutdown();
+    puts("texture registration history, queued continuations and late observations: ok");
+}

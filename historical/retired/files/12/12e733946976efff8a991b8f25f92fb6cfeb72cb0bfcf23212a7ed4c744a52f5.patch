@@ -1,0 +1,92 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2509,7 +2509,9 @@
+     CHECK(probe_sample_draw(b, &program.program, &output, handle, indices, NULL, NULL), "native alias sample draw completed");
+     vk_texture_alias_probe_counts(&confirmed_writes, &confirmed_composed);
+     CHECK(confirmed_writes == writes && confirmed_composed > composed,
+-          "drawing composed exact reads created no fabricated image writer");
++          "drawing composed exact reads created no fabricated image writer (mode %d, writes %llu->%llu, composition %llu->%llu)",
++          mode, (unsigned long long)writes, (unsigned long long)confirmed_writes,
++          (unsigned long long)composed, (unsigned long long)confirmed_composed);
+     CHECK(vk_exec_pool_probe_finite_bindings() == finite_binds + (unsigned)finite, "actual scoped native bound set");
+     if (finite || dynamic) {
+         VkImage used = vk_exec_pool_probe_member(KIND, LEFT, 0);
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -10408,6 +10408,9 @@
+                 VkTexImage alias_shape;
+                 int composed = restoring || historical ? 0 :
+                     vk_texture_alias_sample_capture_locked(logical, &alias, &sample, &alias_shape, 0);
++                if (cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS"))
++                    rt_log("vk: alias diagnostic direct slot %d member %d native %d history %d restore %d ordered %d captured %d",
++                           logical, k, native, historical, restoring, ordered, composed);
+                 if (composed < 0) return ordered ? VK_EXEC_GRAPHICS_UNAVAILABLE : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+                 if (composed > 0) {
+                     if (!ordered) {
+@@ -10507,6 +10510,9 @@
+ static VkExecGraphicsResult graphics_feedback_select(VkExec *ex, VkExecGraphicsDraw *draw,
+     const VkExecGraphicsPassShape *shape, int ordered, RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+     int mode = vk_ctx()->feedback;
++    if (cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS"))
++        rt_log("vk: alias diagnostic lookup ordered %d pass %d fs %p tonemap %u",
++               ordered, shape->in_pass, (void *)draw->state.fs, shape->tonemap_extent.width);
+     if (vk_dlaa_swap_img || shape->tonemap_extent.width)
+         return ordered ? VK_EXEC_GRAPHICS_COMPAT : VK_EXEC_GRAPHICS_NEEDS_ORDERED;
+     const GfxShader *const shaders[] = {draw->state.vs, draw->state.ts, draw->state.fs};
+@@ -10521,8 +10527,12 @@
+         outcome = graphics_stage_samples(ex, draw, shape, shaders[stage], stage, stages[stage], ordered,
+                                          attempted, pending, &overlap);
+     }
++    if (cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS"))
++        rt_log("vk: alias diagnostic direct observed status %d count %u", outcome, draw->sample_count);
+     if (outcome == VK_EXEC_GRAPHICS_READY)
+         outcome = graphics_prepare_alias_samples(ex, draw);
++    if (cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS"))
++        rt_log("vk: alias diagnostic direct prepared status %d count %u", outcome, draw->sample_count);
+     if (outcome == VK_EXEC_GRAPHICS_READY && !graphics_sample_prefix_current(draw))
+         outcome = VK_EXEC_GRAPHICS_INVALIDATED;
+     vk_texture_unlock();
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -9018,18 +9018,38 @@
+ int vk_texture_alias_sample_capture_locked(int logical, VkTextureAliasRead **alias, VkTextureSample *sample,
+                                            VkTexImage *shape, int force) {
+     const TextureRegistration *history;
+-    int native;
+-    if (texture_registration_resolve(logical, &history, &native) != VK_TEXTURE_REGISTRATION_CURRENT || native < 0) return 0;
++    int native = -1;
++    const int registration = texture_registration_resolve(logical, &history, &native);
++    const int trace = cfg_get("NX2NAVI_PROBE_CURRENT_IMAGE_ALIAS") != NULL;
++    if (trace) rt_log("vk: alias diagnostic registration logical %d native %d status %d", logical, native, registration);
++    if (registration != VK_TEXTURE_REGISTRATION_CURRENT || native < 0) return 0;
+     const TexSlot *slot = &tslots[native];
+     const TextureRegistration *record = slot->registration;
+     const Tex *entry = texture_binding_entry(slot, native);
++    if (trace) {
++        TexKey key;
++        if (record) make_key(&record->descriptor, &key);
++        const Tex *exact = record ? nvn_hm_get(&by_key, &key) : NULL;
++        rt_log("vk: alias diagnostic current registration %llu finalized %d cache %p image %p owner %d usage %#x exact %p image %p owner %d serial %llu/%llu",
++               (unsigned long long)(record ? record->handle.id : 0), slot->finalized,
++               (void *)entry, entry ? (void *)entry->pub.image : NULL, entry ? entry->alias_fragment_owner : 0,
++               entry ? entry->pub.usage : 0, (void *)exact, exact ? (void *)exact->pub.image : NULL,
++               exact ? exact->alias_fragment_owner : 0, (unsigned long long)(exact ? exact->t.serial : 0),
++               (unsigned long long)(record ? record->descriptor.serial : 0));
++    }
+     if (!record || slot->finalized || !entry || !entry->alias_fragment_owner) return 0;
+     TexKey receiver;
+     make_key(&record->descriptor, &receiver);
+     if (!same_but_swizzle(&receiver, &entry->key) || entry->t.L.size != record->descriptor.L.size ||
+         !(entry->pub.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || entry->released || entry->retiring ||
+-        entry->superseded || entry->overwritten) return -1;
++        entry->superseded || entry->overwritten) {
++        if (trace) rt_log("vk: alias diagnostic receiver refused match %d bytes %llu/%llu released %d retiring %d superseded %d overwritten %d",
++                          same_but_swizzle(&receiver, &entry->key), (unsigned long long)entry->t.L.size,
++                          (unsigned long long)record->descriptor.L.size, entry->released, entry->retiring, entry->superseded, entry->overwritten);
++        return -1;
++    }
+     int status = image_alias_read_capture_locked(&entry->t, entry, alias, shape, force);
++    if (trace) rt_log("vk: alias diagnostic fragment capture status %d force %d", status, force);
+     if (status <= 0) return status;
+     (*alias)->receiver_registration = record->handle.id;
+     *sample = (VkTextureSample){.registration = record->handle.id, .native_slot = native};

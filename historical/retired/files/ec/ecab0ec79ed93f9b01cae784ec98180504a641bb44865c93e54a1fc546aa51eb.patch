@@ -1,0 +1,18 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2049,9 +2049,13 @@
+         for (unsigned p = 0; p < SIDE * SIDE; p++) pixels[p] = 0xff32cdef;
+         CHECK(!nvn_swizzle(&textures[3].d, 0, 0, pixels, SIDE * 4, textures[3].mem), "initialize unrelated slot");
+         b->guest_written((uintptr_t)textures[3].mem, textures[3].L.size);
+-        b->read_texels(&textures[3], NULL, &full, (uint8_t *)pixels, SIDE * 4, sizeof pixels);
+-        CHECK(pixels[0] == 0xff32cdef, "unrelated slot starts with real material");
+         vk_texture_register(COLD_SLOT, &textures[3], NULL);
++        const uint64_t cold_handle = COLD_SLOT | ((uint64_t)SAMP_SLOT << 20);
++        CHECK(probe_sample_draw(b, &direct_program.program, &textures[2], cold_handle, 0),
++              "unrelated slot materialized for an actual direct GPU sample");
++        b->read_texels(&textures[2], NULL, &full, (uint8_t *)pixels, SIDE * 4, sizeof pixels);
++        for (unsigned i = 0; i < SIDE * SIDE; ++i)
++            CHECK(pixels[i] == 0xff32cdef, "unrelated GPU material pixel %u", i);
+     }
+     CHECK(probe_sample_draw(b, &pool_program.program, &textures[2], 0, uniform_addr, NULL, NULL),
+           "first actual bindless draw completed");

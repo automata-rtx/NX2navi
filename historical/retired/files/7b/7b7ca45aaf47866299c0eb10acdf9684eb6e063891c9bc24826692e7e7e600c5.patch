@@ -1,0 +1,54 @@
+diff --git a/runtime/mesh_fb_probe.c b/runtime/mesh_fb_probe.c
+--- a/runtime/mesh_fb_probe.c
++++ b/runtime/mesh_fb_probe.c
+@@ -47,6 +47,22 @@
+ void vk_exec_probe_shader(const uint8_t *ctl, const GfxShader *s);   // vk_exec_draw.c
+ void vk_exec_draw_shutdown(void);
+ void vk_exec_xfer_shutdown(void);
++
++static void meshfb_finish_probe(const GfxBackend *b) {
++    b->finish();
++    vk_pipeline_stop_preparation();
++    vk_exec_draw_mfb_stop();
++    // A recorded but unsubmitted scene can still own a pipeline revision after the last issued fence.
++    vk_sync_shutdown();
++    if (!vk_device_is_lost()) {
++        vk_pipeline_shutdown();
++        if (!vk_device_is_lost()) {
++            vk_exec_draw_shutdown();
++            vk_exec_xfer_shutdown();
++        }
++    }
++    vk_backend_shutdown();
++}
+ 
+ // ---- module part
+ 
+@@ -182,12 +198,7 @@
+                n_pipe_fail);
+         b->pool_fini(&pool);
+         b->submit(NULL, 0);   // the pool's buffers go when a submission after their release has completed
+-        b->finish();
+-        vk_exec_draw_mfb_stop();
+-        vk_pipeline_shutdown();
+-        vk_exec_draw_shutdown();
+-        vk_exec_xfer_shutdown();
+-        vk_backend_shutdown();
++        meshfb_finish_probe(b);
+     }
+     return n_fail != 0 || n_pipe_fail != 0;
+ }
+@@ -431,12 +442,7 @@
+     uint64_t heap = 0;
+     CHECK(mem_set_heap_size(16ull << 20, &heap) == 0 && heap, "SetHeapSize 16 MiB");
+     int bad = draw_part(b, (uint8_t *)(uintptr_t)heap);
+-    b->finish();
+-    vk_exec_draw_mfb_stop();
+-    vk_pipeline_shutdown();
+-    vk_exec_draw_shutdown();
+-    vk_exec_xfer_shutdown();
+-    vk_backend_shutdown();
++    meshfb_finish_probe(b);
+     CHECK(!vk_meshfb_mesh_words() && !vk_meshfb_buffer(MESHFB_CB_MESH).buffer && !vk_meshfb_probe_pending_reports(),
+           "backend shutdown left mesh fallback allocations or pending reports");
+     printf("probe-meshfb: checked backend shutdown retired the mesh fallback owner\n");

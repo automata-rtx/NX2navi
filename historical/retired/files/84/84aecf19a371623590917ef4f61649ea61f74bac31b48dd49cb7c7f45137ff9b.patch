@@ -1,0 +1,53 @@
+--- a/tests/resource_core_buffer_producer_check.c
++++ b/tests/resource_core_buffer_producer_check.c
+@@ -131,7 +131,50 @@
+     rc_registry_destroy(r);
+ }
+ 
++static void projected_native_fragments(void) {
++    for (int unknown_gap = 0; unknown_gap < 2; ++unknown_gap) {
++        RcRegistry *r = rc_registry_create((RcRegistryConfig){16, 16, 4});
++        assert(r);
++        const RcRegistryBufferSpan demand = span(9, 0x2000, 100, 64, 1000);
++        const RcRegistryBufferSpan actual[] = {span(7, 0x1004, 104, 4, 1004), span(7, 0x1020, 132, 4, 1032)};
++        RcSourceRange affected[] = {actual[0].interval.range, actual[1].interval.range};
++        if (unknown_gap) affected[0].size = 32;
++        RcRegistryGpuCapture cap = {0};
++        OK(rc_registry_gpu_capture_begin(r, &demand.interval.range, 1, &cap));
++        RcRegistryWrite guard;
++        OK(rc_registry_write_guard_begin_reason_at(r, RC_REGISTRY_BUFFER, at(3), RC_REGISTRY_GUARD_GPA_PROJECTION, &guard));
++        OK(rc_registry_declare_through(r, at(6)));
++        RcRegistryWriteCompletion completion = {guard, affected, NULL, unknown_gap ? 1 : 2, 0};
++        assert(rc_registry_write_complete_gpa_projection(r, &completion, actual, 2) == RC_REGISTRY_STALE);
++        OK(rc_registry_handoff_through(r, at(3)));
++        OK(rc_registry_write_submit(r, guard, 1));
++        const RcRegistryBufferSpan invalid[] = {actual[0], actual[0]};
++        assert(rc_registry_write_complete_gpa_projection(r, &completion, invalid, 2) == RC_REGISTRY_INVALID);
++        OK(rc_registry_write_complete_gpa_projection(r, &completion, actual, 2));
++        RcRegistryBufferFragment f[2];
++        if (!unknown_gap) {
++            query(r, cap, demand, 6, f, 2, 2);
++            expect(f[0], 0x2004, 4, 3);
++            expect(f[1], 0x2020, 4, 3);
++        } else {
++            uint32_t count = 91;
++            assert(rc_registry_gpu_capture_buffer_fragments(r, cap, &demand, 1, at(6), f, 2, &count) ==
++                RC_REGISTRY_BLOCKED && !count);
++            query(r, cap, span(9, 0x2020, 132, 4, 1032), 6, f, 2, 1);
++            expect(f[0], 0x2020, 4, 3);
++        }
++        RcRegistryBufferSpan stale = span(9, 0x2020, 132, 4, 1032);
++        ++stale.native.incarnation;
++        uint32_t count = 91;
++        assert(rc_registry_gpu_capture_buffer_fragments(r, cap, &stale, 1, at(6), f, 2, &count) ==
++            RC_REGISTRY_BLOCKED && !count);
++        OK(rc_registry_gpu_capture_end(r, &cap));
++        rc_registry_destroy(r);
++    }
++}
++
+ int main(void) {
++    projected_native_fragments();
+     prior_native_fragments();
+     cancellation_and_retention();
+     puts("native buffer producers: selected alias, affine offsets, actual latest slices, settled history, unknown and cancel passed");

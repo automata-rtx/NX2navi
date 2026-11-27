@@ -1,0 +1,125 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -1210,6 +1210,41 @@
+     return 1;
+ }
+ 
++void vk_texture_probe_load_hook_seed(const VkTextureAliasRead *, unsigned slot);
++void vk_dlaa_probe_load_hook_state(const VkExec *);
++
++static void probe_load_hook_gate(const AttachmentSeedScope *scope, VkTextureAliasRead *const *seeds, uint32_t count) {
++    const VkExec *ex = scope->ex;
++    const RcRegistryPosition read = vk_exec_resource_position();
++    rt_log("vk: seeded LOAD hook refusal read %llu/%llu seeds %u contact %d dlss-available %d swap %p "
++           "resolved %u in-pass %u existing-tonemap %ux%u HUD %u pass %ux%u depth-test %u depth-write %u blend %#x",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, count,
++        vk_contact_strength(), vk_dlaa_available(), (void *)vk_dlaa_swap_img,
++        ex->rt_resolved, ex->in_pass, ex->tonemap_extent.width, ex->tonemap_extent.height, ex->hud_alpha_attachment,
++        ex->pass_w, ex->pass_h, ex->pipe.ds.dt, ex->pipe.ds.dw, ex->pipe.color.blend_en);
++    for (unsigned i = 0; i <= 8; i++) {
++        if (i < 8 && i >= rt_color_count(&scope->rt)) continue;
++        const tex_t *tex = i < 8 ? scope->rt.color[i] : scope->rt.depth;
++        const int viewed = i < 8 ? scope->rt.has_cview[i] : scope->rt.has_dview;
++        const view_t *view = i < 8 ? &scope->rt.cview[i] : &scope->rt.dview;
++        const VkExecTarget *last = i < 8 ? &ex->color[i] : &ex->depth;
++        if (tex) rt_log("vk: seeded LOAD attachment role %s slot %u seed %u guest %#llx+%#llx serial %llu "
++                        "target %u format %u extent %dx%dx%d levels %d samples %d view %u "
++                        "format %u/%u mip %u/%u/%u layer %u/%u/%u resolved-image %p native-format %u "
++                        "native-level %u native-layer %u aspect %#x expected load LOAD store STORE",
++            i < 8 ? "color" : "depth", i, i < 8 && seeds[i] != NULL,
++            (unsigned long long)(uintptr_t)tex->mem, (unsigned long long)tex->L.size,
++            (unsigned long long)tex->serial, tex->d.target, tex->d.format,
++            tex->d.width, tex->d.height, tex->d.depth, tex->d.levels, tex->d.samples, viewed,
++            view->set_format, view->format, view->set_levels, view->base_level, view->nlevels,
++            view->set_layers, view->min_layer, view->nlayers, (void *)(ex->rt_resolved ? last->image : VK_NULL_HANDLE),
++            ex->rt_resolved ? last->format : 0, ex->rt_resolved ? last->level : 0,
++            ex->rt_resolved ? last->base_layer : 0, ex->rt_resolved ? last->aspect : 0);
++        if (i < 8 && seeds[i]) vk_texture_probe_load_hook_seed(seeds[i], i);
++    }
++    vk_dlaa_probe_load_hook_state(ex);
++}
++
+ VkExecGraphicsPassResult vk_exec_graphics_pass_capture_seeded(VkExec *ex, int allow_ordered,
+     VkTextureAliasRead *seeds[8], VkExecGraphicsPass **out, VkExecPreparationFailure *failure) {
+     *out = NULL;
+@@ -1255,9 +1290,11 @@
+         if (captured == 1) scope.seed[count++] = seeds[i];
+     }
+     if (count) {
+-        if (graphics_pass_hooks_active())
++        if (graphics_pass_hooks_active()) {
++            if (cfg_bool("NX2NAVI_GRAPHICS_PREP_TRACE")) probe_load_hook_gate(&scope, seeds, count);
+             return graphics_attachment_failure(failure, VK_EXEC_PREPARATION_ATTACHMENT,
+                 VK_EXEC_GRAPHICS_PASS_UNAVAILABLE, UINT32_MAX, 1);
++        }
+         VkExecRestoreResult result = vk_exec_prepare_alias_texture_read(ex, scope.seed, count, graphics_attachment_seeds_current,
+                                                                        &scope, images);
+         if (result == VK_EXEC_RESTORE_STOPPED) return VK_EXEC_GRAPHICS_PASS_STOPPED;
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8123,6 +8123,41 @@
+     } views[VK_POOL_KINDS];
+     uint32_t view_count;
+ };
++
++void vk_texture_probe_load_hook_seed(const VkTextureAliasRead *alias, unsigned slot) {
++    const VkTexImage *target = &alias->result;
++    const RcRegistryPosition read = alias->read;
++    rt_log("vk: seeded LOAD receiver read %llu/%llu slot %u target %p predecessor %p serial %llu fmt %u "
++           "extent %ux%ux%u aspect %#x mip-count %u layer-count %u newly-created %u "
++           "native sources %u raw slices %u image fragments %u baseline %u",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, slot,
++        (void *)target->image, (void *)alias->predecessor, (unsigned long long)alias->receiver->serial,
++        target->format, target->width, target->height, target->depth, target->aspect, target->levels, target->layers,
++        alias->target_created, alias->source_count, alias->buffer_count, alias->fragment_count, !!alias->baseline);
++    typedef struct { RcRegistryPosition output; uint64_t image, allocation, bytes; unsigned fragments; } Origin;
++    Origin group[8] = {0};
++    unsigned used = 0, omitted = 0;
++    for (unsigned i = 0; i < alias->fragment_count; ++i) {
++        const RcRegistryNativeImageSnapshotFragment *fragment = &alias->fragments[i];
++        const RcRegistryNativeImageFragment *part = &fragment->fragment;
++        unsigned j = 0;
++        for (; j < used; ++j)
++            if (!rc_registry_position_compare(group[j].output, part->output) && group[j].image == part->binding.image &&
++                group[j].allocation == fragment->native_buffer.allocation) break;
++        if (j == used) {
++            if (used == sizeof group / sizeof *group) { omitted++; continue; }
++            group[used++] = (Origin){.output=part->output, .image=part->binding.image,
++                                    .allocation=fragment->native_buffer.allocation};
++        }
++        group[j].bytes += part->interval.range.size;
++        group[j].fragments++;
++    }
++    for (unsigned i = 0; i < used; ++i)
++        rt_log("vk: seeded LOAD producer slot %u output %llu/%llu image %#llx allocation %llu bytes %#llx fragments %u omitted %u",
++            slot, (unsigned long long)group[i].output.scene, (unsigned long long)group[i].output.ordinal,
++            (unsigned long long)group[i].image, (unsigned long long)group[i].allocation,
++            (unsigned long long)group[i].bytes, group[i].fragments, omitted);
++}
+ 
+ static int image_alias_guest_mapping_current(uint64_t address, uint64_t bytes, const RcInterval *expected,
+                                              uint32_t count) {
+--- a/runtime/vk_dlaa.c
++++ b/runtime/vk_dlaa.c
+@@ -3716,6 +3716,21 @@
+ 
+ double wide_dlss_share(void);   // widescreen.c: the DLSS mode's share of the picture (1 DLAA), 0 off
+ 
++void vk_dlaa_probe_load_hook_state(const VkExec *ex) {
++    unsigned out[2], scene[2];
++    res_sizes(out, scene);
++    const VkExecTarget *color = &D.color, *depth = &D.depth;
++    const RcRegistryPosition read = vk_exec_resource_position();
++    rt_log("vk: seeded LOAD temporal hook read %llu/%llu active %u armed %u done %u early %u gbuffer %u ended %u "
++           "before-bloom %u output %ux%u reported-scene %ux%u scene-min-width %u share %.5f share-off %u "
++           "scene-sampled %u with-bloom %u composite %p color %p fmt %u %ux%u depth %p fmt %u %ux%u",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, dl_active(), D.armed, D.done, D.early,
++        D.gbuf, D.ended, before_bloom, out[0], out[1], scene[0], scene[1], DLAA_SCENE_MIN_W, wide_dlss_share(),
++        D.share_off, D.armed && samples_scene(ex, 0), D.armed && samples_scene(ex, 1), (void *)D.composite,
++        (void *)color->image, color->format, color->width, color->height,
++        (void *)depth->image, depth->format, depth->width, depth->height);
++}
++
+ void vk_dlaa_pass(VkExec *ex) {
+     const VkExecTarget *c = &ex->color[0], *z = &ex->depth;
+     if (!dl_active()) return;

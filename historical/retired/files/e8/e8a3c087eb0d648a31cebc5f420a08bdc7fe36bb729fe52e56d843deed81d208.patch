@@ -1,0 +1,348 @@
+--- a/runtime/memory.c
++++ b/runtime/memory.c
+@@ -552,29 +552,65 @@
+     return ok;
+ }
+ 
+-int mem_lazy_range_unborrowed(uint64_t address, uint64_t size, uint64_t native_buffer, uint64_t native_offset) {
++
++typedef struct {
++    const char *gate;
++    uint64_t lo, hi, mirror, import, mirror_offset, fetching_bytes;
++    int64_t delta;
++    const void *provider;
++    unsigned stale, virtual_overlap, native_overlap, segments, fetch_tid, window_tid;
++} LazyBorrowTrace;
++
++static int lazy_range_unborrowed_check(uint64_t address, uint64_t size, uint64_t native_buffer,
++                                      uint64_t native_offset, LazyBorrowTrace *trace) {
++    if (trace) *trace=(LazyBorrowTrace){0};
+     if (!size || !native_buffer || address >= RT_ADDRESS_LIMIT || size > RT_ADDRESS_LIMIT - address ||
+-        size > UINT64_MAX - native_offset) return 0;
++        size > UINT64_MAX - native_offset) {
++        if (trace) trace->gate="invalid-shape";
++        return 0;
++    }
+     if (!__atomic_load_n(&lz_on, __ATOMIC_RELAXED)) return 1;
+-    if (!mem_lazy_provider_transition_try()) return 0;
++    if (!mem_lazy_provider_transition_try()) {
++        if (trace) {
++            trace->gate="transition-lock";
++            trace->fetch_tid=__atomic_load_n(&lz_fetch_tid,__ATOMIC_ACQUIRE);
++            trace->window_tid=__atomic_load_n(&lz_win_tid,__ATOMIC_ACQUIRE);
++            trace->fetching_bytes=__atomic_load_n(&lz_fetch_now,__ATOMIC_RELAXED);
++        }
++        return 0;
++    }
+     int unborrowed = 1;
+     for (int i = 0; i < lz_n; ++i) {
+         const LzSeg *s = &lzs[i];
+-        if (address < s->hi && address + size > s->lo) {
+-            unborrowed = 0;
+-            break;
+-        }
+-        if (s->h0 == native_buffer) {
+-            const uint64_t lo = s->lo + (uint64_t)s->delta;
+-            const uint64_t bytes = s->hi - s->lo;
+-            if (bytes > UINT64_MAX - lo || (native_offset < lo + bytes && native_offset + size > lo)) {
+-                unborrowed = 0;
+-                break;
+-            }
+-        }
++        const int virtual_hit=address<s->hi && address+size>s->lo;
++        const uint64_t lo=s->lo+(uint64_t)s->delta, bytes=s->hi-s->lo;
++        const int overflow=s->h0==native_buffer && bytes>UINT64_MAX-lo;
++        const int native_hit=s->h0==native_buffer && (overflow ||
++            (native_offset<lo+bytes && native_offset+size>lo));
++        if (!virtual_hit && !native_hit) continue;
++        if (trace) {
++            *trace=(LazyBorrowTrace){.gate=virtual_hit?"virtual-overlap":overflow?"native-overflow":"native-overlap",
++                .lo=s->lo,.hi=s->hi,.mirror=s->h0,.import=s->h1,.mirror_offset=lo,
++                .delta=s->delta,.provider=s->provider,.stale=s->stale,.virtual_overlap=virtual_hit,
++                .native_overlap=native_hit,.segments=(unsigned)lz_n,
++                .fetch_tid=__atomic_load_n(&lz_fetch_tid,__ATOMIC_ACQUIRE),
++                .window_tid=__atomic_load_n(&lz_win_tid,__ATOMIC_ACQUIRE),
++                .fetching_bytes=__atomic_load_n(&lz_fetch_now,__ATOMIC_RELAXED)};
++        }
++        unborrowed = 0;
++        break;
+     }
+     mem_lazy_provider_transition_end();
+     return unborrowed;
++}
++
++int mem_lazy_range_unborrowed(uint64_t address, uint64_t size, uint64_t native_buffer, uint64_t native_offset) {
++    return lazy_range_unborrowed_check(address,size,native_buffer,native_offset,NULL);
++}
++
++int mem_lazy_range_unborrowed_trace(uint64_t address, uint64_t size, uint64_t native_buffer, uint64_t native_offset,
++                                    LazyBorrowTrace *trace) {
++    return lazy_range_unborrowed_check(address,size,native_buffer,native_offset,trace);
+ }
+ 
+ int mem_lazy_provider_transition_try(void) {
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -2132,6 +2132,41 @@
+     return buffer_native_equal(actual, expected);
+ }
+ 
++
++void rt_log(const char *, ...) __attribute__((format(printf,1,2)));
++void rc_registry_lazy_borrow_writers(RcRegistry *r,RcRegistryBufferSpan span,RcRegistryPosition read) {
++    struct { RcRegistryWrite ticket; RcRegistryPosition position,visible; RcSourceRange range,access;
++             RcRegistryBufferLocation native; uint64_t mapping; unsigned state,kind,guard; int affine; } kept[8];
++    unsigned n=0,total=0;
++    const RcSourceRange guest={RC_GUEST_COMPATIBILITY_BACKING,span.interval.address,span.interval.range.size};
++    lock_registry(r);
++    for (uint32_t i=1;i<=r->capacity.writers;i++) {
++        const Writer *w=&r->writers[i];
++        if (!w->state || (!writer_overlaps(w,span.interval.range) && !writer_overlaps(w,guest))) continue;
++        total++;
++        if (n==sizeof kept/sizeof kept[0]) continue;
++        kept[n++]=(typeof(kept[0])){{w->id,i},w->position,w->visibility_latest,w->interval.range,w->native_access_range,
++            w->native_access,w->native_access_mapping,w->state,w->kind,w->guard,buffer_access_matches(w,span.interval,span.native)};
++    }
++    unlock_registry(r);
++    rt_log("vk: bitmap lazy borrow read=%llu/%llu matching-registry-writers=%u shown=%u",
++        (unsigned long long)read.scene,(unsigned long long)read.ordinal,total,n);
++    for (unsigned i=0;i<n;i++) {
++        const typeof(kept[0]) *w=&kept[i];
++        const int valid=rc_registry_position_valid(w->position);
++        const char *order=!valid?"unpositioned":rc_registry_position_compare(w->position,read)<0?"earlier":"same-or-later";
++        rt_log("vk: bitmap lazy borrow read=%llu/%llu writer=%llu/%u output=%llu/%llu visible=%llu/%llu order=%s "
++            "state=%u kind=%u guard=%u range=%llu:%#llx+%#llx access=%llu/%llu:%#llx+%#llx "
++            "allocation=%llu incarnation=%llu offset=%#llx affine-match=%d",
++            (unsigned long long)read.scene,(unsigned long long)read.ordinal,(unsigned long long)w->ticket.id,w->ticket.index,
++            (unsigned long long)w->position.scene,(unsigned long long)w->position.ordinal,(unsigned long long)w->visible.scene,
++            (unsigned long long)w->visible.ordinal,order,w->state,w->kind,w->guard,(unsigned long long)w->range.backing,
++            (unsigned long long)w->range.offset,(unsigned long long)w->range.size,(unsigned long long)w->mapping,
++            (unsigned long long)w->access.backing,(unsigned long long)w->access.offset,(unsigned long long)w->access.size,
++            (unsigned long long)w->native.allocation,(unsigned long long)w->native.incarnation,(unsigned long long)w->native.offset,w->affine);
++    }
++}
++
+ RcRegistryResult rc_registry_buffer_access_check(RcRegistry *r, RcRegistryBufferSpan span, RcRegistryPosition read) {
+     if (!r || !buffer_native_span_valid(span) || !buffer_phase_read_valid(read)) return RC_REGISTRY_INVALID;
+     lock_registry(r);
+--- a/runtime/vk_memory.c
++++ b/runtime/vk_memory.c
+@@ -3127,6 +3127,84 @@
+ }
+ 
+ void vk_gpu_written(uint64_t addr, uint64_t size) { gpu_written(addr, size, 0, NULL); }
++
++
++typedef struct {
++    const char *gate;
++    uint64_t lo, hi, mirror, import, mirror_offset, fetching_bytes;
++    int64_t delta;
++    const void *provider;
++    unsigned stale, virtual_overlap, native_overlap, segments, fetch_tid, window_tid;
++} LazyBorrowTrace;
++int mem_lazy_range_unborrowed_trace(uint64_t,uint64_t,uint64_t,uint64_t,LazyBorrowTrace *);
++void rc_registry_lazy_borrow_writers(RcRegistry *,RcRegistryBufferSpan,RcRegistryPosition);
++enum { LAZY_WRITER_HISTORY=128,LAZY_WRITER_SHOW=8 };
++typedef struct {
++    const char *phase;
++    RcRegistryPosition position;
++    const PoolRec *pool;
++    uint64_t address,bytes,offset,mirror,import,publication,incarnation,wb_fence,done,armed;
++} LazyWriterTrace;
++static LazyWriterTrace lazy_writer_history[LAZY_WRITER_HISTORY];
++static PlatMutex lazy_writer_trace_lock=PLAT_MUTEX_INIT;
++static PlatOnce lazy_writer_trace_once=PLAT_ONCE_INIT;
++static uint64_t lazy_writer_seq,lazy_writer_trace_target,lazy_writer_trace_bytes;
++static void lazy_writer_trace_init(void *unused) {
++    (void)unused;
++    const char *e=getenv("NX2NAVI_LAZY_BORROW_TRACE_ADDRESS");
++    if (e) lazy_writer_trace_target=strtoull(e,NULL,0);
++    e=getenv("NX2NAVI_LAZY_BORROW_TRACE_BYTES");
++    if (e) lazy_writer_trace_bytes=strtoull(e,NULL,0);
++}
++static int lazy_writer_trace_matches(uint64_t address,uint64_t bytes) {
++    plat_once(&lazy_writer_trace_once,lazy_writer_trace_init,NULL);
++    return lazy_writer_trace_target && lazy_writer_trace_bytes && bytes &&
++        (address<=lazy_writer_trace_target?lazy_writer_trace_target-address<bytes:
++         address-lazy_writer_trace_target<lazy_writer_trace_bytes);
++}
++static int lazy_trace_overlap(uint64_t a,uint64_t an,uint64_t b,uint64_t bn) {
++    return an && bn && (a<b?b-a<an:a-b<bn);
++}
++static void lazy_writer_trace_note(const char *phase,const PoolRec *pool,uint64_t address,uint64_t bytes,
++                                   uint64_t offset,uint64_t armed,RcRegistryPosition position) {
++    const LazyWriterTrace event={phase,position,pool,address,bytes,offset,
++        (uint64_t)(uintptr_t)pool->mbuf,(uint64_t)(uintptr_t)pool->buf,pool->publication,
++        pool->mirror_incarnation,pool->wb_fence,vk_sync_fence_done(),armed};
++    plat_mutex_lock(&lazy_writer_trace_lock);
++    lazy_writer_history[lazy_writer_seq++%LAZY_WRITER_HISTORY]=event;
++    plat_mutex_unlock(&lazy_writer_trace_lock);
++}
++static void lazy_writer_trace_report(const PoolRec *pool,RcRegistryBufferSpan source,RcRegistryPosition read,
++                                     const LazyBorrowTrace *borrow) {
++    LazyWriterTrace events[LAZY_WRITER_SHOW];
++    unsigned n=0,total=0;
++    plat_mutex_lock(&lazy_writer_trace_lock);
++    const uint64_t have=lazy_writer_seq<LAZY_WRITER_HISTORY?lazy_writer_seq:LAZY_WRITER_HISTORY;
++    for (uint64_t i=0;i<have;i++) {
++        const LazyWriterTrace *event=&lazy_writer_history[(lazy_writer_seq-1-i)%LAZY_WRITER_HISTORY];
++        if (!lazy_trace_overlap(source.interval.address,source.interval.range.size,event->address,event->bytes) &&
++            !(borrow->provider==event->pool && borrow->mirror==event->mirror &&
++              lazy_trace_overlap(borrow->mirror_offset,borrow->hi-borrow->lo,event->offset,event->bytes))) continue;
++        ++total;
++        if (n<LAZY_WRITER_SHOW) events[n++]=*event;
++    }
++    plat_mutex_unlock(&lazy_writer_trace_lock);
++    rt_log("vk: bitmap lazy borrow read=%llu/%llu history=%u shown=%u",
++        (unsigned long long)read.scene,(unsigned long long)read.ordinal,total,n);
++    while(n) {
++        const LazyWriterTrace *e=&events[--n];
++        rt_log("vk: bitmap lazy borrow read=%llu/%llu phase=%s observed-position=%llu/%llu address=%#llx bytes=%#llx "
++            "native=%#llx/%#llx+%#llx pool=%p selected-pool=%u publication=%llu incarnation=%llu "
++            "pool-wb-fence=%llu complete-through=%llu arm-bytes=%#llx",
++            (unsigned long long)read.scene,(unsigned long long)read.ordinal,e->phase,
++            (unsigned long long)e->position.scene,(unsigned long long)e->position.ordinal,
++            (unsigned long long)e->address,(unsigned long long)e->bytes,(unsigned long long)e->mirror,
++            (unsigned long long)e->import,(unsigned long long)e->offset,(const void *)e->pool,e->pool==pool,
++            (unsigned long long)e->publication,(unsigned long long)e->incarnation,(unsigned long long)e->wb_fence,
++            (unsigned long long)e->done,(unsigned long long)e->armed);
++    }
++}
++
+ static int wb_lazy(void);
+ static int lazy_clean(uint64_t lo, uint64_t hi, void *ctx);
+ 
+@@ -3145,9 +3223,13 @@
+     if (!recorded->unpublished && pool_host_write_hold(recorded, addr, size)) {
+         if (!shadow_on) mem_probe(addr, size);
+         if (arm && recorded->mstate == MS_ON && recorded->mbuf == buffer && buffer && recorded->buf &&
+-            addr >= recorded->import_lo && addr < recorded->import_hi && size <= recorded->import_hi - addr)
+-            mem_lazy_arm(addr, size, (uint64_t)(uintptr_t)recorded->mbuf, (uint64_t)(uintptr_t)recorded->buf,
+-                         addr - recorded->import_lo, recorded);
++            addr >= recorded->import_lo && addr < recorded->import_hi && size <= recorded->import_hi - addr) {
++            const uint64_t offset=addr-recorded->import_lo;
++            const uint64_t armed=mem_lazy_arm(addr,size,(uint64_t)(uintptr_t)recorded->mbuf,
++                (uint64_t)(uintptr_t)recorded->buf,offset,recorded);
++            if (lazy_writer_trace_matches(addr,size))
++                lazy_writer_trace_note("completed-writeback-arm",recorded,addr,size,offset,armed,(RcRegistryPosition){0});
++        }
+         mem_read_release();
+     }
+     plat_mutex_unlock_shared(&pool_lock);
+@@ -5855,6 +5937,9 @@
+     return native_rmw_bitmap_failure(failure, gate, VK_ERROR_FEATURE_NOT_PRESENT, registry, source);
+ }
+ 
++
++static void lazy_borrow_pending_report(const PoolRec *,const SelectedMirrorWord *);
++
+ VkResult vk_mem_native_rmw_bitmap_prepare_report(VkMemSpanCapture *provider, const VkMemSpan *descriptor,
+     uint64_t descriptor_size, VkPipelineStageFlags2 writer_stage, RcRegistryPosition read,
+     RcVmaDependency *dependency, VkMemNativeRmwBitmap **out, VkMemNativeRmwBitmapFailure *failure) {
+@@ -5900,10 +5985,34 @@
+     if (!tail) tail = native_rmw_bitmap_word_refusal(descriptor->pool, &source, VK_NULL_HANDLE, failure);
+     if (tail)
+         return native_rmw_bitmap_source_failure(failure, tail, selected, &source, read, provider->address, descriptor_size);
+-    if (!mem_lazy_range_unborrowed(source.native.interval.address, descriptor_size,
+-                                   (uint64_t)(uintptr_t)source.mirror, source.native.native.offset))
++    LazyBorrowTrace borrow={0};
++    if (!mem_lazy_range_unborrowed_trace(source.native.interval.address,descriptor_size,
++                                        (uint64_t)(uintptr_t)source.mirror,source.native.native.offset,&borrow)) {
++        if (lazy_writer_trace_matches(source.native.interval.address,descriptor_size)) {
++            rt_log("vk: bitmap lazy borrow read=%llu/%llu cause=%s address=%#llx bytes=%#llx mapping=%llu backing=%llu "
++                "canonical=%#llx selected=%p/%p src-offset=%#llx dst-offset=%#llx allocation=%llu incarnation=%llu pool=%p "
++                "armed=%#llx-%#llx stale=%u source=%#llx dest=%#llx offset=%#llx delta=%lld owner=%p "
++                "same-owner=%u same-source=%u same-dest=%u guest-overlap=%u native-overlap=%u "
++                "segments=%u fetch-tid=%u window-tid=%u fetching-bytes=%#llx marker=not-entered",
++                (unsigned long long)read.scene,(unsigned long long)read.ordinal,borrow.gate,
++                (unsigned long long)source.native.interval.address,(unsigned long long)descriptor_size,
++                (unsigned long long)source.native.interval.mapping,(unsigned long long)source.native.interval.range.backing,
++                (unsigned long long)source.native.interval.range.offset,(void *)source.mirror,(void *)source.import,
++                (unsigned long long)source.native.native.offset,(unsigned long long)source.native.native.offset,
++                (unsigned long long)source.native.native.allocation,(unsigned long long)source.native.native.incarnation,
++                descriptor->pool,(unsigned long long)borrow.lo,(unsigned long long)borrow.hi,borrow.stale,
++                (unsigned long long)borrow.mirror,(unsigned long long)borrow.import,(unsigned long long)borrow.mirror_offset,
++                (long long)borrow.delta,borrow.provider,borrow.provider==descriptor->pool,
++                borrow.mirror==(uint64_t)(uintptr_t)source.mirror,borrow.import==(uint64_t)(uintptr_t)source.import,
++                borrow.virtual_overlap,borrow.native_overlap,borrow.segments,borrow.fetch_tid,borrow.window_tid,
++                (unsigned long long)borrow.fetching_bytes);
++            lazy_borrow_pending_report(descriptor->pool,&source);
++            lazy_writer_trace_report(descriptor->pool,source.native,read,&borrow);
++            rc_registry_lazy_borrow_writers(rc_registry_runtime(),source.native,read);
++        }
+         return native_rmw_bitmap_source_failure(failure, "bitmap-cpu-borrow", selected, &source,
+                                                 read, provider->address, descriptor_size);
++    }
+     VkCtx *c = vk_ctx();
+     if (!native_rmw_bitmap_pipeline_ready(c))
+         return native_rmw_bitmap_failure(failure, "bitmap-tail-pipeline", VK_ERROR_FEATURE_NOT_PRESENT, selected, &source);
+@@ -6439,6 +6548,60 @@
+ static int lz_nskip, lz_cskip;
+ static int lz_win;                  // replay: the part's window is open (lazy_part_check)
+ static uint64_t lz_skipped;         // replay: bytes left in the mirror since the last log line
++
++static int lazy_borrow_pending_match(const SelectedMirrorWord *source,const PoolRec *pool,uint64_t off,uint64_t size) {
++    return ((pool->mbuf==source->mirror || pool->buf==source->import) &&
++            lazy_trace_overlap(source->native.native.offset,source->descriptor_size,off,size)) ||
++        (off<=UINT64_MAX-pool->import_lo &&
++         lazy_trace_overlap(source->native.interval.address,source->descriptor_size,pool->import_lo+off,size));
++}
++static void lazy_borrow_pending_report(const PoolRec *pool,const SelectedMirrorWord *source) {
++    const unsigned long long scene=source->read.scene, read=source->read.ordinal;
++    if (!plat_mutex_trylock_shared(&pool_lock)) {
++        rt_log("vk: bitmap lazy borrow read=%llu/%llu pool-metadata=lock-busy",scene,read);
++        return;
++    }
++    rt_log("vk: bitmap lazy borrow read=%llu/%llu phase=selected-owner current-source=%u current-dest=%u "
++           "publication=%llu incarnation=%llu native-refs=%u mirror-refs=%u host-backing=%u coherent=%u "
++           "unpublished=%u pool-wb-fence=%llu complete-through=%llu snapshot-fence=%llu snapshot-copied=%d "
++           "snapshot-count=%d pending-copy=%d pending-lazy=%d lazy-window=%d",
++        scene,read,pool->mbuf==source->mirror,pool->buf==source->import,
++        (unsigned long long)pool->publication,(unsigned long long)pool->mirror_incarnation,pool->native_refs,
++        pool->mirror_input_refs,pool->host_backing!=NULL,pool->gpa_host_coherent,pool->unpublished,
++        (unsigned long long)pool->wb_fence,(unsigned long long)vk_sync_fence_done(),
++        (unsigned long long)snap_completion_fence,snl_copied,nsnl,nwbl,lz_nskip,lz_win);
++    unsigned matches=0,shown=0;
++    for (int i=0;i<nsnl;i++) {
++        const SnapRange *s=&snl[i];
++        if (!lazy_borrow_pending_match(source,s->r,s->off,s->size)) continue;
++        ++matches;
++        if (shown>=8) continue;
++        ++shown;
++        const SnapChunk *chunk=s->chunk>=0 && s->chunk<nchunks?&chunks[s->chunk]:NULL;
++        rt_log("vk: bitmap lazy borrow read=%llu/%llu pending=merge-snapshot pool=%p mirror=%p import=%p "
++            "offset=%#llx bytes=%#llx snapshot=%p snapshot-offset=%#llx copy-recorded=%u host=%u pool-mirror-refs=%u",
++            scene,read,(void *)s->r,(void *)s->r->mbuf,(void *)s->r->buf,(unsigned long long)s->off,
++            (unsigned long long)s->size,chunk?(void *)chunk->buf:NULL,(unsigned long long)s->soff,
++            i<snl_copied,chunk && chunk->host,s->r->mirror_input_refs);
++    }
++    for (int i=0;i<nwbl+lz_nskip;i++) {
++        const int lazy=i>=nwbl;
++        const LzSkip *skip=lazy?&lz_skip[i-nwbl]:NULL;
++        const PoolRec *owner=lazy?skip->sp.pool:wbl[i].r;
++        const uint64_t off=lazy?skip->sp.offset:wbl[i].off, bytes=lazy?skip->size:wbl[i].size;
++        if (!lazy_borrow_pending_match(source,owner,off,bytes)) continue;
++        ++matches;
++        if (shown>=8) continue;
++        ++shown;
++        rt_log("vk: bitmap lazy borrow read=%llu/%llu pending=%s pool=%p mirror=%p import=%p offset=%#llx bytes=%#llx "
++            "selected-mirror=%u selected-import=%u",
++            scene,read,lazy?"lazy-skip":"plain-copy",(const void *)owner,
++            lazy?(void *)skip->sp.buffer:(void *)owner->mbuf,(void *)owner->buf,(unsigned long long)off,
++            (unsigned long long)bytes,owner->mbuf==source->mirror,owner->buf==source->import);
++    }
++    plat_mutex_unlock_shared(&pool_lock);
++    rt_log("vk: bitmap lazy borrow read=%llu/%llu pending-matches=%u shown=%u",scene,read,matches,shown);
++}
+ 
+ static void mbarrier(VkCommandBuffer cb, VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds,
+                      VkAccessFlags2 da);
+@@ -6596,6 +6759,8 @@
+             LzSkip k = {*sp, hi - lo, shader};
+             k.sp.offset = sp->offset + (lo - g0);
+             lz_skip[lz_nskip++] = k;
++            if (lazy_writer_trace_matches(lo,hi-lo))
++                lazy_writer_trace_note("later-writeback-skip",r,lo,hi-lo,k.sp.offset,hi-lo,vk_exec_resource_position());
+             lz_skipped += hi - lo;
+         }
+         run = hi;

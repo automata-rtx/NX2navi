@@ -1,0 +1,13 @@
+diff --git a/runtime/vk_exec_draw.c b/runtime/vk_exec_draw.c
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -8256,6 +8256,9 @@
+ }
+ 
+ void vk_exec_record_native_input_provider(VkExec *ex, VkMemSpanCapture **hold) {
++    if (!ex->cb || !ex->fence || vk_exec_recording_fence() != ex->fence)
++        rt_fatal("vk: native buffer use requires its active recording scene");
++    if (!ex->dc) ex->dc = dc;
+     CbRes *resources = cb_res(ex);
+     VkMemInputProvider provider = vk_mem_span_take_input_provider(hold);
+     if (!provider.pool) rt_fatal("vk: recorded graphics binding had no owned native provider");

@@ -1,0 +1,52 @@
+--- runtime\vk_exec.h
++++ build\history-flat3d-provider\runtime\vk_exec.h
+@@ -210,8 +210,6 @@
+ VkResult vk_exec_draw_fixed_prepare(RcAdmissionVector *peak);
+ int vk_sync_prepare_draw(void);
+ void vk_exec_draw_fixed_shutdown(void); // After replay, upload and completion drain, before VMA teardown.
+-void vk_exec_draw_mfb_stop(void);       // Close intake and join CPU conversion before replay teardown.
+-void vk_exec_draw_mfb_shutdown(void);   // After healthy pipeline cache teardown, release transformed shaders.
+ // Release reusable mapped draw scratch after replay and completion drain, before VMA teardown.
+ void vk_exec_draw_scratch_shutdown(void);
+ 
+@@ -276,9 +274,6 @@
+ } VkExecGraphicsPassShape;
+ 
+ VkExecGraphicsPassResult vk_exec_graphics_pass_capture(VkExec *ex, int allow_ordered, VkExecGraphicsPass **out);
+-// The transformed mesh operation closes any active pass before its compute phases. Capture its future
+-// pass without running hooks or recording. Activate only after the caller has closed the prior pass.
+-VkExecGraphicsPassResult vk_exec_graphics_pass_capture_reopen(VkExec *ex, int allow_ordered, VkExecGraphicsPass **out);
+ const VkExecGraphicsPassShape *vk_exec_graphics_pass_shape(const VkExecGraphicsPass *pass);
+ int vk_exec_graphics_pass_current(const VkExec *ex, const VkExecGraphicsPass *pass);
+ int vk_exec_graphics_pass_activate(VkExec *ex, VkExecGraphicsPass *pass);
+@@ -294,7 +289,6 @@
+     VK_EXEC_GRAPHICS_NEEDS_ORDERED,
+     VK_EXEC_GRAPHICS_STOPPED,
+     VK_EXEC_GRAPHICS_UNAVAILABLE,
+-    VK_EXEC_GRAPHICS_INVALIDATED,
+ } VkExecGraphicsResult;
+ 
+ // Workers receive a Ready manifest. An initial group-front probe never grows or records; the submitting
+@@ -304,20 +298,18 @@
+                                                    struct VkExecGpaSampleScope **sample_pending, VkExecGraphicsDraw **draw);
+ int vk_exec_graphics_draw_current(const VkExec *ex, uint32_t opcode, const void *payload,
+                                   const VkExecGraphicsDraw *draw);
+-int vk_exec_graphics_draw_replan(VkExec *ex, uint32_t opcode, const void *payload, VkExecGraphicsDraw *draw);
+ VkExecGraphicsDraw *vk_exec_graphics_draw_enter(VkExecGraphicsDraw *draw);
+ void vk_exec_graphics_draw_cancel(VkExecGraphicsDraw **draw);
+ void vk_exec_graphics_draw_release_gpa_inputs(VkExecGraphicsDraw *draw);
+ VkSyncProgressResult vk_exec_graphics_progress_prepare(VkExec *ex, int (*prepare)(void *), void *context);
+-// Recorder only, outside pool/provider locks, before emitting the blocked draw. A nonzero scene names
+-// the older pool occupant. Zero requests proof of this scene's actual prefix use of the occupied sets.
+-VkSyncProgressResult vk_exec_graphics_pool_progress(VkExec *ex, uint64_t prior_scene);
+ void vk_exec_required_graphics_unavailable(VkExec *ex, uint32_t opcode, const char *reason);
+ typedef enum {
+     VK_EXEC_RESTORE_READY, VK_EXEC_RESTORE_STOPPED, VK_EXEC_RESTORE_STALE, VK_EXEC_RESTORE_FAILED
+ } VkExecRestoreResult;
+ VkExecRestoreResult vk_exec_prepare_texture_restore(VkExec *, VkTextureRestore *,
+     int (*current)(void *), void *context, const VkTexImage **image, VkResult *failure);
++VkSyncProgressResult vk_exec_texture_capacity(VkExec *, const RcVmaDependency *, VkResult,
++    int (*spare_ready)(void *), void *context, uint64_t *observed_prior);
+ void vk_exec_required_graphics_unavailable(VkExec *ex, uint32_t opcode, const char *reason);
+ VkResult vk_exec_draw_graphics_scratch_prepare(VkExec *ex, const VkPipeState *state, const VkPipeInfo *info,
+                                                 uint32_t opcode, const void *payload, int allow_growth,

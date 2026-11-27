@@ -1,0 +1,116 @@
+--- a/tests/resource_source_continuity_check.py
++++ b/tests/resource_source_continuity_check.py
+@@ -32,15 +32,22 @@
+               and any(isinstance(t, ast.Name) and t.id == "prefix" for t in n.targets))
+ SOURCE_FUNCTIONS = next(ast.literal_eval(n.value) for n in bridge.body if isinstance(n, ast.Assign)
+                         and any(isinstance(t, ast.Name) and t.id == "source_functions" for t in n.targets))
++SOURCE_FUNCTIONS += ("source_observe_prior", "source_observe", "source_commit")
++# The shared source bridge also has unrelated GPA-wait mocks at the end.
++PREFIX = PREFIX[:PREFIX.index("typedef struct { unsigned requests;")]
+ PREFIX = PREFIX.replace("    int released;", "    int released,uploaded,last_ch; void *material;")
+-PREFIX = PREFIX.replace("static int race, passed_prior, mapped = 1;", "static int race, passed_prior, mapped = 1, dirty_memory;")
+-PREFIX = PREFIX.replace("return prior ? TEX_SOURCE_CLEAN : TEX_SOURCE_UNKNOWN;",
+-                        "return prior ? (dirty_memory ? TEX_SOURCE_DIRTY : TEX_SOURCE_CLEAN) : TEX_SOURCE_UNKNOWN;")
++footprint_end = SOURCE.index("} TextureSampleFootprint;") + len("} TextureSampleFootprint;")
++PREFIX += SOURCE[SOURCE.rindex("typedef struct {", 0, footprint_end):footprint_end] + "\n"
++refusal_at = SOURCE.index("    SOURCE_REFUSAL_NONE,")
++PREFIX += SOURCE[SOURCE.rindex("enum {", 0, refusal_at):SOURCE.index("};", refusal_at) + 2] + "\n"
++PREFIX += "static void texture_registration_source_clear(Tex *e){(void)e;}\n"
++
+ 
+ SUPPORT = r'''
+ #include "resource_core_budget.h"
+ static unsigned n_checks,snapshot_attempts,uploads,advisories;
+-static int tex_deferred;
++static int tex_deferred, pool_ctx;
++enum { MATERIAL_PREPARE_REQUIRED, MATERIAL_PREPARE_OPTIONAL };
+ static struct {unsigned snapshot_refused;} material_stats;
+ static int content_image_eligible(const Tex *e){return !e->source_blocked;}
+ static int content_recovery_due(Tex *e){(void)e;return 0;}
+@@ -59,11 +66,14 @@
+  (void)ticket;snapshot_attempts++;return RC_ADMISSION_REFUSED;
+ }
+ static int content_early_prepare(Tex *e){
++ const int policy = MATERIAL_PREPARE_REQUIRED;
+  TextureSourceObservation obs;
+  /* Actual observation and denied-admission branch. No capture was admitted or bytes copied. */
+  /* refusal branch */
+  assert(0);return 0;
+ }
++static void content_source_discard(Tex *e){(void)e;assert(0);}
++/* production upload source preparation */
+ static void upload(Tex *e,const void*dirty,int tracked,const TextureSourceObservation*observed){
+  (void)dirty;(void)tracked;
+  /* actual upload observation */
+@@ -139,7 +149,7 @@
+  assert(rc_registry_visibility_apply(registry,&visible,range)==RC_REGISTRY_OK);
+  assert(make_fresh_source(e)&&uploads==N+2);
+  // Ordinary CPU writes seen by memory tracking still invalidate without a registry notification.
+- dirty_memory=1;read_position=(RcRegistryPosition){61,6};assert(make_fresh_source(e)&&uploads==N+3);dirty_memory=0;
++ host_dirty=1;read_position=(RcRegistryPosition){61,6};assert(make_fresh_source(e)&&uploads==N+3);host_dirty=0;
+  assert(make_fresh_source(e)&&uploads==N+3);
+  // Mapping/address reincarnation obtains a different record even at the same virtual range.
+  before=e->source_access._content;source_registration_release(e);e->t.serial++;
+@@ -156,6 +166,20 @@
+  free(entries);rc_registry_destroy(registry);assert(!tex_deferred);
+ }
+ '''
++
++
++def upload_support(refusal):
++    upload = function(SOURCE, "upload")
++    upload = upload[upload.index("    TextureSourceObservation observation = {0};"):upload.index("    uint8_t material_digest[32];")]
++    prepare = function(SOURCE, "source_upload_retain_current") + "\n" + function(SOURCE, "source_upload_prepare")
++    return SUPPORT.replace(" /* refusal branch */", refusal).replace(" /* actual upload observation */", upload).replace(
++        "/* production upload source preparation */", prepare)
++
++
++def compiler_sources(path, cc):
++    return ["-Wno-missing-field-initializers", "-I" + str(ROOT / "runtime"),
++        "-I" + str(cc.parent.parent / "include/vma"), str(path), str(ROOT / "runtime/tex_deswizzle.c"),
++        str(ROOT / "runtime/nvn_tex.c")]
+ 
+ 
+ def main():
+@@ -174,9 +198,7 @@
+     refusal = refusal[:refusal.index("    uint8_t *copy = malloc((size_t)size);")]
+     # No allocation succeeds in this fixture, so the pre-copy authority local is deliberately not consumed.
+     refusal += "    (void)captured_authority;\n"
+-    upload = function(SOURCE, "upload")
+-    upload = upload[upload.index("    TextureSourceObservation observation = {0};"):upload.index("    uint8_t material_digest[32];")]
+-    support = SUPPORT.replace(" /* refusal branch */", refusal).replace(" /* actual upload observation */", upload)
++    support = upload_support(refusal)
+     funcs = "\n".join(function(SOURCE, n) for n in SOURCE_FUNCTIONS)
+     code = prefix + funcs + support + function(SOURCE, "make_fresh_source") + TESTS
+     cc = Path(os.environ.get("CC", "C:/Users/Andrew/AppData/Local/Programs/2NX2Navi/toolchain/msys64/ucrt64/bin/clang.exe"))
+@@ -190,7 +212,7 @@
+         path.write_text(code)
+         exe = path.with_suffix(".exe")
+         subprocess.run([str(cc), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
+-                        "-fsanitize-trap=all", "-I" + str(ROOT / "runtime"), str(path), "-o", str(exe)], env=env, check=True)
++                        "-fsanitize-trap=all", *compiler_sources(path, cc), "-o", str(exe)], env=env, check=True)
+         subprocess.run([str(exe)], env=env, check=True)
+ 
+ 
+--- a/tests/resource_source_completion_check.py
++++ b/tests/resource_source_completion_check.py
+@@ -71,9 +71,7 @@
+     args = parser.parse_args()
+     refusal = base.CONTENT[base.CONTENT.index("    TextureSourceStamp empty = {0};"):]
+     refusal = refusal[:refusal.index("    uint8_t *copy = malloc((size_t)size);")] + "    (void)captured_authority;\n"
+-    upload = base.function(base.SOURCE, "upload")
+-    upload = upload[upload.index("    TextureSourceObservation observation = {0};"):upload.index("    uint8_t material_digest[32];")]
+-    support = base.SUPPORT.replace(" /* refusal branch */", refusal).replace(" /* actual upload observation */", upload)
++    support = base.upload_support(refusal)
+     support = support.replace("uploads++;e->uploaded=1;source_commit", "uploads++;e->uploaded=1;copied(e);source_commit")
+     support = support.replace(" assert(texture_source_stamp_valid(&e->source_stamp));", "")
+     funcs = "\n".join(base.function(base.SOURCE, n) for n in base.SOURCE_FUNCTIONS)
+@@ -85,7 +83,7 @@
+         path = Path(tmp) / "check.c"; path.write_text(code); exe = path.with_suffix(".exe")
+         flags = ["-DEXPECT_CUTOFF_LOSS"] if args.expect_cutoff_loss else []
+         subprocess.run([str(cc), "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
+-            "-fsanitize-trap=all", *flags, "-I" + str(ROOT / "runtime"), str(path), "-o", str(exe)], env=env, check=True)
++            "-fsanitize-trap=all", *flags, *base.compiler_sources(path, cc), "-o", str(exe)], env=env, check=True)
+         subprocess.run([str(exe)], env=env, check=True)
+ 
+ if __name__ == "__main__":

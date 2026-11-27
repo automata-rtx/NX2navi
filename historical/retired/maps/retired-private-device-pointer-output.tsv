@@ -1,0 +1,5 @@
+private-device-pointer-output/live/fixtures.patch	files/91/911860f3fd1564d205d71b28193a9cd84367eb64bf964818e74452d4d3d94d53.patch
+private-device-pointer-output/stage.py	files/8f/8fe9b6db4d144bed97438c03b71b1e80cabd65b56692745e58dfb4f544e41c02.py
+private-device-pointer-output/syntax.py	files/a8/a88393fab967b8e78b3ea5860aea410c13a69114dc79e4f1f827f009dc793ee0.py
+private-device-pointer-output/tests/ordered_dispatch_preparation_check.py	files/04/04968dbd21e179cec896d3549ddaef517f932ecc4f095101e91f84f52addcc88.py
+private-device-pointer-output/tests/resource_effect_storage_check.py	files/41/418f27f5aa9d42da47e887698940f71e56acecab1a43796bd95783e2b9154e6e.py

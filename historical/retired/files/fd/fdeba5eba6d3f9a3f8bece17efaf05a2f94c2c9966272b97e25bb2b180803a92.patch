@@ -1,0 +1,196 @@
+--- a/tests/ordered_update_preparation_check.py
++++ b/tests/ordered_update_preparation_check.py
+@@ -14,6 +14,7 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include "resource_core_budget.h"
++#include "resource_core_registry.h"
+ typedef struct {int selected;} RcVmaDependency;
+ typedef uint64_t VkCommandBuffer;
+ typedef struct {VkCommandBuffer cb;uint64_t fence;int recorded,in_pass,dirty,rt_resolved;} VkExec;
+@@ -22,6 +23,7 @@
+ typedef struct {int32_t prim,first,count,base_instance,instances;} p_draw;
+ typedef struct {VkExec *ex;uint64_t bytes;} VkDrawScratchWaitContext;
+ typedef struct {int retained;} VkDrawScratchUpdate;
++typedef struct { void *hold; uint64_t span; } VkExecUpdateDestination;
+ typedef enum {VK_SYNC_PROGRESS_UNAVAILABLE,VK_SYNC_PROGRESS_COMPLETE,VK_SYNC_PROGRESS_STOPPED,
+     VK_SYNC_PROGRESS_STOPPED_AFTER_CUT} VkSyncProgressResult;
+ typedef enum {VK_SUCCESS,VK_NOT_READY,VK_ERROR_TOO_LARGE} VkResult;
+@@ -30,21 +32,36 @@
+ static const void *nvn_op_payload(const op_hdr *h){return h+1;}
+ static int part_start,split_draws,split_at,split_n;
+ static uint64_t part_t0,done,older;
++static int remap_after_wait;
+ static int calls,prior_waits,cuts,empty_markers,services,cancels,passes,new_buffers,lost,stop,prefix,refused_attempts;
+ static VkSyncProgressResult cut_result,service_result;
+ static VkResult first_result;
+ static uint64_t cut_tail;
+ static VkDrawScratchUpdate scratch;
+-static int stop_after_grant,failed;
++static int stop_after_grant,failed,captures,drops,remapped,refusals;
+ static jmp_buf crash;
+ static uint64_t kern_now_ns(void){return 123;}
+ static void vk_exec_draw_new_cb(void){new_buffers++;}
+ static int vk_sync_stopping(void){return stop;}
+ static int vk_device_is_lost(void){return lost;}
+ static void rt_fatal(const char *fmt,...){assert(fmt);failed++;longjmp(crash,1);}
+-static VkResult vk_exec_draw_update_prepare(VkExec *ex,const p_update_ub *u,VkDrawScratchUpdate **g,RcVmaDependency *dep){
++static RcRegistryResult vk_exec_draw_update_select(const p_update_ub *u,VkExecUpdateDestination *d){
++    assert(u->dst==0x2000&&!d->hold); captures++;d->hold=&scratch;d->span=37;return RC_REGISTRY_OK;
++}
++static void vk_exec_draw_update_drop(VkExecUpdateDestination *d){if(d->hold)drops++;*d=(VkExecUpdateDestination){0};}
++static int vk_mem_span_capture_current(const void *hold,const uint64_t *span){
++    assert(hold==&scratch&&*span==37);return !remapped;
++}
++static void vk_exec_required_graphics_unavailable(VkExec *ex,uint32_t op,const char *reason){
++    assert(ex->fence==7&&op==OP_UPDATE_UB&&reason);refusals++;
++}
++static VkResult vk_exec_draw_update_prepare(VkExec *ex,const p_update_ub *u,VkExecUpdateDestination *d,
++                                            VkDrawScratchUpdate **g,RcVmaDependency *dep){
+     assert(ex->fence==7&&u->dst==0x2000&&u->size==1&&u->data[0]==99&&!*g);
++    assert(d->hold==&scratch&&d->span==37);
+     if(++calls<=refused_attempts&&first_result!=VK_SUCCESS){dep->selected=1;return first_result;}
++    if(remapped)return VK_ERROR_TOO_LARGE;
++    *d=(VkExecUpdateDestination){0};
+     *g=&scratch;scratch.retained=1;if(stop_after_grant)stop=1;return VK_SUCCESS;
+ }
+ static void vk_exec_draw_update_cancel(VkExec *ex,VkDrawScratchUpdate *r){
+@@ -61,7 +78,7 @@
+           const RcBudgetReadiness *ready){assert(ex->fence==7&&bytes==1&&dep->selected&&ready);return prefix;}
+ static int vk_exec_draw_scratch_spare_ready(void *p){const VkDrawScratchWaitContext *c=p;assert(c->ex->fence==7&&c->bytes==1);return 0;}
+ static uint64_t vk_sync_fence_done(void){return done;}
+-static VkSyncProgressResult vk_sync_progress_wait_prior(uint64_t f){assert(f==older&&f>done);done=f;prior_waits++;return VK_SYNC_PROGRESS_COMPLETE;}
++static VkSyncProgressResult vk_sync_progress_wait_prior(uint64_t f){assert(f==older&&f>done);done=f;prior_waits++;remapped=remap_after_wait;return VK_SYNC_PROGRESS_COMPLETE;}
+ static void vk_exec_pass_end(VkExec *ex){assert(ex->in_pass);ex->in_pass=0;passes++;}
+ static VkSyncProgressResult vk_sync_progress_split(VkExec *ex,VkCommandBuffer *tail,int empty_tail){
+     assert(ex->cb==44&&!*tail);
+@@ -77,6 +94,7 @@
+ MAIN = r'''
+ static VkExec reset(void){
+     calls=prior_waits=cuts=empty_markers=services=cancels=passes=new_buffers=lost=stop=prefix=stop_after_grant=failed=0;
++    captures=drops=refusals=remapped=remap_after_wait=0;
+     refused_attempts=1;
+     older=done=cut_tail=part_t0=0;part_start=0;split_draws=9;split_at=10;split_n=32;scratch.retained=0;
+     first_result=VK_NOT_READY;cut_result=service_result=VK_SYNC_PROGRESS_UNAVAILABLE;
+@@ -92,6 +110,11 @@
+     VkDrawScratchUpdate *grant=NULL;VkExec ex=reset();older=5;
+     assert(prepare_update(&ex,&grant)&&grant==&scratch&&calls==2&&prior_waits==1&&!cuts&&!services);
+ 
++    assert(captures==1&&!drops);
++
++    grant=NULL;ex=reset();older=5;remap_after_wait=1;
++    assert(!prepare_update(&ex,&grant)&&!grant&&captures==1&&calls==2&&prior_waits==1&&drops==1&&refusals==1);
++
+     // Required progress also works when a single descriptor set prevents every ordinary asynchronous split.
+     grant=NULL;ex=reset();prefix=1;cut_tail=55;cut_result=VK_SYNC_PROGRESS_COMPLETE;
+     assert(prepare_update(&ex,&grant)&&grant==&scratch&&calls==2&&cuts==1&&!prior_waits&&!services);
+@@ -100,7 +123,7 @@
+ 
+     grant=NULL;ex=reset();prefix=1;cut_tail=55;cut_result=VK_SYNC_PROGRESS_STOPPED_AFTER_CUT;
+     assert(!prepare_update(&ex,&grant)&&!grant&&calls==1&&cuts==1&&!services);
+-    assert(ex.cb==55&&part_start==ex.recorded&&new_buffers==1); // Abandon the actual tail, even after a stop.
++    assert(ex.cb==55&&part_start==ex.recorded&&new_buffers==1&&captures==1&&drops==1); // Abandon the actual tail, even after a stop.
+ 
+     grant=NULL;ex=reset();prefix=1;service_result=VK_SYNC_PROGRESS_COMPLETE;
+     assert(prepare_update(&ex,&grant)&&calls==2&&cuts==1&&services==1);
+@@ -122,7 +145,7 @@
+ 
+     grant=NULL;ex=reset();first_result=VK_ERROR_TOO_LARGE;
+     if(!setjmp(crash)){prepare_update(&ex,&grant);assert(0);}
+-    assert(failed==1&&calls==1&&!services&&!cuts&&!prior_waits);
++    assert(failed==1&&calls==1&&captures==1&&drops==1&&!services&&!cuts&&!prior_waits);
+     puts("ordered uniform update: actual progress, exact operation, tail adoption and grant cancellation passed");
+ }
+ '''
+--- a/tests/mapped_draw_scratch_check.py
++++ b/tests/mapped_draw_scratch_check.py
+@@ -317,7 +317,8 @@
+ enum { W_UB, DEST_OFFSET = 1024 };
+ static const uint64_t destination = 0x10000;
+ static const VkBuffer destination_buffer = (VkBuffer)(uintptr_t)0x10000;
+-static int unbacked;
++static int unbacked, exact_destination, remapped_destination;
++static unsigned input_frees, native_resolves, refused_updates;
+ static unsigned warnings;
+ static const p_update_ub *emitting;
+ static VkExec *emitting_scene;
+@@ -344,7 +345,38 @@
+     return 1;
+ }
+ int vk_mem_resolve(uint64_t address, uint64_t bytes, VkMemSpan *out) {
++    native_resolves++;
+     return vk_mem_lookup(address, bytes, out);
++}
++struct VkMemSpanCapture { VkMemSpan span; };
++RcRegistryResult vk_mem_span_native_input(uint64_t address,uint64_t bytes,int clamp,VkMemSpan *span,VkMemSpanCapture **hold){
++    assert(!clamp&&!*hold);
++    if (!exact_destination || !vk_mem_lookup(address,bytes,span)) return RC_REGISTRY_UNSUPPORTED;
++    *hold=malloc(sizeof **hold);assert(*hold);**hold=(VkMemSpanCapture){*span};return RC_REGISTRY_OK;
++}
++void vk_mem_span_capture_release(VkMemSpanCapture **hold){if(*hold){free(*hold);*hold=NULL;input_frees++;}}
++int vk_mem_span_capture_current(const VkMemSpanCapture *hold,const VkMemSpan *span){
++    assert(hold&&span&&span->buffer==hold->span.buffer);return !remapped_destination;
++}
++int vk_mem_span_record_input(VkMemSpanCapture *hold,const VkMemSpan *span){
++    return vk_mem_span_capture_current(hold,span);
++}
++uint32_t vk_mem_span_input_intervals(const VkMemSpanCapture *hold,uint64_t address,uint64_t size,RcInterval **out){
++    assert(hold&&size==hold->span.avail&&!*out);*out=malloc(sizeof **out);assert(*out);
++    **out=(RcInterval){address,83,{99,hold->span.offset,size}};return 1;
++}
++int vk_mem_span_input_cpu_visible(const VkMemSpanCapture *hold){assert(hold);return 1;}
++void vk_exec_record_native_input_provider(VkExec *ex,VkMemSpanCapture **hold){
++    assert(ex&&*hold);vk_mem_span_capture_release(hold);
++}
++int resource_effects_buffer_prepare_intervals(const RcInterval *ranges,uint32_t count,int visible){
++    assert(ranges&&count==1&&ranges[0].mapping==83&&visible);return 1;
++}
++int resource_effects_buffer_prepare(uint64_t address,uint64_t size,int visible){
++    assert(address==destination&&size&&visible);return 1;
++}
++void vk_exec_required_graphics_unavailable(VkExec *ex,uint32_t opcode,const char *reason){
++    assert(ex&&opcode==OP_UPDATE_UB&&reason);refused_updates++;
+ }
+ void vk_exec_barrier(VkExec *ex) { assert(ex == emitting_scene); ex->in_pass = 0; event('B'); }
+ void vk_mem_pick(VkMemSpan *span) { assert(span->buffer == destination_buffer); event('P'); }
+@@ -352,6 +384,11 @@
+     assert(ex == emitting_scene && address == emitting->dst && bytes == emitting->size);
+     assert(span->buffer == destination_buffer && span->offset == DEST_OFFSET);
+     event('D');
++}
++static void note_buffer_written(VkExec *ex,uint64_t address,uint64_t size,const VkMemSpan *span,
++                                int visible,const RcInterval *captured,uint32_t count){
++    assert(visible&&count==1&&captured[0].mapping==83&&captured[0].address==address&&captured[0].range.size==size);
++    note_written(ex,address,size,span);
+ }
+ VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(VkCommandBuffer command, VkBuffer source, VkBuffer target,
+                                            uint32_t count, const VkBufferCopy *copies) {
+@@ -494,6 +531,16 @@
+     return op;
+ }
+ 
++static VkResult prepare_update_once(VkExec *ex,const p_update_ub *op,VkDrawScratchUpdate **grant,RcVmaDependency *dep){
++    VkExecUpdateDestination output={0};
++    RcRegistryResult selected=vk_exec_draw_update_select(op,&output);
++    assert(selected==RC_REGISTRY_OK);
++    VkResult result=vk_exec_draw_update_prepare(ex,op,&output,grant,dep);
++    vk_exec_draw_update_drop(&output);
++    return result;
++}
++#define vk_exec_draw_update_prepare prepare_update_once
++
+ static void expect_update_rejected(VkExec *ex, const p_update_ub *op, VkDrawScratchUpdate *grant) {
+     assert(!emitted_count);
+     expect_fatal = 1;
+@@ -513,8 +560,10 @@
+     copy_source = VK_NULL_HANDLE;
+     int before = ex->recorded;
+     ex->resource_op = ++ex->resource_next;
++    const char *expected=exact_destination ? "BDCMWSNU" : "BPDCMWSNU";
++    if (exact_destination) grant->declared=1;
+     vk_exec_draw_update_commit(ex, op, grant);
+-    assert(emitted_count == sizeof "BPDCMWSNU" - 1 && !memcmp(emitted, "BPDCMWSNU", emitted_count));
++    assert(emitted_count == strlen(expected) && !memcmp(emitted, expected, emitted_count));
+     assert(ex->recorded == before + 1 && copy_source && !grant->owner);
+     emitted_count = 0;
+     emitting = NULL;

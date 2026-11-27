@@ -1,0 +1,8 @@
+resource-core-hybrid-bound-input-custody/check.c	files/dc/dcb66cbf0c4439dcc1a014314761721921bb5b360825bd240beea9b6a319d4e3.c
+resource-core-hybrid-bound-input-custody/check.ps1	files/12/12dfa68486fe669a9a93cced628c2486d7a41c85d21e160e0be689e3bab0d740.ps1
+resource-core-hybrid-bound-input-custody/lane/runtime/vk_exec_draw.c	files/10/1011903fc35e421544693cb70655ef81938883792360ed1f2646cb8fda6e442c.c
+resource-core-hybrid-bound-input-custody/lane/runtime/vk_regular_device_buffer.h	files/a1/a16871e4e81e4ef4415b2aa84a090c19ac2981dea0e6c09ed8b52f49e2847349.h
+resource-core-hybrid-bound-input-custody/lane/runtime/vk_regular_device_draw.inc	files/e1/e1acc28613dca17f46257b58178ac5b38f242330fb197f7505b678420c10ceb6.inc
+resource-core-hybrid-bound-input-custody/lane/runtime/vk_regular_device_memory.inc	files/5d/5d227a97b3df8776d83d6439ec053cd72eb3f0128405fc96571cadd77041cb87.inc
+resource-core-hybrid-bound-input-custody/lane/runtime/vk_resolved_buffer_draw.inc	files/bf/bfa1139b62b7c27e9662c7087dd725716e583e69ea3fe10b1de2f2243ad9c73f.inc
+resource-core-hybrid-bound-input-custody/under-test.inc	files/e0/e0d24b73feeb43fd09025d4c2ed9e051a50ce301235e93da89a3000a6a1bb5e3.inc

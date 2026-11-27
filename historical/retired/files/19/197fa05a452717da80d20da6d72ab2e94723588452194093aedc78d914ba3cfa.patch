@@ -1,0 +1,342 @@
+--- a/runtime/resource_core_registry.h
++++ b/runtime/resource_core_registry.h
+@@ -344,6 +344,12 @@
+ RcRegistryResult rc_registry_gpu_capture_read_evidence(RcRegistry *, RcRegistryGpuCapture, const RcSourceRange *,
+                                                        uint32_t count, RcRegistryPosition, RcRegistryGpuReadEvidence *);
+ RcRegistryResult rc_registry_gpu_capture_end(RcRegistry *, RcRegistryGpuCapture *);
++// One actual recorder owns this interval of the same bounded visibility history. A known immutable inline
++// output can serve a later ordered read only if no intervening producer changed that backing coverage.
++RcRegistryResult rc_registry_produced_scene_begin(RcRegistry *, uint64_t scene);
++RcRegistryResult rc_registry_produced_scene_end(RcRegistry *, uint64_t scene);
++RcRegistryResult rc_registry_read_produced_at(RcRegistry *, const RcInterval *, uint32_t count,
++                                              RcRegistryPosition output, RcRegistryPosition read);
+ int rc_registry_read_observation_current(RcRegistry *, const RcRegistryReadObservation *);
+ // Advance unchanged permission only within its captured sealed prefix and before its original next writer.
+ // Later declarations and cancellation cannot extend that prefix; extending it needs a new overlap query.
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -39,7 +39,7 @@
+ typedef struct {
+     Interval interval;
+     uint64_t id, submission, producer_order, foreign_order;
+-    RcRegistryPosition position, visibility_position;
++    RcRegistryPosition position, visibility_position, visibility_latest;
+     uint32_t free_next, guard_prev, guard_next;
+     uint8_t state, kind, unordered, kinds;
+     uint64_t image;
+@@ -60,7 +60,7 @@
+     uint32_t count, next, prev;
+     uint8_t active, history_lost;
+ } GpuCapture;
+-typedef struct { RcSourceRange range; RcRegistryPosition producer; } GpuVisibility;
++typedef struct { RcSourceRange range; RcRegistryPosition producer, latest; } GpuVisibility;
+ typedef struct { uint64_t id, horizon; uint32_t free_next; } Scope;
+ typedef struct { uint64_t id; RcRegistryHandle record; uint32_t free_next; uint8_t source; } Capture;
+ typedef struct { void *items; size_t stride; uint32_t root; } Tree;
+@@ -82,6 +82,9 @@
+     GpuCapture *gpu_captures;
+     GpuVisibility *gpu_visibility;
+     uint64_t gpu_visible_sequence, gpu_capture_release_epoch;
++    uint64_t produced_scene, produced_begin;
++    RcRegistryPosition produced_lost;
++    int produced_lost_unknown;
+     uint32_t active_gpu_captures;
+     uint32_t *keys, *scratch;
+     uint32_t key_capacity, free_record, free_writer, free_scope, free_capture, retired_head, retired_scan;
+@@ -1404,33 +1407,55 @@
+ 
+ // Keep only visibility transitions relevant to an outstanding copy. The live writer tree remains the
+ // authority for pending and foreign bytes, and finished history never consumes recording capacity.
+-static void gpu_visibility_note(RcRegistry *r, RcSourceRange range, RcRegistryPosition producer) {
+-    if (!r->active_gpu_captures || range.backing == RC_GUEST_COMPATIBILITY_BACKING) return;
++static void gpu_visibility_note(RcRegistry *r, RcSourceRange range, RcRegistryPosition producer,
++                                RcRegistryPosition latest) {
++    if (range.backing == RC_GUEST_COMPATIBILITY_BACKING) return;
++    int produced = r->produced_scene && (!rc_registry_position_valid(latest) || latest.scene >= r->produced_scene) &&
++        (!rc_registry_position_valid(producer) || producer.scene <= r->produced_scene);
+     uint32_t i = r->active_gpu_captures;
+-    for (; i; i = r->gpu_captures[i].next)
+-        if (gpu_capture_overlaps(&r->gpu_captures[i], range)) break;
+-    if (!i) return;
++    if (!produced) {
++        for (; i; i = r->gpu_captures[i].next)
++            if (gpu_capture_overlaps(&r->gpu_captures[i], range)) break;
++        if (!i) return;
++    }
+     uint64_t sequence = r->gpu_visible_sequence;
+     if (sequence == UINT64_MAX) {
++        if (r->produced_scene) r->produced_lost_unknown = 1;
+         for (i = r->active_gpu_captures; i; i = r->gpu_captures[i].next) r->gpu_captures[i].history_lost = 1;
+         return;
+     }
+     GpuVisibility *entry = &r->gpu_visibility[sequence % r->capacity.records];
+     if (sequence >= r->capacity.records) {
+         uint64_t overwritten = sequence - r->capacity.records;
++        if (r->produced_scene && r->produced_begin <= overwritten) {
++            if (!rc_registry_position_valid(entry->latest)) r->produced_lost_unknown = 1;
++            else if (rc_registry_position_compare(entry->latest, r->produced_lost) > 0)
++                r->produced_lost = entry->latest;
++        }
+         for (i = r->active_gpu_captures; i; i = r->gpu_captures[i].next) {
+             GpuCapture *capture = &r->gpu_captures[i];
+             if (capture->before_copy <= overwritten && gpu_capture_overlaps(capture, entry->range))
+                 capture->history_lost = 1;
+         }
+     }
+-    *entry = (GpuVisibility){range, producer};
++    *entry = (GpuVisibility){range, producer, latest};
+     r->gpu_visible_sequence++;
+ }
+ 
+ static RcRegistryPosition gpu_visibility_earliest(RcRegistryPosition a, RcRegistryPosition b) {
+     if (!rc_registry_position_valid(a) || !rc_registry_position_valid(b)) return (RcRegistryPosition){0};
+     return rc_registry_position_compare(a, b) <= 0 ? a : b;
++}
++
++static RcRegistryPosition gpu_visibility_latest(RcRegistryPosition a, RcRegistryPosition b) {
++    if (!rc_registry_position_valid(a) || !rc_registry_position_valid(b)) return (RcRegistryPosition){0};
++    return rc_registry_position_compare(a, b) >= 0 ? a : b;
++}
++
++static int gpu_visibility_allocate(RcRegistry *r) {
++    if (r->gpu_visibility) return 1;
++    r->gpu_visibility = calloc(r->capacity.records, sizeof *r->gpu_visibility);
++    return r->gpu_visibility != NULL;
+ }
+ 
+ static GpuCapture *gpu_capture_of(RcRegistry *r, RcRegistryGpuCapture token) {
+@@ -1457,13 +1482,9 @@
+     else if (r->gpu_visible_sequence == UINT64_MAX) result = RC_REGISTRY_EXHAUSTED;
+     else if (!r->gpu_captures) {
+         GpuCapture *captures = calloc((size_t)r->capacity.scopes + 1, sizeof *captures);
+-        GpuVisibility *history = calloc(r->capacity.records, sizeof *history);
+-        if (!captures || !history) {
+-            free(captures); free(history); result = RC_REGISTRY_CAPACITY;
+-        } else {
+-            r->gpu_captures = captures;
+-            r->gpu_visibility = history;
+-        }
++        if (!captures || !gpu_visibility_allocate(r)) {
++            free(captures); result = RC_REGISTRY_CAPACITY;
++        } else r->gpu_captures = captures;
+     }
+     if (result == RC_REGISTRY_OK) {
+         uint32_t i = r->capacity.scopes - foreground_slots;
+@@ -1600,7 +1621,7 @@
+         if (capture->prev) r->gpu_captures[capture->prev].next = capture->next;
+         else r->active_gpu_captures = capture->next;
+         if (capture->next) r->gpu_captures[capture->next].prev = capture->prev;
+-        if (!r->active_gpu_captures) r->gpu_visible_sequence = 0;
++        if (!r->active_gpu_captures && !r->produced_scene) r->gpu_visible_sequence = 0;
+     }
+     *capture = (GpuCapture){0};
+     *token = (RcRegistryGpuCapture){0};
+@@ -1610,6 +1631,79 @@
+ #endif
+     unlock_registry(r);
+     return RC_REGISTRY_OK;
++}
++
++RcRegistryResult rc_registry_produced_scene_begin(RcRegistry *r, uint64_t scene) {
++    if (!r || !scene) return RC_REGISTRY_INVALID;
++    lock_registry(r);
++    RcRegistryResult result = RC_REGISTRY_OK;
++    if (r->produced_scene) result = RC_REGISTRY_BUSY;
++    else if (r->stats.fail_closed) result = RC_REGISTRY_BLOCKED;
++    else if (r->gpu_visible_sequence == UINT64_MAX) result = RC_REGISTRY_EXHAUSTED;
++    else if (!gpu_visibility_allocate(r)) result = RC_REGISTRY_CAPACITY;
++    else {
++        r->produced_scene = scene;
++        r->produced_begin = r->gpu_visible_sequence;
++    }
++    unlock_registry(r);
++    return result;
++}
++
++RcRegistryResult rc_registry_produced_scene_end(RcRegistry *r, uint64_t scene) {
++    if (!r || !scene) return RC_REGISTRY_INVALID;
++    lock_registry(r);
++    if (r->produced_scene != scene) { unlock_registry(r); return RC_REGISTRY_STALE; }
++    r->produced_scene = r->produced_begin = 0;
++    r->produced_lost = (RcRegistryPosition){0};
++    r->produced_lost_unknown = 0;
++    if (!r->active_gpu_captures) r->gpu_visible_sequence = 0;
++    unlock_registry(r);
++    return RC_REGISTRY_OK;
++}
++
++typedef struct { RcRegistryPosition output, read; } ProducedRead;
++
++static int produced_live_blocker(RcRegistry *r, uint32_t i, void *data) {
++    const Writer *w = &r->writers[i];
++    const ProducedRead *p = data;
++    if (w->state == WRITE_PENDING && rc_registry_position_valid(w->position) &&
++        rc_registry_position_compare(w->position, p->read) >= 0) return 0;
++    if (w->guard || w->state == WRITE_HOLD || !rc_registry_position_valid(w->visibility_latest)) return 1;
++    int order = rc_registry_position_compare(w->visibility_latest, p->output);
++    return order > 0 || (!order && (w->kinds & ~(1u << RC_REGISTRY_BUFFER)));
++}
++
++RcRegistryResult rc_registry_read_produced_at(RcRegistry *r, const RcInterval *ranges, uint32_t count,
++                                              RcRegistryPosition output, RcRegistryPosition read) {
++    if (!r || !ranges || !count || !rc_registry_position_valid(output) || output.scene != read.scene ||
++        rc_registry_position_compare(output, read) >= 0) return RC_REGISTRY_INVALID;
++    for (uint32_t i = 0; i < count; i++)
++        if (!rc_range_valid(ranges[i].range) || ranges[i].range.backing == RC_GUEST_COMPATIBILITY_BACKING)
++            return RC_REGISTRY_INVALID;
++    lock_registry(r);
++    RcRegistryResult result = RC_REGISTRY_OK;
++    ProducedRead position = {output, read};
++    if (r->produced_scene != read.scene) result = RC_REGISTRY_STALE;
++    else if (r->stats.fail_closed || !read_position_open(r, read)) result = RC_REGISTRY_BLOCKED;
++    for (uint32_t i = 0; i < count && result == RC_REGISTRY_OK; i++)
++        if (authority_overlaps(r, ranges[i].range, produced_live_blocker, &position)) result = RC_REGISTRY_BLOCKED;
++    if (result == RC_REGISTRY_OK && (r->produced_lost_unknown || rc_registry_position_compare(r->produced_lost, output) > 0))
++        result = RC_REGISTRY_CAPACITY;
++    uint64_t sequence = r->gpu_visible_sequence;
++    uint64_t floor = sequence > r->capacity.records ? sequence - r->capacity.records : 0;
++    if (floor < r->produced_begin) floor = r->produced_begin;
++    for (uint64_t i = floor; i < sequence && result == RC_REGISTRY_OK; i++) {
++        const GpuVisibility *event = &r->gpu_visibility[i % r->capacity.records];
++        if ((rc_registry_position_valid(event->latest) && rc_registry_position_compare(event->latest, output) <= 0) ||
++            (rc_registry_position_valid(event->producer) && rc_registry_position_compare(event->producer, read) >= 0))
++            continue;
++        for (uint32_t j = 0; j < count; j++) if (rc_range_overlap(event->range, ranges[j].range)) {
++            result = RC_REGISTRY_STALE;
++            break;
++        }
++    }
++    unlock_registry(r);
++    return result;
+ }
+ 
+ static int binding_interval_visit(RcRegistry *r, uint32_t i, void *data) {
+@@ -2327,7 +2421,7 @@
+     *w = (Writer){.interval = {.range = range, .order = id, .priority = mixed(id)}, .id = id,
+                   .producer_order = id, .state = WRITE_PENDING, .kind = (uint8_t)kind,
+                   .kinds = (uint8_t)(1u << kind), .position = position, .guard = guard,
+-                  .visibility_position = position,
++                  .visibility_position = position, .visibility_latest = position,
+                   .diagnostic_origin = origin, .diagnostic_position = position, .diagnostic_guard_reason = reason};
+     if (guard) {
+         w->guard_next = r->guards;
+@@ -2617,13 +2711,13 @@
+     RcSourceRange range = w->interval.range;
+     if (notify) invalidate(r, range);
+     if (cpu_visible) {
+-        gpu_visibility_note(r, range, w->visibility_position);
++        gpu_visibility_note(r, range, w->visibility_position, w->visibility_latest);
+         free_writer(r, index);
+     }
+     else if (w->guard) {
+         // All still-reachable backings remain excluded until the adapter can supply exhaustive coverage.
+         w->unordered = 1;
+-        w->visibility_position = (RcRegistryPosition){0};
++        w->visibility_position = w->visibility_latest = (RcRegistryPosition){0};
+         writer_set_state(r, w, WRITE_FOREIGN);
+     }
+     else {
+@@ -2634,7 +2728,7 @@
+         w->foreign_order = identity(r);
+         if (!w->foreign_order) w->foreign_order = UINT64_MAX;
+         w->unordered = !w->submission;
+-        if (w->unordered) w->visibility_position = (RcRegistryPosition){0};
++        if (w->unordered) w->visibility_position = w->visibility_latest = (RcRegistryPosition){0};
+         if (w->foreign_coverage) {
+             writer_set_state(r, w, WRITE_FOREIGN);
+             return;
+@@ -2661,6 +2755,7 @@
+                 if (other->submission > w->submission) w->submission = other->submission;
+                 w->unordered |= other->unordered;
+                 w->visibility_position = gpu_visibility_earliest(w->visibility_position, other->visibility_position);
++                w->visibility_latest = gpu_visibility_latest(w->visibility_latest, other->visibility_latest);
+                 w->kinds |= other->kinds;
+                 w->diagnostic_flags |= other->diagnostic_flags;
+                 if (w->diagnostic_origin != other->diagnostic_origin) w->diagnostic_origin = 0;
+@@ -2763,15 +2858,15 @@
+ }
+ 
+ static void readback_visibility(RcRegistry *r, RcInterval interval, const RcSourceRange *visible, uint32_t count,
+-                                RcRegistryPosition producer) {
+-    if (!r->active_gpu_captures) return;
++                                RcRegistryPosition producer, RcRegistryPosition latest) {
++    if (!r->active_gpu_captures && !r->produced_scene) return;
+     uint64_t end = interval.address + interval.range.size;
+     for (uint32_t i = 0; i < count && visible[i].offset < end; ++i) {
+         uint64_t begin = visible[i].offset > interval.address ? visible[i].offset : interval.address;
+         uint64_t finish = visible[i].offset + visible[i].size;
+         if (finish > end) finish = end;
+         if (finish > begin) gpu_visibility_note(r, (RcSourceRange){interval.range.backing,
+-            interval.range.offset + (begin - interval.address), finish - begin}, producer);
++            interval.range.offset + (begin - interval.address), finish - begin}, producer, latest);
+     }
+ }
+ 
+@@ -2821,7 +2916,7 @@
+             Writer *w = &r->writers[index];
+             // The adapter reports actual changed bytes separately while the original mapping is held.
+             invalidate_topology(r, w->interval.range);
+-            readback_visibility(r, target->interval, visible, visible_count, w->visibility_position);
++            readback_visibility(r, target->interval, visible, visible_count, w->visibility_position, w->visibility_latest);
+             uint32_t first = coverage ? foreign_span_first(coverage, target->interval.address) : 0;
+             if (coverage && first < coverage->count &&
+                 coverage->spans[first].begin < target->interval.address + target->interval.range.size) {
+@@ -2863,11 +2958,11 @@
+             invalidate_topology(r, whole);
+             for (uint32_t j = 0; j < completion->written_count; ++j) {
+                 invalidate(r, completion->written[j]);
+-                gpu_visibility_note(r, completion->written[j], provenance[i].visibility_position);
++                gpu_visibility_note(r, completion->written[j], provenance[i].visibility_position, provenance[i].visibility_latest);
+             }
+         } else {
+             invalidate(r, whole);
+-            gpu_visibility_note(r, whole, provenance[i].visibility_position);
++            gpu_visibility_note(r, whole, provenance[i].visibility_position, provenance[i].visibility_latest);
+         }
+         free_writer(r, completion->ticket.index);
+     }
+@@ -2961,7 +3056,7 @@
+             invalidate(r,(RcSourceRange){0});
+             old->id=incarnation;
+             old->producer_order=incarnation;
+-            old->visibility_position=(RcRegistryPosition){0};
++            old->visibility_position = old->visibility_latest = (RcRegistryPosition){0};
+             old->kinds|=w->kinds;
+             if (old->diagnostic_origin != w->diagnostic_origin) old->diagnostic_origin = 0;
+             if (old->diagnostic_position.scene != w->diagnostic_position.scene)
+@@ -3029,7 +3124,7 @@
+         uint64_t begin = range.offset > held.offset ? range.offset : held.offset;
+         uint64_t end = range.offset + range.size, held_end = held.offset + held.size;
+         if (end > held_end) end = held_end;
+-        gpu_visibility_note(r, (RcSourceRange){range.backing, begin, end - begin}, writer->visibility_position);
++        gpu_visibility_note(r, (RcSourceRange){range.backing, begin, end - begin}, writer->visibility_position, writer->visibility_latest);
+         return;
+     }
+     ForeignSpan clear = writer_foreign_span(writer, range);
+@@ -3040,7 +3135,7 @@
+         uint64_t begin = span.begin > clear.begin ? span.begin : clear.begin;
+         uint64_t end = span.end < clear.end ? span.end : clear.end;
+         gpu_visibility_note(r, (RcSourceRange){range.backing, held.offset + (begin - writer->foreign_address),
+-                                               end - begin}, writer->visibility_position);
++                                               end - begin}, writer->visibility_position, writer->visibility_latest);
+     }
+ }
+ 
+@@ -3080,7 +3175,7 @@
+         result = RC_REGISTRY_EXHAUSTED;
+         goto done;
+     }
+-    if (r->active_gpu_captures) for (uint32_t j = 0; j < g.count; j++)
++    if (r->active_gpu_captures || r->produced_scene) for (uint32_t j = 0; j < g.count; j++)
+         reconcile_visibility(r, &r->writers[r->scratch[j]], range, proof);
+     // Release completely covered entries first, and erase their scratch indices before split allocation reuses them.
+     for (uint32_t j = 0; j < g.count; j++) {
+@@ -3110,7 +3205,7 @@
+             r->writers[right] = (Writer){.interval = {.range = {old.backing, end, old_end - end},
+                 .order = id, .priority = mixed(id)}, .id = id, .submission = w->submission,
+                 .producer_order = w->producer_order, .foreign_order = w->foreign_order,
+-                .visibility_position = w->visibility_position,
++                .visibility_position = w->visibility_position, .visibility_latest = w->visibility_latest,
+                 .state = WRITE_FOREIGN, .kind = w->kind, .unordered = w->unordered, .kinds = w->kinds,
+                 .diagnostic_flags = w->diagnostic_flags, .diagnostic_origin = w->diagnostic_origin,
+                 .diagnostic_position = w->diagnostic_position, .diagnostic_guard_reason = w->diagnostic_guard_reason};

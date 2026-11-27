@@ -1,0 +1,172 @@
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -25,6 +25,7 @@
+     uint8_t used, source, current, finalized, retired_queued, provider_kind;
+ } Record;
+ enum { WRITE_PENDING = 1, WRITE_SUBMITTED, WRITE_FOREIGN, WRITE_HOLD };
++enum { DIAG_READBACK_GAP = 1u << 7 };
+ typedef struct {
+     RcRegistryPosition position;
+     RcRegistryImageBinding image, prefix_image;
+@@ -43,6 +44,7 @@
+     uint32_t image_count, image_capacity, image_dirty;
+     uint8_t image_incomplete, image_forgotten, guard;
+     uint32_t diagnostic_flags;
++    uint64_t diagnostic_mapping, diagnostic_guest_bias;
+     uintptr_t diagnostic_origin;
+     RcRegistryPosition diagnostic_position;
+     uint8_t diagnostic_guard_reason;
+@@ -1855,11 +1857,15 @@
+     uintptr_t origin;
+     RcSourceRange range;
+     uint64_t scene, ordinal;
++    uint64_t mapping, guest_address;
++    uint32_t flags;
+     uint8_t kind, state, domain, guard_reason, native;
+ } WriterCensusRow;
+ typedef struct {
+     WriterCensusRow first;
+     uint32_t count, ranges, range_scenes, range_positions;
++    uint32_t readback, released, both;
++    uint64_t minimum, maximum;
+ } WriterCensusGroup;
+ 
+ static int census_group_cmp(const WriterCensusRow *a, const WriterCensusRow *b) {
+@@ -1868,6 +1874,7 @@
+     if (a->domain != b->domain) return a->domain < b->domain ? -1 : 1;
+     if (a->guard_reason != b->guard_reason) return a->guard_reason < b->guard_reason ? -1 : 1;
+     if (a->native != b->native) return a->native < b->native ? -1 : 1;
++    if (a->mapping != b->mapping) return a->mapping < b->mapping ? -1 : 1;
+     return a->origin == b->origin ? 0 : a->origin < b->origin ? -1 : 1;
+ }
+ static int census_range_cmp(RcSourceRange a, RcSourceRange b) {
+@@ -1895,14 +1902,67 @@
+     unsigned domain = index == r->unresolved_guard ? CENSUS_UNRESOLVED : w->guard ? CENSUS_GUARD :
+         w->interval.range.backing == RC_GUEST_COMPATIBILITY_BACKING ? CENSUS_RAW : CENSUS_CANONICAL;
+     return (WriterCensusRow){w->diagnostic_origin, w->interval.range, scene, w->diagnostic_position.ordinal,
+-                             w->kind, w->state, (uint8_t)domain, w->diagnostic_guard_reason, native};
++        w->diagnostic_mapping, w->diagnostic_guest_bias + w->interval.range.offset, w->diagnostic_flags,
++        w->kind, w->state, (uint8_t)domain, w->diagnostic_guard_reason, native};
++}
++static void census_add_shape(WriterCensusGroup *group, const WriterCensusRow *row) {
++    int readback = (row->flags & DIAG_READBACK_GAP) != 0;
++    int released = (row->flags & RC_REGISTRY_DIAG_HOLD_RELEASE) != 0;
++    group->readback += readback;
++    group->released += released;
++    group->both += readback && released;
++    if (row->range.size < group->minimum) group->minimum = row->range.size;
++    if (row->range.size > group->maximum) group->maximum = row->range.size;
++}
++static int census_guest_cmp(const void *left, const void *right) {
++    const WriterCensusRow *a = left, *b = right;
++    if (a->guest_address != b->guest_address) return a->guest_address < b->guest_address ? -1 : 1;
++    if (a->range.size != b->range.size) return a->range.size < b->range.size ? -1 : 1;
++    return 0;
++}
++static void census_pair_foreign(WriterCensusRow *rows, uint32_t count) {
++    uint32_t eligible = 0, unknown = 0;
++    for (uint32_t i = 0; i < count; ++i) {
++        const WriterCensusRow *row = &rows[i];
++        if (row->kind != RC_REGISTRY_IMAGE || row->state != WRITE_FOREIGN || row->scene) continue;
++        if (row->domain == CENSUS_RAW || (row->domain == CENSUS_CANONICAL && row->mapping))
++            rows[eligible++] = *row;
++        else unknown++;
++    }
++    qsort(rows, eligible, sizeof *rows, census_guest_cmp);
++    uint32_t raw = 0, normalized = 0, paired = 0, same_kind = 0, pairs_with_multiple_maps = 0;
++    for (uint32_t i = 0; i < eligible;) {
++        WriterCensusRow first = rows[i];
++        uint32_t raw_flags = 0, mapped_flags = 0;
++        uint64_t mapping = 0;
++        int saw_raw = 0, multiple_maps = 0;
++        for (; i < eligible && !census_guest_cmp(&first, &rows[i]); ++i) {
++            if (rows[i].domain == CENSUS_RAW) {
++                saw_raw = 1; raw_flags |= rows[i].flags;
++            } else if (!mapping || rows[i].mapping == mapping) {
++                mapping = rows[i].mapping; mapped_flags |= rows[i].flags;
++            } else multiple_maps = 1;
++        }
++        raw += saw_raw;
++        normalized += mapping != 0;
++        paired += saw_raw && mapping && !multiple_maps;
++        pairs_with_multiple_maps += saw_raw && multiple_maps;
++        same_kind += saw_raw && mapping && !multiple_maps &&
++            (raw_flags & (DIAG_READBACK_GAP | RC_REGISTRY_DIAG_HOLD_RELEASE)) ==
++            (mapped_flags & (DIAG_READBACK_GAP | RC_REGISTRY_DIAG_HOLD_RELEASE));
++    }
++    rt_log("resource writer foreign pair census: unique guest range raw %u normalized %u matched exact %u "
++           "same transition %u ambiguous mapping %u unknown projection records %u",
++           raw, normalized, paired, same_kind, pairs_with_multiple_maps, unknown);
+ }
+ static void census_show_groups(WriterCensusRow *rows, uint32_t count) {
+     qsort(rows, count, sizeof *rows, census_row_cmp);
+     WriterCensusGroup top[CENSUS_GROUPS] = {0};
+     uint32_t groups = 0, represented = 0;
+     for (uint32_t i = 0; i < count;) {
+-        WriterCensusGroup group = {.first = rows[i], .count = 1, .ranges = 1, .range_scenes = 1, .range_positions = 1};
++        WriterCensusGroup group = {.first = rows[i], .count = 1, .ranges = 1, .range_scenes = 1,
++            .range_positions = 1, .minimum = UINT64_MAX};
++        census_add_shape(&group, &rows[i]);
+         while (++i < count && !census_group_cmp(&group.first, &rows[i])) {
+             int other_range = census_range_cmp(rows[i - 1].range, rows[i].range) != 0;
+             int other_scene = other_range || rows[i - 1].scene != rows[i].scene;
+@@ -1910,6 +1970,7 @@
+             group.ranges += other_range;
+             group.range_scenes += other_scene;
+             group.range_positions += other_scene || rows[i - 1].ordinal != rows[i].ordinal;
++            census_add_shape(&group, &rows[i]);
+         }
+         groups++;
+         for (uint32_t j = 0; j < CENSUS_GROUPS; ++j)
+@@ -1935,9 +1996,14 @@
+                guard_reasons[row->guard_reason], census_caller(row->origin), g->count, g->ranges, g->range_scenes,
+                g->range_positions, (unsigned long long)row->scene, (unsigned long long)row->range.backing,
+                (unsigned long long)row->range.offset, (unsigned long long)row->range.size);
++        rt_log("resource writer census shape: caller %llx mapping %llu readback gaps %u full retirements %u "
++               "merged both %u size min/max %#llx/%#llx",
++               census_caller(row->origin), (unsigned long long)row->mapping, g->readback, g->released, g->both,
++               (unsigned long long)g->minimum, (unsigned long long)g->maximum);
+     }
+     rt_log("resource writer census groups %u listed %u records listed %u omitted %u", groups,
+            groups < CENSUS_GROUPS ? groups : CENSUS_GROUPS, represented, count - represented);
++    census_pair_foreign(rows, count);
+ }
+ static void writer_census(RcRegistry *r, const char *reason, uint32_t needed, uintptr_t origin) {
+     if (r != runtime_registry || r->writer_census_logged) return;
+@@ -2191,6 +2257,8 @@
+         writer->image = image;
+         writer->image_address = intervals[i].address;
+         writer->image_mapping = intervals[i].mapping;
++        writer->diagnostic_mapping = intervals[i].mapping;
++        writer->diagnostic_guest_bias = intervals[i].address - intervals[i].range.offset;
+     }
+     unlock_registry(r);
+     return result;
+@@ -2293,6 +2361,11 @@
+                 w->unordered |= other->unordered;
+                 w->kinds |= other->kinds;
+                 w->diagnostic_flags |= other->diagnostic_flags;
++                if (w->diagnostic_mapping != other->diagnostic_mapping ||
++                    w->diagnostic_guest_bias != other->diagnostic_guest_bias) {
++                    w->diagnostic_mapping = 0;
++                    w->diagnostic_guest_bias = 0;
++                }
+                 if (w->diagnostic_origin != other->diagnostic_origin) w->diagnostic_origin = 0;
+                 if (w->diagnostic_position.scene != other->diagnostic_position.scene)
+                     w->diagnostic_position = (RcRegistryPosition){0};
+@@ -2420,6 +2493,7 @@
+             if (targets[j].hold.index == target->hold.index) { result = RC_REGISTRY_INVALID; break; }
+         if (result != RC_REGISTRY_OK) break;
+         old[i] = completion_provenance(w);
++        old[i].diagnostic_flags |= DIAG_READBACK_GAP;
+         gaps += readback_gaps(r, target->interval, visible, visible_count, NULL);
+     }
+     if (result == RC_REGISTRY_OK && gaps > (uint64_t)r->capacity.writers - r->stats.writers + count)
+@@ -2624,6 +2698,7 @@
+                 .producer_order = w->producer_order, .foreign_order = w->foreign_order,
+                 .state = WRITE_FOREIGN, .kind = w->kind, .unordered = w->unordered, .kinds = w->kinds,
+                 .diagnostic_flags = w->diagnostic_flags, .diagnostic_origin = w->diagnostic_origin,
++                .diagnostic_mapping = w->diagnostic_mapping, .diagnostic_guest_bias = w->diagnostic_guest_bias,
+                 .diagnostic_position = w->diagnostic_position, .diagnostic_guard_reason = w->diagnostic_guard_reason};
+             writer_count_add(r);
+             r->stats.writer_foreign++; ++*writer_kind_count(r, w->kind);

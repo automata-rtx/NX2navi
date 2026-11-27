@@ -1,0 +1,44 @@
+--- a/runtime/mesh_fb_probe.c
++++ b/runtime/mesh_fb_probe.c
+@@ -407,10 +407,10 @@
+             b->guest_written((uintptr_t)storage[t].mem, storage[t].L.size);
+         }
+     }
+-    // Both rounds share one host write-watch region. Seed all inputs before observing that region.
+-    for (unsigned cancel = 0; cancel < 2; ++cancel) {
+-        tex_t *storage = fixtures[cancel];
+-        VkImage prior[TARGETS];
++    // Both rounds share one host write-watch region. Establish every immutable native seed before submitting either draw.
++    VkImage prior[2][TARGETS];
++    for (unsigned round = 0; round < 2; ++round) {
++        tex_t *storage = fixtures[round];
+         for (unsigned t = 0; t < TARGETS; ++t) {
+             b->read_texels(&storage[t], NULL, &all, (uint8_t *)read, SIDE * 4, sizeof read);
+             for (unsigned i = 0; i < PIXELS; ++i)
+@@ -418,10 +418,13 @@
+             const VkTexImage *image = vk_texture_get(&storage[t]);
+             CHECK(image && image->image && !image->gpu_owned && (image->usage & VK_IMAGE_USAGE_STORAGE_BIT),
+                   "storage round %u target %u starts immutable with real storage usage (image %p, owned %d, usage %#x)",
+-                  cancel, t, image ? (void *)image->image : NULL, image ? image->gpu_owned : -1, image ? image->usage : 0);
+-            prior[t] = image->image;
+-            vk_texture_register(30 + t, &storage[t], NULL);
+-        }
++                  round, t, image ? (void *)image->image : NULL, image ? image->gpu_owned : -1, image ? image->usage : 0);
++            prior[round][t] = image->image;
++        }
++    }
++    for (unsigned cancel = 0; cancel < 2; ++cancel) {
++        tex_t *storage = fixtures[cancel];
++        for (unsigned t = 0; t < TARGETS; ++t) vk_texture_register(30 + t, &storage[t], NULL);
+         const MeshStorageProbe inputs = {.task = 30, .mesh = 31, .final = 32, .skip_final = cancel != 0};
+         if (draw_picture(b, pool, color, &draw, 1, picture, 0, &inputs)) return 1;
+         CHECK(vk_exec_probe_mfb_storage_canceled() == canceled + cancel, "the independently prepared final was canceled");
+@@ -429,7 +432,7 @@
+             const tex_t *pin = nvn_texture_pin_acquire(&storage[t]);
+             const VkTexImage *current = vk_texture_get(pin);
+             int detached = t < 2 || !cancel;
+-            CHECK(current && current->image && ((current->image != prior[t]) == detached) &&
++            CHECK(current && current->image && ((current->image != prior[cancel][t]) == detached) &&
+                   (!!nvn_texture_pin_attachment(pin) == detached), "target %u exact issued or canceled identity", t);
+             b->read_texels(pin, NULL, &all, (uint8_t *)read, SIDE * 4, sizeof read);
+             nvn_texture_pin_release(pin);

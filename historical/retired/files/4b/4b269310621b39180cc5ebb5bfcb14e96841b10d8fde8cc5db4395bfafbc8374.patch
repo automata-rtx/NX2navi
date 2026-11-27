@@ -1,0 +1,18 @@
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -236,6 +236,7 @@
+ 
+ void vk_exec_cancel_temporal_preparation(void) { cancel_recording(); }
+ 
++/* private harness overlap control 1 */
+ void vk_exec_required_graphics_unavailable(VkExec *ex, uint32_t opcode, const char *reason) {
+     if (__atomic_exchange_n(&recording_failed, RECORDING_RESOURCE_UNAVAILABLE, __ATOMIC_ACQ_REL)) return;
+     uint64_t operation = ex->resource_op ? ex->resource_op : ex->resource_next + 1;
+@@ -1801,6 +1802,7 @@
+         .pDepthAttachment = ex->pass_depth ? depth : NULL, .pStencilAttachment = ex->pass_stencil ? stencil : NULL};
+ }
+ 
++/* private harness overlap control 0 */
+ static void pass_begin(VkExec *ex, VkExecGraphicsPass *admitted, uint32_t opcode) {
+     if (ex->in_pass) return;
+     if (admitted && (vk_texture_deferred() || vk_exec_recording_failed())) return;

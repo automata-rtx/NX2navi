@@ -1,0 +1,6 @@
+diagnostic-next7-foreign-image-owner/archive-overlay/runtime/resource_command_effects.c	files/93/937e6a0918a9c6151187893e7e686676a91c8acb56473153e05b8146eb256c17.c
+diagnostic-next7-foreign-image-owner/archive-overlay/runtime/resource_command_effects.h	files/19/19ed99fb2395bc26cabd7bce9f231b5029788c39dad6c3d9c9cdee3afa00e280.h
+diagnostic-next7-foreign-image-owner/archive-overlay/runtime/resource_core_registry.c	files/47/47c028b9877c039056a0ff65c81a697f86097c824909619b7f235815d2c82344.c
+diagnostic-next7-foreign-image-owner/archive-overlay/runtime/vk_exec.c	files/15/15020ee1b11ceb3e27492fa21b08dee15b0de4ef4b8a8fc4448812e24521dc87.c
+diagnostic-next7-foreign-image-owner/archive-overlay/runtime/vk_texture.c	files/6e/6ebf43dc8d79294535fe1e2a1e978020f97ee34d62184d3f0bf1487bc327203a.c
+diagnostic-next7-foreign-image-owner/probe-only.patch	files/fc/fca287e22f552aefe0bb5f308d445f255a9f9a312dd870e66dd7ecfd657c6a4b.patch

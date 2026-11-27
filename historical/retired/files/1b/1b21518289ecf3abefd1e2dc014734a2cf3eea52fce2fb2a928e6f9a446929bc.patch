@@ -1,0 +1,198 @@
+--- a/runtime/vk_exec.h
++++ b/runtime/vk_exec.h
+@@ -227,6 +227,15 @@
+ 
+ typedef struct VkExecDispatchImages VkExecDispatchImages;
+ typedef struct VkExecBufferScratchReceipt VkExecBufferScratchReceipt;
++typedef struct {
++    struct CbRes *owner;
++    const VkPipeInfo *info;
++    uint64_t ordinal;
++    struct DrawDescriptorCell *set[2];
++    VkResult refusal;
++    uint32_t refused_set;
++} DrawDescriptorGrant;
++
+ typedef struct VkExecDispatch {
+     const GfxShader *shader;
+     const VkPipeInfo *info;
+@@ -238,6 +247,7 @@
+     RcRegistryPosition read_position;
+     VkExecDispatchImages *selection;
+     VkExecBufferScratchReceipt *scratch;
++    DrawDescriptorGrant descriptors;
+     struct VkExecPoolGrant *pool_grant;
+     VkMemSpan indirect;
+     VkMemSpanCapture *indirect_hold;
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -288,13 +288,6 @@
+     uint32_t allocated;
+     DrawDescriptorCell cells[DRAW_DESCRIPTOR_SETS_PER_POOL];
+ } DrawDescriptorPool;
+-
+-typedef struct {
+-    CbRes *owner;
+-    const VkPipeInfo *info;
+-    uint64_t ordinal;
+-    DrawDescriptorCell *set[2];
+-} DrawDescriptorGrant;
+ 
+ static _Thread_local DrawDescriptorGrant *descriptor_binding_grant;
+ static void draw_descriptor_pools_complete(CbRes *);
+@@ -8660,8 +8653,9 @@
+     return mask;
+ }
+ 
+-static int draw_descriptor_grant_current(const VkExec *ex, const VkPipeInfo *info, const DrawDescriptorGrant *grant) {
+-    if (grant->info != info || grant->ordinal != ex->resource_op) return 0;
++static int draw_descriptor_grant_current(const VkExec *ex, const VkPipeInfo *info, const DrawDescriptorGrant *grant,
++                                         uint64_t ordinal) {
++    if (grant->info != info || grant->ordinal != ordinal) return 0;
+     uint32_t mask = draw_descriptor_set_mask(info);
+     if (!mask) return 1;
+     if (!grant->owner || grant->owner->fence != ex->fence) return 0;
+@@ -9159,7 +9153,7 @@
+ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
+     if (vk_exec_recording_failed()) return;
+     if (descriptor_binding_grant && descriptor_binding_grant->info != info) {
+-        vk_exec_required_graphics_unavailable(ex, 0, "prepared graphics descriptor layout changed");
++        vk_exec_required_graphics_unavailable(ex, 0, "prepared descriptor layout changed");
+         return;
+     }
+     VkExecBufferScratchReceipt *buffer_scratch = buffer_scratch_recording(ex);
+@@ -11374,7 +11368,7 @@
+         graphics_log_pass(ex, draw, "Ready pass revalidation");
+         return 0;
+     }
+-    if (!draw_descriptor_grant_current(ex, draw->use.info, &draw->descriptors) ||
++    if (!draw_descriptor_grant_current(ex, draw->use.info, &draw->descriptors, ex->resource_op) ||
+         !selected_storage_writers_current(ex, draw->selected_writers, draw->use.info, draw->read_position)) return 0;
+     if (draw->use.info->pool && !vk_exec_pool_grant_current(ex, draw->pool_grant)) return 0;
+     int index_current = !draw->index_hold || vk_mem_span_capture_current(draw->index_hold, &draw->index);
+@@ -12512,18 +12506,21 @@
+     return result;
+ }
+ 
+-static VkExecGraphicsResult graphics_descriptors_ready(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
+-    DrawDescriptorGrant *grant = &draw->descriptors;
+-    const VkPipeInfo *info = draw->use.info;
++static VkExecGraphicsResult draw_descriptor_grant_prepare(VkExec *ex, const VkPipeInfo *info,
++                                                           DrawDescriptorGrant *grant, int ordered) {
+     if (grant->info && (grant->info != info || grant->ordinal != ex->resource_op))
+         draw_descriptor_grant_release(grant);
+     grant->info = info;
+     grant->ordinal = ex->resource_op;
++    grant->refusal = VK_SUCCESS;
++    grant->refused_set = UINT32_MAX;
+     uint32_t mask = draw_descriptor_set_mask(info);
+     if (!mask) return VK_EXEC_GRAPHICS_READY;
+     if (!grant->owner) grant->owner = cb_res(ex);
+-    if (grant->owner->fence != ex->fence)
+-        return graphics_descriptor_failure(draw, UINT32_MAX, VK_EXEC_GRAPHICS_INVALIDATED, VK_ERROR_VALIDATION_FAILED_EXT);
++    if (grant->owner->fence != ex->fence) {
++        grant->refusal = VK_ERROR_VALIDATION_FAILED_EXT;
++        return VK_EXEC_GRAPHICS_INVALIDATED;
++    }
+     int retry = 0;
+     for (uint32_t i = 0; i < 2; ++i) if (mask & (1u << i)) {
+         VkDescriptorSetLayout layout = i ? info->set_layout1 : info->set_layout;
+@@ -12541,10 +12538,20 @@
+                 if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
+                     return VK_EXEC_GRAPHICS_STOPPED;
+             }
+-            return graphics_descriptor_failure(draw, i, VK_EXEC_GRAPHICS_UNAVAILABLE, result);
++            grant->refused_set = i;
++            grant->refusal = result;
++            return VK_EXEC_GRAPHICS_UNAVAILABLE;
+         }
+     }
+     return VK_EXEC_GRAPHICS_READY;
++}
++
++static VkExecGraphicsResult graphics_descriptors_ready(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
++    DrawDescriptorGrant *grant = &draw->descriptors;
++    VkExecGraphicsResult result = draw_descriptor_grant_prepare(ex, draw->use.info, grant, ordered);
++    if (grant->refusal != VK_SUCCESS)
++        return graphics_descriptor_failure(draw, grant->refused_set, result, grant->refusal);
++    return result;
+ }
+ 
+ static int graphics_load_pool_members_disjoint(VkExecGraphicsDraw *draw, uint32_t slot, uint32_t kinds) {
+@@ -16658,7 +16665,7 @@
+ 
+ static int dispatch_bind_selected_resources(VkExec *ex, uint32_t opcode, const GfxShader *shader,
+                                               const VkPipeInfo *info) {
+-    const VkExecDispatch *dispatch = dispatch_current;
++    VkExecDispatch *dispatch = dispatch_current;
+     VkExecPoolGrant *local_pool = NULL;
+     if (!dispatch) {
+         VkExecGraphicsResult ready = VK_EXEC_GRAPHICS_READY;
+@@ -16683,7 +16690,10 @@
+     }
+     VkExecPoolBindScope previous = vk_exec_pool_bind_enter((VkExecPoolBindScope){
+         .info = info->pool ? info : NULL, .grant = grant, .opcode = opcode});
++    DrawDescriptorGrant *prior_descriptors = descriptor_binding_grant;
++    descriptor_binding_grant = dispatch ? &dispatch->descriptors : NULL;
+     bind_resources(ex, info);
++    descriptor_binding_grant = prior_descriptors;
+     vk_exec_pool_bind_enter(previous);
+     vk_exec_pool_grant_release(&local_pool);
+     return !vk_texture_deferred() && !vk_exec_recording_failed();
+@@ -16865,6 +16875,7 @@
+ }
+ 
+ void vk_exec_dispatch_cancel(VkExecDispatch *dispatch) {
++    draw_descriptor_grant_release(&dispatch->descriptors);
+     buffer_scratch_cancel(&dispatch->scratch);
+     vk_exec_dispatch_effect_cancel(&dispatch->selection);
+     vk_exec_pool_grant_release(&dispatch->pool_grant);
+@@ -17169,6 +17180,7 @@
+ VkExecGraphicsResult vk_exec_dispatch_prepare_native_inputs(VkExec *ex, VkExecDispatch *dispatch,
+     RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+     if (pending) *pending = NULL;
++    if (dispatch) dispatch->descriptors.refusal = VK_SUCCESS;
+     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
+     if (!dispatch || !dispatch->selection || !dispatch->pipeline || !dispatch->info ||
+         dispatch->info->bind_point != VK_PIPELINE_BIND_POINT_COMPUTE || !dispatch_read_current(ex, dispatch))
+@@ -17187,6 +17199,9 @@
+         result = dispatch_read_current(ex, dispatch) ? dispatch_first_write_prepare(ex, &dispatch->selection->write_plan)
+                                                     : VK_EXEC_GRAPHICS_UNAVAILABLE;
+     if (result == VK_EXEC_GRAPHICS_READY && !dispatch_read_current(ex, dispatch)) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (result == VK_EXEC_GRAPHICS_READY)
++        result = draw_descriptor_grant_prepare(ex, dispatch->info, &dispatch->descriptors, 1);
++    if (result == VK_EXEC_GRAPHICS_READY && !dispatch_read_current(ex, dispatch)) return VK_EXEC_GRAPHICS_INVALIDATED;
+     return result;
+ }
+ 
+@@ -17194,8 +17209,9 @@
+     if (!dispatch_inputs_match(ex, dispatch, opcode, payload) || !dispatch->selection || !dispatch->info ||
+         !dispatch_device_pointers_current(dispatch->selection) || !rc_registry_position_valid(dispatch->read_position) || dispatch->read_position.scene != ex->fence ||
+         dispatch->read_position.ordinal != (ex->resource_next + 1) * 2 ||
+-        (dispatch->info->pool && pool_on() && !shader_skipped(dispatch->shader) &&
+-         !vk_exec_pool_grant_current(ex, dispatch->pool_grant))) {
++        (!shader_skipped(dispatch->shader) && (!dispatch->info->pool || pool_on()) &&
++         (!draw_descriptor_grant_current(ex, dispatch->info, &dispatch->descriptors, dispatch->read_position.ordinal / 2) ||
++          (dispatch->info->pool && !vk_exec_pool_grant_current(ex, dispatch->pool_grant))))) {
+         vk_exec_dispatch_cancel(dispatch);
+         rt_fatal("vk: ordered compute dispatch changed its selected inputs");
+     }
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -5222,8 +5222,14 @@
+             replanned = 1;
+             continue;
+         }
+-        rt_log("vk: required dispatch input preparation failed (op %u, submission %llu, operation %llu, status %d)",
+-               h->op, (unsigned long long)input.scene, (unsigned long long)operation, (int)result);
++        if (dispatch->descriptors.refusal != VK_SUCCESS)
++            rt_log("vk: required compute descriptor grant failed (op %u, submission %llu, operation %llu, program %llu, "
++                   "set %u, Vulkan %d, status %d)", h->op, (unsigned long long)input.scene, (unsigned long long)operation,
++                   (unsigned long long)dispatch->program_serial, dispatch->descriptors.refused_set,
++                   (int)dispatch->descriptors.refusal, (int)result);
++        else
++            rt_log("vk: required dispatch input preparation failed (op %u, submission %llu, operation %llu, status %d)",
++                   h->op, (unsigned long long)input.scene, (unsigned long long)operation, (int)result);
+         __atomic_store_n(&recording_failed, RECORDING_RESOURCE_UNAVAILABLE, __ATOMIC_RELEASE);
+         return VK_EXEC_DISPATCH_STOPPED;
+     }

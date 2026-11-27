@@ -1,0 +1,30 @@
+--- before/build_checkpoint_diagnostic.py
++++ after/build_checkpoint_diagnostic.py
+@@ -244,9 +244,9 @@
+     else:
+         before[name] = src.read_bytes()
+         assert digest_bytes(before[name]) == expected
+-patch_env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(source_dir.parent))
+-subprocess.run(["git", "apply", "--check", "--no-index", str(reviewed)], cwd=source_dir, env=patch_env, check=True)
+-subprocess.run(["git", "apply", "--no-index", str(reviewed)], cwd=source_dir, env=patch_env, check=True)
++sys.path.insert(0, str(REPO / "build"))
++from diagnostic_overlay_apply import apply_reviewed_patch
++apply_reviewed_patch(source_dir, reviewed, CHANGES)
+ 
+ for name in CHANGES:
+     src = source_dir / name
+--- before/build_checkpoint_dependency_diagnostic.py
++++ after/build_checkpoint_dependency_diagnostic.py
+@@ -258,9 +258,9 @@
+     else:
+         before[name] = src.read_bytes()
+         assert digest_bytes(before[name]) == expected
+-patch_env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(source_dir.parent))
+-subprocess.run(["git", "apply", "--check", "--no-index", str(reviewed)], cwd=source_dir, env=patch_env, check=True)
+-subprocess.run(["git", "apply", "--no-index", str(reviewed)], cwd=source_dir, env=patch_env, check=True)
++sys.path.insert(0, str(REPO / "build"))
++from diagnostic_overlay_apply import apply_reviewed_patch
++apply_reviewed_patch(source_dir, reviewed, CHANGES)
+ 
+ for name in CHANGES:
+     src = source_dir / name

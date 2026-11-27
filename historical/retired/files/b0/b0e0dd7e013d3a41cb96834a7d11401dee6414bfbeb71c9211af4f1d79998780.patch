@@ -1,0 +1,11 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -1412,7 +1412,7 @@
+         "{\"key\":\"sample-restore-vs\",\"stage\":\"vs\",\"cbufs\":[],\"sbufs\":[],\"textures\":[],\"images\":[]}");
+     const GfxShader *fs = gfx_shader_own(sample_restore_probe_spv, sizeof sample_restore_probe_spv / sizeof *sample_restore_probe_spv,
+         "{\"key\":\"sample-restore-fs\",\"stage\":\"ps\",\"cbufs\":[],\"sbufs\":[],\"images\":[],"
+-        "\"textures\":[{\"binding\":1,\"cbuf_slot\":2,\"handle\":8,\"type\":2}]}");
++        "\"textures\":[{\"binding\":1,\"cbuf_slot\":2,\"handle\":8,\"type\":3}]}");
+     CHECK(vs && fs, "owned fullscreen and sampled shader modules");
+     static uint8_t control[2][0x880], code[2][0x80];
+     prog_t program = {.magic = NVN_PROG_MAGIC, .serial = nvn_new_serial(), .nstage = 2};

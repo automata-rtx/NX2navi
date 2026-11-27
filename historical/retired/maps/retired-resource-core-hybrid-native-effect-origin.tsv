@@ -1,0 +1,14 @@
+resource-core-hybrid-native-effect-origin/check_host.py	files/ff/ffd85f23b1aca49ed0f15d47aadc2ef2007f104a9c5e100b4fdf88b8f12ea101.py
+resource-core-hybrid-native-effect-origin/compose_origin.py	files/82/8213672a380332ec698271baceec6135a4e1ac79dd6982b20d02744064847b68.py
+resource-core-hybrid-native-effect-origin/control.c	files/89/894010fe8cdbf287b072db48bc9a05d6986f53be643eb0bab797eb61b6cd170f.c
+resource-core-hybrid-native-effect-origin/focused-native/build_driver.py	files/f1/f1b17317906f657d44f5117ee58b9bf53fc04ee11e90e86244d782d7ceabbeaa.py
+resource-core-hybrid-native-effect-origin/focused-native/driver-d6675771/inputs/runtime/focused_gpa_probe.inc	files/32/32bec6b312bbfef454c2ea61de39170ed825ca5451b4a5022ff13a5d8318d866.inc
+resource-core-hybrid-native-effect-origin/focused-native/driver-d6675771/inputs/runtime/vk_exec.c	files/b6/b6a3c33ec0ee78e77bcebef230a667a2dd754d70a4d2c6816e180cc676a8512a.c
+resource-core-hybrid-native-effect-origin/focused-native/driver-d6675771/inputs/runtime/vk_exec_draw.c	files/f0/f0e350697e85fb8345321a623957ad13fa378b6c616ef6c80bbe388b5c8c1d2d.c
+resource-core-hybrid-native-effect-origin/focused-native/driver-d6675771/inputs/runtime/vk_exec_probe.c	files/66/66b4aedef01d7a7a284fda2278fd9902295d732eb8f11f1b0f57b32c18b26325.c
+resource-core-hybrid-native-effect-origin/focused-native/placed_probe.inc	files/bb/bbff0ce2473e8c440252adeccab7547455a5505d112cea669cae5aabff33d6dc.inc
+resource-core-hybrid-native-effect-origin/focused-native/run.py	files/de/de41dd8e40779cc9e3be1108c08b11f2217596391a84a0c9f6536acc09e622ab.py
+resource-core-hybrid-native-effect-origin/focused-native/stage.py	files/b5/b5026f43f6c69da324a4236c388045a372081148f8916e634c32934b5a50ee57.py
+resource-core-hybrid-native-effect-origin/host-effects.c	files/f8/f82ab28307ab50a943ecebbdfbfeb2c374d332fb461130d622f5d41696643f7e.c
+resource-core-hybrid-native-effect-origin/lane/runtime/vk_exec_draw.c	files/ae/aec22bfef5471a4034b8257f6f3c4264c6a536132f2bf5f78ab816244d22d5b9.c
+resource-core-hybrid-native-effect-origin/source_check.py	files/fb/fbddac2d323f6f980cead98e946732f2ebd6f865b584829053d77bc5b607837c.py

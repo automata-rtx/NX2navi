@@ -1,0 +1,85 @@
+diff --git a/runtime/vk_exec_draw.c b/runtime/vk_exec_draw.c
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -4691,6 +4691,8 @@ static int pool_frontier_prepare(uint32_t kinds,int count) {
+     return 1;
+ }
+ // Some members can only renew their exact binding after the selected descriptor set has caught up.
++void vk_texture_pool_probe_member_locked(int logical, VkTextureReadKey key, VkImage expected);
++
+ static void pool_order_renew_installed(RcRegistryPosition read) {
+     const TextureImagePublication *images = pool_member_installed_images();
+     if (!images || !pool_frontier.count || pool_frontier.deadline[pool_frontier.ids[0]] > read.ordinal) return;
+@@ -4716,8 +4718,29 @@ static void pool_order_renew_installed(RcRegistryPosition read) {
+                 bad_kind = k;
+             }
+         }
+-        if (installed && pool_slot_binding_receipt(id, PL.kinds, NULL)) pool_member_schedule(id);
++        int renewed = installed && pool_slot_binding_receipt(id, PL.kinds, NULL);
++        if (renewed) pool_member_schedule(id);
+         else vk_pool_frontier_set(&pool_frontier, id, 0);
++        if (!renewed && (!i || id == 426 || id == 1987)) {
++            const PoolSlot *slot = &PL.ps[id];
++            uint32_t physical_kinds = 0;
++            for (uint32_t k = 0; k < VK_POOL_KINDS; ++k)
++                if ((PL.kinds >> k & 1) && PL.image[k * VK_POOL_TEX + id]) physical_kinds |= 1u << k;
++            rt_log("vk: bindless member provider read %llu/%llu id %u requested %#x active %#x selected %#x "
++                   "physical %#x gap %#x registered gone %u",
++                   (unsigned long long)read.scene, (unsigned long long)read.ordinal, id,
++                   graphics_pool_restore->kinds, PL.kinds, slot->selected_kinds, physical_kinds,
++                   graphics_pool_restore->kinds & ~physical_kinds, PL.registration_gone[id]);
++            for (uint32_t k = 0; k < VK_POOL_KINDS; ++k) if (physical_kinds >> k & 1) {
++                VkImage image = PL.image[k * VK_POOL_TEX + id];
++                VkTextureReadKey key = slot->selected_kinds >> k & 1 ? slot->selected : (VkTextureReadKey){0};
++                rt_log("vk: bindless member view kind %u texture type %#x required %u image %p owns %d",
++                       k, pool_kind_type(k), graphics_pool_restore->kinds >> k & 1, (void *)image,
++                       vk_texture_publication_contains_image_locked(images, k * VK_POOL_TEX + id, image));
++                vk_texture_pool_probe_member_locked(id, key, image);
++            }
++            if (!physical_kinds) vk_texture_pool_probe_member_locked(id, slot->selected, VK_NULL_HANDLE);
++        }
+         if (i == 0)
+             rt_log("vk: required bindless installed proof %llu/%llu member %u of %u refreshed %d owned %d kind %u "
+                    "token %llu/%llu scope %llu publication %llu canonical %u native %d",
+diff --git a/runtime/vk_texture.c b/runtime/vk_texture.c
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8252,6 +8252,38 @@ int vk_texture_resolved_schedule_locked(VkTextureReadKey key, VkImage expected,
+     return texture_binding_schedule(e, expected, next_read, VK_TEXTURE_BINDING_SOURCE);
+ }
+ 
++void vk_texture_pool_probe_member_locked(int logical, VkTextureReadKey key, VkImage expected) {
++    const TextureRegistration *historical;
++    int native;
++    int status = texture_registration_resolve(logical, &historical, &native);
++    const TexSlot *slot = native >= 0 && native < ntslots ? &tslots[native] : NULL;
++    const Tex *entry = slot ? texture_binding_entry(slot, native) : NULL;
++    const Tex *cached = slot ? slot->ce : NULL;
++    const TextureRegistration *record = historical ? historical : slot ? slot->registration : NULL;
++    const TexSlot *selected_slot = key.registration ? texture_read_key_slot(key) : NULL;
++    const int compatibility = selected_slot && texture_read_key_compatibility(selected_slot, key.native_slot);
++    rt_log("vk: bindless member native id %d status %d chosen key %llu native %d canonical %u exact key %d "
++           "compat serial %d actual reg %llu object %llu selected image %p expected %p cached %p bucket %u/%u "
++           "cached serial %llu selected serial %llu current %d",
++           logical, status, (unsigned long long)key.registration, key.native_slot, key.canonical, selected_slot != NULL,
++           compatibility, (unsigned long long)(record ? record->handle.id : 0),
++           (unsigned long long)(record ? record->descriptor.serial : 0),
++           (void *)(entry ? entry->pub.image : VK_NULL_HANDLE), (void *)expected,
++           (void *)(cached ? cached->pub.image : VK_NULL_HANDLE), slot ? slot->cgen : 0,
++           slot ? agen[sinfo[native] & 0xffff] : 0,
++           (unsigned long long)(cached ? cached->t.serial : 0),
++           (unsigned long long)(entry ? entry->t.serial : 0), slot && !slot->finalized);
++    if (entry)
++        rt_log("vk: bindless member provider flags image %p from storage %d gpu owned %u "
++               "canonical %u uploaded %u retry %u retiring %u released %u detached %u gone %u"
++               " and authority %llu/%llu submit %u/%u shape %u",
++               (void *)entry->pub.image, from_storage(entry) != 0, entry->pub.gpu_owned, entry->source_canonical,
++               entry->uploaded, entry->up_retry, entry->retiring, entry->released, entry->pin_detached, entry->pub.gone,
++               (unsigned long long)entry->checked_authority,
++               (unsigned long long)rc_registry_authority_epoch(rc_registry_runtime()), entry->checked, submit_epoch,
++               entry->pub.type);
++}
++
+ static int source_binding_compat_current(Tex *e) {
+     if (e->source_canonical) return 0;
+     RcRegistryPosition position = vk_exec_resource_position();

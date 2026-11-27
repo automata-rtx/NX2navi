@@ -1,0 +1,330 @@
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+typedef uint64_t VkImage;
+typedef void *VmaAllocation;
+typedef struct { uint32_t width, height; } ImgKey;
+#include "../runtime/vk_texture_material.h"
+typedef struct { TextureMaterial *material; } Tex;
+static uint64_t recording_fence;
+static int locked;
+static void lock(void) { assert(!locked); locked = 1; }
+static void unlock(void) { assert(locked); locked = 0; }
+static uint64_t vk_exec_recording_fence(void) { return recording_fence; }
+static void content_collect(uint64_t limit) { (void)limit; assert(locked); }
+__attribute__((noreturn)) static void rt_fatal(const char *format, ...) {
+    va_list args; va_start(args, format); vfprintf(stderr, format, args); va_end(args); abort();
+}
+#include "../runtime/replay_work_trace.h"
+static uint64_t publication_allocations, publication_frees;
+static void *publication_calloc(size_t count, size_t size) {
+    publication_allocations++; return calloc(count, size);
+}
+static void publication_free(void *p) { publication_frees += p != NULL; free(p); }
+#define calloc publication_calloc
+#define free publication_free
+#include "../runtime/vk_texture_uses.h"
+#undef calloc
+#undef free
+
+static void init(TextureMaterial *m, TextureMaterialLedger *ledger, VkImage image, uint64_t upload) {
+    ImgKey key = {16, 16};
+    assert(texture_material_init(m, ledger, image, (void *)(uintptr_t)image, &key, 1024, 1));
+    texture_material_set_upload(m, upload); m->ready = 1;
+    lock(); content_use_image_add(m->resident.instance); unlock();
+}
+static void destroy(TextureMaterialInstance *instance, TextureMaterial *expected) {
+    lock();
+    assert(texture_material_instance_defer_ready(instance));
+    content_use_image_remove(instance);
+    texture_material_instance_defer_begin(instance);
+    texture_material_destroyed(instance);
+    assert(texture_material_instance_reap(instance) == expected);
+    unlock();
+}
+static TextureMaterialInstance *retire(TextureMaterial *m) {
+    assert(texture_material_release(m, 1));
+    return texture_material_retire(m).instance;
+}
+
+static void submitted_split_and_cached_publication(void) {
+    TextureMaterialLedger ledger = {0}; TextureMaterial material;
+    init(&material, &ledger, 101, 7);
+    VkImage images[] = {101, 101, 999}; // Unknown images are owned by the legacy/nonordinary adapter.
+    TextureImagePublication *publication = vk_texture_publication_create(images, 3, NULL);
+    assert(!vk_texture_publication_has_retired(NULL));
+    assert(!vk_texture_publication_has_retired(publication));
+    TextureMaterialInstance *instance = material.resident.instance;
+    assert(instance->lifetime.captures == 1);
+    recording_fence = 20;
+    vk_texture_publication_use(publication);
+    vk_texture_publication_use(publication);
+    assert(instance->lifetime.captures == 2);
+    TextureUseBatch *first = vk_texture_uses_seal(20, 7);
+    assert(first && first->handover == TEXTURE_BATCH_SEALED);
+    assert(first->head->use.capture.state == RC_LIFETIME_CAPTURE_RECORDING);
+    assert(retire(&material) == instance && !texture_material_instance_defer_ready(instance));
+    assert(vk_texture_publication_has_retired(publication));
+
+    // A second recorded part with the same final fence needs its own hand-over. Reusing the set retains its exact
+    // detached instance, rather than consulting the material's now-empty current slot.
+    vk_texture_publication_use(publication);
+    TextureUseBatch *second = vk_texture_uses_seal(20, 7);
+    assert(second && second != first && instance->lifetime.captures == 3);
+    vk_texture_uses_handed(first);
+    vk_texture_uses_complete(19, 7);
+    assert(instance->lifetime.captures == 3);
+    vk_texture_uses_abandon(second);
+    vk_texture_uses_complete(20, 7);
+    assert(instance->lifetime.captures == 1 && !texture_uses.batches);
+
+    // Rebuilding a cached set transfers detached image ownership before releasing the previous publication.
+    TextureImagePublication *replacement = vk_texture_publication_create(images, 3, publication);
+    vk_texture_publication_release(publication);
+    assert(instance->lifetime.captures == 1);
+    // A different cached set can adopt the same detached image through the adapter's surviving exact hold.
+    TextureImagePublication *other_set = vk_texture_publication_create(images, 3, NULL);
+    vk_texture_publication_release(replacement);
+    replacement = other_set;
+    assert(instance->lifetime.captures == 1);
+    recording_fence = 21;
+    vk_texture_publication_use(replacement);
+    TextureUseBatch *last = vk_texture_uses_seal(21, 7);
+    assert(vk_texture_publication_has_retired(replacement) && instance->lifetime.captures == 2);
+    vk_texture_publication_release(replacement);
+    assert(instance->lifetime.captures == 1 && !texture_material_instance_defer_ready(instance));
+    vk_texture_uses_handed(last);
+    vk_texture_uses_complete(21, 7);
+    assert(!instance->lifetime.captures);
+    destroy(instance, &material);
+    assert(texture_material_can_free(&material) && !ledger.pending_bytes);
+}
+
+static void current_images_cancel_and_shutdown(void) {
+    TextureMaterialLedger ledger = {0}; TextureMaterial material;
+    init(&material, &ledger, 201, 0);
+    TextureMaterialInstance *instance = material.resident.instance;
+    Tex e = {&material};
+    recording_fence = 30;
+    lock(); content_use(&e); content_use(&e); unlock();
+    VkImage images[] = {201, 201};
+    vk_texture_use_images(images, 2);
+    assert(instance->lifetime.captures == 1);
+    vk_texture_uses_cancel(30);
+    assert(!instance->lifetime.captures && !texture_uses.batches);
+    assert(!vk_texture_uses_seal(30, 0));
+
+    recording_fence = 31;
+    vk_texture_use_images(images, 2);
+    assert(instance->lifetime.captures == 1);
+    vk_texture_uses_shutdown(); // Unsubmitted recordings are canceled, never reported GPU-complete.
+    assert(!instance->lifetime.captures);
+    assert(retire(&material) == instance);
+    destroy(instance, &material);
+    recording_fence = 0;
+    vk_texture_use_images(images, 2);
+    assert(!texture_uses.batches);
+}
+
+static void publication_refuses_copied_source_ticket(void) {
+    TextureMaterialLedger ledger = {0}; TextureMaterial material;
+    init(&material, &ledger, 301, 0);
+    TextureMaterialUse owning = {0}, fork = {0};
+    assert(texture_material_use_begin(&material, &owning) == RC_LIFETIME_OK);
+    TextureMaterialUse copied = owning;
+    assert(texture_material_use_fork(&copied, &fork) == RC_LIFETIME_INVALID);
+    assert(texture_material_use_fork(&owning, &fork) == RC_LIFETIME_OK);
+    assert(texture_material_use_cancel(&owning) == RC_LIFETIME_OK);
+    assert(texture_material_use_cancel(&fork) == RC_LIFETIME_OK);
+    TextureMaterialInstance *instance = retire(&material);
+    destroy(instance, &material);
+}
+static void descriptor_pool_union_survives_split(void) {
+    TextureMaterialLedger ledger = {0}; TextureMaterial first, second;
+    init(&first, &ledger, 401, 0); init(&second, &ledger, 402, 0);
+    TextureMaterialInstance *a = first.resident.instance, *b = second.resident.instance;
+    TextureImagePublication *pool = vk_texture_publication_create(NULL, 0, NULL);
+    recording_fence = 40;
+    VkImage images[] = {401, 402};
+    vk_texture_publication_add_and_use(pool, images, 1);
+    vk_texture_publication_add_and_use(pool, images, 2);
+    vk_texture_publication_add_and_use(pool, images, 2);
+    assert(a->lifetime.captures == 2 && b->lifetime.captures == 2);
+    TextureUseBatch *part = vk_texture_uses_seal(40, 0);
+    vk_texture_uses_handed(part);
+    assert(retire(&first) == a && retire(&second) == b);
+    // The whole-binding fast return can reuse its old descriptor pool in a later part without resolving resources.
+    vk_texture_publication_use(pool);
+    TextureUseBatch *last = vk_texture_uses_seal(40, 0);
+    assert(a->lifetime.captures == 3 && b->lifetime.captures == 3);
+    vk_texture_uses_handed(last);
+    vk_texture_publication_release(pool); // The backend completion callback owns the descriptor pool itself.
+    assert(a->lifetime.captures == 2 && b->lifetime.captures == 2);
+    vk_texture_uses_complete(40, 0);
+    destroy(a, &first); destroy(b, &second);
+}
+static void idle_drain_and_unsubmitted_loss_cleanup(void) {
+    TextureMaterialLedger ledger = {0}; TextureMaterial material;
+    init(&material, &ledger, 501, 0);
+    TextureMaterialInstance *instance = material.resident.instance;
+    VkImage image = 501;
+    recording_fence = 50;
+    vk_texture_use_images(&image, 1);
+    TextureUseBatch *handed = vk_texture_uses_seal(50, 0);
+    vk_texture_uses_handed(handed);
+    recording_fence = 51;
+    vk_texture_use_images(&image, 1);
+    TextureUseBatch *held = vk_texture_uses_seal(51, 0);
+    vk_texture_uses_abandon(held);
+    recording_fence = 52;
+    vk_texture_use_images(&image, 1);
+    assert(instance->lifetime.captures == 3);
+    vk_texture_uses_cancel_unsubmitted(50);
+    assert(instance->lifetime.captures == 1 && texture_uses.batches == 1);
+    uint64_t observed = texture_uses.completed;
+    vk_texture_uses_idle(50, 0); // Real idle covers the handed partial scene without inventing a final signal.
+    assert(!instance->lifetime.captures && !texture_uses.batches && texture_uses.completed == observed);
+    assert(retire(&material) == instance);
+    destroy(instance, &material);
+}
+static TextureUseNode *entry_use(TextureImagePublication *p, uint32_t entry) {
+    return p->entry_capacity ? p->entries[texture_publication_entry_at(p,entry)].use : NULL;
+}
+static void indexed_publication_updates(void) {
+    TextureMaterialLedger ledger = {0}; TextureMaterial first,second;
+    init(&first,&ledger,601,11);init(&second,&ledger,602,12);
+    TextureMaterialInstance *a=first.resident.instance,*b=second.resident.instance;
+    TextureImagePublication *p=vk_texture_publication_create_indexed(16*32768);
+    recording_fence=60;
+    uint64_t allocated=publication_allocations;
+    for(uint32_t i=0;i<37;i++)vk_texture_publication_update(p,i*1000,i&1?0:999);
+    assert(!p->entries&&!p->entry_count&&publication_allocations==allocated);
+    vk_texture_publication_update(p,4,601);vk_texture_publication_update(p,32768+4,601);
+    TextureUseNode *saved=entry_use(p,4);
+    assert(saved==entry_use(p,32768+4)&&saved->publication_refs==2&&a->lifetime.captures==1);
+    assert(p->entry_capacity==16&&p->entry_count==2);
+    vk_texture_publication_use(p);
+    uint64_t batch=p->last_batch,alloc_before=publication_allocations,free_before=publication_frees;
+    // The measured workload rebuilt whole owners on view writes. Changing37 views over the same image must
+    // keep stable owning records, do no allocation/cancellation and never repeat the scene capture walk.
+    for(uint32_t i=0;i<37;i++) {
+        vk_texture_publication_update(p,4,601);vk_texture_publication_commit_updates(p);
+        vk_texture_publication_use(p);
+        assert(p->last_batch==batch&&entry_use(p,4)==saved&&a->lifetime.captures==2);
+    }
+    assert(publication_allocations==alloc_before&&publication_frees==free_before);
+    vk_texture_publication_update(p,4,0);vk_texture_publication_update(p,32768+4,0);
+    assert(p->pending==saved&&!saved->publication_refs&&a->lifetime.captures==2);
+    vk_texture_publication_update(p,4,601);vk_texture_publication_update(p,32768+4,601);
+    vk_texture_publication_commit_updates(p);assert(entry_use(p,4)==saved&&saved->publication_refs==2&&!p->pending);
+    vk_texture_publication_update(p,32768+4,0);assert(saved->publication_refs==1&&!p->pending);
+    vk_texture_publication_update(p,4,602);
+    assert(!saved->publication_refs&&saved->publication_pending&&a->lifetime.captures==2);
+    assert(b->lifetime.captures==2); // Newly added after first use: independent capture already belongs to this scene.
+    TextureUseNode *other=entry_use(p,4);
+    vk_texture_publication_update(p,4,601); // A->B->A before native flush revives the exact original owning record.
+    assert(entry_use(p,4)==saved&&saved->publication_refs==1&&other->publication_pending);
+    assert(a->lifetime.captures==2&&b->lifetime.captures==2);
+    vk_texture_publication_commit_updates(p);
+    assert(!p->pending&&a->lifetime.captures==2&&b->lifetime.captures==1);
+    assert(retire(&first)==a&&retire(&second)==b);
+    assert(vk_texture_publication_has_retired(p));
+
+    // A second set catches up through exact detached instances; no mutable residency is consulted.
+    TextureImagePublication *copy=vk_texture_publication_create_indexed(16*32768);
+    vk_texture_publication_update(copy,9,601);assert(a->lifetime.captures==3);
+    vk_texture_publication_update(p,4,0);vk_texture_publication_commit_updates(p);
+    assert(!p->entry_count&&!p->head&&a->lifetime.captures==2);
+    vk_texture_publication_release(p);
+    TextureUseBatch *scene=vk_texture_uses_seal(60,12);assert(scene);
+    vk_texture_uses_handed(scene);vk_texture_publication_release(copy);
+    assert(a->lifetime.captures==1&&b->lifetime.captures==1);
+    vk_texture_uses_complete(59,12);assert(a->lifetime.captures==1);
+    vk_texture_uses_complete(60,12);assert(!a->lifetime.captures&&!b->lifetime.captures);
+    uint64_t old_id=a->value.id;destroy(a,&first);destroy(b,&second);
+
+    // The same backend handle, after real retirement, identifies a new instance and a new owning record.
+    TextureMaterial reused;init(&reused,&ledger,601,0);a=reused.resident.instance;assert(a->value.id!=old_id);
+    p=vk_texture_publication_create_indexed(1);recording_fence=61;
+    vk_texture_publication_update(p,0,601);vk_texture_publication_use(p);
+    assert(entry_use(p,0)->use.instance==a&&a->lifetime.captures==2);
+    vk_texture_publication_update(p,0,0);assert(p->pending&&a->lifetime.captures==2);
+    vk_texture_publication_release(p); // Cancellation disposes pending removals once, with no commit required.
+    assert(a->lifetime.captures==1);vk_texture_uses_cancel(61);
+    assert(retire(&reused)==a);destroy(a,&reused);
+}
+static void queued_descriptor_write_holds(void) {
+    TextureMaterialLedger ledger={0};TextureMaterial material;init(&material,&ledger,701,0);
+    TextureMaterialInstance *instance=material.resident.instance;
+    TextureImagePublication *p=vk_texture_publication_create_indexed(524288);
+    recording_fence=0;vk_texture_publication_update(p,500000,701);
+    assert(retire(&material)==instance);
+    vk_texture_publication_update(p,500000,0);
+    assert(!p->entry_count&&p->pending&&instance->lifetime.captures==1);
+    // Native descriptor writes still name701. Reclaim between queued writes must not schedule its destruction.
+    lock();content_collect(UINT64_MAX);assert(!texture_material_instance_defer_ready(instance));unlock();
+    vk_texture_publication_commit_updates(p);assert(!p->head&&!p->pending&&!instance->lifetime.captures);
+    assert(texture_material_instance_defer_ready(instance));
+    vk_texture_publication_release(p);destroy(instance,&material);
+}
+static void empty_indexed_first_use(void) {
+    TextureMaterialLedger ledger={0};TextureMaterial material;init(&material,&ledger,702,13);
+    TextureMaterialInstance *instance=material.resident.instance;
+    TextureImagePublication *p=vk_texture_publication_create_indexed(1024);
+    recording_fence=62;assert(!p->last_batch);
+    vk_texture_publication_use(p);assert(p->last_batch&&!p->head);
+    vk_texture_publication_update(p,999,702);assert(instance->lifetime.captures==2);
+    vk_texture_publication_update(p,999,0);vk_texture_publication_commit_updates(p);
+    assert(instance->lifetime.captures==1);vk_texture_publication_release(p);
+    TextureUseBatch *batch=vk_texture_uses_seal(62,13);
+    assert(batch&&batch->head&&batch->head->use.instance==instance&&batch->upload_submitted==13);
+    vk_texture_uses_handed(batch);assert(retire(&material)==instance);
+    vk_texture_uses_complete(61,13);assert(instance->lifetime.captures==1);
+    vk_texture_uses_complete(62,13);destroy(instance,&material);
+}
+static void sparse_index_churn(void) {
+    enum {N=257,M=7};TextureMaterialLedger ledger={0};TextureMaterial materials[M];
+    for(unsigned i=0;i<M;i++)init(&materials[i],&ledger,800+i,0);
+    TextureImagePublication *p=vk_texture_publication_create_indexed(524288);
+    uint32_t expected[N]={0},random=1;recording_fence=0;
+    for(unsigned step=0;step<20000;step++) {
+        random=random*1664525u+1013904223u;unsigned slot=(random>>8)%N;
+        random=random*1664525u+1013904223u;unsigned value=(random>>8)%(M+1);
+        uint32_t index=slot*1999;
+        expected[slot]=value;vk_texture_publication_update(p,index,value?799+value:0);
+        if(step%31)continue;
+        vk_texture_publication_commit_updates(p);
+        uint32_t counts[M]={0},entries=0;
+        for(unsigned i=0;i<N;i++) {
+            TextureUseNode *node=entry_use(p,i*1999);
+            if(!expected[i])assert(!node);
+            else {assert(node&&node->use.instance==materials[expected[i]-1].resident.instance);counts[expected[i]-1]++;entries++;}
+        }
+        assert(p->entry_count==entries&&p->entry_capacity<=1024);
+        for(unsigned i=0;i<M;i++) {
+            TextureMaterialInstance *instance=materials[i].resident.instance;
+            TextureUseNode *node=texture_use_find(p->buckets,instance);
+            assert(instance->lifetime.captures==(counts[i]!=0));
+            assert((node?node->publication_refs:0)==counts[i]);
+        }
+    }
+    vk_texture_publication_release(p);
+    for(unsigned i=0;i<M;i++){TextureMaterialInstance *instance=retire(&materials[i]);destroy(instance,&materials[i]);}
+}
+int main(void) {
+    submitted_split_and_cached_publication();
+    current_images_cancel_and_shutdown();
+    publication_refuses_copied_source_ticket();
+    descriptor_pool_union_survives_split();
+    idle_drain_and_unsubmitted_loss_cleanup();
+    indexed_publication_updates();
+    queued_descriptor_write_holds();
+    empty_indexed_first_use();
+    sparse_index_churn();
+    assert(!texture_uses.nodes && !texture_uses.batches && !texture_uses.publications && !locked);
+    for (unsigned i = 0; i < TEXTURE_IMAGE_BUCKETS; ++i) assert(!texture_uses.images[i]);
+    puts("resource core scene captures: passed");
+    return 0;
+}

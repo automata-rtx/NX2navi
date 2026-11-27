@@ -1,0 +1,535 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -2845,6 +2845,8 @@
+     uint64_t value;
+     uint32_t count;
+     int stage;
++    p_bind_buf binding;
++    int prepared;
+     EffectStorageCapture output;
+ } DeviceStoragePointer;
+ 
+@@ -2961,6 +2963,7 @@
+     VkTextureWritePlan write_plan;
+     DeviceStoragePointer *pointer_sources;
+     uint32_t pointer_count;
++    int pointer_sources_borrowed;
+     uint32_t image_count;
+     VkGpaWriteScope *gpa;
+     VkGpaEffectRange *gpa_effects;
+@@ -3429,6 +3432,16 @@
+     return !rc_registry_position_compare(pointer->read, vk_exec_resource_position()) &&
+         vk_mem_span_capture_current(pointer->capture, &pointer->span) &&
+         rc_registry_read_device_buffer_at(rc_registry_runtime(), pointer->ranges, pointer->count, pointer->read) == RC_REGISTRY_OK;
++}
++
++static int device_shader_pointers_current(const DeviceStoragePointer *sources, uint32_t count) {
++    for (uint32_t i = 0; i < count; i++) {
++        const DeviceStoragePointer *pointer = &sources[i];
++        if (!device_storage_pointer_current(pointer) ||
++            (pointer->output.native && !vk_mem_span_capture_current(pointer->output.native, &pointer->output.span)))
++            return 0;
++    }
++    return 1;
+ }
+ 
+ static void device_storage_pointers_free(DeviceStoragePointer *sources, uint32_t count) {
+@@ -8756,6 +8769,10 @@
+     VkExecGraphicsPass *pass;
+     MfbDraw *fallback;
+     VkExecStoragePhase *storage;
++    DeviceStoragePointer *pointer_sources;
++    const GfxShader *pointer_shaders[3];
++    uint32_t pointer_count;
++    int pointer_target_refused;
+     VkPipeState state;
+     GraphicsFeedback feedback;
+     GraphicsSample *samples;
+@@ -8784,6 +8801,32 @@
+ static _Thread_local VkExecGraphicsDraw *graphics_current;
+ static _Thread_local VkExecPoolBindScope pool_binding;
+ 
++static VkExecGraphicsResult device_shader_pointers_prepare(VkExec *, const GfxShader *, int stage,
++    RcRegistryPosition, DeviceStoragePointer **, uint32_t *, int ordered, int required_target);
++
++static void graphics_device_pointers_release(VkExecGraphicsDraw *draw) {
++    device_storage_pointers_free(draw->pointer_sources, draw->pointer_count);
++    draw->pointer_sources = NULL;
++    draw->pointer_count = 0;
++    draw->pointer_target_refused = 0;
++    memset(draw->pointer_shaders, 0, sizeof draw->pointer_shaders);
++}
++
++static VkExecGraphicsResult graphics_device_pointers_prepare(VkExec *ex, VkExecGraphicsDraw *draw, int ordered) {
++    const GfxShader *selected[] = {draw->state.vs, draw->state.fs, draw->state.ts};
++    const int stages[] = {draw->mesh ? NVN_STAGE_MESH : NVN_STAGE_VS, NVN_STAGE_FS, NVN_STAGE_TASK};
++    if (memcmp(selected, draw->pointer_shaders, sizeof selected)) {
++        graphics_device_pointers_release(draw);
++        memcpy(draw->pointer_shaders, selected, sizeof selected);
++    }
++    for (uint32_t i = 0; i < sizeof selected / sizeof selected[0]; i++) {
++        VkExecGraphicsResult result = device_shader_pointers_prepare(ex, selected[i], stages[i], draw->read_position,
++            &draw->pointer_sources, &draw->pointer_count, ordered, 1);
++        if (result != VK_EXEC_GRAPHICS_READY) return result;
++    }
++    return VK_EXEC_GRAPHICS_READY;
++}
++
+ static void pool_index_snapshot_release(void *arg) {
+     PoolIndexSnapshot *snapshot = arg;
+     if (!snapshot || __atomic_sub_fetch(&snapshot->refs, 1, __ATOMIC_ACQ_REL)) return;
+@@ -8968,6 +9011,7 @@
+     PoolIndexReadback *readback;
+     PoolIndexSnapshot *snapshots[VK_EXEC_NATIVE_INPUT_COPY_LIMIT];
+     uint32_t count;
++    int recorded;
+ } PoolIndexBatchOwner;
+ 
+ static void pool_index_readback_release(void *arg) {
+@@ -8985,21 +9029,29 @@
+ 
+ static void pool_index_batch_record(uint64_t fence, void *context) {
+     PoolIndexBatchOwner *owner = context;
+-    for (uint32_t i = 0; i < owner->count; i++) pool_index_snapshot_record(fence, owner->snapshots[i]);
++    owner->recorded = 1;
++    for (uint32_t i = 0; i < owner->count; i++)
++        if (owner->snapshots[i]) pool_index_snapshot_record(fence, owner->snapshots[i]);
+     __atomic_add_fetch(&owner->readback->refs, 1, __ATOMIC_RELAXED);
+     vk_completion_add_owned(fence, pool_index_readback_release, pool_index_readback_cancel, owner->readback);
+ }
+ 
+ typedef struct {
+     PoolIndexInput *input;
++    DeviceStoragePointer *pointer;
+     VkBufferCreateInfo info;
+     VmaAllocationCreateInfo placement;
+     VkBufferCopy words[VK_EXEC_NATIVE_INPUT_WORD_LIMIT];
+ } PoolIndexCopyPreparation;
+ 
++static int graphics_device_inputs_pending(const VkExecGraphicsDraw *draw) {
++    for (uint32_t i = 0; i < draw->pointer_count; i++)
++        if (!draw->pointer_sources[i].prepared) return 1;
++    return 0;
++}
++
+ int vk_exec_pool_index_inputs_resolve(VkExec *ex, VkExecGraphicsDraw *draw) {
+     PoolIndexInputs *inputs = draw->pool_index_inputs;
+-    if (!inputs) return 0;
+     PoolIndexCopyPreparation plan[VK_EXEC_NATIVE_INPUT_COPY_LIMIT];
+     uint32_t count = 0;
+     VkDeviceSize readback_bytes = 0;
+@@ -9007,13 +9059,14 @@
+     RcAdmissionVector peak = {{0}};
+     RcVmaRequest request = {.producer = RC_BUDGET_BUFFER};
+     const VmaAllocationCreateInfo device = {.usage=VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+-    for (uint32_t i = 0; i < inputs->count; i++) {
++    for (uint32_t i = 0; inputs && i < inputs->count; i++) {
+         PoolIndexInput *input = &inputs->values[i];
+         if (!input->word_count || input->gpu_words_ready) continue;
+         if (count == VK_EXEC_NATIVE_INPUT_COPY_LIMIT || input->word_count > VK_EXEC_NATIVE_INPUT_WORD_LIMIT ||
+             !pool_index_input_current(ex, draw->read_position, input)) return 0;
+         PoolIndexCopyPreparation *item = &plan[count++];
+         item->input = input;
++        item->pointer = NULL;
+         item->info = (VkBufferCreateInfo){.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+             .size=input->descriptor.range,
+             .usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+@@ -9023,7 +9076,17 @@
+         for (uint32_t j = 0; j < input->word_count; j++, readback_bytes += 4)
+             item->words[j] = (VkBufferCopy){input->offsets[j], readback_bytes, 4};
+     }
+-    if (!count) return 0;
++    request.required = !count && draw->pointer_count != 0;
++    for (uint32_t i = 0; i < draw->pointer_count; i++) {
++        DeviceStoragePointer *pointer = &draw->pointer_sources[i];
++        if (pointer->prepared) continue;
++        if (count == VK_EXEC_NATIVE_INPUT_COPY_LIMIT || !device_storage_pointer_current(pointer)) return 0;
++        PoolIndexCopyPreparation *item = &plan[count++];
++        *item = (PoolIndexCopyPreparation){.pointer=pointer};
++        for (uint32_t j = 0; j < 2; j++, readback_bytes += 4)
++            item->words[j] = (VkBufferCopy){(VkDeviceSize)j * 4, readback_bytes, 4};
++    }
++    if (!count) return 1;
+     PoolIndexReadback *readback = calloc(1, sizeof *readback);
+     if (!readback) return 0;
+     readback->refs = 1;
+@@ -9033,12 +9096,18 @@
+     RcAdmissionVector staging_peak;
+     result = vk_staging_prepare_plan(readback_bytes, &readback->stage, &staging_peak);
+     if (result == VK_SUCCESS && (!fixed_peak_add(&peak, &staging_peak) ||
+-        resource_core_budget_reserve(request.producer, 0, &peak, &joint) != RC_ADMISSION_OK)) result = VK_NOT_READY;
++        resource_core_budget_reserve(request.producer, request.required, &peak, &joint) != RC_ADMISSION_OK)) result = VK_NOT_READY;
+     if (result != VK_SUCCESS) goto fail;
+     request.peak_ticket = &joint;
+     for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
+         PoolIndexCopyPreparation *item = &plan[i];
+         PoolIndexInput *input = item->input;
++        if (item->pointer) {
++            DeviceStoragePointer *pointer = item->pointer;
++            copies[i] = (VkExecNativeInputCopy){&pointer->span,pointer->capture,pointer->ranges,pointer->count,
++                VK_NULL_HANDLE,sizeof pointer->value,item->words,2};
++            continue;
++        }
+         PoolIndexSnapshot *snapshot = calloc(1, sizeof *snapshot);
+         if (!snapshot) {
+             result = VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -9055,18 +9124,37 @@
+         copies[i] = (VkExecNativeInputCopy){&input->span,input->native,input->ranges,input->range_count,
+             snapshot->buffer,input->descriptor.range,item->words,input->word_count};
+     }
+-    if (result == VK_SUCCESS) result = vk_staging_prepare_allocate(&readback->stage, &joint, 0);
++    if (result == VK_SUCCESS) result = vk_staging_prepare_allocate(&readback->stage, &joint, request.required);
+     if (resource_core_budget_cancel(&joint) != RC_ADMISSION_OK)
+         rt_fatal("vk: finite bindless copy batch lost its capacity reservation");
+     if (result != VK_SUCCESS) goto fail;
+ 
+     VkSyncProgressResult progress = vk_exec_copy_native_inputs(ex, draw->read_position, copies, count,
+         readback->stage.buffer, pool_index_batch_record, &owner);
+-    if (progress != VK_SYNC_PROGRESS_COMPLETE) goto fail;
++    if (progress != VK_SYNC_PROGRESS_COMPLETE) {
++        if (owner.recorded && graphics_device_inputs_pending(draw)) draw->pointer_target_refused = 1;
++        goto fail;
++    }
+     result = vmaInvalidateAllocation(vk_ctx()->vma, readback->stage.allocation, 0, readback_bytes);
+-    if (result != VK_SUCCESS) goto fail;
++    if (result != VK_SUCCESS) {
++        if (graphics_device_inputs_pending(draw)) draw->pointer_target_refused = 1;
++        goto fail;
++    }
++    for (uint32_t i = 0; i < count; i++) {
++        DeviceStoragePointer *pointer = plan[i].pointer;
++        if (!pointer) continue;
++        const uint8_t *words = readback->stage.map;
++        memcpy(&pointer->value, words + plan[i].words[0].dstOffset, sizeof pointer->value);
++        if (pointer->value && !effect_storage_capture_span(pointer->resource, pointer->value, 0,
++            vk_exec_mirror_input_policy(ex, 1), &pointer->output)) {
++            draw->pointer_target_refused = 1;
++            goto fail;
++        }
++        pointer->prepared = 1;
++    }
+     for (uint32_t i = 0; i < count; i++) {
+         PoolIndexInput *input = plan[i].input;
++        if (!input) continue;
+         const uint8_t *words = readback->stage.map;
+         memcpy(input->words, words + plan[i].words[0].dstOffset, (size_t)input->word_count * 4);
+         input->snapshot = owner.snapshots[i];
+@@ -9281,12 +9369,6 @@
+     return 1;
+ }
+ 
+-static uint64_t pool_finite_native_bindings;
+-
+-uint64_t vk_exec_pool_probe_finite_bindings(void) {
+-    return __atomic_load_n(&pool_finite_native_bindings, __ATOMIC_ACQUIRE);
+-}
+-
+ static int graphics_pool_bind(VkExec *ex, const VkPipeInfo *info, VkDescriptorSet *out) {
+     if (!pool_binding.info) return 0;
+     *out = VK_NULL_HANDLE;
+@@ -9302,7 +9384,6 @@
+         vk_texture_publication_use(PL.publication[grant->index]);
+         PL.sealed = PL.registration_bound = 1;
+         PL.set_prefix_complete[grant->index] = 0;
+-        if (grant->finite) __atomic_fetch_add(&pool_finite_native_bindings, 1, __ATOMIC_RELAXED);
+         *out = grant->set;
+     }
+     plat_mutex_unlock(&pool_mt);
+@@ -9757,6 +9838,8 @@
+         return 0;
+     }
+     if (draw->pool_index_inputs && draw->pool_index_inputs->finite && !vk_exec_pool_index_inputs_current(ex, draw)) return 0;
++    if (graphics_device_inputs_pending(draw) || !device_shader_pointers_current(draw->pointer_sources, draw->pointer_count))
++        return 0;
+     if (draw->fallback) return mfb_draw_current(ex, draw, 1);
+     if (draw->compatibility)
+         return !draw->index_hold || vk_mem_span_capture_current(draw->index_hold, &draw->index);
+@@ -9782,6 +9865,7 @@
+ 
+ void vk_exec_graphics_draw_release_gpa_inputs(VkExecGraphicsDraw *draw) {
+     if (!draw) return;
++    graphics_device_pointers_release(draw);
+     vk_exec_pool_index_inputs_commit(draw, 0);
+     vk_exec_storage_phase_cancel(&draw->storage);
+     vk_exec_pool_grant_release(&draw->pool_grant);
+@@ -9822,6 +9906,8 @@
+     }
+ 
+     vk_exec_storage_phase_cancel(&draw->storage);
++    if (!device_shader_pointers_current(draw->pointer_sources, draw->pointer_count))
++        graphics_device_pointers_release(draw);
+     int pass_stale = draw->pass && !vk_exec_graphics_pass_current(ex, draw->pass);
+     int samples_stale = graphics_prune_samples(draw, 1);
+     if (draw->pool_grant && !vk_exec_pool_grant_current(ex, draw->pool_grant))
+@@ -10468,6 +10554,21 @@
+     return deferred ? 2 : indices->count!=0;
+ }
+ 
++static VkExecGraphicsResult graphics_required_device_inputs(VkExec *ex, VkExecGraphicsDraw *draw) {
++    if (draw->pointer_target_refused) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++    if (graphics_device_inputs_pending(draw)) {
++        // Any optional finite capture was refused before emission. Supply only the required scalar input.
++        vk_exec_pool_index_inputs_commit(draw, 0);
++        if (!vk_exec_pool_index_inputs_resolve(ex, draw)) {
++            if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_GRAPHICS_STOPPED;
++            return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        }
++    }
++    if (draw->pointer_count && draw->pass && !vk_exec_graphics_pass_current(ex, draw->pass))
++        return VK_EXEC_GRAPHICS_INVALIDATED;
++    return VK_EXEC_GRAPHICS_READY;
++}
++
+ static int graphics_pool_capture_indices(VkExec *ex,VkExecGraphicsDraw *draw,const GfxShader *const shaders[3]) {
+     RcRegistryPosition read=vk_exec_resource_position();
+     if (!vk_pool_set_layout() || !PL.partially_bound) return 0;
+@@ -10477,15 +10578,15 @@
+     vk_exec_pool_index_inputs_commit(draw, 0);
+     if (!vk_exec_pool_index_inputs_begin(draw)) return 0;
+     int available=graphics_pool_indices(ex,draw,shaders,&draw->pool_indices);
+-    if (available==2) {
++    if (available==2 || (available==1 && graphics_device_inputs_pending(draw))) {
+         draw->pool_indices=(VkExecPoolIndices){0};
+         // The word owner records one ordered snapshot for all independent offsets. A new dependent
+         // wave falls back to full-kind coverage rather than cutting the scene a second time.
+         if (vk_exec_pool_index_inputs_resolve(ex,draw) &&
+             !rc_registry_position_compare(read,vk_exec_resource_position()) &&
+-            graphics_inputs_match(ex,draw->opcode,draw->payload,draw) &&
+-            (!draw->pass || vk_exec_graphics_pass_current(ex,draw->pass)))
++            graphics_inputs_match(ex,draw->opcode,draw->payload,draw))
+             available=graphics_pool_indices(ex,draw,shaders,&draw->pool_indices);
++        else available=0;
+     }
+     if (available != 1 || !vk_exec_pool_index_inputs_current(ex, draw)) {
+         vk_exec_pool_index_inputs_commit(draw,0);
+@@ -10502,6 +10603,9 @@
+     int allow_prefix, RcRegistryPosition attempted, VkExecGpaSampleScope **pending, int finite_only) {
+     int want_finite = ordered && kinds && (allow_prefix || draw->pool_indices.count);
+     int finite = want_finite && graphics_pool_capture_indices(ex, draw, shaders);
++    VkExecGraphicsResult inputs = graphics_required_device_inputs(ex, draw);
++    if (inputs != VK_EXEC_GRAPHICS_READY) return inputs;
++    if (finite && draw->pass && !vk_exec_graphics_pass_current(ex, draw->pass)) return VK_EXEC_GRAPHICS_INVALIDATED;
+     if (finite_only && !finite) return VK_EXEC_GRAPHICS_COMPAT;
+     VkExecGraphicsResult result = pool_prepare_indices(ex, kinds, &draw->pool_grant, ordered, allow_prefix,
+         attempted, pending, draw->pass, finite ? &draw->pool_indices : NULL);
+@@ -10522,7 +10626,7 @@
+ static VkExecGraphicsResult graphics_pool_prepare(VkExec *ex, VkExecGraphicsDraw *draw, int ordered,
+                                                  int allow_prefix, RcRegistryPosition attempted,
+                                                  VkExecGpaSampleScope **pending,int finite_only) {
+-    if (!draw->use.info->pool) return VK_EXEC_GRAPHICS_READY;
++    if (!draw->use.info->pool) return graphics_required_device_inputs(ex, draw);
+     uint32_t kinds = vk_exec_pool_shader_kinds(draw->state.vs) | vk_exec_pool_shader_kinds(draw->state.fs) |
+                      vk_exec_pool_shader_kinds(draw->state.ts);
+     // A late 3D view can depend on the compatibility path's actual flat-to-3D copy.
+@@ -10709,6 +10813,8 @@
+         if (result != VK_EXEC_GRAPHICS_READY) return result;
+         draw->feedback_selected = 1;
+     }
++    result = graphics_device_pointers_prepare(ex, draw, ordered);
++    if (result != VK_EXEC_GRAPHICS_READY) return result;
+     result = graphics_pipeline_ready(ex, draw, ordered);
+     if (result != VK_EXEC_GRAPHICS_READY) return result;
+     result = graphics_standins_ready(ex, draw->use.info, ordered);
+@@ -10747,7 +10853,6 @@
+ 
+ static VkExecGraphicsResult graphics_compat_pool_prepare(VkExec *ex, VkExecGraphicsDraw *draw,
+     RcRegistryPosition attempted, VkExecGpaSampleScope **pending) {
+-    if (!pool_on()) return VK_EXEC_GRAPHICS_COMPAT;
+     int saturated=graphics_compat_pool_saturated(ex);
+     // A non-saturated compatibility draw may still prove exact descriptor indices through the same
+     // real shader selector. A closed pass can capture inputs without opening native rendering.
+@@ -14743,35 +14848,43 @@
+     return VK_EXEC_GRAPHICS_STOPPED;
+ }
+ 
+-static VkExecGraphicsResult dispatch_device_pointers_prepare(VkExec *ex, VkExecDispatch *dispatch) {
+-    VkExecDispatchImages *receipt = dispatch->selection;
++static VkExecGraphicsResult device_shader_pointers_prepare(VkExec *ex, const GfxShader *shader, int stage,
++    RcRegistryPosition read, DeviceStoragePointer **sources, uint32_t *used, int ordered, int required_target) {
++    if (!shader) return VK_EXEC_GRAPHICS_READY;
+     const GfxShaderRes *resources;
+-    int count = gfx_shader_resources(dispatch->shader, GFX_RES_SSBO, &resources);
++    int count = gfx_shader_resources(shader, GFX_RES_SSBO, &resources);
+     for (int i = 0; i < count; i++) {
+         const GfxShaderRes *r = &resources[i];
+         if (!r->ptr) continue;
+         int ubo;
+-        int slot = ssbo_slot(r, NVN_STAGE_CS, &ubo);
++        int slot = ssbo_slot(r, stage, &ubo);
+         if (slot < 0 || slot >= 16) continue; // A derived base has its own input preparation.
+-        const p_bind_buf *bound = ubo ? &ex->ubo[NVN_STAGE_CS][slot] : &ex->ssbo[NVN_STAGE_CS][slot];
++        const p_bind_buf *bound = ubo ? &ex->ubo[stage][slot] : &ex->ssbo[stage][slot];
+         uint64_t offset = r->ptr - 1u, size = sizeof(uint64_t);
+         if (!bound->addr || (bound->size && (offset > bound->size || size > bound->size - offset)) ||
+             offset + size > UINT64_MAX - bound->addr || !nvn_gpu_only(bound->addr + offset)) continue;
+-        const DeviceStoragePointer *already = device_storage_pointer(receipt->pointer_sources, receipt->pointer_count,
+-                                                                    NVN_STAGE_CS, r);
++        if (!ordered) return VK_EXEC_GRAPHICS_NEEDS_ORDERED;
++        if (required_target && r->count > 1) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        const DeviceStoragePointer *already = device_storage_pointer(*sources, *used, stage, r);
+         if (already) {
+-            if (!device_storage_pointer_current(already)) return VK_EXEC_GRAPHICS_INVALIDATED;
++            if (already->binding.addr != bound->addr || already->binding.size != bound->size ||
++                !device_shader_pointers_current(already, 1)) return VK_EXEC_GRAPHICS_INVALIDATED;
+             continue;
+         }
+-        if (!receipt->pointer_sources) {
+-            receipt->pointer_sources = calloc((size_t)count, sizeof *receipt->pointer_sources);
+-            if (!receipt->pointer_sources) return VK_EXEC_GRAPHICS_UNAVAILABLE;
+-        }
++        if (*used >= MAX_BINDINGS) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        DeviceStoragePointer *more = realloc(*sources, ((size_t)*used + 1) * sizeof *more);
++        if (!more) return VK_EXEC_GRAPHICS_UNAVAILABLE;
++        *sources = more;
+         uint64_t address = bound->addr + offset;
+-        DeviceStoragePointer pointer = {.resource=r,.read=dispatch->read_position,.stage=NVN_STAGE_CS};
++        DeviceStoragePointer pointer = {.resource=r,.read=read,.stage=stage,.binding=*bound};
+         if (vk_mem_span_native_input(address, size, 0, &pointer.span, &pointer.capture) != RC_REGISTRY_OK)
+             return VK_EXEC_GRAPHICS_UNAVAILABLE;
+         pointer.count = vk_mem_span_input_intervals(pointer.capture, address, size, &pointer.ranges);
++        if (required_target && pointer.count) {
++            // The selected graphics table joins the same native input batch as finite descriptor words.
++            (*sources)[(*used)++] = pointer;
++            continue;
++        }
+         VkSyncProgressResult staged = pointer.count ?
+             vk_exec_read_device_pointer(ex, address, &pointer.span, pointer.capture, pointer.ranges, pointer.count,
+                                         pointer.read, &pointer.value) :
+@@ -14787,9 +14900,16 @@
+         // The decoded pointer carries no guest length: use the same maximum and available range as normal binding.
+         if (pointer.value && r->count <= 1 && (r->flags & 1))
+             effect_storage_capture_span(r, pointer.value, 0, vk_exec_mirror_input_policy(ex, 1), &pointer.output);
+-        receipt->pointer_sources[receipt->pointer_count++] = pointer;
++        pointer.prepared = 1;
++        (*sources)[(*used)++] = pointer;
+     }
+     return VK_EXEC_GRAPHICS_READY;
++}
++
++static VkExecGraphicsResult dispatch_device_pointers_prepare(VkExec *ex, VkExecDispatch *dispatch) {
++    VkExecDispatchImages *receipt = dispatch->selection;
++    return device_shader_pointers_prepare(ex, dispatch->shader, NVN_STAGE_CS, dispatch->read_position,
++        &receipt->pointer_sources, &receipt->pointer_count, 1, 0);
+ }
+ 
+ VkExecGraphicsResult vk_exec_dispatch_prepare_native_inputs(VkExec *ex, VkExecDispatch *dispatch,
+@@ -16743,7 +16863,10 @@
+             fixed_reads++;
+         }
+     }
+-    if (!writes && !fixed_reads) return;
++    uint32_t pointer_targets = 0;
++    for (uint32_t i = 0; i < d->pointer_count; i++)
++        pointer_targets += d->pointer_sources[i].stage == st && d->pointer_sources[i].output.native != NULL;
++    if (!writes && !fixed_reads && !pointer_targets) return;
+     EffectInputCapture *c=calloc(1,sizeof *c);
+     if(!c) rt_fatal("resource effects: input capture allocation failed");
+     *c=(EffectInputCapture){.ex=ex,.shader=shader,.stage=st,.native_bindings=d->native_bindings,
+@@ -16752,8 +16875,19 @@
+     d->capture[st]=c;
+     for (uint32_t i = 0; i < d->pointer_count; i++) {
+         DeviceStoragePointer *pointer = &d->pointer_sources[i];
+-        if (pointer->stage == st && pointer->output.native && !effect_storage_move(c, &pointer->output))
+-            rt_fatal("resource effects: cannot adopt the selected pointer-table output");
++        if (pointer->stage != st || !pointer->output.native) continue;
++        if (!d->pointer_sources_borrowed) {
++            if (!effect_storage_move(c, &pointer->output))
++                rt_fatal("resource effects: cannot adopt the selected pointer-table output");
++        } else {
++            EffectStorageCapture output = pointer->output;
++            output.mapped = malloc((size_t)output.mapped_count * sizeof *output.mapped);
++            if (!output.mapped) rt_fatal("resource effects: cannot retain selected graphics pointer coverage");
++            memcpy(output.mapped, pointer->output.mapped, (size_t)output.mapped_count * sizeof *output.mapped);
++            output.native = vk_mem_span_capture_retain(output.native);
++            if (!effect_storage_move(c, &output))
++                rt_fatal("resource effects: cannot retain the selected graphics pointer output");
++        }
+     }
+     if (fixed_reads) {
+         for (int i = 0; i < nr; i++)
+@@ -17455,6 +17589,13 @@
+     EffectDeclaration *d = effect_declaration_new(ex, position);
+     d->opcode=opcode;
+     d->native_bindings=graphics && graphics_current && !graphics_current->compatibility && !graphics_current->fallback;
++    if (d->native_bindings && graphics_current->pointer_count) {
++        if (graphics_device_inputs_pending(graphics_current))
++            rt_fatal("vk: graphics device pointer was declared before its input preparation");
++        d->pointer_sources = graphics_current->pointer_sources;
++        d->pointer_count = graphics_current->pointer_count;
++        d->pointer_sources_borrowed = 1;
++    }
+     // Front preparation can be nested while a serial command helps older workers. Never consume the caller's pins.
+     EffectDeclaration *old=effect_current;effect_current=NULL;
+     ResourceCommandEffects *previous=resource_effects_enter(NULL);
+@@ -17592,7 +17733,7 @@
+     RWT_CHAIN(work_release,RWT_REGION_EFFECT_RELEASE);
+     resource_effects_release(d->commands);
+     vk_exec_buffer_transfer_release(d->buffer_transfer);
+-    device_storage_pointers_free(d->pointer_sources, d->pointer_count);
++    if (!d->pointer_sources_borrowed) device_storage_pointers_free(d->pointer_sources, d->pointer_count);
+     for (int st = 0; st < 8; st++) {
+         EffectInputCapture *capture = d->capture[st];
+         if (!capture) continue;
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -3601,7 +3601,7 @@
+     VkDeviceSize readback_size = 0;
+     for (uint32_t i = 0; i < count; i++) {
+         const VkExecNativeInputCopy *input = &copies[i];
+-        if (!input->span || !input->capture || !input->ranges || !input->range_count || !input->snapshot ||
++        if (!input->span || !input->capture || !input->ranges || !input->range_count ||
+             input->bytes < 4 || input->bytes > input->span->avail || ((input->span->offset | input->bytes) & 3) ||
+             !input->words || !input->word_count || input->word_count > VK_EXEC_NATIVE_INPUT_WORD_LIMIT)
+             return VK_SYNC_PROGRESS_UNAVAILABLE;
+@@ -3633,11 +3633,13 @@
+     on_record(ex->fence, context);
+     vk_exec_barrier(ex);
+     VkBufferMemoryBarrier2 barriers[VK_EXEC_NATIVE_INPUT_COPY_LIMIT];
++    uint32_t snapshots = 0;
+     for (uint32_t i = 0; i < count; i++) {
+         const VkExecNativeInputCopy *input = &copies[i];
++        if (!input->snapshot) continue;
+         VkBufferCopy copy = {input->span->offset, 0, input->bytes};
+         vkCmdCopyBuffer(ex->cb, input->span->buffer, input->snapshot, 1, &copy);
+-        barriers[i] = (VkBufferMemoryBarrier2){.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
++        barriers[snapshots++] = (VkBufferMemoryBarrier2){.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+             .srcStageMask=VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT,
+             .dstStageMask=VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+             .dstAccessMask=VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+@@ -3645,17 +3647,28 @@
+             .buffer=input->snapshot, .size=input->bytes};
+     }
+     VkDependencyInfo dependency = {.sType=VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+-        .bufferMemoryBarrierCount=count, .pBufferMemoryBarriers=barriers};
+-    vkCmdPipelineBarrier2(ex->cb, &dependency);
++        .bufferMemoryBarrierCount=snapshots, .pBufferMemoryBarriers=barriers};
++    if (snapshots) vkCmdPipelineBarrier2(ex->cb, &dependency);
+     for (uint32_t i = 0; i < count; i++) {
+         const VkExecNativeInputCopy *input = &copies[i];
+-        vkCmdCopyBuffer(ex->cb, input->snapshot, readback, input->word_count, input->words);
+-    }
+-    barriers[0].dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+-    barriers[0].dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+-    barriers[0].buffer = readback;
+-    barriers[0].size = readback_size;
++        if (input->snapshot) {
++            vkCmdCopyBuffer(ex->cb, input->snapshot, readback, input->word_count, input->words);
++        } else {
++            VkBufferCopy direct[VK_EXEC_NATIVE_INPUT_WORD_LIMIT];
++            for (uint32_t j = 0; j < input->word_count; j++) {
++                direct[j] = input->words[j];
++                direct[j].srcOffset += input->span->offset;
++            }
++            vkCmdCopyBuffer(ex->cb, input->span->buffer, readback, input->word_count, direct);
++        }
++    }
++    VkBufferMemoryBarrier2 host = {.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
++        .srcStageMask=VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT,
++        .dstStageMask=VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask=VK_ACCESS_2_HOST_READ_BIT,
++        .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
++        .buffer=readback, .size=readback_size};
+     dependency.bufferMemoryBarrierCount = 1;
++    dependency.pBufferMemoryBarriers = &host;
+     vkCmdPipelineBarrier2(ex->cb, &dependency);
+     ex->recorded++;
+     VkSyncProgressResult result = vk_exec_graphics_pool_progress(ex, 0);

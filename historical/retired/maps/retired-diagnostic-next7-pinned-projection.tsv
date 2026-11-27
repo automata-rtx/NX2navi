@@ -1,0 +1,7 @@
+diagnostic-next7-pinned-projection/build_variant.py	files/0c/0c93657c565d5ffb59b917b5fcbbbe777ab8fcc9773ebcceaebe992395634ac8.py
+diagnostic-next7-pinned-projection/patch_inputs.py	files/4e/4e52a7f954d2d868c4e962d85681b2067a799fc78818087946fba0c708a9212e.py
+diagnostic-next7-pinned-projection/pinned-blocker-only.patch	files/3b/3badffe5e4c6be3d323e144c3f47283b14f1a6d2cdede83fa2c0765adf4a1f30.patch
+diagnostic-next7-pinned-projection/probe-only.patch	files/49/49d082e2821942e6a741990c70f8f39dc122fba8560e2644f37904c239f2811b.patch
+diagnostic-next7-pinned-projection/source-checkpoint.zip/probe-only.patch	files/49/49d082e2821942e6a741990c70f8f39dc122fba8560e2644f37904c239f2811b.patch
+diagnostic-next7-pinned-projection/source-checkpoint.zip/runtime/vk_exec_probe.c	files/6c/6c7c6f4c9ed9db125f7c4b8f8a6b7501b563fa8d0bdb28085bbdde9f7d5983f4.c
+diagnostic-next7-pinned-projection/source-checkpoint.zip/runtime/vk_texture.c	files/0b/0b444c34d99f722c14b45bb545836909d820ed797fa6a8d36303d6b3e4031000.c

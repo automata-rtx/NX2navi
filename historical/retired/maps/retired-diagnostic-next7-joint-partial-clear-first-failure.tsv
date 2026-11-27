@@ -1,0 +1,7 @@
+diagnostic-next7-joint-partial-clear-first-failure/archive-overlay/runtime/vk_exec.c	files/7d/7d9e53ee20609b2e79913cfc20880e59f7a8b2f2e6f1be5323ce109038857029.c
+diagnostic-next7-joint-partial-clear-first-failure/archive-overlay/runtime/vk_exec_probe.c	files/7a/7a56c8ba32750341a597bf165061f2a2b48fd08320a981d64ad5621612c37027.c
+diagnostic-next7-joint-partial-clear-first-failure/archive-overlay/runtime/vk_texture.c	files/9d/9df8941ac71e462a1744c2f30d61c63a2ec785ad5236bf614c2292500ac7849e.c
+diagnostic-next7-joint-partial-clear-first-failure/mode24_receipt.py	files/d2/d237b47df6f3caa2563898b7c463377aa56dfc85cf4dc65f7a34d3fba9d3173a.py
+diagnostic-next7-joint-partial-clear-first-failure/probe-only.patch	files/54/543f76b56bee0330bdaea09b331ebebdb89f1ed7a1bd80c493cbdb4645a1eaef.patch
+diagnostic-next7-joint-partial-clear-first-failure/run_correctness.py	files/16/1691ffcaa2c9bf3a055bc91744b6f1e9b74c70c650a592149ef2bc5b4611f025.py
+diagnostic-next7-joint-partial-clear-first-failure/run_probe.py	files/57/57534cf9e9a74f32f88df5ea9fe41a98934a044eb29adbfa63c9e2f1403d30a5.py

@@ -1,0 +1,128 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -981,6 +981,11 @@
+     return cpu.x[0];
+ }
+ 
++static void pinned_texel_bytes(void *context, uint64_t offset, uint64_t size) {
++    (void)offset;
++    *(uint64_t *)context += size;
++}
++
+ // Real recorded descriptors provide the same pin identity to the clear and its later read after address replacement.
+ static int test_pinned_clear(const GfxBackend *b, uint8_t *guest) {
+     enum { SIDE = 32, LAYERS = 2, LEVELS = 2, OUT_STRIDE = SIDE * SIDE * 4, PASSES = 6 };
+@@ -1076,13 +1081,49 @@
+             replacement.serial = nvn_new_serial();
+             for (unsigned i = 0; i < (SIDE / 2) * (SIDE / 2); i++) input[i] = 0xff00ff00u;
+             b->write_texels(&replacement, &selected, &region, (const uint8_t *)input, SIDE * 2, SIDE * SIDE);
++            const VkTexImage *retained = vk_texture_get(pin);
++            CHECK(retained && retained->image == image, "old serial %llu lost its retained native image %#llx (now %#llx)",
++                  (unsigned long long)old.serial, (unsigned long long)(uintptr_t)image,
++                  (unsigned long long)(uintptr_t)(retained ? retained->image : VK_NULL_HANDLE));
++            uint64_t texel_bytes = 0;
++            for (unsigned lv = 0; lv < LEVELS; lv++) {
++                unsigned side = SIDE >> lv;
++                for (unsigned ly = 0; ly < LAYERS; ly++) {
++                    view_t view = selected;
++                    view.base_level = lv;
++                    view.min_layer = ly;
++                    NVNcopyRegion all = {0, 0, 0, side, side, 1};
++                    CHECK(!nvn_texels_box_ranges(&old.d, lv, ly, 0, 0, 0, side * 4, side,
++                                                pinned_texel_bytes, &texel_bytes), "enumerate actual texture bytes");
++                    memset(input, 0, sizeof input);
++                    b->read_texels(&replacement, &view, &all, (uint8_t *)input, side * 4, side * side * 4);
++                    uint32_t expected = lv == 1 && ly == 1 ? 0xff00ff00u : 0xff403010u + lv * LAYERS + ly;
++                    for (unsigned i = 0; i < side * side; i++)
++                        CHECK(input[i] == expected, "partial replacement level %u layer %u pixel %u read %#x expected %#x",
++                              lv, ly, i, input[i], expected);
++                }
++            }
++            const VkTexImage *partial = vk_texture_get(&replacement);
++            CHECK(texel_bytes <= old.L.size, "layout texels exceed total backing");
++            printf("probe-vkexec: partial replacement public texels passed, native projection %s, %llu layout padding bytes\n",
++                   partial && partial->image ? "ready" : "blocked", (unsigned long long)(old.L.size - texel_bytes));
++            // Initialize the entire replacement backing, including padding, for the independent native image test.
++            memset(replacement.mem, 0x5a, replacement.L.size);
++            for (unsigned lv = 0; lv < LEVELS; lv++) {
++                unsigned side = SIDE >> lv;
++                for (unsigned ly = 0; ly < LAYERS; ly++) {
++                    uint32_t value = lv == 1 && ly == 1 ? 0xff00ff00u : 0xff604020u + lv * LAYERS + ly;
++                    for (unsigned i = 0; i < side * side; i++) input[i] = value;
++                    CHECK(!nvn_swizzle(&replacement.d, lv, ly, input, side * 4, replacement.mem),
++                          "swizzle fully initialized replacement level %u layer %u", lv, ly);
++                }
++            }
++            b->guest_written((uintptr_t)replacement.mem, replacement.L.size);
+             const VkTexImage *next = vk_texture_get(&replacement);
+-            const VkTexImage *retained = vk_texture_get(pin);
+-            CHECK(next && next->image != image && retained && retained->image == image,
+-                  "new serial replaces live projection while old pin keeps its image");
+-            memset(input, 0, sizeof input);
+-            b->read_texels(&replacement, &selected, &region, (uint8_t *)input, SIDE * 2, SIDE * SIDE);
+-            CHECK(input[0] == 0xff00ff00u, "replacement texture keeps its independent new value");
++            CHECK(next && next->image, "fully initialized replacement serial %llu did not resolve a native image",
++                  (unsigned long long)replacement.serial);
++            CHECK(next->image != image, "replacement serial %llu reused still-held native image %#llx",
++                  (unsigned long long)replacement.serial, (unsigned long long)(uintptr_t)image);
+         }
+     }
+     for (unsigned lv = 0; lv < LEVELS; lv++) {
+@@ -1102,9 +1143,22 @@
+             }
+         }
+     }
+-    memset(input, 0, sizeof input);
+-    b->read_texels(&replacement, &selected, &region, (uint8_t *)input, SIDE * 2, SIDE * SIDE);
+-    CHECK(input[6 * (SIDE / 2) + 6] == 0xff00ff00u, "render writes to older pin must not update its replacement");
++    for (unsigned lv = 0; lv < LEVELS; lv++) {
++        unsigned side = SIDE >> lv;
++        for (unsigned ly = 0; ly < LAYERS; ly++) {
++            view_t view = selected;
++            view.base_level = lv;
++            view.min_layer = ly;
++            NVNcopyRegion all = {0, 0, 0, side, side, 1};
++            memset(input, 0, sizeof input);
++            CHECK(vk_texture_read_image(&replacement, &view, &all, (uint8_t *)input, side * 4, side * side * 4),
++                  "native transfer from replacement level %u layer %u", lv, ly);
++            uint32_t expected = lv == 1 && ly == 1 ? 0xff00ff00u : 0xff604020u + lv * LAYERS + ly;
++            for (unsigned i = 0; i < side * side; i++)
++                CHECK(input[i] == expected, "replacement level %u layer %u native pixel %u read %#x expected %#x",
++                      lv, ly, i, input[i], expected);
++        }
++    }
+     for (unsigned p = 0; p < PASSES; p++) PC(nvnCommandBufferAddControlMemory, (uintptr_t)control[p], sizeof control[p]);
+     PC(nvnCommandBufferFinalize, 0);
+ #undef PC
+@@ -1125,6 +1179,22 @@
+     int w = 0, h = 0, inside = 0, xfer_bytes = 0;
+     int bad = test_sync(b, guest, &first, &last) || test_present(b, guest, &w, &h);
+     int sync_bad = bad;
++    int zero_bytes = 0;
++    if (!bad) bad = test_clear(b, guest, &inside);
++    if (!bad) printf("probe-vkexec: scoped public color/depth clears passed (%d scissored texels)\n", inside);
++    if (!bad) bad = test_c0() || test_zero(b, guest, &zero_bytes);
++    if (!bad) printf("probe-vkexec: scoped fixed c0/zero checks passed (%d bytes)\n", zero_bytes);
++    if (!bad) bad = test_pinned_clear(b, guest);
++    b->finish();
++    vk_pipeline_shutdown();
++    vk_exec_draw_shutdown();
++    vk_exec_xfer_shutdown();
++    vk_backend_shutdown();
++    const long errors = vk_validation_errors_total();
++    printf("probe-vkexec: scoped RT/pinned/fixed %s (%ld validation errors)\n",
++           bad || errors ? "FAILED" : "passed", errors);
++    return bad || errors ? 1 : 0;
++#if 0  // shader-census dependent remainder of this entry point
+     if (!bad) bad = test_clear(b, guest, &inside);
+     int draw_bad = 0, drawn = 0, tries = 0, dispatched = 0;
+     if (!bad) bad = draw_bad = vk_pipeline_selftest() || test_draw(b, guest, &drawn, &tries, &dispatched);
+@@ -1187,5 +1257,7 @@
+                "finished mark is the last pass, ring records exact); the report reads:\n%s\n", marks_text);
+     printf("probe-vkexec: empty pool part passed (a zero-byte pool at the start of another: no Vulkan objects, lookups "
+            "there find the other pool before and after its Finalize)\n");
+-    return 0;
+-}
++    return 0;+
++#endif
++}

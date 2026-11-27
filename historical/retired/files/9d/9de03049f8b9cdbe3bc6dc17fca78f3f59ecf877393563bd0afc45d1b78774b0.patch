@@ -1,0 +1,29 @@
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -1974,10 +1974,17 @@
+     pool_t pool = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0xc00000,
+                    .game_mem = guest + 0xc00000, .size = 0x100000};
+     CHECK(b->pool_init(&pool, &pool), "GPA-to-uniform exact imported backing");
++    pool_t output = {.magic = NVN_POOL_MAGIC, .flags = 0x22, .mem = guest + 0xd00000,
++                     .game_mem = guest + 0xd00000, .size = 0x100000};
++    if (!b->pool_init(&output, &output)) {
++        b->pool_fini(&pool);
++        puts("probe-vkexec: FAILED: independent coherent reader output pool");
++        return 1;
++    }
+     enum { BYTES = 4096, GUARD = 64 };
+     int ret = 1;
+     uint8_t *const uniform = pool.mem + 0x20000;
+-    uint8_t *const result = pool.mem + 0x40000;
++    uint8_t *const result = output.mem + 0x40000;
+     uint64_t address = (uintptr_t)uniform;
+     uint32_t words[4] = {(uint32_t)address, (uint32_t)(address >> 32), 0, 0};
+     uint8_t *const params = pool.mem + 0x60000;
+@@ -2059,6 +2066,7 @@
+     puts("probe-vkexec: native sparse GPA stores, full 4096 uniform output, source twin and 256 adjacent guard bytes exact");
+     ret = 0;
+ done:
++    b->pool_fini(&output);
+     b->pool_fini(&pool);
+     return ret;
+ }

@@ -1,0 +1,15 @@
+--- a/runtime/mesh_fb_probe.c
++++ b/runtime/mesh_fb_probe.c
+@@ -367,10 +367,10 @@
+ 
+ static int storage_draw_part(const GfxBackend *b, pool_t *pool, tex_t *color) {
+     static const char task_reflection[] = "{\"key\":\"probe-storage-task\",\"stage\":\"ts\","
+-        "\"cbufs\":[{\"binding\":1,\"slot\":3}],\"images\":["
++        "\"cbufs\":[{\"binding\":1,\"slot\":3}],\"sbufs\":[],\"images\":["
+         "{\"binding\":2,\"cbuf_slot\":2,\"handle\":72,\"type\":3,\"format\":\"R32Uint\",\"flags\":4}]}";
+     static const char mesh_reflection[] = "{\"key\":\"probe-storage-mesh\",\"stage\":\"ms\","
+-        "\"cbufs\":[{\"binding\":1,\"slot\":3}],\"images\":["
++        "\"cbufs\":[{\"binding\":1,\"slot\":3}],\"sbufs\":[],\"images\":["
+         "{\"binding\":2,\"cbuf_slot\":2,\"handle\":72,\"type\":3,\"format\":\"R32Uint\"},"
+         "{\"binding\":3,\"cbuf_slot\":2,\"handle\":74,\"type\":3,\"format\":\"R32Uint\",\"flags\":4}]}";
+     static const char final_reflection[] = "{\"key\":\"probe-storage-final\",\"stage\":\"ps\",\"cbufs\":[],"

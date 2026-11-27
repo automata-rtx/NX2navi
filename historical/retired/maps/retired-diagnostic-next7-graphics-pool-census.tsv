@@ -1,0 +1,8 @@
+diagnostic-next7-graphics-pool-census/archive-overlay/runtime/resource_core_registry.c	files/82/8216ec4a42cfc2079879ec9ae221352c6181c518b003312d582aa85840495c73.c
+diagnostic-next7-graphics-pool-census/archive-overlay/runtime/resource_core_registry.h	files/4d/4db7de2d866c9578a67090935a3e70ba5534d471ef3925aeced5ddf3793acc50.h
+diagnostic-next7-graphics-pool-census/archive-overlay/runtime/vk.h	files/88/885b18e223dccc8a0781d6b49002220c002b2f252da91b3c403da5c85e135eff.h
+diagnostic-next7-graphics-pool-census/archive-overlay/runtime/vk_exec.c	files/97/9781a9b4ef93739d5a4e0965a4c1faf005d4e7cda8500fe3ed9208487c36b8b9.c
+diagnostic-next7-graphics-pool-census/archive-overlay/runtime/vk_exec.h	files/8b/8bdfc519e63bce374d4f7b4bd98d7d64233f1171fbfec0be6cd06ce10f039606.h
+diagnostic-next7-graphics-pool-census/archive-overlay/runtime/vk_texture.c	files/2e/2e0f8a99d1ccdd0d5fa3ab1a50ffab495f6b980b8fc76a3bca0f4e433a5b43ac.c
+diagnostic-next7-graphics-pool-census/probe-only.patch	files/a7/a74e6a3e8ccc965710c3db276b13075782705d5daad40255bfa47ab793637ef6.patch
+diagnostic-next7-graphics-pool-census/run_correctness.py	files/df/dfdd25b8aa13aa49429176b3c80f59b1d02a9705516a10ebeef646ac131b8971.py

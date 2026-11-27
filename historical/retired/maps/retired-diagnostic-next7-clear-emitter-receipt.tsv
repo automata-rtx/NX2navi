@@ -1,0 +1,5 @@
+diagnostic-next7-clear-emitter-receipt/archive-overlay/runtime/vk_exec.c	files/bd/bd4cdea4b87ee08a1e5666be843fbef94a6dca1eb78cc4a454157072f0eaa763.c
+diagnostic-next7-clear-emitter-receipt/archive-overlay/runtime/vk_exec_xfer.c	files/05/05986d0ba181fdf2eec24ce7ad193b564e7f68ce853ab0b61abe0783ea0e331d.c
+diagnostic-next7-clear-emitter-receipt/probe-only.patch	files/2d/2d737bbd08075f1c02d5d541eb9a02e0768859ef688aad1387ce0ced11062394.patch
+diagnostic-next7-clear-emitter-receipt/run_correctness.py	files/dd/dd1d1347d13e70a70d1631a8cf11f6b6e4bff1b5d216c6732346b392c4fe333d.py
+diagnostic-next7-clear-emitter-receipt/terminal_report.py	files/10/1028b8a1ddce9be7907b97bd8f83055ecd3599bdbc4606a9bc9ffebed06105c9.py

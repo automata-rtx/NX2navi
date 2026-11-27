@@ -1,0 +1,163 @@
+--- a/runtime/resource_core_registry.c
++++ b/runtime/resource_core_registry.c
+@@ -3508,6 +3508,15 @@
+     return 0;
+ }
+ 
++extern void rt_log(const char *, ...);
++typedef struct { const NativeImageSlice *slice; uint32_t blocked; } NativeImageReproBlock;
++static int native_image_repro_blocker(RcRegistry *r, uint32_t i, void *opaque) {
++    NativeImageReproBlock *state = opaque;
++    if (!native_projection_blocker(r, i, (void *)state->slice)) return 0;
++    state->blocked = i + 1;
++    return 1;
++}
++
+ static int native_fragment_adjacent(const RcRegistryNativeImageFragment *before,
+                                     const RcRegistryNativeImageFragment *after) {
+     return before->demand == after->demand && image_binding_equal(before->binding, after->binding) &&
+@@ -3533,11 +3542,25 @@
+             overlaps(r, &r->authority, r->authority.root, remaining, native_projection_select, &slice);
+             slice.range.size = slice.end - slice.range.offset;
+             const Writer *held = writer_of(r, slice.binding.hold);
+-            if (!slice.winner || slice.ambiguous || !slice.winner->confirmed || slice.winner->physically_bound ||
+-                !held || held->image_forgotten ||
+-                (image && slice.binding.image != image) ||
+-                (slice.winner->output.scene != read.scene && rc_registry_position_compare(slice.winner->output, r->handed) > 0) ||
+-                authority_overlaps(r, slice.range, native_projection_blocker, &slice)) {
++            int viable = slice.winner && !slice.ambiguous && slice.winner->confirmed && !slice.winner->physically_bound &&
++                held && !held->image_forgotten && (!image || slice.binding.image == image) &&
++                (slice.winner->output.scene == read.scene || rc_registry_position_compare(slice.winner->output, r->handed) <= 0);
++            NativeImageReproBlock blocked = {.slice = &slice};
++            if (!viable || authority_overlaps(r, slice.range, native_image_repro_blocker, &blocked)) {
++                const Writer *w = blocked.blocked ? &r->writers[blocked.blocked - 1] : NULL;
++                RcRegistryPosition producer = slice.winner ? slice.winner->output : (RcRegistryPosition){0};
++                rt_log("vk: alias witness registry %llu/%llu expected %llx demand %u/%u range %llu:%#llx+%#llx actual %llx hold %llu producer %llu/%llu flags %d/%d/%d/%d hand %llu/%llu blocker %llu %d/%d/%d at %llu/%llu native %llu/%llu unproj %llu/%llu image_pos %u",
++                    (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)image, i, count,
++                    (unsigned long long)slice.range.backing, (unsigned long long)slice.range.offset, (unsigned long long)slice.range.size,
++                    (unsigned long long)slice.binding.image, (unsigned long long)slice.binding.hold.id,
++                    (unsigned long long)producer.scene, (unsigned long long)producer.ordinal, slice.ambiguous,
++                    slice.winner ? slice.winner->confirmed : -1, slice.winner ? slice.winner->physically_bound : -1,
++                    held ? held->image_forgotten : -1, (unsigned long long)r->handed.scene, (unsigned long long)r->handed.ordinal,
++                    (unsigned long long)(w ? w->id : 0), w ? w->state : -1, w ? w->kind : -1, w ? w->guard : -1,
++                    (unsigned long long)(w ? w->position.scene : 0), (unsigned long long)(w ? w->position.ordinal : 0),
++                    (unsigned long long)(w ? w->native_output.scene : 0), (unsigned long long)(w ? w->native_output.ordinal : 0),
++                    (unsigned long long)(w ? w->native_unprojected.scene : 0), (unsigned long long)(w ? w->native_unprojected.ordinal : 0),
++                    w ? w->image_count : 0);
+                 result = RC_REGISTRY_BLOCKED;
+                 break;
+             }
+@@ -3762,9 +3785,29 @@
+     r->scratch[g->count++] = i;
+     return 0;
+ }
++static void native_projection_retirement_order(RcRegistry *r, Writer *w) {
++    if (w->state != WRITE_HOLD || !w->native_projected || w->native_unordered) return;
++    RcRegistryPosition first = w->native_unprojected, last = w->native_unprojected_latest;
++    for (const NativeImageProjection *p = w->native_projection; p; p = p->next) {
++        if (!p->confirmed || p->physically_bound || rc_registry_position_compare(p->output, r->handed) > 0) return;
++        if (!rc_registry_position_valid(first) || rc_registry_position_compare(p->output, first) < 0) first = p->output;
++        if (rc_registry_position_compare(p->output, last) > 0) last = p->output;
++    }
++    if (!rc_registry_position_valid(first) || !rc_registry_position_valid(last) ||
++        rc_registry_position_compare(last, r->handed) > 0) return;
++    // The retained physical image is going away, but its earlier actual GPU writes still bound
++    // what can authorize a read. Keep that real order while retaining foreign (no CPU) authority.
++    w->visibility_position = first;
++    w->visibility_latest = last;
++    w->submission = last.scene;
++}
++
+ static void finish_writer_locked(RcRegistry *r, uint32_t index, int cpu_visible, int notify) {
+     Writer *w = &r->writers[index];
+-    if (w->native_projection) native_projection_retire(r, w);
++    if (w->native_projection) {
++        if (!cpu_visible) native_projection_retirement_order(r, w);
++        native_projection_retire(r, w);
++    }
+     native_image_output_clear(r, w);
+     RcSourceRange range = w->interval.range;
+     if (notify) invalidate(r, range);
+--- a/runtime/vk_exec.c
++++ b/runtime/vk_exec.c
+@@ -4904,6 +4904,11 @@
+     if (rc_registry_declare_through(rc_registry_runtime(), vk_exec_resource_position()) != RC_REGISTRY_OK)
+         rt_fatal("vk: texture copy input prefix could not be sealed");
+     int captured = vk_exec_restore_copy_capture(ex, op, copy);
++    RcRegistryPosition read = vk_exec_resource_position();
++    rt_log("vk: alias witness T2B input %llu/%llu serial %llu destination %#llx, capture %d alias %d restore %d, %d,%d %dx%d",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)op->tex->serial,
++        (unsigned long long)op->src, captured, copy->alias != NULL, copy->texture != NULL,
++        op->r.xoffset, op->r.yoffset, op->r.width, op->r.height);
+     if (captured < 0 || (captured > 0 && copy->alias)) {
+         RestoreCopySource source = {op, copy};
+         VkExecRestoreResult result = captured < 0 ? VK_EXEC_RESTORE_STALE :
+--- a/runtime/vk_exec_probe.c
++++ b/runtime/vk_exec_probe.c
+@@ -2731,7 +2731,9 @@
+     VkImage old_mixed = VK_NULL_HANDLE;
+     VkTexturePresentSource *retained_mixed = NULL;
+     if (replacement_load) {
++        rt_log("probe-vkexec: mixed-load mode %d issuing old bound write, prior readback and later real ClearTexture", mode);
+         CHECK(xf_submit(b, stream, next), "earlier bound image, relocation and later ClearTexture actually complete");
++        rt_log("probe-vkexec: mixed-load mode %d completed prior submission", mode);
+         const VkTexImage *prior = vk_texture_get(&old);
+         CHECK(prior && prior->image && prior->image != original_bound && !prior->bound &&
+               vk_texture_alias_probe_relocations() == prior_moves + 1, "older native receiver remains the current writer's physical clone");
+@@ -2758,6 +2760,7 @@
+         next = put(next, OP_DRAW, &draw, sizeof draw);
+     }
+     next = put(next, OP_COPY_T2B, &assembled, sizeof assembled);
++    if (replacement_load) rt_log("probe-vkexec: mixed-load mode %d submitting draw and final prior-size readback", mode);
+     CHECK(xf_submit(b, stream, next), "ordered native current-byte alias copy completed");
+     uint64_t written_after, combined_after;
+     vk_texture_alias_probe_counts(&written_after, &combined_after);
+--- a/runtime/vk_texture.c
++++ b/runtime/vk_texture.c
+@@ -8028,18 +8028,28 @@
+     alias->slices = malloc(IMAGE_ALIAS_MAX_WRITE_FRAGMENTS * sizeof *alias->slices);
+     int current = image_alias_placement_current(e) && alias->receiver && alias->receiver_mapping && alias->demands &&
+         alias->fragments && alias->current && alias->slices && image_alias_material_layout(e, &alias->receiver_layout);
++    int allocation_ready = current, demand_ready = 0;
++    RcRegistryResult fragment_status = RC_REGISTRY_INVALID;
+     if (current) {
+         memcpy(alias->receiver_mapping, e->image_private_mapping, alias->mapping_count * sizeof *alias->receiver_mapping);
+-        current = texture_alias_demand(&t->d, &alias->receiver_layout, alias->receiver_mapping, alias->mapping_count,
+-            alias->result.addr, alias->guest_bytes, alias->demands, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->demand_count) &&
+-            rc_registry_native_image_fragments(rc_registry_runtime(), alias->demands, alias->demand_count, read,
+-                alias->fragments, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->fragment_count) == RC_REGISTRY_OK;
+-    }
++        demand_ready = texture_alias_demand(&t->d, &alias->receiver_layout, alias->receiver_mapping, alias->mapping_count,
++            alias->result.addr, alias->guest_bytes, alias->demands, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->demand_count);
++        if (demand_ready)
++            fragment_status = rc_registry_native_image_fragments(rc_registry_runtime(), alias->demands, alias->demand_count, read,
++                alias->fragments, IMAGE_ALIAS_MAX_WRITE_FRAGMENTS, &alias->fragment_count);
++        current = demand_ready && fragment_status == RC_REGISTRY_OK;
++    }
++    rt_log("vk: alias witness request %llu/%llu serial %llu native %p target %d projected %u maps %u full %u: material %d demand %d/%u fragment %d/%u",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)t->serial, (void *)e->pub.image,
++        target, e->alias_fragment_owner, alias->mapping_count, e->alias_full_count, allocation_ready, demand_ready, alias->demand_count,
++        fragment_status, alias->fragment_count);
+     // The original live texture path is sufficient when that very VkImage supplies every demanded byte.
+     int reconstruct = force;
+     for (uint32_t i = 0; current && i < alias->fragment_count; i++)
+         reconstruct |= alias->fragments[i].binding.image != (uint64_t)(uintptr_t)e->pub.image;
+     if (current && reconstruct) current = image_alias_capture_sources(alias);
++    rt_log("vk: alias witness receipt %llu/%llu reconstruct %d current %d sources %u",
++        (unsigned long long)read.scene, (unsigned long long)read.ordinal, reconstruct, current, alias->source_count);
+     if (!current || !reconstruct) {
+         image_alias_release(alias);
+         return current ? 0 : -1;
+@@ -8329,7 +8339,11 @@
+     gpu_written_prepared(e);
+     RcRegistryPosition output = vk_exec_resource_position();
+     output.ordinal |= 1;
+-    if (!image_alias_note_written(e, NULL, 0, output))
++    int populated = image_alias_note_written(e, NULL, 0, output);
++    rt_log("vk: alias witness replacement emitted %llu/%llu prior %p final %p serial %llu maps %u held %u healthy %d",
++        (unsigned long long)output.scene, (unsigned long long)output.ordinal, (void *)previous, (void *)e->pub.image,
++        (unsigned long long)e->t.serial, e->image_private_mapping_count, e->image_mapped_hold_count, populated);
++    if (!populated)
+         rt_fatal("vk: emitted replacement did not publish its initialized meaningful bytes");
+     unlock();
+ }

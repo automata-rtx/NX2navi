@@ -1,0 +1,48 @@
+--- a/runtime/vk_exec_draw.c
++++ b/runtime/vk_exec_draw.c
+@@ -10024,13 +10024,16 @@
+         return;
+     }
+     uint64_t address = table_address + offset;
+-    VkMemSpan selected;
++    VkMemSpan selected = *table;
++    selected.offset += offset;
++    selected.avail -= offset;
++    if (selected.alloc) selected.alloc_offset += offset;
+     VkMemSpanCapture *capture = NULL;
+-    RcRegistryResult selection = vk_mem_span_native_input(address, sizeof(uint32_t), 0, &selected, &capture);
+-    if (selection != RC_REGISTRY_OK || selected.buffer != table->buffer || selected.offset != table->offset + offset) {
++    RcRegistryResult selection = vk_mem_span_capture_bound_input(address, sizeof(uint32_t), &selected, &capture);
++    if (selection != RC_REGISTRY_OK || !vk_mem_span_capture_current(capture, &selected)) {
+         rt_log("vk: observed pool index kind %u byte %#x guest %#llx selection %d exact provider %d",
+                kind, offset, (unsigned long long)address, (int)selection,
+-               selection == RC_REGISTRY_OK && selected.buffer == table->buffer && selected.offset == table->offset + offset);
++               selection == RC_REGISTRY_OK && vk_mem_span_capture_current(capture, &selected));
+         vk_mem_span_capture_release(&capture);
+         return;
+     }
+@@ -10119,10 +10122,10 @@
+     p_bind_buf binding = {0};
+     int resolved = ubos && storage && effect_binding_address(&input, storage, &binding) && effect_input_current(&input);
+     rt_log("vk: observed pool demand scene %llu/%llu program %llu opcode %u grant %d "
+-           "uniforms %#x leased %#x exact UBO %d table binding %d "
++           "uniforms %#x leased %#x exact UBO %d table binding %d compatibility %d "
+            "depth %p format %u %ux%u",
+            (unsigned long long)read.scene, (unsigned long long)read.ordinal, (unsigned long long)draw->program_serial,
+-           draw->opcode, (int)status, input.uniforms, input.leased, ubos, resolved,
++           draw->opcode, (int)status, input.uniforms, input.leased, ubos, resolved, draw->compatibility,
+            (void *)ex->depth.image, ex->depth.format, ex->depth.width, ex->depth.height);
+     if (!resolved) return;
+     int ubo;
+@@ -10136,7 +10139,10 @@
+     uint64_t lead = vk_caps.sbuf_align ? binding.addr & (vk_caps.sbuf_align - 1) : 0;
+     uint64_t table_address = binding.addr - lead;
+     VkMemSpan table;
+-    if (!vk_mem_lookup(table_address, 1, &table)) {
++    // The ordinary selected SSBO binder resolves native input with touch enabled. A non-touch
++    // lookup can still return the imported host buffer while a legal established GPU mirror owns it.
++    // Observe precisely the backing chosen by that binder, then qualify each retained 4-byte slice.
++    if (!vk_mem_resolve(table_address, 1, &table)) {
+         rt_log("vk: observed pool demand b7 selected guest backing missing at %#llx", (unsigned long long)table_address);
+         return;
+     }
