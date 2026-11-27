@@ -1,3 +1,5 @@
+> **Archived November 27, 2026.** Development of the **2NX2Navi fork** has ended. The [historical checkpoint](https://github.com/automata-rtx/NX2navi/blob/codex/historical-checkpoint-2026-11-27/HISTORICAL.md) preserves the renderer work, benchmark results, and unfinished experiments. This notice applies to this fork.
+
 <p align="center"><img src="docs/images/navi.png" alt="NX2navi" width="160"></p>
 
 # NX2navi
