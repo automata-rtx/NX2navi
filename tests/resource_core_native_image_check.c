@@ -1633,7 +1633,86 @@ static void writable_buffer_requires_its_actual_original_contents(void) {
     rc_registry_destroy(r);
 }
 
+static void finite_authority_cohort(void) {
+    enum { DISJOINT, CANCELED, LATE_OVERLAP, RETIRED, FUTURE, OVERFLOW, UNKNOWN_DEPENDENCY, CLOSED };
+    for (int mode = DISJOINT; mode <= CLOSED; ++mode) {
+        RcRegistry *r = rc_registry_create((RcRegistryConfig){16, 16, 4});
+        assert(r);
+        const RcInterval selected = interval(1346, 0x40000, 64, 0x8000040000, 1349);
+        const RcInterval peer = interval(1346, 0x90000, 32, 0x8000090000, 1349);
+        const RcRegistryImageWriteExtent owner = hold(r, 123, selected), other = hold(r, 456, peer);
+        const RcRegistryWrite first = declare_image(r, selected, at(3));
+        const RcRegistryWrite second = declare_image(r, peer, at(5));
+        OK(rc_registry_declare_through(r, at(10)));
+        const RcRegistryImageBinding binding = {123, owner.hold};
+        assert(rc_registry_image_hold_recorded(r, first, binding, at(3), 1));
+        publish(r, 123, owner, &selected.range, 1, at(3));
+        record(r, first, 123, owner, at(3));
+        publish(r, 456, other, &peer.range, 1, at(5));
+        record(r, second, 456, other, at(5));
+        RcSourceRange watched[4];
+        RcRegistryReadCohort cohort = {.ranges = watched, .capacity = 4};
+        assert(rc_registry_read_cohort_begin(r, at(10), &cohort));
+        assert(rc_registry_read_cohort_active(r, at(10)));
+        RcRegistryReadCohort nested = {.ranges = watched, .capacity = 4};
+        assert(!rc_registry_read_cohort_begin(r, at(10), &nested));
+        const uint64_t started = cohort.epoch;
+        assert(rc_registry_native_image_covers(r, 123, &selected, 1, at(10)));
+        RcRegistryWrite new_writer = {0};
+        const RcSourceRange disjoint = {1346, 0x80000, 16};
+        switch (mode) {
+        case CANCELED:
+            assert(rc_registry_image_producer_projection_abandon(r, first, at(3), binding, 0));
+            break;
+        case LATE_OVERLAP: {
+            const RcSourceRange overlap = {1346, peer.range.offset + 4, 1};
+            OK(rc_registry_range_gone(r, overlap));
+            // Even an earlier mutation of this second dependency must be checked against the same start.
+            rc_registry_read_cohort_range(r, peer.range);
+            break;
+        }
+        case RETIRED:
+            OK(rc_registry_range_gone(r, selected.range));
+            break;
+        case FUTURE:
+            OK(rc_registry_write_begin_at(r, selected.range, RC_REGISTRY_BUFFER, at(11), &new_writer));
+            break;
+        case OVERFLOW:
+            for (unsigned i = 0; i < 257; ++i) OK(rc_registry_finalize_object(r, 42, disjoint));
+            break;
+        case UNKNOWN_DEPENDENCY:
+            rc_registry_read_cohort_range(r, (RcSourceRange){0});
+            // fall through
+        case DISJOINT:
+            // Same physical pool backing, unrelated addresses.
+            OK(rc_registry_write_begin(r, disjoint, RC_REGISTRY_BUFFER, &new_writer));
+            break;
+        case CLOSED:
+            OK(rc_registry_handoff_through(r, at(10)));
+            break;
+        }
+        if (mode == DISJOINT || mode == FUTURE)
+            assert(rc_registry_native_image_covers(r, 456, &peer, 1, at(10)));
+        RcRegistryReadCohortFailure failure;
+        const uint64_t stable = rc_registry_read_cohort_end(&cohort, &failure);
+        if (mode == LATE_OVERLAP) {
+            assert(failure.reason == RC_COHORT_CHANGED_RANGE && failure.epoch > started);
+            assert(rc_range_equal(failure.dependency, peer.range));
+            assert(failure.changed.offset == peer.range.offset + 4 && failure.changed.size == 1);
+        }
+        if (mode == OVERFLOW) assert(failure.reason == RC_COHORT_HISTORY_LOST);
+        if (mode == UNKNOWN_DEPENDENCY) assert(failure.reason == RC_COHORT_RANGES_INCOMPLETE);
+        if (mode == CLOSED) assert(failure.reason == RC_COHORT_READ_CLOSED);
+        if (mode == DISJOINT || mode == FUTURE) assert(stable > started && stable == rc_registry_authority_epoch(r));
+        else assert(!stable);
+        assert(!read_cohort && !r->read_cohorts);
+        if (new_writer.id) OK(rc_registry_write_cancel(r, new_writer));
+        rc_registry_destroy(r);
+    }
+}
+
 int main(void) {
+    finite_authority_cohort();
     writable_buffer_requires_its_actual_original_contents();
     repeated_completed_buffer_keeps_typed_storage();
     handed_conditional_image_exports_initial_projection();

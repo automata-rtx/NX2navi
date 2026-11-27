@@ -10,6 +10,7 @@ from present_source_check import ROOT, functions
 FIXTURE = r'''
 #include <assert.h>
 #include <stdint.h>
+#define VK_NULL_HANDLE 0
 
 enum {VK_POOL_TEX=8,VK_POOL_KINDS=4};
 typedef uint64_t VkImage, VkImageView;
@@ -26,7 +27,11 @@ typedef VkExecGraphicsPassShape VkExec;
 typedef struct { unsigned aspect,level0,levels,layer0,layers; } ViewKey;
 typedef struct ViewNode { const struct ViewNode *next; ViewKey k; VkImageView view; } ViewNode;
 typedef int TextureImagePublication, VkTextureAliasRead, GfxShader;
+typedef struct {uint32_t descriptor;VkImage image;VkImageView view;VkTextureReadKey selected;} PoolGrantCell;
 typedef struct {
+    TextureImagePublication *image_publication;
+    PoolGrantCell *cells;
+    uint32_t cell_count;
     unsigned held,index,finite,kinds;
     RcRegistryPosition read;
     struct {unsigned comparison_absent,count; struct {unsigned slot,kinds;} entries[8];} indices;
@@ -194,6 +199,15 @@ int main(void) {
     grant.finite=0;
     assert(graphics_load_pool_disjoint(&ex,&draw,0)); // An unknown domain gains no grant here.
     assert(!graphics_load_pool_disjoint(&ex,&draw,1)&&last_mode==VK_EXEC_ATTACHMENT_READ_DISJOINT);
+    // A different current image must not mask attachment feedback of the old physical view.
+    grant.finite=1;
+    PoolGrantCell held={.descriptor=entry,.image=10,.view=51};
+    grant.image_publication=&publication;grant.cells=&held;grant.cell_count=1;
+    PL.image[entry]=30;PL.view[entry]=50;view_second.k.aspect=1;
+    pass.color[0]=(VkExecTarget){.image=10,.aspect=1,.level=2,.base_layer=4,.layers=1};
+    draw.failure=(VkExecPreparationFailure){0};
+    assert(!graphics_load_pool_disjoint(&ex,&draw,0));
+    assert(draw.failure.image==held.image&&draw.failure.detail==id);
     assert(!pool_mt&&!texture_locked);
 }
 '''
@@ -209,7 +223,7 @@ env = dict(os.environ, PATH=str(cc.parent)+os.pathsep+os.environ['PATH'])
 with tempfile.TemporaryDirectory(prefix='finite-attachment-') as tmp:
     c = Path(tmp)/'fixture.c'
     exe = Path(tmp)/('fixture.exe' if os.name=='nt' else 'fixture')
-    c.write_text(FIXTURE+functions(draw, 'feedback_target', 'graphics_pool_same_attachment',
+    c.write_text(FIXTURE+functions(draw, 'feedback_target', 'graphics_pool_same_attachment', 'pool_grant_cell', 'pool_grant_image',
         'graphics_load_pool_members_disjoint', 'graphics_load_pool_disjoint')+CHECK)
     subprocess.run([str(cc),'-std=gnu11','-Wall','-Wextra','-Werror','-fsanitize=undefined',
                     '-fsanitize-trap=all',str(c),'-o',str(exe)], env=env, check=True)

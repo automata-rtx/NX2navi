@@ -205,6 +205,21 @@ of them.
 Settings live in `nx2navi.ini` next to `nx2navi.exe` ([nx2navi.ini.example](../nx2navi.ini.example) lists them). Saves go to
 `build\profile` for `v121` and `build\profile-<ver>` for other versions (`build_game.py --profile` changes it).
 
+### Local latest-build shortcut
+
+Resource-path successor composers use `tools/normal_build_postlink.py:write_normal_builder` for their normal link recipe.
+It keeps the shared publisher attached after the verified link receipt. Normal links update `2NX2Navi Latest Build.lnk`
+on the resolved Windows desktop as soon as they finish, including builds awaiting playtest. Diagnostic receipts keep
+private fixture and scripted warp results out of the latest-build selection. `python -B tools/publish_latest_build.py
+--build <stage>` can repair the publication of an already verified normal link.
+
+The player layout is the main checkout's `build\latest-player` folder. Keep that folder and the shader cache named in
+its `latest.json` out of cleanup. The game opens with a persistent private profile. Field starts in file 3 and Kokiri
+starts in file 2. Each executable has its own launch directory, and publishing keeps the current, previous and running
+versions. Source game assets remain shared. Generation and save-seeding are local to this workstation's existing manual
+play layout. `python -B tools/publish_latest_build.py --verify-only` checks the shortcut, executable hash, window style,
+profile and direct loader dependencies without starting the game.
+
 ### Portable folder
 
 `.venv\Scripts\python tools\package_build.py --version <ver>` writes `build\<ver>-portable`, which runs on another of

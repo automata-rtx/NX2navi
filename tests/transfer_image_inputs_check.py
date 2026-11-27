@@ -26,7 +26,8 @@ assert "vk_texture_transfer_input_current(&copy->input)" in function(transfers, 
 assert "vk_texture_transfer_input_use(&copy->input)" in function(transfers, "vk_exec_restore_copy_commit")
 assert "vk_texture_transfer_input_use(copy->input)" in function(transfers, "vk_exec_texture_to_texture_commit")
 selected = "".join(function(texture, name) for name in (
-    "texture_transfer_input_demand", "transfer_input_mapping", "vk_texture_transfer_input_capture",
+    "texture_transfer_input_demand", "transfer_input_mapping", "texture_transfer_resident_covers",
+    "vk_texture_transfer_input_capture",
     "vk_texture_transfer_input_current", "vk_texture_transfer_input_use", "vk_texture_transfer_input_cancel"))
 start = transfers.index("typedef struct {\n    const VkTexImage *img;")
 selected += transfers[start:transfers.index("typedef struct {\n    uint64_t row_bytes", start)]

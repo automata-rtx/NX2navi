@@ -49,6 +49,7 @@ struct VkExecGraphicsDraw {
     uint64_t registration, scene, program_serial, tex_serial, texture_pool;
     const prog_t *program;
     const dpool_t *sampler_pool;
+    VkSamplerPoolVersion *sampler_version;
     const void *payload;
     int pool_index_retry;
     RcRegistryPosition read_position;
@@ -113,6 +114,10 @@ static const GfxShader shader = { .number = 23 };
 static GfxShaderRes resource = { .slot=0, .count=1, .type=2 };
 static int is_absent, exact_source=1, current_mapping=1, live_refs, positions_rejected, legacy_uses, selected_queries;
 static int ordered_resolve, unsupported_reason, compatibility_releases, native_handoffs, moved_results, stage_result;
+VkSamplerPoolVersion *vk_sampler_pool_version_capture(uint32_t *generation) {
+    *generation=1;
+    return NULL;
+}
 static int same_read(RcRegistryPosition a, RcRegistryPosition b){return a.scene==b.scene&&a.ordinal==b.ordinal;}
 
 RcRegistryPosition vk_exec_resource_position(void) { return resource_read; }
@@ -160,6 +165,40 @@ static int image_alias_whole_load_current(const Tex *entry, RcRegistryPosition r
         rc_registry_native_image_covers(registry_fixture,(uintptr_t)entry->pub.image,
                                          entry->alias_full_demand,entry->alias_full_count,read);
 }
+typedef struct { int held; } TextureUseBatch;
+typedef struct { VkMemoryImageHold *hold; VkImage image; } TextureNativeUse;
+struct VkTextureStorageTarget {
+    RcRegistryPosition read;
+    VkImage image;
+    VkMemoryImageHold *hold;
+    VkImageSubresourceRange volume_mip, word_alias_plane;
+    const tex_t *host_pin;
+    int host_layout;
+};
+static TextureUseBatch storage_batch;
+static int storage_lock, storage_native_uses;
+static void lock(void) { assert(!storage_lock); storage_lock=1; }
+static void unlock(void) { assert(storage_lock); storage_lock=0; }
+/* The selector and placement are already validated here; source proof and retention run production code. */
+static Tex *storage_target_current_locked(const VkTextureStorageTarget *t, int written) {
+    assert(!written);
+    return t->image==resident.pub.image && t->hold && current_mapping &&
+        !resident.released && !resident.retiring && !resident.pub.gone ? &resident : NULL;
+}
+static int storage_host_planes_current(Tex *e, const VkTextureStorageTarget *target, const VkImageSubresourceRange *planes) {
+    (void)e; (void)target; (void)planes; abort();
+}
+static TextureUseBatch *texture_use_active(uint64_t scene, int create) {
+    assert(scene==resource_read.scene && create);
+    return &storage_batch;
+}
+static void texture_use_pin(Tex *entry, const tex_t *pin) { (void)entry; (void)pin; abort(); }
+static void texture_native_use_batch(TextureUseBatch *batch, const TextureNativeUse *use) {
+    assert(batch==&storage_batch && use->image==native_image && use->hold==(VkMemoryImageHold *)&resident);
+    storage_native_uses++;
+}
+/* Extract storage */
+
 static int slot_absence_valid(TexSlot *s,uint32_t g) { (void)s; (void)g; abort(); }
 static Tex *slot_resolve(TexSlot *s,view_t *v,int *hv){(void)s;(void)v;(void)hv;abort();}
 static int preserve_pool_contents_current(Tex *e) {
@@ -252,7 +291,11 @@ static VkExecGraphicsResult graphics_restore_sample(VkExec *ex,VkExecGraphicsDra
 static int graphics_sample_wait(VkExec *ex,int logical,RcRegistryPosition attempted,VkExecGpaSampleScope **pending){
     (void)ex;(void)logical;(void)attempted;(void)pending;return 0;
 }
+#if SHARED_PREFIX
+static int graphics_sample_prefix_prepared(const VkExec *ex,VkExecGraphicsDraw *draw,int selecting){(void)ex;(void)draw;(void)selecting;abort();}
+#else
 static int graphics_sample_prefix_prepared(VkExecGraphicsDraw *draw,int selecting){(void)draw;(void)selecting;abort();}
+#endif
 VkTextureRestore *vk_texture_sample_restore_capture_locked(int logical){(void)logical;abort();}
 void vk_texture_restore_cancel(VkTextureRestore *restore){(void)restore;abort();}
 void vk_texture_alias_read_cancel(VkTextureAliasRead *alias){(void)alias;abort();}
@@ -360,6 +403,13 @@ static void retained_sample_refusal(VkExec *ex,const GraphicsSample *sample,RcRe
     (void)sample; (void)read; (void)stage;
     vk_exec_required_graphics_unavailable(ex,opcode,reason);
 }
+#if SHARED_PREFIX
+static int graphics_sample_shape_current(const GraphicsSample *sample);
+static int graphics_sample_ready(const VkExec *ex,const VkExecGraphicsDraw *draw,const GraphicsSample *sample,int selecting) {
+    (void)draw; (void)selecting;
+    return graphics_sample_shape_current(sample) || retained_compat_sample_current(ex,sample);
+}
+#endif
 /* Extract sample */
 static struct DrawCtx *dc;
 static int n_skip_prog;
@@ -482,6 +532,16 @@ static void install_projection(void){
     assert(rc_registry_native_image_covers(registry_fixture,(uintptr_t)attachment_image,&attachment_demand,1,resource_read));
 }
 
+static RcRegistryWrite write_preserving(RcRegistryImageWriteExtent owner, RcRegistryPosition output) {
+    RcRegistryWrite writer=declare_image(registry_fixture, owner.interval, output);
+    RcRegistryImageBinding binding={(uintptr_t)native_image, owner.hold};
+    OK(rc_registry_declare_through(registry_fixture, resource_read));
+    assert(rc_registry_image_hold_recorded(registry_fixture, writer, binding, output, 0));
+    assert(rc_registry_image_hold_preserved(registry_fixture, writer, binding, output, 0));
+    record(registry_fixture, writer, (uintptr_t)native_image, owner, output);
+    return writer;
+}
+
 static void verify_unchanged_flat(void) {
     resident=(Tex){.pub={.image=native_image,.type=VK_IMAGE_TYPE_2D,.view_type=VK_IMAGE_VIEW_TYPE_2D,
         .width=8,.height=8,.depth=1,.addr=0x8000004000,.usage=VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -507,6 +567,8 @@ static void verify_unchanged_flat(void) {
     RcRegistryImageWriteExtent owner=hold(registry_fixture,(uintptr_t)native_image,resident.image_private_mapping[0]);
     RcRegistryWrite writer=declare_image(registry_fixture,resident.image_private_mapping[0],(RcRegistryPosition){SUBMISSION,3});
     OK(rc_registry_declare_through(registry_fixture,resource_read));
+    assert(rc_registry_image_hold_recorded(registry_fixture,writer,
+        (RcRegistryImageBinding){(uintptr_t)native_image,owner.hold},(RcRegistryPosition){SUBMISSION,3},1));
     publish(registry_fixture,(uintptr_t)native_image,owner,writes,resident.alias_full_count,(RcRegistryPosition){SUBMISSION,3});
     record(registry_fixture,writer,(uintptr_t)native_image,owner,(RcRegistryPosition){SUBMISSION,3});
     registration.view=(view_t){0};
@@ -519,22 +581,55 @@ static void verify_unchanged_flat(void) {
     assert(sample.projected && sample.image == &resident.pub && !sample.has_view &&
            sample.registration == registration.handle.id && sample.native_slot == NATIVE_SLOT);
     assert(next.scene == resource_read.scene && next.ordinal == resource_read.ordinal + 1);
+    resident.pub.usage |= VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    resident.image_mapped_holds=&owner.hold;
+    resident.image_mapped_hold_count=1;
+    VkTextureStorageTarget storage={.read=original_read,.image=native_image,.hold=(VkMemoryImageHold *)&resident};
+    const VkImageSubresourceRange plane={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+    const VkImageSubresourceRange wrong_mip={VK_IMAGE_ASPECT_COLOR_BIT,1,1,0,1};
+    assert(vk_texture_storage_target_load_current(&storage, &plane));
+    const RcRegistryPosition preserve_output={SUBMISSION,15};
+    resource_read.ordinal=16;
+    storage.read=resource_read;
+    RcRegistryWrite preserving=write_preserving(owner, preserve_output);
+    assert(!rc_registry_native_image_covers(registry_fixture,(uintptr_t)native_image,whole_demand,
+                                            resident.alias_full_count,resource_read));
+    uint32_t fragments;
+    RcRegistryNativeImageFragment fragment;
+    assert(rc_registry_native_image_snapshot_fragments(registry_fixture,whole_demand,resident.alias_full_count,
+                resource_read,&fragment,1,&fragments,NULL)==RC_REGISTRY_BLOCKED && !fragments);
+    assert(vk_texture_storage_target_load_current(&storage,&plane)==!EXPECT_RESIDENT_BLOCKED);
+    assert(vk_texture_storage_target_read_use(&storage,&plane,SUBMISSION)==!EXPECT_RESIDENT_BLOCKED);
+    assert(storage_native_uses==!EXPECT_RESIDENT_BLOCKED);
+    assert(!vk_texture_storage_target_read_use(&storage,&wrong_mip,SUBMISSION));
+    assert(!vk_texture_storage_target_read_use(&storage,&plane,SUBMISSION+1));
+    storage.hold=NULL;
+    assert(!vk_texture_storage_target_read_use(&storage,&plane,SUBMISSION));
+    storage.hold=(VkMemoryImageHold *)&resident;
+    current_mapping=0;
+    assert(!vk_texture_storage_target_read_use(&storage,&plane,SUBMISSION));
+    current_mapping=1;
+    resident.image_mapped_hold_count=0;
+    assert(!vk_texture_storage_target_load_current(&storage,&plane));
+    OK(rc_registry_write_cancel(registry_fixture,preserving));
+    assert(vk_texture_storage_target_load_current(&storage,&plane));
     resident.alias_full_count=0;
     assert(!texture_projected_sample_locked(&tslots[NATIVE_SLOT],NATIVE_SLOT,native_image,NULL,NULL));
     rc_registry_destroy(registry_fixture);
 }
-static void verify_depth_plane(void) {
+static void verify_depth_plane(int guest, VkFormat format, unsigned pixel_bytes) {
     resource_read=(RcRegistryPosition){SUBMISSION,HORIZON};
     resident=(Tex){.pub={.image=native_image,.type=VK_IMAGE_TYPE_2D,.view_type=VK_IMAGE_VIEW_TYPE_2D,
         .width=64,.height=32,.depth=1,.addr=0x8000004000,
         .usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-        .format=VK_FORMAT_D32_SFLOAT,.aspect=VK_IMAGE_ASPECT_DEPTH_BIT,.samples=1,.levels=1,.layers=1,.gpu_owned=1},
-        .f={.vk=VK_FORMAT_D32_SFLOAT,.ideal=VK_FORMAT_D32_SFLOAT,.depth=1},.alias_fragment_owner=1,
+        .format=format,.aspect=VK_IMAGE_ASPECT_DEPTH_BIT,.samples=1,.levels=1,.layers=1,.gpu_owned=1},
+        .f={.vk=format,.ideal=format,.depth=1},.alias_fragment_owner=1,
         .uploaded=1,.checked=submit_epoch,.image_private_mapping_count=1};
     registration=(TextureRegistration){.handle.id=17002,.has_view=1,
         .view={.set_dsmode=1,.dsmode=NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH},
         .descriptor={.serial=499,.mem=(void *)(uintptr_t)resident.pub.addr,
-            .d={.width=64,.height=32,.depth=1,.target=NVN_TEXTURE_TARGET_2D,.format=NVN_FORMAT_DEPTH32F,.levels=1,.samples=1}}};
+            .d={.width=64,.height=32,.depth=1,.target=NVN_TEXTURE_TARGET_2D,.format=guest,.levels=1,.samples=1}}};
     nvn_tex_layout(&registration.descriptor.d,&registration.descriptor.L);
     resident.t=registration.descriptor;
     resident.key=(TexKey){resident.pub.addr};
@@ -551,7 +646,7 @@ static void verify_depth_plane(void) {
         writes[i]=demand[i].range;
         meaningful+=writes[i].size;
     }
-    assert(meaningful==64*32*4);
+    assert(meaningful==64*32*pixel_bytes);
     registry_fixture=rc_registry_create((RcRegistryConfig){24,24,4});
     assert(registry_fixture);
     RcRegistryImageWriteExtent owner=hold(registry_fixture,(uintptr_t)native_image,mapping);
@@ -581,6 +676,8 @@ static void verify_depth_plane(void) {
 
     resource_read.ordinal=HORIZON;
     OK(rc_registry_declare_through(registry_fixture,resource_read));
+    assert(rc_registry_image_hold_recorded(registry_fixture,complete,
+        (RcRegistryImageBinding){(uintptr_t)native_image,owner.hold},complete_position,1));
     publish(registry_fixture,(uintptr_t)native_image,owner,writes,count,complete_position);
     record(registry_fixture,complete,(uintptr_t)native_image,owner,complete_position);
     assert(!resident.alias_full_count);
@@ -620,6 +717,34 @@ static void verify_depth_plane(void) {
     OK(rc_registry_image_producer_resolve(registry_fixture,overlap,(RcRegistryPosition){SUBMISSION,15},NULL,0));
     assert(vk_texture_select_sample_locked(LOGICAL_SLOT,0,&sample)==VK_TEXTURE_SAMPLE_FALLBACK);
     OK(rc_registry_write_cancel(registry_fixture,overlap));
+    assert(vk_texture_select_sample_locked(LOGICAL_SLOT,0,&sample)==VK_TEXTURE_SAMPLE_READY);
+    resident.image_mapped_holds=&owner.hold;
+    resident.image_mapped_hold_count=1;
+    const RcRegistryPosition output={SUBMISSION,17};
+    resource_read.ordinal=18;
+    RcRegistryWrite preserving=write_preserving(owner,output);
+    assert(!rc_registry_native_image_covers(registry_fixture,(uintptr_t)native_image,demand,count,resource_read));
+    assert(rc_registry_native_image_resident_covers(registry_fixture,(uintptr_t)native_image,&owner.hold,1,
+                                                     demand,count,resource_read));
+    VkTextureSampleStatus expected=EXPECT_RESIDENT_BLOCKED ? VK_TEXTURE_SAMPLE_FALLBACK : VK_TEXTURE_SAMPLE_READY;
+    assert(vk_texture_select_sample_locked(LOGICAL_SLOT,0,&sample)==expected);
+    if (!EXPECT_RESIDENT_BLOCKED)
+        assert(sample.image==&resident.pub && sample.projected && sample.registration==registration.handle.id);
+    assert(!texture_projected_sample_locked(&tslots[NATIVE_SLOT],NATIVE_SLOT,attachment_image,NULL,NULL));
+    resident.pub.format=VK_FORMAT_R32_SFLOAT;
+    assert(vk_texture_select_sample_locked(LOGICAL_SLOT,0,&sample)==VK_TEXTURE_SAMPLE_FALLBACK);
+    resident.pub.format=format;
+    current_mapping=0;
+    assert(vk_texture_select_sample_locked(LOGICAL_SLOT,0,&sample)==VK_TEXTURE_SAMPLE_FALLBACK);
+    current_mapping=1;
+    resource_read.ordinal=16;
+    assert(vk_texture_select_sample_locked(LOGICAL_SLOT,0,&sample)==VK_TEXTURE_SAMPLE_READY);
+    resource_read.ordinal=18;
+    RcRegistryWrite wrong={.id=owner.hold.id + 1,.index=owner.hold.index};
+    resident.image_mapped_holds=&wrong;
+    assert(vk_texture_select_sample_locked(LOGICAL_SLOT,0,&sample)==VK_TEXTURE_SAMPLE_FALLBACK);
+    resident.image_mapped_holds=&owner.hold;
+    OK(rc_registry_write_cancel(registry_fixture,preserving));
     assert(vk_texture_select_sample_locked(LOGICAL_SLOT,0,&sample)==VK_TEXTURE_SAMPLE_READY);
     free(resident.alias_plane_demand);
     rc_registry_destroy(registry_fixture);
@@ -738,7 +863,8 @@ int main(int argc, char **argv) {
     free(resident.alias_plane_demand);
     rc_registry_destroy(registry_fixture);
     verify_unchanged_flat();
-    verify_depth_plane();
+    verify_depth_plane(NVN_FORMAT_DEPTH16, VK_FORMAT_D16_UNORM, 2);
+    verify_depth_plane(NVN_FORMAT_DEPTH32F, VK_FORMAT_D32_SFLOAT, 4);
     puts("Projected full-detail samples and depth planes retain their original producers alongside attachment LOAD.");
     return 0;
 }

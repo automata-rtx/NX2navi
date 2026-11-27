@@ -100,7 +100,7 @@ static const RcInterval *image_alias_plane_demand(Tex *entry,const VkImageSubres
 }
 static int image_alias_source_current(const Tex *e){return e==&donor && mapped;}
 static VkFormat alias_depth_format(int guest){(void)guest;return VK_FORMAT_UNDEFINED;}
-static int image_alias_load_current(Tex *entry,const VkImageSubresourceRange *planes,RcRegistryPosition read){
+static int __attribute__((unused)) image_alias_native_planes_current(Tex *entry,const VkImageSubresourceRange *planes,RcRegistryPosition read){
     (void)entry;(void)planes;(void)read;assert(0 && "the color test uses a color projection");return 0;
 }
 static Tex *storage_target_current_locked(const VkTextureStorageTarget *target,int issued) {
@@ -339,7 +339,7 @@ def main():
     source = (ROOT / "runtime/vk_texture.c").read_text(encoding="utf-8")
     selected = "\n".join(function(source, name) for name in (
         "image_alias_sample_entry_stale", "image_alias_resident_current", "texture_projected_color_current",
-        "texture_projected_single_plane_current", "storage_preserving_part_release",
+        "texture_projected_single_plane_current", "image_preserving_part_release",
         "storage_target_written_preserving", "vk_texture_storage_target_written_preserving",
         "texture_projected_sample_report_locked", "texture_projected_sample_locked",
         "vk_texture_projected_sample_receipt_locked", "vk_texture_select_sample_locked",

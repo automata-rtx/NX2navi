@@ -371,6 +371,9 @@ static void exact_placement_progress(void) {
     resource_core_budget_readiness(0, &now);
     assert(!resource_core_vma_dependency_ready(&dependency, &now));
 
+    assert(resource_core_vma_dependency_candidate(&dependency, same_memory));
+    assert(!resource_core_vma_dependency_candidate(&dependency, other_memory));
+    assert(!resource_core_vma_dependency_candidate(&dependency, separate_memory));
     assert(!resource_core_vma_dependency_retirement(&dependency, same_memory));
     assert(resource_core_vma_retire(same_memory) == RC_ADMISSION_OK);
     assert(resource_core_vma_retire(other_memory) == RC_ADMISSION_OK);
@@ -412,6 +415,33 @@ static void exact_placement_progress(void) {
     RcAdmissionVector viable_peak;
     assert(resource_core_vma_image_peak(&request, &info, &ai, &viable, &viable_peak) == VK_SUCCESS);
     assert(viable.memoryTypeBits == 2 && viable_peak.amount[RC_BUDGET_GPU_FIRST + 1] >= native.need);
+}
+
+static void exact_staging_block_alternatives(void) {
+    start(4096);
+    const VkDeviceSize field_staging = 22504192;
+    native.type = 1;
+    native.need = field_staging;
+    const VkBufferCreateInfo buffer = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = field_staging};
+    RcVmaRequest request = {.producer = RC_BUDGET_STAGE, .required = 1, .pool_memory_type = 1, .pool_block_size = 64 * MB};
+    VmaAllocationCreateInfo shared = {.usage = VMA_MEMORY_USAGE_AUTO,
+        .pool = (VmaPool)(uintptr_t)5, .memoryTypeBits = 1u << native.type};
+    VmaAllocationCreateInfo selected;
+    RcAdmissionVector peak;
+    assert(resource_core_vma_buffer_peak(&request,&buffer,&shared,&selected,&peak)==VK_SUCCESS);
+    assert(peak.amount[RC_BUDGET_RAM]==64*MB && peak.amount[RC_BUDGET_COMMIT]==64*MB &&
+           peak.amount[RC_BUDGET_GPU_FIRST+1]==64*MB && peak.amount[RC_BUDGET_STAGING]==field_staging);
+    shared.flags |= VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
+    assert(resource_core_vma_buffer_peak(&request,&buffer,&shared,&selected,&peak)==VK_SUCCESS);
+    assert(selected.pool==shared.pool && selected.memoryTypeBits==(1u<<native.type));
+    assert(peak.amount[RC_BUDGET_RAM]==field_staging && peak.amount[RC_BUDGET_STAGING]==field_staging &&
+           !peak.amount[RC_BUDGET_COMMIT] && !peak.amount[RC_BUDGET_GPU_FIRST+1]);
+    shared.pool = VK_NULL_HANDLE;
+    shared.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    assert(resource_core_vma_buffer_peak(&request,&buffer,&shared,&selected,&peak)==VK_SUCCESS);
+    assert(!selected.pool && selected.memoryTypeBits==(1u<<native.type));
+    assert(peak.amount[RC_BUDGET_RAM]==field_staging && peak.amount[RC_BUDGET_COMMIT]==field_staging &&
+           peak.amount[RC_BUDGET_GPU_FIRST+1]==field_staging && peak.amount[RC_BUDGET_STAGING]==field_staging);
 }
 
 static void preparation_children_use_one_peak(void) {
@@ -470,6 +500,109 @@ static void preparation_children_use_one_peak(void) {
     assert(charged.retained.amount[RC_BUDGET_STAGING] == native.need && !charged.reserved.amount[RC_BUDGET_RAM]);
     resource_core_vma_destroy_image(context.vma, destination, image);
     resource_core_vma_destroy_buffer(context.vma, buffer, stage);
+}
+
+
+static void exact_host_snapshot_refusal(void) {
+    start(4096);
+    const uint32_t heap = RC_BUDGET_GPU_FIRST + 1;
+    native.type = 1;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .size = native.need};
+    const VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+        .requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT};
+    VkBuffer buffer;
+    VmaAllocation allocation;
+    RcAdmissionStatus status;
+    RcVmaDependency dependency;
+    RcVmaRefusal growth, reuse;
+    RcVmaRequest request = {.producer = RC_BUDGET_BUFFER, .required = 1,
+        .dependency = &dependency, .refusal = &growth};
+
+    // The selected default host pool cannot grow despite ample system allowances and other heap space.
+    sample.free.amount[heap] = 64 * MB;
+    clock_ns += 100000000;
+    resource_core_budget_refresh();
+    assert(resource_core_vma_create_buffer(&request, context.vma, &bi, &ai, &buffer, &allocation, NULL,
+                                         &status) == VK_NOT_READY);
+    assert(status == RC_ADMISSION_REFUSED && !buffer && !allocation && native.new_calls == 0);
+    assert(growth.stage == RC_VMA_REFUSAL_GROWTH && growth.admission == status);
+    assert(growth.memory_type == 1 && growth.memory_heap == 1);
+    assert(growth.budget.status == status && growth.budget.required);
+    assert(growth.budget.capacity_mask == (1u << heap) && !growth.budget.unknown_mask && !growth.budget.stale_mask);
+    assert(growth.budget.request.amount[heap] == 64 * MB && growth.budget.available.amount[heap] == 0);
+    assert(growth.budget.request.amount[RC_BUDGET_RAM] == 64 * MB);
+    assert(growth.budget.request.amount[RC_BUDGET_COMMIT] == 64 * MB && !growth.budget.request.amount[RC_BUDGET_STAGING]);
+
+    // A compatible suballocation exists. Its newly touched RAM is the only incremental budget.
+    request.refusal = &reuse;
+    native.reuse = 1;
+    sample.free.amount[RC_BUDGET_RAM] = 0;
+    clock_ns += 100000000;
+    resource_core_budget_refresh();
+    assert(resource_core_vma_create_buffer(&request, context.vma, &bi, &ai, &buffer, &allocation, NULL,
+                                         &status) == VK_NOT_READY);
+    assert(status == RC_ADMISSION_REFUSED && !buffer && !allocation && native.destroys == 1);
+    assert(reuse.stage == RC_VMA_REFUSAL_REUSE && reuse.admission == status);
+    assert(reuse.budget.capacity_mask == (1u << RC_BUDGET_RAM));
+    assert(reuse.budget.request.amount[RC_BUDGET_RAM] == native.need);
+    assert(!reuse.budget.request.amount[heap] && !reuse.budget.request.amount[RC_BUDGET_COMMIT]);
+    // Another request of the same producer class changed shared statistics. The earlier receipt is stable.
+    RcBudgetSnapshot observed;
+    resource_core_budget_snapshot(&observed);
+    assert(observed.producer[RC_BUDGET_BUFFER].last_refusal.capacity_mask == reuse.budget.capacity_mask);
+    assert(growth.budget.capacity_mask == (1u << heap));
+    assert(!observed.retained.amount[heap] && !observed.pending.amount[heap] && !observed.reserved.amount[heap]);
+
+    sample.free.amount[RC_BUDGET_RAM] = 4096 * MB;
+    clock_ns += 100000000;
+    resource_core_budget_refresh();
+    assert(resource_core_vma_create_buffer(&request, context.vma, &bi, &ai, &buffer, &allocation, NULL,
+                                         &status) == VK_SUCCESS);
+    assert(reuse.stage == RC_VMA_REFUSAL_NONE && !reuse.budget.capacity_mask && !reuse.budget.status);
+    assert(!native.new_calls);
+    assert(resource_core_vma_dependency_candidate(&dependency, allocation));
+    assert(!resource_core_vma_dependency_retirement(&dependency, allocation));
+
+    // Native owner slots and budget ledger records are independent. Neither assigns fake heap pressure.
+    VkBuffer blocked_buffer;
+    VmaAllocation blocked;
+    uint32_t saved_owner_head = V.free_head;
+    V.free_head = NONE;
+    assert(resource_core_vma_create_buffer(&request, context.vma, &bi, &ai, &blocked_buffer, &blocked, NULL,
+                                         &status) == VK_NOT_READY);
+    V.free_head = saved_owner_head;
+    assert(status == RC_ADMISSION_NO_RECORDS && dependency.owner_full && !blocked);
+    assert(reuse.stage == RC_VMA_REFUSAL_OWNER_RECORD && reuse.admission == status && !reuse.budget.status);
+    assert(resource_core_vma_dependency_candidate(&dependency, allocation));
+
+    uint32_t saved_budget_head = B.ledger.free_head;
+    B.ledger.free_head = RC_ADMISSION_NO_SLOT;
+    assert(resource_core_vma_create_buffer(&request, context.vma, &bi, &ai, &blocked_buffer, &blocked, NULL,
+                                         &status) == VK_NOT_READY);
+    B.ledger.free_head = saved_budget_head;
+    assert(status == RC_ADMISSION_NO_RECORDS && !dependency.owner_full && !blocked);
+    assert(reuse.stage == RC_VMA_REFUSAL_REUSE && reuse.budget.status == status && !reuse.budget.capacity_mask);
+
+    assert(resource_core_vma_retire(allocation) == RC_ADMISSION_OK);
+    assert(resource_core_vma_dependency_retirement(&dependency, allocation));
+    resource_core_vma_destroy_buffer(context.vma, buffer, allocation);
+    assert(!resource_core_vma_dependency_candidate(&dependency, allocation));
+    resource_core_budget_snapshot(&observed);
+    assert(!observed.retained.amount[heap] && !observed.pending.amount[heap] && !observed.reserved.amount[heap]);
+
+    // A real driver allocation refusal preserves its original result. No budget denial is fabricated.
+    native.reuse = 0;
+    native.fail = 1;
+    sample.free.amount[heap] = 4096 * MB;
+    clock_ns += 100000000;
+    resource_core_budget_refresh();
+    assert(resource_core_vma_create_buffer(&request, context.vma, &bi, &ai, &buffer, &allocation, NULL,
+                                         &status) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(native.new_calls == 1 && !buffer && !allocation);
+    assert(reuse.stage == RC_VMA_REFUSAL_NATIVE && !reuse.budget.status && !reuse.budget.capacity_mask);
 }
 
 int main(void) {
@@ -568,7 +701,9 @@ int main(void) {
     required_staging_burst();
     companion_peak();
     exact_placement_progress();
+    exact_host_snapshot_refusal();
     preparation_children_use_one_peak();
+    exact_staging_block_alternatives();
     assert(!budget_lock_depth && !map_lock_depth);
     puts("resource_core_vma_check: passed");
     return 0;

@@ -8,6 +8,8 @@ from ordered_graphics_feedback_check import function
 
 ROOT = Path(__file__).resolve().parents[1]
 contents = {name: (ROOT / 'runtime' / name).read_text() for name in ('vk_texture.c', 'vk_exec_draw.c')}
+if alternate := os.getenv('PUBLISHED_ALIAS_DRAW_SOURCE'):
+    contents['vk_exec_draw.c'] = Path(alternate).read_text()
 prefix=r'''
 #include <stdint.h>
 #include <assert.h>
@@ -17,7 +19,8 @@ prefix=r'''
 #define VK_POOL_KINDS 2
 typedef uintptr_t VkImage,VkImageView;
 typedef struct {uint64_t scene,ordinal;} RcRegistryPosition;
-typedef struct {uint64_t registration;int native_slot,canonical;} VkTextureReadKey;
+typedef struct {uint64_t registration;int native_slot,canonical,projected;} VkTextureReadKey;
+typedef int VkTextureAliasRead;
 typedef struct {uint32_t format,swizzle_r,swizzle_g,swizzle_b,swizzle_a;} nvn_texdesc;
 typedef struct {uint32_t min_layer,set_swizzle;uint8_t swz[4];} view_t;
 typedef struct {VkImage image;uint32_t format,layers;uint8_t swz[4];} VkTexImage;
@@ -78,6 +81,13 @@ static const TextureMaterialInstance *texture_publication_image_locked(
  const TextureMaterialInstance *instance=images->entries[descriptor];
  return instance&&instance->image==expected?instance:NULL;
 }
+static void pool_mapping_source(const Tex *e){assert(e==&supplier);}
+static VkTextureAliasRead *vk_texture_publication_alias_locked(const TextureImagePublication *set,uint32_t d,VkImage image){
+ (void)set;(void)d;(void)image;return NULL;
+}
+static int vk_texture_alias_published_current_locked(int slot,VkTextureAliasRead *alias,RcRegistryPosition p){
+ (void)slot;(void)alias;(void)p;assert(0);return 0;
+}
 static int rc_input_exact(const int *input){return *input==9;}
 static int vk_texture_binding_receipt_locked(int native,VkImage expected,RcRegistryPosition *next){
  assert(native==native_slot&&expected==supplier.pub.image);*next=supplier_edge;
@@ -120,7 +130,7 @@ int main(void){
  slot=(TexSlot){.registration=&receiver,.ce=&supplier,.t=receiver.descriptor,.v=receiver.view,.has_view=1};
  current_set.entries[1]=current_set.entries[3]=&instance;
  PL.image[1]=PL.image[3]=42;PL.view[1]=108;PL.view[3]=109;
- PoolSlot selected={.selected={160,8,0}};
+ PoolSlot selected={.selected={.registration=160,.native_slot=8}};
  RcRegistryPosition until={0};read=(RcRegistryPosition){701,44};supplier_edge=(RcRegistryPosition){701,90};
  assert(pool_selected_schedule(&selected,1,&until)==VK_TEXTURE_BINDING_SOURCE&&until.scene==701&&until.ordinal==45);
  assert(pool_selected_schedule(&selected,3,&until)==VK_TEXTURE_BINDING_SOURCE&&until.ordinal==45);
@@ -146,6 +156,7 @@ int main(void){
 src=prefix
 src+='\n'+function(contents['vk_texture.c'],'slot_result_view')
 src+='\n'+function(contents['vk_texture.c'],'vk_texture_published_alias_schedule_locked')
+src+='\n'+function(contents['vk_exec_draw.c'],'pool_selected_schedule_cell')
 src+='\n'+function(contents['vk_exec_draw.c'],'pool_selected_schedule')
 src+=checks
 clang = Path(os.environ["CC"])

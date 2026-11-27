@@ -691,6 +691,7 @@ typedef struct {
 // The hold protects mapping and GPU producer order. Ordinary CPU store ordering remains with the guest.
 VkExecHostInputResult vk_exec_host_input_begin(const VkMemSpanCapture *, const VkMemSpan *, uint64_t address,
                                               uint64_t size, RcRegistryPosition, VkExecHostInputRead *);
+struct VkExec;
 // Observe a current coherent import after the actual earlier command prefix, using exact native output
 // and CPU page proof. Copy into an already allocated immutable destination before finish.
 VkExecHostInputResult vk_exec_host_input_begin_ordered(struct VkExec *, const VkMemSpanCapture *, const VkMemSpan *,
@@ -798,7 +799,12 @@ typedef struct {
 } VkPreparedStaging;
 // Plan outside upload recording. A cached span is held immediately and needs no new capacity.
 VkResult vk_staging_prepare_plan(VkDeviceSize size, VkPreparedStaging *stage, RcAdmissionVector *peak);
+// Replan the same selected type as existing-block-only or as an exact dedicated allocation.
+VkResult vk_staging_prepare_replan(VkPreparedStaging *, int dedicated, RcAdmissionVector *);
+void vk_staging_prepare_unallocate(VkPreparedStaging *);
 VkResult vk_staging_prepare_allocate(VkPreparedStaging *stage, RcBudgetTicket *peak, int required);
+struct RcVmaRefusal;
+VkResult vk_staging_prepare_allocate_report(VkPreparedStaging *, RcBudgetTicket *, int required, struct RcVmaRefusal *);
 // Claim a compatible completed allocation without an allocation attempt or a wait.
 int vk_staging_prepare_reuse(VkDeviceSize size, VkPreparedStaging *stage);
 void vk_staging_prepare_cancel(VkPreparedStaging *stage);
@@ -1012,11 +1018,12 @@ typedef struct {
     RcRegistryPosition read;
     RcInterval *mapping, *demand;
     uint32_t mapping_count, demand_count;
+    int resident_only;
 } VkTextureTransferInput;
 
 int vk_texture_transfer_source_geometry(const tex_t *, VkTexImage *);
 int vk_texture_transfer_input_capture(const tex_t *, const VkTexImage *, VkImageSubresourceLayers, const NVNcopyRegion *,
-                                      VkTextureTransferInput *, VkTextureAliasFailure *);
+                                      int allow_resident, VkTextureTransferInput *, VkTextureAliasFailure *);
 int vk_texture_transfer_input_current(const VkTextureTransferInput *);
 int vk_texture_transfer_input_use(const VkTextureTransferInput *);
 void vk_texture_transfer_input_cancel(VkTextureTransferInput *);
@@ -1054,6 +1061,12 @@ typedef struct {
 } VkTextureAliasStagingProgress;
 VkResult vk_texture_alias_read_prepare(VkTextureAliasRead *const *, uint32_t count, int required,
     uint64_t after_upload, VkTextureAliasStagingProgress *, struct RcVmaDependency *);
+struct VkTextureAliasPrepareFailure;
+VkResult vk_texture_alias_read_prepare_report(VkTextureAliasRead *const *, uint32_t count, int required,
+    uint64_t after_upload, VkTextureAliasStagingProgress *, struct RcVmaDependency *, struct VkTextureAliasPrepareFailure *);
+void vk_texture_report_alias_prepare_failure(VkTextureAliasRead *const *, uint32_t count, RcRegistryPosition,
+    const struct VkTextureAliasPrepareFailure *, const VkTextureAliasStagingProgress *, const struct RcVmaDependency *,
+    uint32_t snapshot_count, uint64_t snapshot_bytes);
 void vk_texture_alias_read_unprepare(VkTextureAliasRead *const *, uint32_t count);
 void vk_texture_alias_read_record(VkTextureAliasRead *, VkCommandBuffer, uint64_t);
 const VkTexImage *vk_texture_alias_read_upload(VkTextureAliasRead *, VkCommandBuffer, uint64_t);
@@ -1264,6 +1277,16 @@ VkSampler vk_sampler_point_by_id_locked(int id);
 // sampler when it compares already. VK_NULL_HANDLE for an empty slot.
 VkSampler vk_sampler_compare_by_id_locked(int id);
 VkSampler vk_sampler_pool_by_id_locked(int id, int comparison);
+typedef struct VkSamplerPoolVersion VkSamplerPoolVersion;
+// The authored slots and effective sampler policy are captured together under the texture lock.
+VkSamplerPoolVersion *vk_sampler_pool_version_capture(uint32_t *generation);
+void vk_sampler_pool_version_retain(VkSamplerPoolVersion *);
+void vk_sampler_pool_version_release(VkSamplerPoolVersion *);
+uint32_t vk_sampler_pool_version_generation(const VkSamplerPoolVersion *);
+// Comparison -1 materializes the original authored mode. Slot mode -1 means absent.
+VkSampler vk_sampler_pool_version_by_id_locked(VkSamplerPoolVersion *, int id, int comparison);
+int vk_sampler_pool_version_slot_mode(const VkSamplerPoolVersion *, int id);
+int vk_sampler_pool_version_all_compare(const VkSamplerPoolVersion *);
 // Texture detail (vk_texture.c): what texture_detail = auto picks on this device, 0 full, 1 reduced, 2 low (the budget is
 // read at the first call). For the menu's row.
 int vk_texture_detail_auto(void);
@@ -1523,7 +1546,6 @@ void vk_exec_readiness_discard(VkExecReadiness *readiness);
 // batch) without a signal, and returns a new begun one for the rest of the submission. The submission's timeline value
 // is signalled by its last part, whose signal covers every earlier part in submission order.
 VkCommandBuffer vk_sync_split(void);
-struct VkExec;
 struct RcVmaDependency;
 typedef enum {
     VK_SYNC_PROGRESS_UNAVAILABLE,
@@ -1569,6 +1591,16 @@ void vk_completion_add(uint64_t fence, void (*fn)(void *), void *arg);
 // cancel(arg, 1) is allowed only after all possibly submitted GPU users were drained. It must not publish the
 // execution side effects of commands that may not have run. Submitted users are retained on an undrained loss.
 void vk_completion_add_owned(uint64_t fence, void (*fn)(void *), void (*cancel)(void *, int), void *arg);
+// Transfers one lifetime reference for OWNED only. Same-buffer duplicate registration keeps its existing reference.
+// The callbacks can run on the parked recorder or completion thread.
+// Reclaim bytes describe a distinct allocation which the caller can count once. An estimate does not prove capacity.
+enum { VK_SYNC_PART_UNAVAILABLE, VK_SYNC_PART_OWNED, VK_SYNC_PART_ALREADY_OWNED };
+int vk_completion_add_part_owned(uint64_t scene, VkCommandBuffer, void (*fn)(void *), void (*cancel)(void *, int),
+                                 void *arg, uint64_t reclaim_bytes);
+// Main recorder only. The optional predicate inspects immutable owner metadata and may not take renderer locks.
+uint64_t vk_completion_part_reclaim_bytes(uint64_t scene, VkCommandBuffer, int empty_tail,
+                                          void (*completed)(void *), int (*eligible)(void *arg, void *context),
+                                          void *context, uint32_t *owner_count);
 // The same for a side effect the game's CPU reads (an occlusion count, a counter report, an event value): run before
 // the others, and by the wait after a frame's first submission itself (vk_sync.c "the executed timeline").
 void vk_completion_add_result(uint64_t fence, void (*fn)(void *), void *arg);

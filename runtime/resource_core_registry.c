@@ -137,6 +137,8 @@ struct RcRegistry {
     uint32_t foreign_span_count;
     uint32_t native_projection_spans;
     uint64_t clock, oldest_scope, newest_scope, guard, authority_epoch, ordered_epoch;
+    uint32_t read_cohorts;
+    struct { RcSourceRange range; RcRegistryPosition future; } cohort_changes[256];
     RcRegistryPosition declared, handed;
     Tree registrations, authority;
     RcRegistryStats stats;
@@ -216,9 +218,40 @@ static void epoch_advance(RcRegistry *r, uint64_t *epoch) {
     if (old == UINT64_MAX) poison(r);
     else __atomic_store_n(epoch, old + 1, __ATOMIC_RELEASE);
 }
-static void authority_changed(RcRegistry *r) {
+static _Thread_local RcRegistryReadCohort *read_cohort;
+
+static void authority_epoch_advance(RcRegistry *r, RcSourceRange range, RcRegistryPosition future) {
     epoch_advance(r, &r->authority_epoch);
+    if (r->read_cohorts) {
+        const uint64_t epoch = __atomic_load_n(&r->authority_epoch, __ATOMIC_RELAXED);
+        const uint32_t i = epoch % (sizeof r->cohort_changes / sizeof r->cohort_changes[0]);
+        r->cohort_changes[i].range = range;
+        r->cohort_changes[i].future = future;
+    }
+}
+
+static void authority_changed(RcRegistry *r, RcSourceRange range) {
+    authority_epoch_advance(r, range, (RcRegistryPosition){0});
     epoch_advance(r, &r->ordered_epoch);
+}
+
+void rc_registry_read_cohort_range(RcRegistry *r, RcSourceRange range) {
+    RcRegistryReadCohort *cohort = read_cohort;
+    if (!cohort || cohort->registry != r || cohort->incomplete) return;
+    if (!rc_range_valid(range)) { cohort->incomplete = 1; return; }
+    for (uint32_t i = 0; i < cohort->count; ++i) {
+        RcSourceRange *watched = &cohort->ranges[i];
+        if (watched->backing != range.backing ||
+            watched->offset + watched->size < range.offset ||
+            range.offset + range.size < watched->offset) continue;
+        const uint64_t begin = watched->offset < range.offset ? watched->offset : range.offset;
+        const uint64_t end = watched->offset + watched->size > range.offset + range.size ?
+            watched->offset + watched->size : range.offset + range.size;
+        *watched = (RcSourceRange){range.backing, begin, end - begin};
+        return;
+    }
+    if (cohort->count == cohort->capacity) cohort->incomplete = 1;
+    else cohort->ranges[cohort->count++] = range;
 }
 static uint64_t identity(RcRegistry *r) {
     if (r->clock == UINT64_MAX) { poison(r); return 0; }
@@ -333,6 +366,7 @@ static int overlaps(RcRegistry *r, Tree *tree, uint32_t root, RcSourceRange rang
     return 0;
 }
 static int authority_overlaps(RcRegistry *r, RcSourceRange range, IntervalVisit visit, void *data) {
+    rc_registry_read_cohort_range(r, range);
     if (range.backing != RC_GUEST_COMPATIBILITY_BACKING)
         for (uint32_t i = r->guards; i; i = r->writers[i].guard_next)
             if (visit(r, i, data)) return 1;
@@ -471,7 +505,7 @@ static void invalidate_scope(RcRegistry *r, RcSourceRange range, void *data) {
     else invalidate_canonical(r, r->registrations.root, data);
 }
 static void invalidate_content(RcRegistry *r, RcSourceRange range, int content) {
-    authority_changed(r);
+    authority_changed(r, range);
     invalidate_scope(r, range, &content);
 }
 static void invalidate(RcRegistry *r, RcSourceRange range) { invalidate_content(r, range, 1); }
@@ -479,15 +513,15 @@ static void invalidate(RcRegistry *r, RcSourceRange range) { invalidate_content(
 // have no prefix and still lose permission, but existing finite ordered proofs need no source notification.
 static void invalidate_topology(RcRegistry *r, RcSourceRange range) {
     int flags = 2;
-    epoch_advance(r, &r->authority_epoch);
+    authority_epoch_advance(r, range, (RcRegistryPosition){0});
     invalidate_scope(r, range, &flags);
 }
 static void invalidate_schedule(RcRegistry *r, RcSourceRange range, RcRegistryWrite writer,
                                 RcRegistryPosition position, uint32_t kind) {
     Invalidation change = {.flags = kind == RC_REGISTRY_SCHEDULE_EXPAND ? 5 : 6,
         .writer = writer, .position = position, .kind = kind};
-    if (kind == RC_REGISTRY_SCHEDULE_EXPAND) authority_changed(r);
-    else epoch_advance(r, &r->authority_epoch);
+    if (kind == RC_REGISTRY_SCHEDULE_EXPAND) authority_changed(r, range);
+    else authority_epoch_advance(r, range, kind == RC_REGISTRY_SCHEDULE_ADD ? position : (RcRegistryPosition){0});
     invalidate_scope(r, range, &change);
 }
 static uint64_t key_hash(int source, uint64_t key, RcSourceRange range, uint64_t association) {
@@ -524,7 +558,9 @@ static void key_remove(RcRegistry *r, uint32_t hole) {
 static Record *record_of(RcRegistry *r, RcRegistryHandle handle) {
     if (!handle.id || !handle.index || handle.index > r->capacity.records) return NULL;
     Record *e = &r->records[handle.index];
-    return e->used && e->id == handle.id ? e : NULL;
+    if (!e->used || e->id != handle.id) return NULL;
+    rc_registry_read_cohort_range(r, e->interval.range);
+    return e;
 }
 static Writer *writer_of(RcRegistry *r, RcRegistryWrite ticket) {
     if (!ticket.id || !ticket.index || ticket.index > r->capacity.writers) return NULL;
@@ -1258,7 +1294,7 @@ static RcRegistryResult register_locked(RcRegistry *r, int source, uint64_t key,
             *out = (RcRegistryHandle){e->id, old};
             return RC_REGISTRY_OK;
         }
-        authority_changed(r);
+        authority_changed(r, e->interval.range);
     }
     // No scope or capture can resolve this old head after replacement. Reuse its slot immediately, including
     // when the pool is full; retaining invisible history until a periodic scan only amplifies descriptor churn.
@@ -1363,7 +1399,7 @@ RcRegistryResult rc_registry_source_release(RcRegistry *r, RcRegistrySource *lea
     *lease = (RcRegistrySource){0};
     if (!e->owners && e->current) {
         uint64_t end = identity(r);
-        if (end) { authority_changed(r); e->finalized = 1; invalidate_record(r, record, NULL); retire_record(r, record, end); }
+        if (end) { authority_changed(r, e->interval.range); e->finalized = 1; invalidate_record(r, record, NULL); retire_record(r, record, end); }
     }
     if (!e->current && !e->refs && e->end && e->end <= r->oldest_scope) free_record(r, record);
     unlock_registry(r); return RC_REGISTRY_OK;
@@ -1375,7 +1411,7 @@ RcRegistryResult rc_registry_finalize(RcRegistry *r, uint64_t key, uint64_t obje
     Record *e = found ? &r->records[r->keys[slot]] : NULL;
     RcRegistryResult result = RC_REGISTRY_STALE;
     if (e && e->current && e->object == object) {
-        if (!e->finalized) { authority_changed(r); e->finalized = 1; invalidate_record(r, r->keys[slot], NULL); }
+        if (!e->finalized) { authority_changed(r, e->interval.range); e->finalized = 1; invalidate_record(r, r->keys[slot], NULL); }
         result = RC_REGISTRY_OK;
     }
     unlock_registry(r); return result;
@@ -1393,7 +1429,7 @@ RcRegistryResult rc_registry_retire_registration(RcRegistry *r, uint64_t key, ui
         result = RC_REGISTRY_EXHAUSTED;
         if (end) {
             record->finalized = 1;
-            authority_changed(r);
+            authority_changed(r, record->interval.range);
             invalidate_record(r, index, NULL);
             retire_record(r, index, end);
             result = RC_REGISTRY_OK;
@@ -1447,7 +1483,7 @@ static int finalize_record(RcRegistry *r, uint32_t i, void *data) {
 RcRegistryResult rc_registry_finalize_object(RcRegistry *r, uint64_t object, RcSourceRange range) {
     if (!r || !object || !rc_range_valid(range)) return RC_REGISTRY_INVALID;
     lock_registry(r);
-    authority_changed(r);
+    authority_changed(r, range);
     uint64_t end = identity(r);
     Finalize f = {object, end, 0};
     if (end) overlaps(r, &r->registrations, r->registrations.root, range, finalize_record, &f);
@@ -1456,7 +1492,7 @@ RcRegistryResult rc_registry_finalize_object(RcRegistry *r, uint64_t object, RcS
 RcRegistryResult rc_registry_range_gone(RcRegistry *r, RcSourceRange range) {
     if (!r || !rc_range_valid(range)) return RC_REGISTRY_INVALID;
     lock_registry(r);
-    authority_changed(r);
+    authority_changed(r, range);
     uint64_t end = identity(r);
     Finalize f = {0, end, 1};
     if (end) overlaps(r, &r->registrations, r->registrations.root, range, finalize_record, &f);
@@ -1697,6 +1733,64 @@ int rc_registry_position_open(RcRegistry *r, RcRegistryPosition position) {
     lock_registry(r); int open = !r->stats.fail_closed && read_position_open(r, position);
     unlock_registry(r); return open;
 }
+int rc_registry_read_cohort_begin(RcRegistry *r, RcRegistryPosition read, RcRegistryReadCohort *cohort) {
+    if (!r || read_cohort || !cohort || !cohort->ranges || !cohort->capacity ||
+        !rc_registry_position_valid(read) || (read.ordinal & 1)) return 0;
+    lock_registry(r);
+    const int open = !r->stats.fail_closed && read_position_open(r, read) && r->read_cohorts < UINT32_MAX;
+    if (open) {
+        cohort->registry = r;
+        cohort->read = read;
+        cohort->epoch = rc_registry_authority_epoch(r);
+        cohort->count = 0;
+        cohort->incomplete = 0;
+        r->read_cohorts++;
+        read_cohort = cohort;
+    }
+    unlock_registry(r);
+    return open;
+}
+
+int rc_registry_read_cohort_active(RcRegistry *r, RcRegistryPosition read) {
+    return read_cohort && read_cohort->registry == r && !rc_registry_position_compare(read_cohort->read, read);
+}
+
+uint64_t rc_registry_read_cohort_end(RcRegistryReadCohort *cohort, RcRegistryReadCohortFailure *failure) {
+    if (failure) *failure = (RcRegistryReadCohortFailure){0};
+    if (!cohort || read_cohort != cohort) return 0;
+    RcRegistry *r = cohort->registry;
+    read_cohort = NULL;
+    lock_registry(r);
+    r->read_cohorts--;
+    const uint64_t now = rc_registry_authority_epoch(r);
+    const uint64_t slots = sizeof r->cohort_changes / sizeof r->cohort_changes[0];
+    RcRegistryReadCohortFailure failed = {0};
+    if (!now || !read_position_open(r, cohort->read) || now < cohort->epoch)
+        failed.reason = RC_COHORT_READ_CLOSED;
+    else if (now != cohort->epoch) {
+        if (cohort->incomplete) failed.reason = RC_COHORT_RANGES_INCOMPLETE;
+        else if (now - cohort->epoch > slots) failed.reason = RC_COHORT_HISTORY_LOST;
+        for (uint64_t at = cohort->epoch; !failed.reason && at < now; ++at) {
+            const uint32_t i = (at + 1) % slots;
+            const RcRegistryPosition future = r->cohort_changes[i].future;
+            // A positioned addition beyond the original cut cannot invalidate its admitted bytes.
+            if (rc_registry_position_valid(future) && rc_registry_position_compare(future, cohort->read) > 0) continue;
+            const RcSourceRange change = r->cohort_changes[i].range;
+            for (uint32_t j = 0; j < cohort->count; ++j) {
+                const RcSourceRange dependency = cohort->ranges[j];
+                if (change.backing ? !rc_range_overlap(change, dependency) :
+                    dependency.backing == RC_GUEST_COMPATIBILITY_BACKING) continue;
+                failed = (RcRegistryReadCohortFailure){RC_COHORT_CHANGED_RANGE, at + 1, change, dependency};
+                break;
+            }
+        }
+    }
+    unlock_registry(r);
+    *cohort = (RcRegistryReadCohort){0};
+    if (failure) *failure = failed;
+    return failed.reason ? 0 : now;
+}
+
 static int future_pending_writer(const Writer *w, RcRegistryPosition position) {
     return w->state == WRITE_PENDING && rc_registry_position_valid(w->position) &&
            rc_registry_position_compare(w->position, position) > 0;

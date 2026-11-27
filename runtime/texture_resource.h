@@ -102,6 +102,7 @@ typedef struct {
 void vk_texture_retain_compat_sample_locked(VkTexturePresentSource *, VkTextureReadKey, VkImage);
 int vk_texture_retained_compat_sample_current_locked(const VkTexturePresentSource *, uint64_t registration, VkImage);
 void vk_texture_report_retained_compat_sample_locked(const VkTexturePresentSource *, uint64_t registration, VkImage);
+void vk_texture_report_sample_prefix_locked(int logical, const VkTextureSample *, const VkTexturePresentSource *);
 
 int vk_texture_history_sample_current_locked(int logical, uint64_t registration, VkImage image);
 VkTexturePresentSource *vk_texture_history_sample_retain_locked(int logical, uint64_t registration, VkImage image);
@@ -124,7 +125,8 @@ void vk_texture_alias_sample_report_layout_locked(int logical, const VkTextureAl
 int vk_texture_alias_sample_current_locked(int logical, VkTextureAliasRead *);
 int vk_texture_alias_published_inspect_locked(int logical, const VkTextureAliasRead *, RcRegistryPosition read);
 int vk_texture_alias_published_current_locked(int logical, VkTextureAliasRead *, RcRegistryPosition read);
-typedef void (*VkAliasPoolMember)(int logical, const VkTextureSample *, void *);
+// Return zero to stop the ordered pool walk before observing another registration.
+typedef int (*VkAliasPoolMember)(int logical, const VkTextureSample *, void *);
 void vk_texture_alias_pool_members_locked(uint64_t pool, VkAliasPoolMember, void *);
 VkTextureAliasRead *vk_texture_publication_alias_locked(const TextureImagePublication *, uint32_t descriptor, VkImage);
 int vk_texture_publication_retain_alias_locked(TextureImagePublication *, uint32_t descriptor, VkImage, VkTextureAliasRead *);

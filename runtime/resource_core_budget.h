@@ -91,6 +91,10 @@ static inline RcAdmissionStatus resource_core_budget_gpu_cost(RcAdmissionVector 
 // A hard span cap requires a segmented, resumable recorder before it can govern required work safely.
 RcAdmissionStatus resource_core_budget_reserve(RcBudgetProducer producer, int required,
                                               const RcAdmissionVector *peak, RcBudgetTicket *out);
+// Exact per-call refusal from the same locked decision. A successful reservation clears the report.
+RcAdmissionStatus resource_core_budget_reserve_report(RcBudgetProducer producer, int required,
+                                                     const RcAdmissionVector *peak, RcBudgetTicket *out,
+                                                     RcBudgetRefusal *refusal);
 RcAdmissionStatus resource_core_budget_split(RcBudgetTicket *ticket, const RcAdmissionVector *portion,
                                             RcBudgetProducer next_producer, RcBudgetTicket *out);
 RcAdmissionStatus resource_core_budget_materialize(RcBudgetTicket *ticket, const RcAdmissionVector *actual);
@@ -108,6 +112,10 @@ RcAdmissionStatus resource_core_budget_materialize_compatible(RcBudgetTicket *ti
 RcAdmissionStatus resource_core_budget_adopt_compatible(RcBudgetProducer producer, int required,
                                                        const RcAdmissionVector *actual,
                                                        const RcAdmissionVector *growth, RcBudgetTicket *out);
+RcAdmissionStatus resource_core_budget_adopt_compatible_report(RcBudgetProducer producer, int required,
+                                                              const RcAdmissionVector *actual,
+                                                              const RcAdmissionVector *growth, RcBudgetTicket *out,
+                                                              RcBudgetRefusal *refusal);
 RcAdmissionStatus resource_core_budget_cancel(RcBudgetTicket *ticket);
 RcAdmissionStatus resource_core_budget_retire(RcBudgetTicket *ticket);
 RcAdmissionStatus resource_core_budget_destroyed(RcBudgetTicket *ticket);

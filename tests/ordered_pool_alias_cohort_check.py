@@ -35,6 +35,7 @@ typedef struct {int owner;} RcBudgetTicket;
 typedef struct {uint64_t mapping;} RcInterval;
 typedef struct {uint64_t scene, ordinal;} RcRegistryPosition;
 typedef struct {int unused;} VkExecPoolGrant, VkTextureRestore, VkExecGpaSampleScope;
+typedef struct VkSamplerPoolVersion VkSamplerPoolVersion;
 typedef struct {uint32_t count; struct {uint32_t slot,kinds;} entries[4]; int domain;} VkExecPoolIndices;
 typedef struct {int unused;} VkExecGraphicsDraw;
 typedef struct VkExecGraphicsPass VkExecGraphicsPass;
@@ -177,8 +178,9 @@ static VkExecGraphicsResult graphics_required_device_inputs(VkExec *ex,VkExecGra
     return VK_EXEC_GRAPHICS_READY;
 }
 static VkExecGraphicsResult graphics_pool_prepare_whole(VkExec *ex,uint32_t kinds,VkExecGraphicsDraw *draw,
-    int allow_prefix,RcRegistryPosition attempted,VkExecGpaSampleScope **pending,const void *pass) {
-    assert(ex&&draw&&kinds==(1u<<10)&&allow_prefix&&attempted.ordinal==20&&!pending&&!pass);
+    int allow_prefix,RcRegistryPosition attempted,VkExecGpaSampleScope **pending,const void *pass,
+    const GfxShader *const shaders[3]) {
+    assert(ex&&draw&&kinds==(1u<<10)&&allow_prefix&&attempted.ordinal==20&&!pending&&!pass&&shaders);
     whole_calls++;
     return VK_EXEC_GRAPHICS_READY;
 }
@@ -263,7 +265,7 @@ int main(void) {
     absence=9;
     const VkTexImage shape={0};
     const VkTextureSample visible={.image=&shape};
-    for (uint32_t i=0; i<9; i++) graphics_pool_plan_dynamic_alias((int)i,&visible,&request);
+    for (uint32_t i=0; i<9; i++) assert(graphics_pool_plan_dynamic_alias((int)i,&visible,&request));
     assert(!cohort.refused && cohort.count==9 && charged==2);
     assert(pool_need_alias_locked(&request,8,10,0)==-1 && cohort.count==9);
     assert(pool_need_alias_locked(&request,absence,10,0)==0 && cohort.count==9 && !pool_alias_member(&cohort,absence));
@@ -293,6 +295,13 @@ int main(void) {
     const uint32_t ordinary=1u<<2, compare=1u<<10;
     has_registered_format=1;
     registered_format=11; // R32UI on the registered view, regardless of the base texture format.
+    // A refused request has already lost its whole-table proof, including for other valid members.
+    const unsigned visited=request.alias_visits, selected=request.alias_selections;
+    cohort.refused=1;
+    assert(!graphics_pool_plan_dynamic_alias(15,&visible,&request));
+    assert(request.alias_visits==visited&&request.alias_selections==selected);
+    cohort.refused=0;
+
     unsigned captures=alias_captures;
     assert(pool_incompatible_comparison_kinds(3,ordinary|compare)==compare);
     assert(pool_need_alias_locked(&request,3,10,0)==0 && alias_captures==captures && !cohort.refused);
@@ -383,13 +392,94 @@ int main(void) {
 '''
 
 
+WALK_MODEL = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#define AGEN_N 64
+#define VK_TEXTURE_REGISTRATION_CURRENT 1
+typedef struct { unsigned view; } ViewKey;
+typedef struct { uint64_t addr; } VkTexImage;
+typedef struct { uint64_t addr; int preserve_pool_bytes; } EntryImage;
+typedef struct { EntryImage pub; int alias_fragment_owner; } Tex;
+typedef struct { VkTexImage image; } ImageAliasReceiver;
+typedef struct {
+    struct { uint64_t id; } handle;
+    ViewKey view;
+    int has_view;
+} TextureRegistration;
+typedef struct { const TextureRegistration *registration; int finalized; } TexSlot;
+typedef struct {
+    const void *image;
+    uint64_t registration;
+    int native_slot;
+    ViewKey view;
+    int has_view;
+} VkTextureSample;
+typedef int (*VkAliasPoolMember)(int logical, const VkTextureSample *, void *);
+typedef struct { const Tex *entry; VkTexImage image; } NativeTextureOutput;
+static const TextureRegistration registrations[5]={{.handle={1}},{.handle={2}},{.handle={3}},{.handle={4}},{.handle={5}}};
+static TexSlot tslots[5];
+static int next[5]={1,2,-1,-1,-1}, *slot_next=next;
+static int bucket_head[AGEN_N], bucket_ghead[AGEN_N];
+static struct { struct { int head; } pub; int gnext; } grp[1]={{{3},-1}};
+static const NativeTextureOutput donor[3]={ {.image={1}}, {.image={1}}, {.image={2}} };
+static const struct { unsigned n,cap; const NativeTextureOutput *vals[3]; } alias_fragment_owners={3,3,{&donor[0],&donor[1],&donor[2]}};
+static unsigned visits, lookups, recipes, stop_at;
+static uint32_t agen_idx(uint64_t address){return (uint32_t)address;}
+static int vk_texture_pool_logical_locked(uint64_t pool,int native) {
+    assert(pool==11&&native>=0&&native<5);
+    lookups++;
+    return native;
+}
+static int texture_registration_resolve(int logical,const TextureRegistration **history,int *selected) {
+    *history=&registrations[logical]; *selected=logical;
+    return VK_TEXTURE_REGISTRATION_CURRENT;
+}
+static const Tex *image_alias_sample_entry_locked(const TexSlot *slot,int native){(void)slot;(void)native;return NULL;}
+static int image_alias_sample_entry_stale(const Tex *entry,const TextureRegistration *reg){(void)entry;(void)reg;return 0;}
+static void slot_result_view(const TexSlot *slot,const Tex *entry,ViewKey *view,int *has_view) {
+    (void)slot;(void)entry;(void)view;(void)has_view;assert(0);
+}
+static const char *image_alias_sample_recipe(const TextureRegistration *reg,ImageAliasReceiver *receiver) {
+    recipes++;
+    receiver->image.addr=reg->handle.id;
+    return NULL;
+}
+static int nvn_gpu_only(uint64_t address){return address!=0;}
+static int visit(int logical,const VkTextureSample *sample,void *opaque){
+    assert(opaque==&visits&&sample->registration==visits+1&&sample->native_slot==logical&&sample->image);
+    assert(logical==(int)visits++);
+    return visits<stop_at;
+}
+'''
+
+WALK_TEST = r'''
+int main(void) {
+    for (int i=0;i<AGEN_N;i++) bucket_head[i]=bucket_ghead[i]=-1;
+    for (unsigned i=0;i<5;i++) tslots[i].registration=&registrations[i];
+    bucket_head[1]=0;
+    bucket_ghead[1]=0;
+    bucket_head[2]=4;
+    stop_at=2;
+    vk_texture_alias_pool_members_locked(11,visit,&visits);
+    assert(visits==2&&lookups==2&&recipes==2);
+    visits=lookups=recipes=0;
+    stop_at=6;
+    vk_texture_alias_pool_members_locked(11,visit,&visits);
+    assert(visits==5&&lookups==5&&recipes==5);
+    puts("Projected pool walk: first terminal visit stops later recipes, groups and buckets; successful walk visits all members");
+}
+'''
+
+
 def main():
     source = (ROOT / "runtime/vk_exec_draw.c").read_text(encoding="utf-8")
     start = source.index("typedef struct {\n    VkTextureAliasRead *read;\n    VkTextureSample sample;")
     end = source.index("// Only the ordered graphics preflight", start)
     functions = ("pool_request_kinds", "pool_incompatible_comparison_kinds", "pool_install_incompatible_comparisons",
                  "pool_alias_member", "pool_aliases_append", "pool_aliases_cancel",
-                 "pool_resident_color_locked", "pool_need_alias_locked", "pool_sync_selected_entries",
+                 "pool_whole_image_refused", "pool_resident_color_locked", "pool_need_alias_locked", "pool_sync_selected_entries",
                  "graphics_pool_alias_reads_current",
                  "graphics_pool_alias_prepare", "graphics_pool_plan_dynamic_alias", "graphics_compat_pool_prepare_members")
     depth_kinds = next(line for line in source.splitlines() if line.startswith("#define POOL_DEPTH_TWIN_KINDS "))
@@ -400,6 +490,12 @@ def main():
         path = Path(temp) / "check.c"
         path.write_text(text, encoding="utf-8")
         exe = path.with_suffix(".exe")
+        subprocess.run([str(cc), "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
+                        "-fsanitize-trap=all", str(path), "-o", str(exe)], env=env, check=True)
+        subprocess.run([str(exe)], env=env, check=True)
+        texture = (ROOT / "runtime/vk_texture.c").read_text(encoding="utf-8")
+        walker = ("image_alias_pool_member_locked", "vk_texture_alias_pool_members_locked")
+        path.write_text(WALK_MODEL + "\n".join(function(texture, name) for name in walker) + WALK_TEST, encoding="utf-8")
         subprocess.run([str(cc), "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
                         "-fsanitize-trap=all", str(path), "-o", str(exe)], env=env, check=True)
         subprocess.run([str(exe)], env=env, check=True)

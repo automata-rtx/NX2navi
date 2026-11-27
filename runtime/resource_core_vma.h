@@ -12,6 +12,23 @@ typedef struct RcVmaDependency {
     int selected, can_reuse, owner_full, reuse_unattempted;
 } RcVmaDependency;
 
+typedef enum {
+    RC_VMA_REFUSAL_NONE,
+    RC_VMA_REFUSAL_PLACEMENT,
+    RC_VMA_REFUSAL_OWNER_RECORD,
+    RC_VMA_REFUSAL_REUSE,
+    RC_VMA_REFUSAL_GROWTH,
+    RC_VMA_REFUSAL_NATIVE,
+    RC_VMA_REFUSAL_ACCOUNTING,
+} RcVmaRefusalStage;
+
+typedef struct RcVmaRefusal {
+    RcVmaRefusalStage stage;
+    RcAdmissionStatus admission;
+    RcBudgetRefusal budget;
+    uint32_t memory_type, memory_heap;
+} RcVmaRefusal;
+
 typedef struct {
     RcBudgetProducer producer;
     int required;
@@ -32,6 +49,10 @@ typedef struct {
     // The operation owner already reserved this exact placement peak with its other preparation inputs.
     // Partition that guarantee before allocating. Existing compatible backing still owns a single charge.
     RcBudgetTicket *peak_ticket;
+    // Optional image, buffer or raw-memory create receipt. VkResult remains independent. Budget masks are captured
+    // inside a real budget decision; no sampled domain is implied by a native or owner-record refusal.
+    // Memory type and heap are UINT32_MAX until a placement has been selected.
+    RcVmaRefusal *refusal;
 } RcVmaRequest;
 
 int resource_core_vma_dependency_ready(const RcVmaDependency *dependency, const RcBudgetReadiness *now);
@@ -40,6 +61,9 @@ void resource_core_vma_dependency_rebase(RcVmaDependency *dependency, int requir
 // A pending native owner can nominate a compatible reuse or owner-slot prerequisite. Actual destruction still
 // has to produce new request-specific progress before another allocation call.
 int resource_core_vma_dependency_retirement(const RcVmaDependency *, VmaAllocation);
+// Similar eligibility before the caller hands off a real last use. A retained/pending owner can
+// nominate a candidate. Only actual completion and destruction can establish new capacity.
+int resource_core_vma_dependency_candidate(const RcVmaDependency *, VmaAllocation);
 
 // Query a placement and its worst additional native growth without creating an image or buffer. Pass the
 // returned allocation info to the create call so its memory type cannot change under the reserved peak.

@@ -408,13 +408,16 @@ void resource_effects_image_trace_blocker(RcRegistryPosition read, const RcRegis
 
     RcRegistryImageProducerState state;
     const int registry_found = rc_registry_image_producer_state(rc_registry_runtime(), writer, output, &state);
-    const RcInterval claim = rc_range_valid(failure->blocking_interval.range) ? failure->blocking_interval :
-        found ? row.claim : state.interval;
+    RcInterval claim = failure->blocking_interval;
+    if (found && (!rc_range_valid(claim.range) ||
+                  (!claim.mapping && rc_range_equal(claim.range, row.claim.range)))) claim = row.claim;
+    else if (!rc_range_valid(claim.range)) claim = state.interval;
     const ResourceImageTraceDetails details = found ? row.details : (ResourceImageTraceDetails){0};
     static const char *const routes[] = {"command", "draw", "draw-retained", "dispatch",
                                         "dispatch-compat-selected", "dispatch-retained"};
     static const char *const projection[] = {"unobserved", "legacy-write", "unsupported-plane", "placement",
-                                             "meaningful-demand", "publication-refused", "published"};
+                                             "meaningful-demand", "publication-refused", "published",
+                                             "resident-only"};
     static const char *const baselines[] = {"unobserved", "full-overwrite", "current-plane", "alias-seed"};
     static const char *const placements[] = {"unobserved", "private", "pool-bound", "other"};
     static const char *const admissions[] = {"unobserved", "storage-layout", "final-binding", "storage-peer",
@@ -442,6 +445,45 @@ void resource_effects_image_trace_blocker(RcRegistryPosition read, const RcRegis
            details.independent, details.pinned, details.replacement, baselines[details.baseline],
            placements[details.placement], projection[details.projection], admissions[details.admission]);
 }
+void resource_effects_image_trace_load(RcRegistryPosition read, const RcRegistryNativeImageFailure *failure) {
+    if (!failure || !failure->blocker.id || !resource_effects_image_trace_enabled()) return;
+    resource_effects_image_trace_blocker(read, failure);
+    const RcRegistryImageBinding binding = failure->selected;
+    const RcRegistryPosition output = failure->selected_output;
+    const RcRegistryPosition closed = rc_registry_handed_cutoff(rc_registry_runtime());
+    ImageTraceEntry predecessor = {0};
+    int ambiguous = 0;
+    if (binding.image && binding.hold.id && rc_registry_position_valid(output)) {
+        plat_mutex_lock(&image_trace_lock);
+        for (unsigned i = 0; i < IMAGE_TRACE_SLOTS; ++i) {
+            const ImageTraceEntry *row = &image_trace->entries[i];
+            if (!row->sequence || row->recorded != 1 || row->image.image != binding.image ||
+                row->image.hold.id != binding.hold.id || row->image.hold.index != binding.hold.index ||
+                rc_registry_position_compare(row->output, output) ||
+                !rc_range_overlap(row->claim.range, failure->interval.range)) continue;
+            if (predecessor.sequence && (row->writer.id != predecessor.writer.id ||
+                                         row->writer.index != predecessor.writer.index)) {
+                ambiguous = 1;
+                break;
+            }
+            predecessor = *row;
+        }
+        plat_mutex_unlock(&image_trace_lock);
+    }
+    rt_log("resource attachment load lineage read=%llu/%llu closed=%llu/%llu predecessor=%llu/%llu "
+           "predecessor-writer=%llu/%u observer=%s",
+           (unsigned long long)read.scene, (unsigned long long)read.ordinal,
+           (unsigned long long)closed.scene, (unsigned long long)closed.ordinal,
+           (unsigned long long)output.scene, (unsigned long long)output.ordinal,
+           (unsigned long long)(ambiguous ? 0 : predecessor.writer.id), ambiguous ? 0 : predecessor.writer.index,
+           ambiguous ? "ambiguous" : predecessor.sequence ? "retained" : "unavailable");
+    if (!ambiguous && predecessor.sequence) {
+        RcRegistryNativeImageFailure selected = {.blocker = predecessor.writer,
+            .blocking_output = output, .blocking_interval = predecessor.claim, .writer_kind = RC_REGISTRY_IMAGE};
+        resource_effects_image_trace_blocker(read, &selected);
+    }
+}
+
 static RcInterval guest_interval(RcSourceRange range) {
     return (RcInterval){.address=range.offset,.range=range};
 }

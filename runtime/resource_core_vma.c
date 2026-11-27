@@ -111,7 +111,7 @@ void resource_core_vma_dependency_rebase(RcVmaDependency *dependency, int requir
     resource_core_budget_readiness(required, &dependency->before);
 }
 
-int resource_core_vma_dependency_retirement(const RcVmaDependency *dependency, VmaAllocation allocation) {
+static int dependency_owner(const RcVmaDependency *dependency, VmaAllocation allocation, int retained) {
     if (!allocation || !dependency->selected) return 0;
     plat_mutex_lock(&V.lock);
     int eligible = 0;
@@ -119,7 +119,8 @@ int resource_core_vma_dependency_retirement(const RcVmaDependency *dependency, V
         for (uint32_t i = V.bucket[allocation_hash(allocation)]; i != NONE; i = V.owner[i].next) {
             const AllocationOwner *owner = &V.owner[i];
             if (owner->allocation != allocation) continue;
-            eligible = owner->ticket.token.state == RC_ADMISSION_PENDING &&
+            const RcAdmissionState state = owner->ticket.token.state;
+            eligible = (state == RC_ADMISSION_PENDING || (retained && state == RC_ADMISSION_RETAINED)) &&
                 (dependency->owner_full || (dependency->can_reuse && owner->default_pool &&
                                             owner->memory_type == dependency->memory_type));
             break;
@@ -127,6 +128,20 @@ int resource_core_vma_dependency_retirement(const RcVmaDependency *dependency, V
     }
     plat_mutex_unlock(&V.lock);
     return eligible;
+}
+
+int resource_core_vma_dependency_retirement(const RcVmaDependency *dependency, VmaAllocation allocation) {
+    return dependency_owner(dependency, allocation, 0);
+}
+
+int resource_core_vma_dependency_candidate(const RcVmaDependency *dependency, VmaAllocation allocation) {
+    return dependency_owner(dependency, allocation, 1);
+}
+
+static void report_refusal(RcVmaRefusal *refusal, RcVmaRefusalStage stage, RcAdmissionStatus admission) {
+    if (!refusal) return;
+    refusal->stage = stage;
+    refusal->admission = admission;
 }
 
 static VkResult admission_result(RcAdmissionStatus status) {
@@ -211,7 +226,8 @@ static RcAdmissionStatus reserve_bundle(const RcVmaRequest *request, const RcAdm
     if (request->dependency) request->dependency->peak = peak;
     RcAdmissionStatus status = request->peak_ticket
         ? resource_core_budget_split(request->peak_ticket, &peak, request->producer, allocation)
-        : resource_core_budget_reserve(request->producer, request->required, &peak, allocation);
+        : resource_core_budget_reserve_report(request->producer, request->required, &peak, allocation,
+                                             request->refusal ? &request->refusal->budget : NULL);
     if (status == RC_ADMISSION_OK && request->host_bytes) {
         status = resource_core_budget_split(allocation, &companion, request->producer, host);
         if (status != RC_ADMISSION_OK) (void)resource_core_budget_cancel(allocation);
@@ -312,9 +328,20 @@ static VkResult query_peak(int kind, const RcVmaRequest *request, const void *cr
     RcAdmissionVector footprint;
     status = allocation_cost(c, type, requirements.memoryRequirements.size, request->producer, &footprint);
     if (status != RC_ADMISSION_OK) return admission_result(status);
-    status = growth_cost(request, c, type, requirements.memoryRequirements.size, allocation,
-                         dedicated.requiresDedicatedAllocation, &footprint, peak);
-    if (status != RC_ADMISSION_OK) return admission_result(status);
+    if (allocation->flags & VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT) {
+        if (dedicated.requiresDedicatedAllocation ||
+            (allocation->flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT))
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        // The native allocator can only use an existing block. Untouched pages and a new staging span
+        // still need their exact working allowances, while heap/commit already belong to that block.
+        *peak = (RcAdmissionVector){.amount = {
+            [RC_BUDGET_RAM] = footprint.amount[RC_BUDGET_RAM],
+            [RC_BUDGET_STAGING] = footprint.amount[RC_BUDGET_STAGING]}};
+    } else {
+        status = growth_cost(request, c, type, requirements.memoryRequirements.size, allocation,
+                             dedicated.requiresDedicatedAllocation, &footprint, peak);
+        if (status != RC_ADMISSION_OK) return admission_result(status);
+    }
     *placement = *allocation;
     placement->memoryTypeBits = 1u << type;
     if (dependency) {
@@ -342,8 +369,12 @@ static VkResult create_admitted(int kind, const RcVmaRequest *request, VmaAlloca
                                 VmaAllocation *out_memory, VmaAllocationInfo *info, RcAdmissionStatus *why) {
     RcAdmissionStatus admission = RC_ADMISSION_INVALID;
     if (why) *why = admission;
-    if (!request || !allocator || !create || !allocation || (!out && kind != RAW_MEMORY) || !out_memory)
+    RcVmaRefusal *refusal = request ? request->refusal : NULL;
+    if (refusal) *refusal = (RcVmaRefusal){.memory_type = UINT32_MAX, .memory_heap = UINT32_MAX};
+    if (!request || !allocator || !create || !allocation || (!out && kind != RAW_MEMORY) || !out_memory) {
+        report_refusal(refusal, RC_VMA_REFUSAL_PLACEMENT, admission);
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
     if (kind == IMAGE) *(VkImage *)out = VK_NULL_HANDLE;
     else if (kind == BUFFER) *(VkBuffer *)out = VK_NULL_HANDLE;
     *out_memory = NULL;
@@ -352,9 +383,15 @@ static VkResult create_admitted(int kind, const RcVmaRequest *request, VmaAlloca
     if (dependency) *dependency = (RcVmaDependency){0};
     if (!!request->host_bytes != !!request->host_ticket ||
         (request->host_ticket && request->host_ticket->token.ledger) ||
-        (dependency && (allocation->pool || request->host_bytes))) return VK_ERROR_INITIALIZATION_FAILED;
+        (dependency && (allocation->pool || request->host_bytes))) {
+        report_refusal(refusal, RC_VMA_REFUSAL_PLACEMENT, admission);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     VkCtx *c = vk_ctx();
-    if (!c || allocator != c->vma) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!c || allocator != c->vma) {
+        report_refusal(refusal, RC_VMA_REFUSAL_PLACEMENT, admission);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     VkMemoryDedicatedRequirements dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
     VkMemoryRequirements2 requirements = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated};
     uint32_t type;
@@ -362,12 +399,18 @@ static VkResult create_admitted(int kind, const RcVmaRequest *request, VmaAlloca
                                        dependency || request->peak_ticket);
     if (result != VK_SUCCESS) {
         if (why) *why = admission;
+        report_refusal(refusal, RC_VMA_REFUSAL_PLACEMENT, admission);
         return result;
+    }
+    if (refusal) {
+        refusal->memory_type = type;
+        if (type < c->mem_props.memoryTypeCount) refusal->memory_heap = c->mem_props.memoryTypes[type].heapIndex;
     }
     RcAdmissionVector footprint;
     admission = allocation_cost(c, type, requirements.memoryRequirements.size, request->producer, &footprint);
     if (admission != RC_ADMISSION_OK) {
         if (why) *why = admission;
+        report_refusal(refusal, RC_VMA_REFUSAL_PLACEMENT, admission);
         return admission_result(admission);
     }
     int existing = !dedicated.requiresDedicatedAllocation && !(allocation->flags & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT);
@@ -379,6 +422,7 @@ static VkResult create_admitted(int kind, const RcVmaRequest *request, VmaAlloca
     if (slot == NONE) {
         if (dependency) dependency->owner_full = 1;
         if (why) *why = RC_ADMISSION_NO_RECORDS;
+        report_refusal(refusal, RC_VMA_REFUSAL_OWNER_RECORD, RC_ADMISSION_NO_RECORDS);
         return VK_NOT_READY;
     }
     VmaAllocationCreateInfo selected = *allocation;
@@ -396,6 +440,7 @@ static VkResult create_admitted(int kind, const RcVmaRequest *request, VmaAlloca
                 native_destroy(kind, allocator, out, memory);
                 owner_unused(slot);
                 if (why) *why = RC_ADMISSION_UNSUPPORTED;
+                report_refusal(refusal, RC_VMA_REFUSAL_NATIVE, RC_ADMISSION_UNSUPPORTED);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             admission = allocation_cost(c, actual.memoryType, actual.size, request->producer, &footprint);
@@ -408,8 +453,8 @@ static VkResult create_admitted(int kind, const RcVmaRequest *request, VmaAlloca
             if (dependency) dependency->peak = working;
             if (admission == RC_ADMISSION_OK && !request->host_bytes &&
                 (!request->peak_ticket || (!working.amount[RC_BUDGET_RAM] && !working.amount[RC_BUDGET_STAGING])))
-                admission = resource_core_budget_adopt_compatible(request->producer, request->required,
-                                                                  &footprint, &working, &ticket);
+                admission = resource_core_budget_adopt_compatible_report(request->producer, request->required,
+                    &footprint, &working, &ticket, refusal ? &refusal->budget : NULL);
             else if (admission == RC_ADMISSION_OK) {
                 admission = reserve_bundle(request, &working, &ticket, &host);
                 if (admission == RC_ADMISSION_OK)
@@ -421,16 +466,19 @@ static VkResult create_admitted(int kind, const RcVmaRequest *request, VmaAlloca
                 cancel_reserved(&host);
                 owner_unused(slot);
                 if (why) *why = admission;
+                report_refusal(refusal, RC_VMA_REFUSAL_REUSE, admission);
                 return admission_result(admission);
             }
         } else if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
             owner_unused(slot);
+            report_refusal(refusal, RC_VMA_REFUSAL_NATIVE, RC_ADMISSION_OK);
             return result;
         }
     }
     if (result != VK_SUCCESS) {
         if (selected.flags & VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT) {
             owner_unused(slot);
+            report_refusal(refusal, RC_VMA_REFUSAL_NATIVE, RC_ADMISSION_OK);
             return result;
         }
         RcAdmissionVector growth = {{0}};
@@ -441,6 +489,7 @@ static VkResult create_admitted(int kind, const RcVmaRequest *request, VmaAlloca
         if (admission != RC_ADMISSION_OK) {
             owner_unused(slot);
             if (why) *why = admission;
+            report_refusal(refusal, RC_VMA_REFUSAL_GROWTH, admission);
             return admission_result(admission);
         }
         result = native_create(kind, allocator, create, &selected, out, &memory, &actual);
@@ -450,6 +499,7 @@ static VkResult create_admitted(int kind, const RcVmaRequest *request, VmaAlloca
             (void)resource_core_budget_opaque_done(&ticket);
             cancel_reserved(&host);
             owner_unused(slot);
+            report_refusal(refusal, RC_VMA_REFUSAL_NATIVE, RC_ADMISSION_OK);
             return result;
         }
         if (actual.memoryType != type) {
@@ -458,6 +508,7 @@ static VkResult create_admitted(int kind, const RcVmaRequest *request, VmaAlloca
             cancel_reserved(&host);
             owner_unused(slot);
             if (why) *why = RC_ADMISSION_UNSUPPORTED;
+            report_refusal(refusal, RC_VMA_REFUSAL_NATIVE, RC_ADMISSION_UNSUPPORTED);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         admission = allocation_cost(c, actual.memoryType, actual.size, request->producer, &footprint);
@@ -469,6 +520,7 @@ static VkResult create_admitted(int kind, const RcVmaRequest *request, VmaAlloca
             cancel_reserved(&host);
             owner_unused(slot);
             if (why) *why = admission;
+            report_refusal(refusal, RC_VMA_REFUSAL_ACCOUNTING, admission);
             return admission_result(admission);
         }
     }

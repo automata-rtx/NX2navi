@@ -29,6 +29,7 @@
 #include "resource_core_vma.h"
 #include "tex.h"
 #include "vk.h"
+#include "vk_pool_fallback_trace.h"
 #include "replay_phase_trace.h"
 #include "replay_work_trace.h"
 #include "vk_exec.h"
@@ -38,6 +39,18 @@
 #include "vk_dlaa.h"
 
 #define WEAK __attribute__((weak))
+
+_Thread_local const VkPoolFallbackTrace *vk_pool_fallback_trace;
+
+void vk_pool_fallback_event(const char *step, int finished, int result, uint64_t value, uint64_t bytes, const char *gate) {
+    const VkPoolFallbackTrace *trace = vk_pool_fallback_trace;
+    rt_log("vk: pool fallback progress read=%llu/%llu op=%u program=%llu stage=%d set=%d binding=%d "
+           "route=%s step=%s edge=%s result=%d value=%#llx bytes=%#llx gate=%s",
+           (unsigned long long)trace->read.scene, (unsigned long long)trace->read.ordinal, trace->opcode,
+           (unsigned long long)trace->program, trace->stage, trace->set, trace->binding, trace->route, step,
+           finished ? "end" : "begin", result, (unsigned long long)value, (unsigned long long)bytes,
+           gate ? gate : "none");
+}
 #define CALL_DEPTH 8
 
 typedef struct {
@@ -4282,24 +4295,47 @@ VkSyncProgressResult vk_exec_graphics_progress_prepare(VkExec *ex, int (*prepare
 static VkSyncProgressResult upload_staging_progress(VkExec *ex, uint64_t upload) {
     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
     if (!upload || !ex || x_cur != ex || rw_chunk) return VK_SYNC_PROGRESS_UNAVAILABLE;
+    VK_POOL_FALLBACK_EVENT("staging-drain", 0, 0, upload, 0, NULL);
     group_drain(ex, PW_OP);
+    VK_POOL_FALLBACK_EVENT("staging-drain", 1, 0, upload, 0, NULL);
     if (vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
-    return vk_sync_progress_wait_upload_staging(upload);
+    VK_POOL_FALLBACK_EVENT("staging-wait", 0, 0, upload, 0, NULL);
+    VkSyncProgressResult result = vk_sync_progress_wait_upload_staging(upload);
+    VK_POOL_FALLBACK_EVENT("staging-wait", 1, result, upload, 0, NULL);
+    return result;
 }
 
 static void progress_adopt_tail(VkExec *ex, VkCommandBuffer cb);
+
+uint64_t vk_exec_graphics_pool_reclaimable(VkExec *ex, void (*completed)(void *),
+                                            int (*eligible)(void *, void *), void *context, uint32_t *owner_count) {
+    if (owner_count) *owner_count = 0;
+    if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed() || !ex ||
+        x_cur != ex || rw_chunk || !ex->fence) return 0;
+    VK_POOL_FALLBACK_EVENT("reclaim-drain", 0, 0, 0, 0, NULL);
+    group_drain(ex, PW_SPLIT);
+    VK_POOL_FALLBACK_EVENT("reclaim-drain", 1, 0, 0, 0, NULL);
+    if (vk_exec_recording_failed() || !ex->recorded) return 0;
+    return vk_completion_part_reclaim_bytes(ex->fence, ex->cb, ex->recorded == part_start, completed, eligible,
+                                            context, owner_count);
+}
 
 VkSyncProgressResult vk_exec_graphics_pool_progress(VkExec *ex, uint64_t prior_scene) {
     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
     if (!ex || x_cur != ex || rw_chunk || !ex->fence || prior_scene >= ex->fence)
         return VK_SYNC_PROGRESS_UNAVAILABLE;
+    VK_POOL_FALLBACK_EVENT("prefix-drain", 0, 0, prior_scene, 0, NULL);
     group_drain(ex, PW_SPLIT);
+    VK_POOL_FALLBACK_EVENT("prefix-drain", 1, 0, prior_scene, 0, NULL);
     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
 
     if (prior_scene) {
         if (prior_scene > vk_sync_handed_fence()) return VK_SYNC_PROGRESS_UNAVAILABLE;
         if (prior_scene <= vk_sync_fence_done()) return VK_SYNC_PROGRESS_COMPLETE;
-        return vk_sync_progress_wait_prior(prior_scene);
+        VK_POOL_FALLBACK_EVENT("prior-scene-wait", 0, 0, prior_scene, 0, NULL);
+        VkSyncProgressResult result = vk_sync_progress_wait_prior(prior_scene);
+        VK_POOL_FALLBACK_EVENT("prior-scene-wait", 1, result, prior_scene, 0, NULL);
+        return result;
     }
 
     if (!ex->recorded) return VK_SYNC_PROGRESS_UNAVAILABLE;
@@ -4307,8 +4343,10 @@ VkSyncProgressResult vk_exec_graphics_pool_progress(VkExec *ex, uint64_t prior_s
     if (!empty_tail) vk_exec_pass_end(ex);
     if (vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
     VkCommandBuffer tail = VK_NULL_HANDLE;
+    VK_POOL_FALLBACK_EVENT("vulkan-prefix", 0, 0, empty_tail, 0, NULL);
     VkSyncProgressResult result = vk_sync_progress_split(ex, &tail, empty_tail);
     if (tail) progress_adopt_tail(ex, tail);
+    VK_POOL_FALLBACK_EVENT("vulkan-prefix", 1, result, empty_tail, 0, NULL);
     return result;
 }
 
@@ -4466,7 +4504,9 @@ VkSyncProgressResult vk_exec_ordered_host_input_prefix(VkExec *ex, RcRegistryPos
     if (!ex || x_cur!=ex || rw_chunk || rw_behind || !ex->cb || !buffer || !size || size>UINT64_MAX-offset ||
         read.ordinal<2 || rc_registry_position_compare(read,vk_exec_resource_position()) ||
         !rc_registry_provisional_read_current(registry,read)) return VK_SYNC_PROGRESS_UNAVAILABLE;
+    VK_POOL_FALLBACK_EVENT("host-prefix-drain", 0, 0, offset, size, NULL);
     group_drain(ex,PW_SPLIT);
+    VK_POOL_FALLBACK_EVENT("host-prefix-drain", 1, 0, offset, size, NULL);
     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_SYNC_PROGRESS_STOPPED;
     vk_exec_pass_end(ex);
     if (vk_exec_recording_failed() || !rc_registry_provisional_read_current(registry,read))
@@ -4850,7 +4890,9 @@ static void graphics_preparation_unavailable(VkExec *ex, uint32_t opcode, VkExec
         }
         if (failure->registration || failure->image || failure->coverage.gate) {
             const RcRegistryNativeImageFailure *coverage = &failure->coverage;
-            if (!failure->sampled.present && coverage->writer_kind == RC_REGISTRY_BUFFER)
+            if (!failure->sampled.present && failure->load.present)
+                resource_effects_image_trace_load(failure->load.position, coverage);
+            else if (!failure->sampled.present && coverage->writer_kind == RC_REGISTRY_BUFFER)
                 resource_effects_image_trace_blocker(failure->sampled.read, coverage);
             rt_log("vk: required graphics image selection stage=%s registration=%llu material=%llu image=%p "
                 "coverage gate=%u cause=%u demand=%u winner=%llx hold=%llu/%u output=%llu/%llu "
@@ -6063,28 +6105,50 @@ static int alias_readback_source_current(VkExec *ex, RcRegistryPosition read, in
 }
 
 static VkExecRestoreResult alias_readback_raw_progress(VkExec *ex, RcRegistryPosition read,
-    VkTextureAliasRead *const *aliases, uint32_t count, uint64_t *observed) {
+    VkTextureAliasRead *const *aliases, uint32_t count, uint64_t *observed, VkTextureAliasPrepareFailure *failure) {
+    failure->stage = "raw-source";
     for (uint32_t i = 0; i < count; i++) {
         uint64_t upload;
-        if (!vk_texture_alias_read_raw_progress(aliases[i], read, &upload)) return VK_EXEC_RESTORE_STALE;
+        if (!vk_texture_alias_read_raw_progress(aliases[i], read, &upload)) {
+            failure->member = i;
+            return VK_EXEC_RESTORE_STALE;
+        }
         if (upload > *observed) *observed = upload;
     }
     if (!*observed) return VK_EXEC_RESTORE_READY;
+    failure->raw_upload = *observed;
+    failure->stage = "raw-upload-frontier";
     if (!alias_readback_position_current(ex, read)) return VK_EXEC_RESTORE_STALE;
     uint64_t submitted, completed;
     vk_upload_progress(&submitted, &completed);
     if (*observed > submitted) return VK_EXEC_RESTORE_STALE;
     if (*observed > completed) {
+        failure->stage = "raw-upload-progress";
         VkSyncProgressResult progress = upload_staging_progress(ex, *observed);
+        failure->progress = progress;
         if (progress == VK_SYNC_PROGRESS_STOPPED || progress == VK_SYNC_PROGRESS_STOPPED_AFTER_CUT)
             return VK_EXEC_RESTORE_STOPPED;
         if (progress != VK_SYNC_PROGRESS_COMPLETE) return VK_EXEC_RESTORE_FAILED;
         vk_upload_progress(&submitted, &completed);
     }
     if (*observed > completed || !alias_readback_position_current(ex, read)) return VK_EXEC_RESTORE_STALE;
-    for (uint32_t i = 0; i < count; i++)
-        if (!vk_texture_alias_read_raw_finish(aliases[i], read)) return VK_EXEC_RESTORE_STALE;
+    failure->stage = "raw-upload-finish";
+    for (uint32_t i = 0; i < count; i++) {
+        if (vk_texture_alias_read_raw_finish(aliases[i], read)) continue;
+        failure->member = i;
+        return VK_EXEC_RESTORE_STALE;
+    }
     return VK_EXEC_RESTORE_READY;
+}
+
+static void alias_readback_report(VkExec *ex, VkTextureAliasRead *const *aliases, uint32_t count,
+    RcRegistryPosition read, const VkTextureAliasPrepareFailure *failure,
+    const VkTextureAliasStagingProgress *upload, const RcVmaDependency *native) {
+    if (!resource_effects_image_trace_enabled()) return;
+    uint32_t snapshots = 0;
+    // Observe the already assigned part owners. This never drains workers or submits/waits for a prefix.
+    uint64_t bytes = vk_exec_alias_snapshot_reclaimable(ex, ex->recorded == part_start, &snapshots);
+    vk_texture_report_alias_prepare_failure(aliases, count, read, failure, upload, native, snapshots, bytes);
 }
 
 VkExecRestoreResult vk_exec_prepare_alias_readback(VkExec *ex, VkTextureAliasRead *const *aliases, uint32_t count,
@@ -6095,14 +6159,24 @@ VkExecRestoreResult vk_exec_prepare_alias_readback(VkExec *ex, VkTextureAliasRea
     const RcRegistryPosition read = vk_exec_resource_position();
     uint64_t observed_upload = 0, observed_scene = 0;
     if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_RESTORE_STOPPED;
-    VkExecRestoreResult raw = alias_readback_raw_progress(ex, read, aliases, count, &observed_upload);
-    if (raw != VK_EXEC_RESTORE_READY) return raw;
+    VkTextureAliasPrepareFailure failure = {.member = UINT32_MAX, .progress = -1,
+        .native = {.memory_type = UINT32_MAX, .memory_heap = UINT32_MAX}};
+    VkExecRestoreResult raw = alias_readback_raw_progress(ex, read, aliases, count, &observed_upload, &failure);
+    if (raw != VK_EXEC_RESTORE_READY) {
+        if (raw != VK_EXEC_RESTORE_STOPPED) alias_readback_report(ex, aliases, count, read, &failure, NULL, NULL);
+        return raw;
+    }
+    const uint64_t raw_upload = failure.raw_upload;
     for (;;) {
         if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_RESTORE_STOPPED;
         if (!alias_readback_source_current(ex, read, current, scope)) return VK_EXEC_RESTORE_STALE;
         VkTextureAliasStagingProgress upload;
         RcVmaDependency native;
-        VkResult allocated = vk_texture_alias_read_prepare(aliases, count, 1, observed_upload, &upload, &native);
+        VK_POOL_FALLBACK_EVENT("alias-staging-prepare", 0, 0, count, 0, NULL);
+        VkResult allocated = vk_texture_alias_read_prepare_report(aliases, count, 1, observed_upload,
+                                                                  &upload, &native, &failure);
+        failure.raw_upload = raw_upload;
+        VK_POOL_FALLBACK_EVENT("alias-staging-prepare", 1, allocated, count, upload.size, failure.stage);
         if (allocated == VK_SUCCESS) break;
         if (allocated == VK_ERROR_DEVICE_LOST) vk_device_lost_check(allocated, "allocating an exact image-alias read");
         if (vk_sync_stopping() || vk_device_is_lost() || vk_exec_recording_failed()) return VK_EXEC_RESTORE_STOPPED;
@@ -6110,6 +6184,7 @@ VkExecRestoreResult vk_exec_prepare_alias_readback(VkExec *ex, VkTextureAliasRea
         if (upload.upload > observed_upload) {
             observed_upload = upload.upload;
             VkSyncProgressResult progress = upload_staging_progress(ex, observed_upload);
+            failure.progress = progress;
             if (progress == VK_SYNC_PROGRESS_STOPPED) return VK_EXEC_RESTORE_STOPPED;
             if (!alias_readback_source_current(ex, read, current, scope)) return VK_EXEC_RESTORE_STALE;
             if (progress == VK_SYNC_PROGRESS_COMPLETE && vk_staging_prepare_available(upload.size)) {
@@ -6122,6 +6197,7 @@ VkExecRestoreResult vk_exec_prepare_alias_readback(VkExec *ex, VkTextureAliasRea
             if (prior > observed_scene) {
                 observed_scene = prior;
                 VkSyncProgressResult progress = vk_exec_graphics_pool_progress(ex, prior);
+                failure.progress = progress;
                 if (progress == VK_SYNC_PROGRESS_STOPPED) return VK_EXEC_RESTORE_STOPPED;
                 if (!alias_readback_source_current(ex, read, current, scope)) return VK_EXEC_RESTORE_STALE;
                 if (progress == VK_SYNC_PROGRESS_COMPLETE) {
@@ -6133,6 +6209,7 @@ VkExecRestoreResult vk_exec_prepare_alias_readback(VkExec *ex, VkTextureAliasRea
                 }
             }
         }
+        alias_readback_report(ex, aliases, count, read, &failure, &upload, &native);
         return VK_EXEC_RESTORE_FAILED;
     }
 
@@ -6165,7 +6242,12 @@ VkExecRestoreResult vk_exec_prepare_alias_texture_read(VkExec *ex, VkTextureAlia
     if (result != VK_EXEC_RESTORE_READY) return result;
     for (uint32_t i = 0; i < count; ++i) {
         image[i] = vk_texture_alias_read_upload(aliases[i], ex->cb, ex->fence);
-        if (!image[i]) return VK_EXEC_RESTORE_STALE;
+        if (!image[i]) {
+            VkTextureAliasPrepareFailure failure = {.stage = "receiver-upload", .member = i, .progress = -1,
+                .native = {.memory_type = UINT32_MAX, .memory_heap = UINT32_MAX}};
+            alias_readback_report(ex, aliases, count, vk_exec_resource_position(), &failure, NULL, NULL);
+            return VK_EXEC_RESTORE_STALE;
+        }
         ex->recorded++;
     }
     return VK_EXEC_RESTORE_READY;

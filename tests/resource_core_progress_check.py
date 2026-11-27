@@ -25,6 +25,7 @@ prefix = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define VK_POOL_FALLBACK_EVENT(...) ((void)0)
 #include "resource_core_budget.h"
 typedef SRWLOCK PlatMutex;
 typedef CONDITION_VARIABLE PlatCond;
@@ -168,6 +169,11 @@ static TextureUseBatch *vk_texture_uses_seal(uint64_t scene, uint64_t upload) {
     scene_uses.sealed = 1;
     return &scene_uses;
 }
+// The production owner list and its exact retirements have a dedicated fixture.
+static void part_owners_submit(const VkSubmitInfo2 *submit) { assert(submit); }
+static void part_owners_handoff(int handed) { assert(handed==0 || handed==1); }
+static int part_owners_handed(uint64_t scene) { assert(scene); return 0; }
+static void part_owners_prefix_complete(uint64_t scene) { assert(scene); }
 static void vk_exec_resource_handoff(uint64_t scene) {
     assert(scene == cur_fence && scene_uses.sealed && !closed_read);
     whole_handoffs++;

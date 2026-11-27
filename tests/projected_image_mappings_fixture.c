@@ -300,6 +300,8 @@ static void vk_texture_alias_depth_clear_written(const tex_t *t, VkImage image, 
     (void)t; (void)image; (void)box; abort();
 }
 static int image_alias_load_current(Tex *,const VkImageSubresourceRange *,RcRegistryPosition);
+static int image_alias_native_planes_current(Tex *,const VkImageSubresourceRange *,RcRegistryPosition);
+static int image_alias_attachment_planes_written_locked(Tex *,const VkImageSubresourceRange *);
 static int image_alias_placement_current(const Tex *);
 static int image_alias_planes_written_locked(Tex *,const VkImageSubresourceRange *);
 static int image_alias_source_current(const Tex *e) { return image_alias_placement_current(e); }
@@ -329,7 +331,7 @@ static void vk_exec_required_graphics_unavailable(VkExec *ex,unsigned opcode,con
 }
 static int vk_texture_render_target_load_current(VkImage image,uint64_t addr,const VkImageSubresourceRange *planes) {
     assert(image==entry->pub.image && addr==entry->pub.addr);
-    return image_alias_load_current(entry,planes,transfer_read);
+    return image_alias_native_planes_current(entry,planes,transfer_read);
 }
 static void vk_texture_image_write_prepare(VkImage image,uint64_t addr,uint64_t size) {
     assert(image==entry->pub.image && addr==entry->pub.addr);
@@ -344,7 +346,7 @@ static int vk_texture_render_target_loaded_written(VkImage image,uint64_t addr,V
     assert(!seed && image==entry->pub.image && addr==entry->pub.addr && native_draws==1);
     lock();
     gpu_written_prepared(entry);
-    const int written=image_alias_planes_written_locked(entry,planes);
+    const int written=image_alias_attachment_planes_written_locked(entry,planes);
     unlock();
     return written?2:1;
 }
@@ -1400,7 +1402,114 @@ static void mirrored_color_transfer(enum Fate fate, int remap, int reassign) {
 }
 #endif
 
+static void repeated_depth_load(enum Fate fate, int competing_writer) {
+    enum { WIDTH = 2580, HEIGHT = 1080, RECORDS = 16 };
+    registry = rc_registry_create((RcRegistryConfig){RECORDS, 48, 4});
+    assert(registry && !nq);
+    Tex target = {
+        .pub = {.image = BASE_IMAGE, .addr = START, .width = WIDTH, .height = HEIGHT, .depth = 1,
+            .levels = 1, .layers = 1, .type = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_D32_SFLOAT,
+            .aspect = VK_IMAGE_ASPECT_DEPTH_BIT, .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            .samples = 1, .preserve_pool_bytes = 1},
+        .t = {.serial = 4, .mem = (void *)(uintptr_t)START, .d = {
+            .target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_DEPTH32F, .width = WIDTH,
+            .height = HEIGHT, .depth = 1, .levels = 1}},
+    };
+    target.alloc = &target;
+    nvn_tex_layout(&target.t.d, &target.t.L);
+    RcInterval mapping = {START, 1349, {1346, 0, target.t.L.size}};
+    target.image_private_mapping = &mapping;
+    target.image_private_mapping_count = 1;
+    const VkImageSubresourceRange plane = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    uint32_t pieces = 0;
+    const RcInterval *meaningful = image_alias_plane_demand(&target, &plane, &pieces);
+    assert(meaningful && pieces <= RECORDS * 32 && pieces * 2 > RECORDS * 32);
+    // The first projection fits. A second full projection for the same D32 footprint cannot fit.
+    issue(&target, 2, target.alias_plane_demand, pieces, 1, COMPLETE);
+    target.alias_full_demand = target.alias_plane_demand;
+    target.alias_full_count = pieces;
+    const int original_projections = projections;
+    RcSourceRange changed = meaningful[0].range;
+    changed.size = 1;
+    RcRegistryWrite earlier = {0};
+    if (competing_writer == 1)
+        assert(rc_registry_write_begin_at(registry, changed, RC_REGISTRY_BUFFER,
+            (RcRegistryPosition){2,5}, &earlier) == RC_REGISTRY_OK);
+    transfer_read = (RcRegistryPosition){2,6};
+    const RcRegistryPosition output = {2,7};
+    ResourceCommandEffects *effect = resource_effects_create(output);
+    assert(resource_effects_add_intervals(effect, &mapping, 1, &mapping, 1, RC_REGISTRY_IMAGE) == RC_REGISTRY_OK);
+    assert(rc_registry_declare_through(registry, output) == RC_REGISTRY_OK);
+    ResourceCommandEffects *previous = resource_effects_enter(effect);
+    VkExec ex = {.fence = 2, .in_pass = 1, .target_binding_mask = 1 << 8, .pass_layers = 1,
+        .depth = {.tex = &target.t, .img = &target.pub, .image = BASE_IMAGE, .width = WIDTH, .height = HEIGHT,
+            .layers = 1, .format = VK_FORMAT_D32_SFLOAT, .aspect = VK_IMAGE_ASPECT_DEPTH_BIT, .samples = 1}};
+    ex.target_bindings[8] = (VkExecTargetBinding){.binding = {.image = BASE_IMAGE},
+        .range = {1, START, target.t.L.size}};
+    native_draws = draw_blocked = 0;
+    {
+        RESOURCE_IMAGE_SCOPE(scope, 2);
+        vk_exec_targets_prepare(&ex);
+        if (!draw_blocked) {
+            ++native_draws;
+            resource_effects_emitted();
+            vk_exec_targets_written(&ex);
+        }
+    }
+    resource_effects_leave(previous);
+    resource_effects_release(effect);
+    assert(draw_blocked == (unsigned)(competing_writer == 1) &&
+           native_draws == (unsigned)(competing_writer != 1));
+    assert(projections == original_projections);
+    if (competing_writer == 2)
+        assert(rc_registry_write_begin_at(registry, changed, RC_REGISTRY_BUFFER,
+            (RcRegistryPosition){2,9}, &earlier) == RC_REGISTRY_OK);
+    transfer_read = (RcRegistryPosition){2,10};
+    assert(rc_registry_declare_through(registry, transfer_read) == RC_REGISTRY_OK);
+    assert(vk_texture_render_target_load_current(BASE_IMAGE, START, &plane) == !competing_writer);
+    if (!competing_writer) {
+        RcRegistryNativeImageFragment fragment;
+        RcRegistryNativeImageFailure failure;
+        uint32_t count = 0;
+        assert(rc_registry_native_image_fragments_checked(registry, meaningful, 1, transfer_read,
+            &fragment, 1, &count, &failure) == RC_REGISTRY_BLOCKED && !count);
+        assert(failure.cause == RC_NATIVE_IMAGE_BLOCK_UNKNOWN_OUTPUT);
+        VkImageSubresourceRange another_aspect = plane;
+        another_aspect.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        assert(!vk_texture_render_target_load_current(BASE_IMAGE, START, &another_aspect));
+    }
+    if (fate != UNSUBMITTED && competing_writer != 1)
+        assert(rc_registry_handoff_through(registry, output) == RC_REGISTRY_OK);
+    scene_abandoned = fate == UNSUBMITTED;
+    for (unsigned i = 0; i < nq; ++i) {
+        if (fate == COMPLETE) q[i].done(q[i].arg);
+        else q[i].cancel(q[i].arg, 1);
+    }
+    nq = scene_abandoned = 0;
+    assert(vk_texture_render_target_load_current(BASE_IMAGE, START, &plane) ==
+           (fate != MAY_HAVE_EXECUTED && !competing_writer));
+    assert(rc_registry_native_image_covers(registry, BASE_IMAGE, meaningful, 1, transfer_read) ==
+           (fate == UNSUBMITTED && !competing_writer));
+    if (earlier.id) assert(rc_registry_write_cancel(registry, earlier) == RC_REGISTRY_OK);
+    free(target.alias_plane_demand);
+    free(target.image_mapped_holds);
+    rc_registry_destroy(registry);
+    entry = NULL;
+    printf("PASS same D32 attachment LOAD after projection capacity, fate %d, competing writer %d\n",
+        fate, competing_writer);
+}
+
 int main(int argc,char **argv) {
+    const int only_depth = argc == 2 && !strcmp(argv[1], "--depth-resident");
+    if (only_depth || argc == 1) {
+        repeated_depth_load(COMPLETE, 0);
+        repeated_depth_load(UNSUBMITTED, 0);
+        repeated_depth_load(MAY_HAVE_EXECUTED, 0);
+        repeated_depth_load(COMPLETE, 1);
+        repeated_depth_load(COMPLETE, 2);
+        if (only_depth) return 0;
+    }
     const int only_host_color=argc==2 && !strcmp(argv[1],"--host-color");
 #ifdef TEST_HOST_COLOR
     if (only_host_color || argc==1) {

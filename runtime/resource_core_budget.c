@@ -195,7 +195,7 @@ static RcAdmissionStatus request_known(const RcAdmissionVector *peak, int requir
 }
 
 static void refused_locked(RcBudgetProducer producer, int required, const RcAdmissionVector *request,
-                            RcAdmissionStatus status) {
+                            RcAdmissionStatus status, RcBudgetRefusal *report) {
     RcBudgetProducerStats *stats = &B.producer[producer];
     RcBudgetRefusal *why = &stats->last_refusal;
     *why = (RcBudgetRefusal){.request = *request, .status = status, .required = required};
@@ -210,6 +210,7 @@ static void refused_locked(RcBudgetProducer producer, int required, const RcAdmi
         if ((why->capacity_mask | why->unknown_mask | why->stale_mask) & (1u << d)) stats->refused_domain[d]++;
     }
     stats->refused++;
+    if (report) *report = *why;
 }
 
 static void vec_add(RcAdmissionVector *a, const RcAdmissionVector *b) {
@@ -228,8 +229,10 @@ static RcAdmissionStatus lookup_locked(const RcBudgetTicket *ticket, RcAdmission
     return rc_admission_lookup(&B.ledger, ticket->token, ticket->producer, record);
 }
 
-RcAdmissionStatus resource_core_budget_reserve(RcBudgetProducer producer, int required,
-                                              const RcAdmissionVector *peak, RcBudgetTicket *out) {
+RcAdmissionStatus resource_core_budget_reserve_report(RcBudgetProducer producer, int required,
+                                                     const RcAdmissionVector *peak, RcBudgetTicket *out,
+                                                     RcBudgetRefusal *refusal) {
+    if (refusal) *refusal = (RcBudgetRefusal){0};
     if (!producer_valid(producer) || !out || !peak) return RC_ADMISSION_INVALID;
     budget_lock();
     init_locked();
@@ -247,10 +250,15 @@ RcAdmissionStatus resource_core_budget_reserve(RcBudgetProducer producer, int re
         *out = (RcBudgetTicket){token, producer};
         vec_add(&B.producer[producer].reserved, peak);
         B.producer[producer].admitted++;
-    } else refused_locked(producer, required, peak, status);
+    } else refused_locked(producer, required, peak, status, refusal);
     limits_locked(1);
     budget_unlock();
     return status;
+}
+
+RcAdmissionStatus resource_core_budget_reserve(RcBudgetProducer producer, int required,
+                                              const RcAdmissionVector *peak, RcBudgetTicket *out) {
+    return resource_core_budget_reserve_report(producer, required, peak, out, NULL);
 }
 
 RcAdmissionStatus resource_core_budget_split(RcBudgetTicket *ticket, const RcAdmissionVector *portion,
@@ -320,9 +328,11 @@ RcAdmissionStatus resource_core_budget_materialize(RcBudgetTicket *ticket, const
     return resource_core_budget_materialize_growth(ticket, actual, actual);
 }
 
-RcAdmissionStatus resource_core_budget_adopt_compatible(RcBudgetProducer producer, int required,
-                                                       const RcAdmissionVector *actual,
-                                                       const RcAdmissionVector *growth, RcBudgetTicket *out) {
+RcAdmissionStatus resource_core_budget_adopt_compatible_report(RcBudgetProducer producer, int required,
+                                                              const RcAdmissionVector *actual,
+                                                              const RcAdmissionVector *growth, RcBudgetTicket *out,
+                                                              RcBudgetRefusal *refusal) {
+    if (refusal) *refusal = (RcBudgetRefusal){0};
     if (!producer_valid(producer) || !actual || !growth || !out) return RC_ADMISSION_INVALID;
     budget_lock();
     init_locked();
@@ -343,10 +353,16 @@ RcAdmissionStatus resource_core_budget_adopt_compatible(RcBudgetProducer produce
         *out = (RcBudgetTicket){token, producer};
         limits_locked(1);
         status = rc_admission_pressure(&B.ledger);
-    } else refused_locked(producer, required, growth, status);
+    } else refused_locked(producer, required, growth, status, refusal);
     limits_locked(1);
     budget_unlock();
     return status;
+}
+
+RcAdmissionStatus resource_core_budget_adopt_compatible(RcBudgetProducer producer, int required,
+                                                       const RcAdmissionVector *actual,
+                                                       const RcAdmissionVector *growth, RcBudgetTicket *out) {
+    return resource_core_budget_adopt_compatible_report(producer, required, actual, growth, out, NULL);
 }
 
 RcAdmissionStatus resource_core_budget_cancel(RcBudgetTicket *ticket) {

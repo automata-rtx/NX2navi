@@ -10128,12 +10128,43 @@ VkResult vk_staging_prepare_plan(VkDeviceSize size, VkPreparedStaging *stage, Rc
     return resource_core_vma_buffer_peak(&request, &info, &placement, &stage->placement, peak);
 }
 
-VkResult vk_staging_prepare_allocate(VkPreparedStaging *stage, RcBudgetTicket *peak, int required) {
+VkResult vk_staging_prepare_replan(VkPreparedStaging *stage, int dedicated, RcAdmissionVector *peak) {
+    if (stage->buffer || !stage->size || !stage->placement.memoryTypeBits)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VmaAllocationCreateInfo placement = stage->placement;
+    if (dedicated) {
+        // A custom staging pool only supplies suballocations of its shared blocks.
+        placement.pool = NULL;
+        placement.flags &= ~VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
+        placement.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    } else {
+        placement.flags |= VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
+    }
+    const VkBufferCreateInfo info = staging_info(stage->size);
+    const RcVmaRequest request = {.producer = RC_BUDGET_STAGE, .pool_memory_type = stage->pool_memory_type,
+                                  .pool_block_size = placement.pool ? STG_BLOCK : 0};
+    VmaAllocationCreateInfo selected;
+    VkResult result = resource_core_vma_buffer_peak(&request, &info, &placement, &selected, peak);
+    if (result == VK_SUCCESS) stage->placement = selected;
+    return result;
+}
+
+void vk_staging_prepare_unallocate(VkPreparedStaging *stage) {
+    if (!stage->buffer || stage->from_cache) return;
+    const VkPreparedStaging plan = {.size = stage->size, .placement = stage->placement,
+                                    .pool_memory_type = stage->pool_memory_type};
+    vk_staging_prepare_cancel(stage);
+    *stage = plan;
+}
+
+VkResult vk_staging_prepare_allocate_report(VkPreparedStaging *stage, RcBudgetTicket *peak, int required,
+                                            RcVmaRefusal *refusal) {
+    if (refusal) *refusal = (RcVmaRefusal){.memory_type = UINT32_MAX, .memory_heap = UINT32_MAX};
     if (stage->buffer) return VK_SUCCESS;
     VkCtx *c = vk_ctx();
     VkBufferCreateInfo info = staging_info(stage->size);
     RcVmaRequest request = {.producer = RC_BUDGET_STAGE, .required = required, .pool_memory_type = stage->pool_memory_type,
-                            .pool_block_size = stage->placement.pool ? STG_BLOCK : 0, .peak_ticket = peak};
+                            .pool_block_size = stage->placement.pool ? STG_BLOCK : 0, .peak_ticket = peak, .refusal = refusal};
     VmaAllocationInfo mapped;
     VkResult result = resource_core_vma_create_buffer(&request, c->vma, &info, &stage->placement,
         &stage->buffer, &stage->allocation, &mapped, NULL);
@@ -10146,6 +10177,10 @@ VkResult vk_staging_prepare_allocate(VkPreparedStaging *stage, RcBudgetTicket *p
         vk_texstat_add(VK_TS_STG_NEW, 1, stage->size);
     }
     return result;
+}
+
+VkResult vk_staging_prepare_allocate(VkPreparedStaging *stage, RcBudgetTicket *peak, int required) {
+    return vk_staging_prepare_allocate_report(stage, peak, required, NULL);
 }
 
 void vk_staging_prepare_cancel(VkPreparedStaging *stage) {

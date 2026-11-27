@@ -589,10 +589,25 @@ VkSyncProgressResult vk_exec_graphics_progress_prepare(VkExec *ex, int (*prepare
 // Recorder only, outside pool/provider locks, before emitting the blocked draw. A nonzero scene names
 // the older pool occupant. Zero requests proof of this scene's actual prefix use of the occupied sets.
 VkSyncProgressResult vk_exec_graphics_pool_progress(VkExec *ex, uint64_t prior_scene);
+uint64_t vk_exec_graphics_pool_reclaimable(VkExec *ex, void (*completed)(void *),
+                                            int (*eligible)(void *arg, void *context), void *context, uint32_t *owner_count);
 void vk_exec_required_graphics_unavailable(VkExec *ex, uint32_t opcode, const char *reason);
 typedef enum {
     VK_EXEC_RESTORE_READY, VK_EXEC_RESTORE_STOPPED, VK_EXEC_RESTORE_STALE, VK_EXEC_RESTORE_FAILED
 } VkExecRestoreResult;
+
+typedef struct VkTextureAliasPrepareFailure {
+    const char *stage;
+    VkResult result;
+    int result_known;
+    uint32_t member;
+    uint64_t raw_upload;
+    int progress;
+    RcAdmissionVector peak;
+    RcBudgetRefusal budget;
+    RcVmaRefusal native;
+} VkTextureAliasPrepareFailure;
+uint64_t vk_exec_alias_snapshot_reclaimable(const VkExec *, int empty_tail, uint32_t *count);
 enum { VK_EXEC_ALIAS_READ_LIMIT = 8 };
 VkExecRestoreResult vk_exec_prepare_storage_target_bound(VkExec *, VkTextureStorageTarget *, VkTexImage *);
 VkExecRestoreResult vk_exec_prepare_alias_readback(VkExec *, VkTextureAliasRead *const *, uint32_t,

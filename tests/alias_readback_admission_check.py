@@ -15,6 +15,8 @@ headers = args.headers or runtime
 texture = (runtime / "vk_texture.c").read_text()
 replay = (runtime / "vk_exec.c").read_text()
 joint = "VkResult vk_texture_alias_read_prepare(" in texture
+report = "VkResult vk_texture_alias_read_prepare_report(" in texture
+alternate = "static int image_alias_cohort_staging_reuse(" in texture
 
 
 def definition(source, signature):
@@ -29,6 +31,7 @@ PREFIX = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define VK_POOL_FALLBACK_EVENT(...) ((void)0)
 #define RC_BUDGET_TEST
 #include "resource_core_budget.c"
 
@@ -38,7 +41,7 @@ typedef void *VmaAllocation;
 typedef unsigned VkImageType, VkFormat, VkSampleCountFlagBits;
 typedef enum {
     VK_SUCCESS, VK_NOT_READY, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-    VK_ERROR_INITIALIZATION_FAILED, VK_ERROR_DEVICE_LOST,
+    VK_ERROR_INITIALIZATION_FAILED, VK_ERROR_DEVICE_LOST, VK_ERROR_FEATURE_NOT_PRESENT,
 } VkResult;
 enum {
     VK_NULL_HANDLE, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -59,11 +62,15 @@ typedef struct {
     unsigned memory_type;
     int selected, can_reuse, owner_full, reuse_unattempted;
 } RcVmaDependency;
+/* Extract native refusal */
 typedef struct {
     RcBudgetProducer producer;
     int required;
     RcBudgetTicket *peak_ticket;
     RcVmaDependency *dependency;
+#if REPORT
+    RcVmaRefusal *refusal;
+#endif
 } RcVmaRequest;
 typedef struct { uint64_t upload; VkDeviceSize size; } VkTextureAliasStagingProgress;
 typedef struct { uint64_t scene, ordinal; } RcRegistryPosition;
@@ -71,7 +78,7 @@ typedef struct { int vma; } VkCtx;
 typedef struct { unsigned flags, type, format, w, h, d, levels, layers, samples, usage; } ImgKey;
 typedef struct {
     uint64_t buffer, size;
-    int from_cache;
+    int from_cache, placement;
     RcBudgetTicket ticket;
 } VkPreparedStaging;
 typedef struct VkTextureAliasRead {
@@ -84,6 +91,7 @@ typedef struct VkTextureAliasRead {
     RcBudgetTicket workspace_ticket;
     unsigned char *workspace;
 } VkTextureAliasRead;
+static unsigned wanted_count;
 typedef enum { VK_EXEC_RESTORE_READY, VK_EXEC_RESTORE_STOPPED, VK_EXEC_RESTORE_STALE, VK_EXEC_RESTORE_FAILED } VkExecRestoreResult;
 typedef enum { VK_SYNC_PROGRESS_UNAVAILABLE, VK_SYNC_PROGRESS_COMPLETE, VK_SYNC_PROGRESS_STOPPED,
                VK_SYNC_PROGRESS_STOPPED_AFTER_CUT } VkSyncProgressResult;
@@ -92,6 +100,26 @@ typedef struct {
     struct { unsigned width; } tonemap_extent;
     unsigned bc_written_mask;
 } VkExec;
+#if REPORT
+/* Extract alias failure */
+static uint64_t part_start;
+static unsigned failure_count;
+static VkTextureAliasPrepareFailure last_failure;
+static int resource_effects_image_trace_enabled(void) { return 1; }
+static uint64_t vk_exec_alias_snapshot_reclaimable(const VkExec *ex,int empty_tail,uint32_t *count) {
+    assert(ex && empty_tail && !ex->recorded);
+    *count = 3;
+    return 180;
+}
+static void vk_texture_report_alias_prepare_failure(VkTextureAliasRead *const *aliases,uint32_t count,RcRegistryPosition read,
+    const VkTextureAliasPrepareFailure *failure,const VkTextureAliasStagingProgress *upload,const RcVmaDependency *native,
+    uint32_t snapshots,uint64_t bytes) {
+    assert(aliases && count==wanted_count && read.scene==9 && read.ordinal==40 && failure->stage && snapshots==3 && bytes==180);
+    assert((upload && native) || (!upload && !native));
+    last_failure=*failure;
+    ++failure_count;
+}
+#endif
 
 typedef enum { NORMAL, REMAP_WAIT, ADVANCE_WAIT, STOP_WAIT, LOSE_STAGING, REMAP_BARRIER, NO_NATIVE_RELEASE, CLOSE_AFTER_CUT, STOP_AFTER_CUT } Transition;
 static Transition transition;
@@ -182,11 +210,14 @@ static VkResult resource_core_vma_create_image(const RcVmaRequest *request, int 
     RcAdmissionStatus *admission) {
     (void)admission;
     unsigned id = info->extent.w;
-    assert(id >= 1 && id <= 2 && (!JOINT || !(queries & 1)) &&
+    assert(id >= 1 && id <= 2 && (!JOINT || !(queries % wanted_count)) &&
            request->required == !expect_optional && allocator == device.vma);
     assert(!*image && !*allocation && !image_tickets[id].token.ledger && placement->memoryTypeBits == 1u << id);
     if (request->dependency) *request->dependency = (RcVmaDependency){.selected=1, .memory_type=id,
         .can_reuse=reusable[id], .owner_full=owner_full[id], .released=native_revision};
+#if REPORT
+    if (request->refusal) *request->refusal=(RcVmaRefusal){.stage=RC_VMA_REFUSAL_NATIVE,.memory_type=id,.memory_heap=0};
+#endif
     if (owner_full[id]) return VK_NOT_READY;
     const int reuse = reusable[id] && compatible[id];
     if (!reuse && ((placement->flags & VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT) || !growth_allowed[id]))
@@ -225,6 +256,10 @@ static int resource_core_vma_dependency_ready(const RcVmaDependency *need, const
     if (need->owner_full) return now->records_available && need->released != native_revision;
     return need->memory_type == 2 && need->released != native_revision;
 }
+enum { STAGE_SHARED, STAGE_EXISTING_BLOCK, STAGE_DEDICATED };
+static uint64_t stage_block, stage_compatible, stage_dedicated_driver_fail;
+static unsigned stage_reuse_attempts, stage_dedicated_attempts, stage_rollback;
+
 static VkResult vk_staging_prepare_plan(VkDeviceSize size, VkPreparedStaging *stage, RcAdmissionVector *peak) {
     assert(size && !stage->buffer && !stage->ticket.token.ledger);
     stage_plans++;
@@ -234,20 +269,37 @@ static VkResult vk_staging_prepare_plan(VkDeviceSize size, VkPreparedStaging *st
         cached = 0;
         stage->buffer = 300 + size;
         stage->from_cache = 1;
-    } else peak->amount[RC_BUDGET_RAM] = 32;
+    } else peak->amount[RC_BUDGET_RAM] = stage_block ? stage_block : 32;
     return VK_SUCCESS;
 }
 static VkResult vk_staging_prepare_allocate(VkPreparedStaging *stage, RcBudgetTicket *ticket, int required) {
     assert(ticket->token.ledger && required == !expect_optional);
     if (stage->buffer) return VK_SUCCESS;
+    if (stage->placement == STAGE_EXISTING_BLOCK) {
+        stage_reuse_attempts++;
+        if (stage->size != stage_compatible) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    } else if (stage->placement == STAGE_DEDICATED) {
+        stage_dedicated_attempts++;
+        if (stage->size == stage_dedicated_driver_fail) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     if (fail_stage && stage->size == fail_stage_size) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    RcAdmissionVector cost = {.amount[RC_BUDGET_RAM] = 32};
+    const uint64_t ram = stage->placement == STAGE_SHARED ? (stage_block ? stage_block : 32) : stage->size;
+    RcAdmissionVector cost = {.amount[RC_BUDGET_RAM] = ram};
     assert(resource_core_budget_split(ticket, &cost, RC_BUDGET_STAGE, &stage->ticket) == RC_ADMISSION_OK);
     assert(resource_core_budget_materialize(&stage->ticket, &cost) == RC_ADMISSION_OK);
     stage->buffer = 200 + stage->size;
     stage_allocations++;
     return VK_SUCCESS;
 }
+#if REPORT
+static VkResult vk_staging_prepare_allocate_report(VkPreparedStaging *stage,RcBudgetTicket *ticket,int required,
+                                                  RcVmaRefusal *refusal) {
+    *refusal=(RcVmaRefusal){.memory_type=7,.memory_heap=1};
+    const VkResult result=vk_staging_prepare_allocate(stage,ticket,required);
+    if (result!=VK_SUCCESS) refusal->stage=RC_VMA_REFUSAL_NATIVE;
+    return result;
+}
+#endif
 static void vk_staging_prepare_cancel(VkPreparedStaging *stage) {
     if (stage->from_cache) cached = stage->size;
     if (stage->ticket.token.ledger) {
@@ -256,6 +308,23 @@ static void vk_staging_prepare_cancel(VkPreparedStaging *stage) {
     }
     *stage = (VkPreparedStaging){0};
 }
+#if ALTERNATE
+static VkResult vk_staging_prepare_replan(VkPreparedStaging *stage, int dedicated, RcAdmissionVector *peak) {
+    assert(!stage->buffer && stage->size && !stage->from_cache);
+    if (!stage_block) return VK_ERROR_FEATURE_NOT_PRESENT;
+    assert(stage->placement == (dedicated ? STAGE_EXISTING_BLOCK : STAGE_SHARED));
+    stage->placement = dedicated ? STAGE_DEDICATED : STAGE_EXISTING_BLOCK;
+    *peak = (RcAdmissionVector){.amount[RC_BUDGET_RAM] = stage->size};
+    return VK_SUCCESS;
+}
+static void vk_staging_prepare_unallocate(VkPreparedStaging *stage) {
+    if (!stage->buffer || stage->from_cache) return;
+    VkPreparedStaging plan = {.size=stage->size,.placement=stage->placement};
+    vk_staging_prepare_cancel(stage);
+    *stage = plan;
+    stage_rollback++;
+}
+#endif
 static uint64_t vk_staging_prepare_supplier(VkDeviceSize size, uint64_t after) {
     stage_checks++;
     assert(!expect_optional);
@@ -323,7 +392,7 @@ static VkSyncProgressResult vk_exec_graphics_pool_progress(VkExec *ex, uint64_t 
         mark_transition();
         return stopping ? VK_SYNC_PROGRESS_STOPPED : VK_SYNC_PROGRESS_COMPLETE;
     }
-    assert(recorded == 2 && replay.recorded == 1);
+    assert(recorded == wanted_count && replay.recorded == 1);
     prefix++;
     if (transition == STOP_AFTER_CUT) return VK_SYNC_PROGRESS_STOPPED_AFTER_CUT;
     if (transition == CLOSE_AFTER_CUT) provisional_open = 0;
@@ -342,6 +411,10 @@ TESTS = r"""
 static VkTextureAliasRead alias[2], *cohort[2] = {&alias[0], &alias[1]};
 static void reset(uint64_t ram, uint64_t heap) {
     no_owned_storage();
+#if REPORT
+    failure_count=0;
+    last_failure=(VkTextureAliasPrepareFailure){0};
+#endif
     resource_core_budget_test_reset();
     set_room(ram, heap);
     original = position = (RcRegistryPosition){9, 40};
@@ -351,6 +424,9 @@ static void reset(uint64_t ram, uint64_t heap) {
     stopping = device_lost = recording_failed = contact = expect_optional = 0;
     cached = offered_size = offered_upload = observed_prior = native_revision = 0;
     raw_submitted = raw_completed = raw_finishes = scope_checks = abandon_raw = 0;
+    stage_block=stage_compatible=stage_dedicated_driver_fail=0;
+    stage_reuse_attempts=stage_dedicated_attempts=stage_rollback=0;
+    wanted_count=2;
     queries = stage_plans = stage_allocations = stage_checks = stage_waits = native_checks = native_waits = collections = 0;
     creates = destroys = barriers = recorded = prefix = workspace_calls = fail_workspace = fail_stage = fail_stage_size = 0;
     for (unsigned id = 1; id <= 2; ++id) {
@@ -372,7 +448,7 @@ static void assert_unissued(void) {
 }
 #if JOINT
 static void assert_issued_then_cancel(void) {
-    assert(recorded == 2 && prefix == 1 && replay.recorded == 1 && barriers == 1 && exact_source_current(&original));
+    assert(recorded == wanted_count && prefix == 1 && replay.recorded == 1 && barriers == 1 && exact_source_current(&original));
     no_reservation();
     vk_texture_alias_read_unprepare(cohort, 2); // Simulate caller release after the proven local readback prefix.
     no_owned_storage();
@@ -384,6 +460,13 @@ int main(void) {
     assert(prepare() == VK_EXEC_RESTORE_FAILED);
     assert(queries == 2 && stage_plans == 2 && !creates && !stage_waits && !stage_checks && !native_waits);
     assert_unissued(); // Either required leg fits by itself. Their joint peak is refused before creating one image.
+#if REPORT
+    assert(failure_count==1 && !strcmp(last_failure.stage,"cohort-reserve") && last_failure.result_known &&
+           last_failure.result==VK_NOT_READY && last_failure.member==UINT32_MAX &&
+           last_failure.budget.capacity_mask==(1u<<RC_BUDGET_GPU_FIRST) &&
+           last_failure.budget.available.amount[RC_BUDGET_GPU_FIRST]==96 &&
+           last_failure.peak.amount[RC_BUDGET_GPU_FIRST]==128);
+#endif
 #if JOINT
     reset(96, 128);
     alias[0].raw_upload=11; alias[1].raw_upload=13;
@@ -394,6 +477,10 @@ int main(void) {
     reset(96, 128);
     alias[0].raw_upload=13; raw_submitted=12;
     assert(prepare()==VK_EXEC_RESTORE_STALE && !stage_waits && !raw_finishes && !scope_checks);
+#if REPORT
+    assert(failure_count==1 && !strcmp(last_failure.stage,"raw-upload-frontier") &&
+           last_failure.raw_upload==13 && !last_failure.result_known);
+#endif
     assert_unissued();
 
     reset(96, 128);
@@ -435,6 +522,11 @@ int main(void) {
         if (test == 2) transition = REMAP_WAIT;
         assert(prepare() == (test == 0 ? VK_EXEC_RESTORE_FAILED : test == 1 ? VK_EXEC_RESTORE_READY : VK_EXEC_RESTORE_STALE));
         assert(native_waits == (test != 0) && collections == (test == 1) && !stage_waits);
+#if REPORT
+        if (!test)
+            assert(failure_count==1 && !strcmp(last_failure.stage,"image-allocation") && last_failure.member==1 &&
+                   last_failure.result==VK_ERROR_OUT_OF_DEVICE_MEMORY && last_failure.native.memory_type==2);
+#endif
         if (test == 1) assert_issued_then_cancel();
         else assert_unissued();
     }
@@ -449,8 +541,19 @@ int main(void) {
     reset(96, 128); offered_upload = 11; offered_size = 16; fail_stage = 1; fail_stage_size = 16;
     assert(prepare() == VK_EXEC_RESTORE_READY && stage_waits == 1 && creates == 4 && destroys == 2);
     assert_issued_then_cancel(); // A failure after a previous image and staging member releases them before the wait.
+#if REPORT
+    reset(96,128); fail_stage=1; fail_stage_size=16;
+    assert(prepare()==VK_EXEC_RESTORE_FAILED && failure_count==1 && !strcmp(last_failure.stage,"staging-allocation") &&
+           last_failure.member==1 && last_failure.result==VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+           last_failure.native.memory_type==7 && last_failure.native.stage==RC_VMA_REFUSAL_NATIVE);
+    assert_unissued();
+#endif
     reset(96, 128); fail_workspace = 2;
     assert(prepare() == VK_EXEC_RESTORE_FAILED && creates == 2 && destroys == 2 && workspace_calls == 2 && !barriers);
+#if REPORT
+    assert(failure_count==1 && !strcmp(last_failure.stage,"workspace-allocation") &&
+           last_failure.member==1 && last_failure.result==VK_ERROR_OUT_OF_HOST_MEMORY);
+#endif
     assert_unissued();
     reset(96, 128); transition = REMAP_BARRIER;
     assert(prepare() == VK_EXEC_RESTORE_STALE && creates == 2 && destroys == 2 && barriers == 1);
@@ -482,6 +585,39 @@ int main(void) {
     assert(vk_texture_alias_read_prepare(cohort, 2, 0, 0, &upload, &native) == VK_NOT_READY);
     assert(!upload.upload && !native.selected && !stage_checks && !stage_waits && !native_waits && !creates);
     assert_unissued();
+
+#if REPORT
+    const uint64_t stage_bytes=22504192, workspace_bytes=24215552, room=68861952;
+    for (unsigned fits=0; fits<=1; ++fits) {
+        reset(room,128);
+        wanted_count=1;
+        stage_block=67108864;
+        stage_compatible=fits ? stage_bytes : 0;
+        alias[0].stage_bytes=stage_bytes; alias[0].workspace_bytes=workspace_bytes;
+        // Real source admission uses Field's exact 91,324,416 -> 46,719,744 transition.
+        assert(vk_exec_prepare_alias_readback(&replay,cohort,1,exact_source_current,&original)==VK_EXEC_RESTORE_READY);
+        assert(stage_reuse_attempts==1 && stage_dedicated_attempts==!fits && !stage_waits && !native_waits);
+        assert(alias[0].staging.placement==(fits?STAGE_EXISTING_BLOCK:STAGE_DEDICATED) && !alias[1].staging.buffer);
+        assert_issued_then_cancel();
+    }
+
+    reset(stage_bytes+workspace_bytes-1,128);
+    wanted_count=1; stage_block=67108864;
+    alias[0].stage_bytes=stage_bytes;alias[0].workspace_bytes=workspace_bytes;
+    assert(vk_exec_prepare_alias_readback(&replay,cohort,1,exact_source_current,&original)==VK_EXEC_RESTORE_FAILED);
+    assert(!stage_reuse_attempts&&!stage_dedicated_attempts&&!creates&&!barriers);
+    assert(failure_count==1 && !strcmp(last_failure.stage,"cohort-reserve") &&
+           last_failure.peak.amount[RC_BUDGET_RAM]==stage_bytes+workspace_bytes);
+    assert_unissued();
+
+    reset(96,512);
+    stage_block=67108864;stage_compatible=8;stage_dedicated_driver_fail=16;
+    assert(prepare()==VK_EXEC_RESTORE_FAILED);
+    assert(stage_reuse_attempts==3&&stage_dedicated_attempts==1&&stage_rollback==1&&creates==4&&destroys==4);
+    assert(failure_count==1&&!strcmp(last_failure.stage,"staging-allocation")&&last_failure.member==1&&
+           last_failure.result==VK_ERROR_OUT_OF_DEVICE_MEMORY&&last_failure.native.stage==RC_VMA_REFUSAL_NATIVE);
+    assert_unissued(); // Partially allocated peers roll back before another complete attempt and before issue.
+#endif
 #endif
     puts("alias readback admission: joint refusal and reuse, proven staging and native progress, remap and cancellation passed");
 }
@@ -493,10 +629,14 @@ if joint:
     end = texture.find("static void image_alias_record_copies(", begin)
     if end < 0:
         end = texture.index("void vk_texture_alias_read_record(", begin)
+    if report:
+        end = texture.index("void vk_texture_report_alias_prepare_failure(", begin)
     selection = texture[begin:end]
     current = "".join(definition(replay, name) for name in (
         "static int alias_readback_position_current(", "static int alias_readback_source_current(",
         "static VkExecRestoreResult alias_readback_raw_progress("))
+    if report:
+        current += definition(replay, "static void alias_readback_report(")
     if "static VkResult image_alias_plan_storage(" in selection:
         usnap = (headers / "vk_usnap.c").read_text()
         metadata = ("\n#define rt_fatal(...) abort()\n"
@@ -507,8 +647,15 @@ if joint:
 else:
     selection = definition(texture, "VkResult vk_texture_alias_read_allocate(")
     current = ""
+if report:
+    vma = (runtime / "resource_core_vma.h").read_text()
+    native_refusal = vma[vma.index("typedef enum {\n    RC_VMA_REFUSAL_NONE"):vma.index("} RcVmaRefusal;") + len("} RcVmaRefusal;")]
+    executor_header = (runtime / "vk_exec.h").read_text()
+    alias_failure = executor_header[executor_header.index("typedef struct VkTextureAliasPrepareFailure {"):
+        executor_header.index("} VkTextureAliasPrepareFailure;") + len("} VkTextureAliasPrepareFailure;")]
+    PREFIX = PREFIX.replace("/* Extract native refusal */", native_refusal).replace("/* Extract alias failure */", alias_failure)
 source = (
-    f"#define JOINT {int(joint)}\n" + PREFIX
+    f"#define JOINT {int(joint)}\n#define REPORT {int(report)}\n#define ALTERNATE {int(alternate)}\n" + PREFIX
     + definition(texture, "static int restore_peak_add(")
     + definition(texture, "static void image_alias_stage_release(")
     + metadata + selection + current

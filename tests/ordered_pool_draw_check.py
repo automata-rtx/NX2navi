@@ -13,6 +13,7 @@ CC = Path(os.environ['CC'])
 
 PREFIX = r'''
 #include <assert.h>
+#include <stdarg.h>
 #include <stdint.h>
 static uint32_t pool_incompatible_comparison_kinds(uint32_t id,uint32_t kinds);
 #define VK_GRAPHICS_INACTIVE_POOL_ATTESTED UINT64_C(1)
@@ -54,6 +55,27 @@ typedef int VkResult;
 typedef struct { unsigned owner; } RcBudgetTicket;
 enum { RC_BUDGET_TEXTURE = 1 };
 typedef struct {uint64_t scene, ordinal;} RcRegistryPosition;
+typedef struct {
+    RcRegistryPosition read;
+    uint64_t program;
+    uint32_t opcode;
+    int stage, set, binding;
+    const char *route;
+} VkPoolFallbackTrace;
+static const VkPoolFallbackTrace *vk_pool_fallback_trace;
+static int trace_enabled;
+typedef struct { const char *route,*step; int end,result; RcRegistryPosition read; } PoolTraceEvent;
+static PoolTraceEvent pool_trace_events[8];
+static unsigned pool_trace_count;
+static int resource_effects_image_trace_enabled(void) { return trace_enabled; }
+static void pool_trace_event(const char *step,int finished,int result) {
+    if (!vk_pool_fallback_trace) return;
+    assert(pool_trace_count < sizeof pool_trace_events / sizeof pool_trace_events[0]);
+    pool_trace_events[pool_trace_count++] = (PoolTraceEvent){vk_pool_fallback_trace->route,step,finished,result,
+                                                            vk_pool_fallback_trace->read};
+}
+#define VK_POOL_FALLBACK_EVENT(step,finished,result,value,bytes,gate) pool_trace_event(step,finished,result)
+
 typedef struct {uint64_t fence, tex_pool; const void *samp_pool; VkImage fbl_img[1]; int nfbl;} VkExec;
 typedef struct {int type; VkImage image; unsigned samples;} VkTexImage;
 typedef struct {int target;} view_t;
@@ -71,7 +93,7 @@ typedef struct { unsigned retired; } VkTextureRegistrationScope;
 typedef struct VkTextureAliasRead VkTextureAliasRead;
 typedef struct {int unused;} ViewKey;
 typedef struct {int logical; uint64_t observed;} VkTextureRestore;
-typedef struct {int pool, type;} GfxShaderRes;
+typedef struct {int pool, type, set, binding;} GfxShaderRes;
 typedef struct {GfxShaderRes resources[2]; int count;} GfxShader;
 typedef struct {const GfxShader *vs, *fs, *ts;} VkPipeState;
 typedef struct {int pool;} VkPipeInfo;
@@ -110,7 +132,12 @@ static uint64_t publication,scope,readable,done,pool_ready_generation,refused_at
 static VkTextureRegistrationScope registration, newer_registration, *owned_scope = &registration;
 static unsigned scope_refs, finite_capture, finite_inputs, finite_commits, finite_fallbacks;
 static uint32_t sampler_generation;
-static int sampler_zero_registered, sampler_zero_comparison, sampler_pool_comparison, sampler_one_comparing;
+typedef struct { uint32_t generation, refs; int mode[VK_POOL_SAMP], all_compare; } VkSamplerPoolVersion;
+static VkSamplerPoolVersion test_samplers;
+static uint32_t vk_sampler_pool_version_generation(const VkSamplerPoolVersion *version) {
+    return version ? version->generation : 0;
+}
+static int sampler_zero_registered, sampler_zero_comparison, sampler_one_comparing;
 static uint64_t comparison_mask, ordinary_mask;
 static uint32_t vk_sampler_gen(void){return sampler_generation;}
 static int vk_sampler_slot_registered_locked(int id){assert(texture_lock&&!id);return sampler_zero_registered;}
@@ -122,7 +149,18 @@ static VkSampler vk_sampler_by_id_locked(int id){
     assert(texture_lock && (id == 0 || id == 1));
     return id ? 999 : 778;
 }
-static int vk_sampler_pool_comparison_locked(void){assert(texture_lock);return sampler_pool_comparison;}
+static int vk_sampler_pool_version_slot_mode(const VkSamplerPoolVersion *version, int slot) {
+ return version->mode[slot];
+}
+static int vk_sampler_pool_version_all_compare(const VkSamplerPoolVersion *version) {
+ return version->all_compare;
+}
+static void vk_sampler_pool_version_retain(VkSamplerPoolVersion *version) { if (version) ++version->refs; }
+static void vk_sampler_pool_version_release(VkSamplerPoolVersion *version) { if (version) { assert(version->refs>1); --version->refs; } }
+static VkSampler vk_sampler_pool_version_by_id_locked(VkSamplerPoolVersion *version, int slot, int comparison) {
+ assert(texture_lock && comparison==-1);
+ return version->mode[slot] < 0 ? VK_NULL_HANDLE : vk_sampler_by_id_locked(slot);
+}
 static unsigned word_captures, word_releases, exact_load[VK_POOL_TEX];
 static uint32_t finite_member, finite_member_kinds;
 static int finite_block, layout_block, read_closed;
@@ -137,6 +175,10 @@ static void vk_texture_pool_mapping_proof_locked(VkTexturePoolMappingProof *proo
 }
 static uint64_t mem_mapping_validate_read_ranges(const MemMappingReadRange *ranges,uint32_t count,uint64_t before);
 static int exact_drift_repeat, exact_close_read, exact_recycle_set;
+static int exact_authority_overlap;
+typedef struct { uint64_t backing, offset, size; } RcSourceRange;
+typedef struct { RcSourceRange *ranges; uint32_t capacity; uint64_t epoch; } RcRegistryReadCohort;
+typedef struct { int reason; uint64_t epoch; RcSourceRange changed,dependency; } RcRegistryReadCohortFailure;
 static uint64_t exact_mapping, exact_protection;
 static uint64_t pool_finite_native_bindings;
 static int registry;
@@ -165,7 +207,7 @@ static void pool_catch_up_to(int index, uint64_t from, uint64_t to);
 static struct {
  VkDescriptorSet set,sets[POOL_SETS];
  TextureImagePublication *publication[POOL_SETS];
- uint64_t cur_fence,set_fence[POOL_SETS],set_generation[POOL_SETS],set_synced[POOL_SETS],logn,
+ uint64_t dirty_pos,cur_fence,set_fence[POOL_SETS],set_generation[POOL_SETS],set_synced[POOL_SETS],logn,
   registration_pool,registration_scope,registration_publication,comparison_generation,catchup,written,rewrites;
  uint64_t last[POOL_DESCRIPTOR_ENTRIES];
  uint32_t log[POOL_LOG];
@@ -194,6 +236,16 @@ static RcRegistry *rc_registry_runtime(void){return &registry;}
 static int rc_registry_position_open(RcRegistry *r,RcRegistryPosition p){
  assert(r==&registry);return !read_closed&&p.scene==position.scene&&p.ordinal==position.ordinal;
 }
+static int rc_registry_read_cohort_begin(RcRegistry *r, RcRegistryPosition read, RcRegistryReadCohort *cohort) {
+ assert(r==&registry&&cohort->ranges&&cohort->capacity&&read.scene==position.scene&&read.ordinal==position.ordinal);
+ if (read_closed) return 0;
+ cohort->epoch=readable;
+ return 1;
+}
+static uint64_t rc_registry_read_cohort_end(RcRegistryReadCohort *cohort, RcRegistryReadCohortFailure *failure) {
+ assert(failure);
+ return !read_closed&&(!exact_authority_overlap||cohort->epoch==readable) ? readable : 0;
+}
 static uint64_t rc_registry_authority_epoch(RcRegistry *r){assert(r==&registry);return readable;}
 static uint64_t mem_mapping_serial(void){return exact_mapping;}
 static uint64_t mem_protection_serial(void){return exact_protection;}
@@ -201,11 +253,16 @@ static int in_fbl(const VkExec *ex,VkImage image){return ex->nfbl&&image==ex->fb
 static int vk_texture_pool_gpu_layout_current(TextureImagePublication *p,const VkImage *feedback,uint32_t count){
  assert(pool_mt&&p&&feedback);return !count&&!layout_block;
 }
+static TextureImagePublication *off_current_alias_set,*last_used_publication;
+static VkTextureAliasRead *fake_alias;
+static int old_alias_alive, old_writer, current_scope_moved;
 static VkTextureAliasRead *vk_texture_publication_alias_locked(const TextureImagePublication *p,uint32_t slot,VkImage image){
- assert(pool_mt&&texture_lock&&p&&slot<VK_POOL_KINDS*VK_POOL_TEX&&p->installed[slot]==image);return NULL;
+ assert(pool_mt&&texture_lock&&p&&slot<VK_POOL_KINDS*VK_POOL_TEX&&p->installed[slot]==image);
+ return off_current_alias_set == p && image ? fake_alias : NULL;
 }
 static int vk_texture_alias_published_current_locked(int slot,VkTextureAliasRead *read,RcRegistryPosition p) {
- (void)slot;(void)read;(void)p;abort();
+ assert(slot==1 && read==fake_alias && p.scene==position.scene && p.ordinal==position.ordinal);
+ return old_alias_alive;
 }
 static uint64_t vk_texture_registration_publication(void){return publication;}
 static RcRegistryPosition vk_exec_resource_position(void){return position;}
@@ -217,14 +274,31 @@ static int vk_device_is_lost(void){return 0;}
 static int vk_exec_recording_failed(void){return record_failed;}
 static uint64_t vk_sync_fence_done(void){return done;}
 static int pool_current(void){return !PL.finite_reconcile&&ordered_current&&PL.cur_fence==position.scene&&PL.registration_publication==publication;}
-static int pool_current_for(uint32_t kinds){return pool_current()&&(PL.kinds&kinds)==kinds;}
+static int pool_current_for_generation(uint32_t kinds,uint32_t generation){
+ return pool_current()&&(PL.kinds&kinds)==kinds&&PL.sgen==generation;
+}
 static int pool_order_current(void){return !PL.finite_reconcile&&ordered_current;}
-static int pool_order_current_for(uint32_t kinds){return pool_order_current()&&(PL.kinds&kinds)==kinds;}
+static int pool_order_current_for_generation(uint32_t kinds,uint32_t generation){
+ return pool_order_current()&&(PL.kinds&kinds)==kinds&&(!PL.split_samplers||PL.sgen==generation);
+}
+static int pool_order_current_for(uint32_t kinds){return pool_order_current_for_generation(kinds,vk_sampler_gen());}
 static void fixed_require(void){}
 static VkDescriptorSetLayout vk_pool_set_layout(void){return 1;}
 static int vk_exec_graphics_pass_current(VkExec *ex,VkExecGraphicsPass *pass){(void)ex;return pass&&pass_current;}
 static void rt_fatal(const char *reason,...){fputs(reason,stderr);abort();}
-static void rt_log(const char *format,...){(void)format;}
+static const char *last_pool_issue_gate;
+static void rt_log(const char *format,...){
+ const char *prefix="vk: retained pool proof ";
+ if (strncmp(format,prefix,strlen(prefix))) return;
+ va_list args;
+ va_start(args,format);
+ for (unsigned i=0;i<3;i++) (void)va_arg(args,unsigned long long);
+ (void)va_arg(args,unsigned int);
+ last_pool_issue_gate=va_arg(args,const char *);
+ va_end(args);
+}
+static RcRegistryPosition rc_registry_handed_cutoff(RcRegistry *r){(void)r;return (RcRegistryPosition){0};}
+static uint64_t vk_texture_registration_scope_token(void){return scope;}
 static void vk_exec_required_graphics_unavailable(VkExec *ex,unsigned opcode,const char *reason){
  (void)ex;(void)opcode;(void)reason;record_failed=1;
 }
@@ -332,8 +406,10 @@ static void pool_write_to(VkDescriptorSet set, uint32_t binding, uint32_t id, Vk
  native_writes[index]++;
 }
 static void pool_flush(void){assert(pool_mt);}
+static void pool_note_marks_owner(const VkExec *ex) {assert(ex&&pool_mt);}
 static void vk_texture_publication_use(TextureImagePublication *images){
  assert(pool_mt&&images&&native_part<2);native_effects++;native_part_uses[native_part]++;
+ last_used_publication=images;
 }
 static VkExecGpaSampleScope wait_scope;
 static VkExecGpaSampleScope *vk_exec_gpa_sample_enter(VkExec *ex,RcRegistryPosition attempted){
@@ -360,6 +436,7 @@ typedef struct {
  int pool_index_import_pressure_stage,pool_index_import_required_stage;
  PoolIndexInputs *pool_index_inputs; RcRegistryPosition pool_index_read,read_position;
  const void *sampler_pool; uint32_t sampler_generation;
+ VkSamplerPoolVersion *sampler_version;
  const GfxShader *pool_index_shaders[3];
  const void *payload;
  VkExecPreparationFailure failure;
@@ -397,10 +474,10 @@ static int graphics_pool_capture_indices(VkExec *ex,VkExecGraphicsDraw *draw,con
  assert(!draw->pool_index_inputs&&!receipt.alive);
  draw->pool_indices=(VkExecPoolIndices){.count=1,.domain=domain,.entries={{finite_member,finite_member_kinds}}};
  if(domain && domain_comparison_proved) {
-   draw->pool_indices.comparison_sampler_generation=sampler_generation;
+   draw->pool_indices.comparison_sampler_generation=draw->sampler_generation;
    draw->pool_indices.comparison_samplers.compare[0]=comparison_mask;
    draw->pool_indices.comparison_samplers.ordinary[0]=ordinary_mask;
-   draw->pool_indices.comparison_absent=!sampler_zero_registered;
+   draw->pool_indices.comparison_absent=draw->sampler_version->mode[0]<0;
  }
  memcpy(draw->pool_index_shaders,shaders,sizeof draw->pool_index_shaders);
  draw->pool_index_read=position;
@@ -408,6 +485,11 @@ static int graphics_pool_capture_indices(VkExec *ex,VkExecGraphicsDraw *draw,con
  finite_inputs=1;return 1;
 }
 static int vk_exec_pool_index_inputs_current(VkExec *ex,VkExecGraphicsDraw *draw){assert(ex&&draw);return finite_inputs;}
+static VkExecGraphicsResult graphics_pool_capture_required_import(VkExec *ex,VkExecGraphicsDraw *draw,
+    const GfxShader *const shaders[3],int domain,int *captured) {
+    *captured=graphics_pool_capture_indices(ex,draw,shaders,domain);
+    return VK_EXEC_GRAPHICS_READY;
+}
 static int pool_index_inputs_current(const VkExec *ex,RcRegistryPosition read,const PoolIndexInputs *inputs){
  (void)ex;(void)read;(void)inputs;assert(0);return 0;
 }
@@ -430,6 +512,7 @@ static VkExecGraphicsResult graphics_required_device_inputs(VkExec *ex,VkExecGra
 '''
 
 NATIVE = r'''
+static const PoolGrantCell *pool_grant_cell(const VkExecPoolGrant *,uint32_t);
 // Projection and physical lookups are mocked as for image restoration; the actual grant walks the
 // resolved membership, seals the generation, preserves its registration horizon and issues the bind.
 enum { POOL_EXACT_READY, POOL_EXACT_SET, POOL_EXACT_REFUSED, POOL_EXACT_READ, POOL_EXACT_CHANGED, POOL_EXACT_MAP };
@@ -437,6 +520,7 @@ static unsigned pool_selected_member_status(const VkExec *ex,uint32_t id,uint32_
  assert(ex&&pool_mt&&texture_lock&&id<VK_POOL_TEX&&kinds&&failed_kind&&(!host_proof||!prepare));
  *failed_kind=UINT32_MAX;
  ++exact_checks;
+ if (current_scope_moved) return POOL_EXACT_SET;
  if (exact_drift_at && (exact_checks==exact_drift_at || exact_drift_repeat)) {
     if (exact_drift_mask&1) ++readable;
     if (exact_drift_mask&2) ++exact_mapping;
@@ -464,10 +548,11 @@ static uint64_t mem_mapping_validate_read_ranges(const MemMappingReadRange *rang
     for(uint32_t i=0;i<count;i++) if (member_revision[ranges[i].slot]!=ranges[i].mapping) return 0;
     return exact_mapping;
 }
-typedef void (*VkAliasPoolMember)(int logical,const VkTextureSample *,void *);
-static void graphics_pool_plan_dynamic_alias(int id,const VkTextureSample *s,void *p){(void)id;(void)s;(void)p;abort();}
+typedef int (*VkAliasPoolMember)(int logical,const VkTextureSample *,void *);
+static int graphics_pool_plan_dynamic_alias(int id,const VkTextureSample *s,void *p){(void)id;(void)s;(void)p;abort();}
 static void pool_alias_refuse(PoolAliases *,uint32_t,uint32_t,const char *,const VkTextureAliasFailure *);
-static int fail_pool_alias;
+static int fail_pool_alias, fail_whole_sync;
+static struct {uint64_t generation;} pool_frontier_state;
 static void vk_texture_alias_pool_members_locked(uint64_t pool,VkAliasPoolMember visit,void *context){
  assert(pool&&visit&&context&&pool_mt&&texture_lock);
  if (fail_pool_alias) {
@@ -520,14 +605,20 @@ static int vk_texture_sample_unbacked_current_locked(VkTextureReadKey key) {
      key.registration==member_registration(key.native_slot) && selected_status[key.native_slot]==VK_TEXTURE_SAMPLE_UNBACKED;
 }
 static void pool_sync(VkExec *ex){
- assert(pool_mt&&graphics_pool_restore);int n=graphics_pool_restore->target_set;
+  assert(pool_mt&&graphics_pool_restore);int n=graphics_pool_restore->target_set;
+  if (fail_whole_sync && !graphics_pool_restore->indices) {
+    VkTextureAliasFailure fail={.phase=VK_TEXTURE_ALIAS_COVERAGE,.status=RC_REGISTRY_BLOCKED};
+    pool_alias_refuse(graphics_pool_restore->aliases,2,2,"capture",&fail);
+    return; // Exact pool_sync cleanup and draining are covered by pool_sealed_generation_check.
+  }
  PL.finite_reconcile=graphics_pool_restore->indices!=NULL;
  assert(n>=0&&n<PL.nsets&&!PL.set_prepare_refs[n]);
  assert(!PL.set_fence[n]||PL.set_fence[n]==ex->fence||PL.set_fence[n]<=done);
  if (PL.cur != n) PL.sealed=PL.registration_bound=0;
  PL.cur=n;PL.set=PL.sets[n];PL.cur_fence=PL.set_fence[n]=ex->fence;PL.set_generation[n]++;
  PL.registration_pool=ex->tex_pool;PL.registration_scope=scope;PL.registration_publication=publication;
- PL.sgen=sampler_generation;
+ PL.sgen=graphics_pool_restore->sampler_version ?
+  vk_sampler_pool_version_generation(graphics_pool_restore->sampler_version) : sampler_generation;
  if(optional_comparison_refused){
   PL.kinds=pool_refresh_kinds(graphics_pool_restore);
   missing_reason[3]=PL.kinds&(1u<<10)?POOL_SOURCE_REFUSED:0;
@@ -661,10 +752,11 @@ static const op_hdr *exercise_group_front(Group *g,VkExec *ex,const op_hdr *o,
 '''
 
 MAIN = r'''
-static const GfxShader vs={{{1,3},{2,0}},2}, fs={{{1,0x103},{0,0}},1};
+static const GfxShader vs={{{.pool=1,.type=3,.binding=7},{.pool=2}},2}, fs={{{.pool=1,.type=0x103},{0}},1};
 static const VkPipeInfo pooled={1}, unpooled={0};
 static const RcRegistryPosition none={0};
 static void reset(VkExec *ex,VkExecGraphicsDraw *draw){
+ off_current_alias_set=last_used_publication=NULL;current_scope_moved=old_alias_alive=old_writer=0;
  memset(&PL,0,sizeof PL);memset(installed,0,sizeof installed);memset(resident,0,sizeof resident);
  memset(available,0,sizeof available);memset(missing_reason,0,sizeof missing_reason);
  memset(selected_status,0,sizeof selected_status);memset(scoped_absent,0,sizeof scoped_absent);
@@ -678,18 +770,20 @@ static void reset(VkExec *ex,VkExecGraphicsDraw *draw){
  assert(!scope_refs);
  owned_scope=&registration;registration.retired=newer_registration.retired=0;
  finite_capture=finite_inputs=finite_commits=finite_fallbacks=0;
- sampler_generation=1;sampler_zero_registered=sampler_zero_comparison=sampler_pool_comparison=sampler_one_comparing=0;
+ sampler_generation=1;sampler_zero_registered=sampler_zero_comparison=sampler_one_comparing=0;
  comparison_mask=1;ordinary_mask=0;
- finite_member=1;finite_member_kinds=1u<<2;finite_block=layout_block=read_closed=fail_pool_alias=0;
+ finite_member=1;finite_member_kinds=1u<<2;finite_block=layout_block=read_closed=fail_pool_alias=fail_whole_sync=0;
  assert(!host_proof);
  map_validations=0;
  exact_checks=exact_drift_at=exact_drift_mask=exact_remap_member=0;
+ exact_authority_overlap=0;
  exact_drift_repeat=exact_close_read=exact_recycle_set=0;
  exact_mapping=exact_protection=1;
  domain_capture=domain_attempts=domain_refused=domain_comparison_proved=0;
  import_pressure=imported_required=refuse_import=0;
  *ex=(VkExec){.fence=7,.tex_pool=91};*draw=(VkExecGraphicsDraw){.state={.vs=&vs,.fs=&fs},.use={.info=&pooled},.opcode=25,
-  .sampler_generation=sampler_generation};
+  .sampler_generation=sampler_generation,.sampler_version=&test_samplers,.read_position={7,8}};
+ test_samplers=(VkSamplerPoolVersion){.generation=sampler_generation,.refs=1,.mode={-1,0}};
  pool_binding=(VkExecPoolBindScope){0};position=(RcRegistryPosition){7,8};publication=17;scope=18;readable=19;done=0;
  pass_current=1;stop_request=ordered_current=mapping_changed=restore_stop=scope_useful=record_failed=0;
  captures=cancels=native_restores=native_effects=prefix_cuts=prior_waits=refused_reports=history_reports=0;refused_at=0;
@@ -784,6 +878,7 @@ int main(void){
  assert(draw.failure.owner==VK_EXEC_PREPARATION_POOL_IMAGE&&draw.failure.reason==VK_EXEC_PREPARATION_DESCRIPTOR_SET&&
         draw.failure.detail==RC_REGISTRY_STALE&&draw.failure.slot==owned_whole->index&&
         !strcmp(draw.failure.stage,"pool-retained-publication"));
+ assert(last_pool_issue_gate&&!strcmp(last_pool_issue_gate,"whole-table-order"));
  ordered_current=1;
  position.ordinal+=2;
  draw.failure=(VkExecPreparationFailure){0};
@@ -944,7 +1039,7 @@ int main(void){
  vk_exec_pool_bind_enter(old_scope);
  vk_exec_graphics_draw_release_gpa_inputs(&draw);
  assert(PL.set_fence[prior_set]==ex.fence&&installed[prior_set].installed[2*VK_POOL_TEX+1]==101);
- member_revision[1]++;publication++;position.ordinal+=2;
+ member_revision[1]++;publication++;position.ordinal+=2;draw.read_position=position;
  assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL,0)==VK_EXEC_GRAPHICS_READY);
  assert(draw.pool_grant->index!=prior_set&&PL.ps[1].selected.registration==member_registration(1));
  assert(exact_load[1]==2&&selected_notes[1]==2&&PL.image[2*VK_POOL_TEX+1]==117);
@@ -1008,20 +1103,23 @@ int main(void){
 
  // A genuinely absent comparison slot cannot reach the generic color/noncomparison stand-ins.
  reset(&ex,&draw);
- const GfxShader comparison={{{1,0x403}},1};
+ const GfxShader comparison={{{.pool=1,.type=0x403}},1};
  draw.state.vs=&comparison;draw.state.fs=NULL;finite_capture=1;
  finite_member=0;finite_member_kinds=1u<<10;scoped_absent[0]=1;
  VkExecPoolIndices comparison_pair={.count=1,.comparison_sampler_generation=1,.domain=1,.entries={{0,1u<<10}}};
  vk_texture_lock();
- assert(pool_comparison_absent_pair_locked(&comparison_pair));
+ assert(pool_comparison_absent_pair_locked(&comparison_pair,NULL));
  sampler_zero_registered=1;
- assert(!pool_comparison_absent_pair_locked(&comparison_pair));
+ assert(!pool_comparison_absent_pair_locked(&comparison_pair,NULL));
+ assert(pool_comparison_absent_pair_locked(&comparison_pair,&test_samplers));
  sampler_zero_registered=0;sampler_generation=2;
- assert(!pool_comparison_absent_pair_locked(&comparison_pair));
+ assert(!pool_comparison_absent_pair_locked(&comparison_pair,NULL));
+ assert(pool_comparison_absent_pair_locked(&comparison_pair,&test_samplers));
  sampler_generation=1;scoped_absent[0]=0;
- assert(!pool_comparison_absent_pair_locked(&comparison_pair));
+ assert(!pool_comparison_absent_pair_locked(&comparison_pair,NULL));
+ assert(!pool_comparison_absent_pair_locked(&comparison_pair,&test_samplers));
  scoped_absent[0]=1;comparison_pair.entries[0].slot=1;
- assert(!pool_comparison_absent_pair_locked(&comparison_pair));
+ assert(!pool_comparison_absent_pair_locked(&comparison_pair,NULL));
  vk_texture_unlock();
  assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL,0)==VK_EXEC_GRAPHICS_UNAVAILABLE);
  assert(draw.failure.owner==VK_EXEC_PREPARATION_POOL_IMAGE&&draw.failure.reason==VK_EXEC_PREPARATION_ATTACHMENT&&
@@ -1038,7 +1136,7 @@ int main(void){
  assert(draw.pool_grant->finite&&PL.tok[1]&&PL.ps[1].selected.unbacked&&!PL.image[2*VK_POOL_TEX+1]);
  vk_exec_graphics_draw_release_gpa_inputs(&draw);
  selected_status[1]=VK_TEXTURE_SAMPLE_READY;
- position.ordinal+=2;
+ position.ordinal+=2;draw.read_position=position;
  assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL,1)==VK_EXEC_GRAPHICS_READY);
  assert(draw.pool_grant->finite&&!PL.ps[1].selected.unbacked&&PL.image[2*VK_POOL_TEX+1]==resident[1].image);
  vk_exec_graphics_draw_release_gpa_inputs(&draw);
@@ -1102,7 +1200,17 @@ int main(void){
  assert(!imported_required&&draw.pool_grant&&!draw.pool_grant->finite&&!receipt.alive);
  vk_exec_graphics_draw_release_gpa_inputs(&draw);
  reset(&ex,&draw);draw.state.fs=NULL;import_pressure=1;fail_pool_alias=1;
+ assert(!pool_trace_count && !vk_pool_fallback_trace);
+ trace_enabled=1;
  assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL,0)==VK_EXEC_GRAPHICS_READY);
+ trace_enabled=0;
+ assert(!vk_pool_fallback_trace && pool_trace_count==5);
+ assert(!strcmp(pool_trace_events[0].route,"whole") && !strcmp(pool_trace_events[0].step,"prepare") && !pool_trace_events[0].end);
+ assert(pool_trace_events[1].end && pool_trace_events[1].result==VK_EXEC_GRAPHICS_UNAVAILABLE);
+ assert(!strcmp(pool_trace_events[2].route,"required") && !strcmp(pool_trace_events[2].step,"whole-refused"));
+ assert(!strcmp(pool_trace_events[3].step,"finite-publication") && !pool_trace_events[3].end);
+ assert(pool_trace_events[4].end && pool_trace_events[4].result==VK_EXEC_GRAPHICS_READY);
+ for (unsigned i=0;i<pool_trace_count;i++) assert(!rc_registry_position_compare(pool_trace_events[i].read,draw.read_position));
  assert(imported_required==1&&draw.pool_grant->finite&&draw.pool_index_inputs&&receipt.alive);
  assert(!draw.pool_index_import_required);
  vk_exec_graphics_draw_release_gpa_inputs(&draw);
@@ -1110,11 +1218,18 @@ int main(void){
  reset(&ex,&draw);draw.state.fs=NULL;import_pressure=1;fail_pool_alias=1;refuse_import=1;
  assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL,0)==VK_EXEC_GRAPHICS_UNAVAILABLE);
  assert(imported_required==1&&!draw.pool_grant&&!receipt.alive&&!draw.pool_index_import_required);
+  // A known whole refusal discovered during physical refresh has the same bounded, original-read fallback.
+  reset(&ex,&draw);draw.state.fs=NULL;import_pressure=1;fail_whole_sync=1;
+  assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL,0)==VK_EXEC_GRAPHICS_READY);
+  assert(imported_required==1&&draw.pool_grant->finite&&receipt.alive);
+  assert(!rc_registry_position_compare(draw.pool_grant->read,draw.read_position));
+  vk_exec_graphics_draw_release_gpa_inputs(&draw);
+  assert(!receipt.alive&&!scope_refs);
 
 
  // A complete ordinary descriptor set does not certify its noncomparison default for a known Dref.
  reset(&ex,&draw);
- const GfxShader comparison_domain={{{1,0x403},{2,0}},2};
+ const GfxShader comparison_domain={{{.pool=1,.type=0x403},{.pool=2}},2};
  draw.state.vs=&comparison_domain;draw.state.fs=NULL;
  PL.kinds |= 1u<<10;
  domain_capture=domain_comparison_proved=1;finite_member=0;finite_member_kinds=1u<<10;scoped_absent[0]=1;
@@ -1131,6 +1246,8 @@ int main(void){
  assert(draw.failure.reason==VK_EXEC_PREPARATION_PRESSURE&&!strcmp(draw.failure.stage,"pool-ring-no-progress"));
  draw.failure=(VkExecPreparationFailure){0};
  PL.nsets=2;
+ sampler_zero_registered=sampler_zero_comparison=1;
+ ++sampler_generation; // a later real slot registration cannot change original absence during preparation
  assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL,0)==VK_EXEC_GRAPHICS_READY);
  assert(draw.pool_grant&&draw.pool_grant->finite&&draw.pool_grant->indices.comparison_absent&&
         draw.pool_grant->set!=ordinary_route_set&&!native_effects&&PL.samp[0]==777);
@@ -1144,6 +1261,7 @@ int main(void){
  draw.state.vs=&comparison_domain;draw.state.fs=NULL;
  domain_capture=domain_comparison_proved=1;comparison_mask=3;
  sampler_zero_registered=sampler_zero_comparison=sampler_one_comparing=1;
+ test_samplers.mode[0]=test_samplers.mode[1]=1;
  finite_member=1;finite_member_kinds=1u<<10;actual_kinds[1]=0x403;PL.kinds|=1u<<10;
  PL.samp[0]=778;PL.samp[1]=999;
  assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL,0)==VK_EXEC_GRAPHICS_READY);
@@ -1155,16 +1273,20 @@ int main(void){
  PL.samp[1]=777; // Same generation and texture publication, wrong effective sampler descriptor.
  assert(graphics_pool_bind(&ex,&pooled,&set)&&!set&&record_failed);
  PL.samp[1]=999;record_failed=0;sampler_one_comparing=0;
- assert(!vk_exec_pool_grant_current(&ex,draw.pool_grant));
+ ++sampler_generation;
+ assert(vk_exec_pool_grant_current(&ex,draw.pool_grant)); // original cell is still comparing
+ assert(graphics_pool_bind(&ex,&pooled,&set)&&set==PL.set);
+ assert(test_samplers.refs==2);
  vk_exec_pool_bind_enter((VkExecPoolBindScope){0});
  vk_exec_graphics_draw_release_gpa_inputs(&draw);
 
  // Separate, fully proved ordinary and comparison indices can share the faithful normal publication.
  reset(&ex,&draw);
- const GfxShader ordinary_domain={{{1,3},{2,0}},2};
+ const GfxShader ordinary_domain={{{.pool=1,.type=3},{.pool=2}},2};
  draw.state.vs=&comparison_domain;draw.state.fs=&ordinary_domain;
  domain_capture=domain_comparison_proved=1;comparison_mask=1;ordinary_mask=2;
  sampler_zero_registered=sampler_zero_comparison=1;sampler_one_comparing=0;
+ test_samplers.mode[0]=1;
  finite_member=1;finite_member_kinds=1u<<10;actual_kinds[1]=0x403;PL.kinds|=1u<<10;
  PL.samp[0]=778;PL.samp[1]=999;
  assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL,0)==VK_EXEC_GRAPHICS_READY);
@@ -1178,20 +1300,35 @@ int main(void){
  vk_exec_pool_bind_enter((VkExecPoolBindScope){0});
  vk_exec_graphics_draw_release_gpa_inputs(&draw);
 
+ // Whole-only compatibility phases use the same original sampler proof as selected draws.
+ reset(&ex,&draw);
+ domain_capture=1;
+ const GfxShader *mixed_whole[3]={&comparison_domain,&ordinary_domain,NULL};
+ assert(graphics_pool_prepare_whole(&ex,(1u<<10)|(1u<<2),&draw,1,none,NULL,NULL,mixed_whole)==VK_EXEC_GRAPHICS_UNAVAILABLE);
+ assert(!draw.pool_grant&&!scope_refs&&draw.failure.detail==RC_REGISTRY_UNSUPPORTED);
+ const GfxShader *ordinary_whole[3]={NULL,&ordinary_domain,NULL};
+ ++sampler_generation;
+ assert(graphics_pool_prepare_whole(&ex,1u<<2,&draw,1,none,NULL,NULL,ordinary_whole)==VK_EXEC_GRAPHICS_READY);
+ assert(draw.pool_grant->sampler_generation==1&&vk_exec_pool_grant_current(&ex,draw.pool_grant));
+ assert(test_samplers.refs==2);
+ vk_exec_pool_grant_release(&draw.pool_grant);
+ assert(test_samplers.refs==1&&!scope_refs);
+
  // When every shared sampler is known comparing, reuse the legal whole publication without a table copy.
  reset(&ex,&draw);
- draw.state.vs=&comparison_domain;draw.state.fs=NULL;domain_capture=sampler_pool_comparison=1;
+ draw.state.vs=&comparison_domain;draw.state.fs=NULL;domain_capture=1;test_samplers.all_compare=1;
  PL.kinds |= 1u<<10;
  assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL,0)==VK_EXEC_GRAPHICS_READY);
  assert(draw.pool_grant&&!draw.pool_grant->finite&&!domain_attempts&&!word_captures);
  assert(graphics_pool_prepare(&ex,&draw,1,0,none,NULL,0)==VK_EXEC_GRAPHICS_READY);
  PL.sgen=0;
  assert(graphics_pool_prepare(&ex,&draw,1,0,none,NULL,0)==VK_EXEC_GRAPHICS_INVALIDATED);
- assert(!strcmp(draw.failure.stage,"pool-retained-comparison-sampler"));
+ assert(!strcmp(draw.failure.stage,"pool-retained-publication"));
+ assert(last_pool_issue_gate&&!strcmp(last_pool_issue_gate,"sampler-generation"));
  draw.failure=(VkExecPreparationFailure){0};PL.sgen=sampler_generation;
  sampler_generation++;
- assert(graphics_pool_prepare(&ex,&draw,1,0,none,NULL,0)==VK_EXEC_GRAPHICS_INVALIDATED);
- assert(!strcmp(draw.failure.stage,"pool-retained-comparison-sampler"));
+ assert(graphics_pool_prepare(&ex,&draw,1,0,none,NULL,0)==VK_EXEC_GRAPHICS_READY);
+ assert(!draw.failure.owner);
  vk_exec_graphics_draw_release_gpa_inputs(&draw);
 
  // A genuinely broad alias capture refusal arrives at the selected draw with its actual scope and
@@ -1324,8 +1461,22 @@ int main(void){
  assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL,0)==VK_EXEC_GRAPHICS_READY);
  assert(draw.pool_grant&&!draw.pool_grant->finite&&draw.pool_grant->sampler_generation==sampler_generation);
  assert(vk_exec_pool_grant_current(&ex,draw.pool_grant));
+ // A real later registration does not invalidate an original draw's immutable physical set.
  ++sampler_generation;
+ assert(vk_exec_pool_grant_current(&ex,draw.pool_grant));
+ assert(graphics_pool_comparison_samplers_current(&ex,&draw,draw.pool_grant,GRAPHICS_POOL_COMPARISON_MIXED));
+ old_scope=vk_exec_pool_bind_enter((VkExecPoolBindScope){&pooled,draw.pool_grant,25});
+ assert(graphics_pool_bind(&ex,&pooled,&set)&&set==draw.pool_grant->set);
+ position.ordinal+=2;
  assert(!vk_exec_pool_grant_current(&ex,draw.pool_grant));
+ assert(graphics_pool_bind(&ex,&pooled,&set)&&!set&&record_failed);
+ record_failed=0;
+ position.ordinal-=2;
+ ex.samp_pool=&sampler_generation;
+ assert(!vk_exec_pool_grant_current(&ex,draw.pool_grant));
+ assert(!graphics_pool_comparison_samplers_current(&ex,&draw,draw.pool_grant,GRAPHICS_POOL_COMPARISON_MIXED));
+ ex.samp_pool=draw.sampler_pool;
+ vk_exec_pool_bind_enter(old_scope);
  --sampler_generation;
  const uint32_t held=draw.pool_grant->index, candidate=1-held;
  PL.samp[0]=811;PL.comparison[0]=812;PL.comparison[1]=813;
@@ -1339,6 +1490,78 @@ int main(void){
  assert(cells[candidate][companion0]==812&&cells[candidate][companion0+1]==813&&cells[candidate][POOL_IMAGE_ENTRIES]==811);
  vk_texture_unlock();plat_mutex_unlock(&pool_mt);
  vk_exec_pool_grant_release(&draw.pool_grant);
+ assert(!scope_refs);
+
+ // A sealed newer set cannot be rewritten for an older draw that retries its original cut.
+ reset(&ex,&draw);
+ PL.split_samplers=1;
+ draw.state.vs=&comparison_domain;draw.state.fs=&ordinary_domain;
+ Z.img[DV_DREF_2D].view=404;
+ PL.kinds|=1u<<10;
+ ++sampler_generation;
+ VkExecPoolGrant *newer=NULL;
+ assert(pool_prepare_indices(&ex,1u<<2,&newer,1,1,none,NULL,NULL,NULL,NULL)==VK_EXEC_GRAPHICS_READY);
+ assert(newer->sampler_generation==2&&!newer->sampler_version);
+ const uint32_t new_set=newer->index;
+ const uint64_t new_generation=newer->generation;
+ assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL,0)==VK_EXEC_GRAPHICS_READY);
+ assert(draw.pool_grant->sampler_generation==1&&draw.pool_grant->sampler_version==draw.sampler_version);
+ assert(draw.pool_grant->index!=new_set&&PL.set_generation[new_set]==new_generation);
+ vk_exec_pool_grant_release(&draw.pool_grant);
+ vk_exec_pool_grant_release(&newer);
+ assert(!scope_refs);
+
+ // A real second publication must leave a prepared exact set's cells and use intact.
+ reset(&ex,&draw);
+ draw.state.fs=NULL;finite_capture=1;available[1]=0;
+ assert(graphics_pool_prepare(&ex,&draw,1,1,none,NULL,1)==VK_EXEC_GRAPHICS_READY);
+ VkExecPoolGrant *older=draw.pool_grant;
+ const uint32_t older_index=older->index;
+ const uint64_t older_generation=older->generation;
+ const uint32_t at=2*VK_POOL_TEX+1;
+ assert(older->finite&&older->cell_count==1&&older->cells[0].image==101);
+ assert(PL.set_prepare_refs[older_index]==1);
+ // The selector is now historical relative to live, but the original scope and set did not move.
+ current_scope_moved=1;++readable;
+ assert(graphics_pool_prepare(&ex,&draw,1,0,none,NULL,0)==VK_EXEC_GRAPHICS_READY);
+ current_scope_moved=0;
+ ++sampler_generation;
+ VkExecPoolGrant *successor=NULL;
+ assert(pool_prepare_indices(&ex,1u<<2,&successor,1,0,none,NULL,NULL,NULL,NULL)==VK_EXEC_GRAPHICS_READY);
+ assert(successor->index!=older_index&&PL.set_generation[older_index]==older_generation);
+ assert(installed[older_index].installed[at]==101);
+ PL.image[at]=199;installed[successor->index].installed[at]=199;
+ ex.fbl_img[0]=199;ex.nfbl=1;
+ assert(graphics_pool_prepare(&ex,&draw,1,0,none,NULL,0)==VK_EXEC_GRAPHICS_READY);
+ const unsigned prior_checks=exact_checks;
+ ++readable; // unrelated authority changed, but the exact retained image source survives the check
+ assert(vk_exec_pool_grant_current(&ex,older)&&exact_checks==prior_checks+1);
+ old_writer=1;
+ assert(!vk_exec_pool_grant_current(&ex,older)); // exact earlier overlapping writer
+ old_writer=0;
+ off_current_alias_set=PL.publication[older_index];fake_alias=(VkTextureAliasRead *)(uintptr_t)1;old_alias_alive=1;
+ assert(vk_exec_pool_grant_current(&ex,older));
+ old_alias_alive=0;
+ assert(!vk_exec_pool_grant_current(&ex,older)); // same old set and view, lost projected source
+ old_alias_alive=1;
+ vk_exec_pool_registration_prefix_complete(ex.fence);
+ assert(PL.set_prefix_complete[older_index]);
+ old_scope=vk_exec_pool_bind_enter((VkExecPoolBindScope){&pooled,older,25});
+ assert(graphics_pool_bind(&ex,&pooled,&set)&&set==older->set&&last_used_publication==older->image_publication);
+ assert(!PL.set_prefix_complete[older_index]&&!PL.registration_bound);
+ vk_exec_pool_bind_enter(old_scope);
+ VkExecPoolGrant stale=*older;
+ vk_exec_graphics_draw_release_gpa_inputs(&draw);
+ assert(PL.set_fence[older_index]==ex.fence); // later bind must be handed before recycling
+ vk_exec_pool_registration_prefix_complete(ex.fence);
+ assert(!PL.set_fence[older_index]);
+ off_current_alias_set=NULL;ex.nfbl=0;++sampler_generation;
+ VkExecPoolGrant *reused=NULL;
+ assert(pool_prepare_indices(&ex,1u<<2,&reused,1,0,none,NULL,NULL,NULL,NULL)==VK_EXEC_GRAPHICS_READY);
+ assert(reused->index==older_index&&reused->generation!=stale.generation);
+ assert(!vk_exec_pool_grant_current(&ex,&stale));
+ vk_exec_pool_grant_release(&successor);
+ vk_exec_pool_grant_release(&reused);
  assert(!scope_refs);
 
  // A globally compiled Dref type has no authority over an ordinary original consumer.
@@ -1370,7 +1593,7 @@ int main(void){
  PL.split_samplers=1;
  optional_comparison_refused=1;
  VkExecPoolIndices inactive={.domain=1,.inactive=1};
- assert(pool_prepare_indices(&ex,1u<<10,&cohort,1,1,none,NULL,NULL,&inactive,&optional)==VK_EXEC_GRAPHICS_READY);
+ assert(pool_prepare_indices_version(&ex,1u<<10,&cohort,1,1,none,NULL,NULL,&inactive,&optional,&draw)==VK_EXEC_GRAPHICS_READY);
  assert(cohort&&cohort->finite&&cohort->indices.inactive&&!cohort->indices.count&&vk_exec_pool_grant_current(&ex,cohort));
  draw.pool_grant=cohort;
  draw.pool_indices=inactive;
@@ -1389,7 +1612,7 @@ int main(void){
  assert(graphics_pool_bind(&ex,&pooled,&set)&&set==cohort->set);
  vk_exec_pool_bind_enter(old_scope);
  ++sampler_generation;
- assert(!vk_exec_pool_grant_current(&ex,cohort));
+ assert(vk_exec_pool_grant_current(&ex,cohort));
  --sampler_generation;
  vk_exec_pool_grant_release(&cohort);
  assert(!scope_refs);
@@ -1442,6 +1665,22 @@ int main(void){
     &selected_pair,&finite_failure)==VK_EXEC_GRAPHICS_UNAVAILABLE);
  assert(!finite_grant&&!scope_refs&&exact_checks==2&&!strcmp(finite_failure.stage,"finite-pool-physical-set"));
 
+ // Exact selected cells can pass even when unrelated registry changes continue through issue.
+ reset(&ex,&draw);
+ available[1]=available[2]=0;actual_kinds[2]=0x103;
+ exact_drift_at=1;exact_drift_mask=1;exact_drift_repeat=1;
+ assert(pool_prepare_indices(&ex,(1u<<2)|(1u<<3),&finite_grant,1,0,none,NULL,NULL,
+    &selected_pair,&finite_failure)==VK_EXEC_GRAPHICS_READY);
+ assert(finite_grant&&map_validations==1&&exact_checks==4&&!host_proof);
+ ++readable;
+ old_scope=vk_exec_pool_bind_enter((VkExecPoolBindScope){&pooled,finite_grant,25});
+ assert(graphics_pool_bind(&ex,&pooled,&set)&&set==finite_grant->set);
+ vk_exec_pool_bind_enter(old_scope);
+ exact_authority_overlap=1;
+ assert(!vk_exec_pool_grant_current(&ex,finite_grant));
+ vk_exec_pool_grant_release(&finite_grant);
+ assert(!scope_refs);
+
  // Continuous unrelated mapping changes are tolerated after exact selected topology is proved.
  reset(&ex,&draw);
  available[1]=available[2]=0;actual_kinds[2]=0x103;
@@ -1470,8 +1709,9 @@ int main(void){
 names = (
     'pool_kind_type', 'pool_absent_view', 'pool_can_stay', 'pool_next_set', 'pool_release_completed_set',
     'vk_exec_pool_registration_prefix_complete', 'pool_sample_availability', 'pool_need_restore',
-    'graphics_pool_identity_locked', 'pool_comparison_sampler_cells_locked', 'graphics_pool_grant_read_current',
-    'vk_exec_pool_grant_current', 'graphics_pool_release_locked',
+    'pool_sampler_generation', 'pool_sampler_mode_locked', 'pool_grant_cell', 'pool_grant_image', 'graphics_pool_identity_refusal_locked', 'graphics_pool_identity_locked',
+    'pool_comparison_sampler_cells_locked', 'pool_grant_refused', 'graphics_pool_grant_read_current_checked',
+    'graphics_pool_grant_read_current', 'graphics_pool_grant_current_locked', 'vk_exec_pool_grant_current', 'graphics_pool_release_locked',
     'vk_exec_pool_grant_release', 'vk_exec_pool_bind_enter', 'graphics_pool_layout_matches', 'graphics_pool_bind', 'vk_exec_pool_shader_kinds',
     'pool_install_selected_member', 'pool_prepare_selected_member', 'pool_sync_selected_entries',
     'graphics_pool_snapshot', 'graphics_pool_restore_current', 'graphics_pool_restore_member', 'graphics_pool_missing',
@@ -1480,10 +1720,11 @@ names = (
     'image_alias_preparation_reason','pool_alias_refuse','pool_alias_progress_refused', 'pool_preparation_failure',
     'pool_entry_to', 'pool_restore_comparison_sampler0', 'pool_catch_up_to',
     'pool_comparison_absent_pair_locked', 'pool_comparison_absent', 'pool_comparison_indices_current',
-    'pool_comparison_target_locked', 'pool_hold_comparison_locked', 'pool_wait_for_set', 'pool_prepare_indices',
+    'pool_comparison_target_locked', 'pool_hold_comparison_locked', 'pool_wait_for_set', 'pool_report_whole_image_refusal', 'pool_prepare_indices_version', 'pool_prepare_indices',
     'vk_exec_pool_prepare_info', 'graphics_shader_uses_sampler_pool', 'graphics_pool_comparison_usage',
-    'graphics_pool_comparison_samplers_current', 'graphics_pool_retained_indices_current', 'graphics_pool_issue_retained',
-    'graphics_pool_has_domain', 'graphics_pool_prepare_selected', 'graphics_pool_prepare',
+    'graphics_pool_comparison_samplers_current', 'graphics_pool_retained_indices_current',
+    'graphics_pool_issue_grant_current', 'graphics_pool_issue_retained',
+    'graphics_pool_has_domain', 'graphics_pool_prepare_whole', 'graphics_pool_prepare_selected', 'graphics_pool_prepare',
 )
 
 def definition(name):
@@ -1499,7 +1740,21 @@ for helper in ('pool_alias_member', 'pool_aliases_append'):
 text = PREFIX + draw_pool + STRUCTS
 text += '\n'.join(definition(name) for name in names[:7])
 text += definition('pool_refresh_kinds') + '\n'
-text += NATIVE
+text += NATIVE + r"""
+static unsigned pool_selected_member_status_exact(const VkExec *ex,uint32_t id,uint32_t kinds,
+    int prepare,uint32_t *failed_kind,const VkExecPoolGrant *grant) {
+    assert(ex&&pool_mt&&texture_lock&&grant&&!prepare);
+    if (grant->index==(uint32_t)PL.cur && !current_scope_moved)
+        return pool_selected_member_status(ex,id,kinds,0,failed_kind);
+    assert(grant->image_publication==PL.publication[grant->index] && id==1 && kinds==(1u<<2));
+    const PoolGrantCell *cell=pool_grant_cell(grant,2*VK_POOL_TEX+id);
+    assert(cell&&cell->image==grant->image_publication->installed[cell->descriptor]);
+    ++exact_checks;
+    if (host_proof) host_proof->ranges[host_proof->count++]=(MemMappingReadRange){id,member_revision[id]};
+    *failed_kind=old_writer ? 2u : UINT32_MAX;
+    return old_writer ? POOL_EXACT_REFUSED : POOL_EXACT_READY;
+}
+"""
 # This harness isolates existing graphics and comparison set behavior.
 text += r'''
 static int compute_pool_query_current(const VkExec *ex,const VkExecPoolGrant *grant,const VkPipeInfo *info) {
@@ -1525,7 +1780,7 @@ static VkExecSampledFailure sampled_pool_receipt(const VkExecPreparationFailure 
 }
 '''
 
-text += 'static int pool_comparison_absent_pair_locked(const VkExecPoolIndices *indices);\n'
+text += 'static int pool_comparison_absent_pair_locked(const VkExecPoolIndices *indices,const VkSamplerPoolVersion *);\n'
 if 'static const char pool_missing_comparison_standin[]' in SOURCE:
     start = SOURCE.index('static const char pool_missing_comparison_standin[]')
     text += SOURCE[start:SOURCE.index('\n', start)] + '\n'

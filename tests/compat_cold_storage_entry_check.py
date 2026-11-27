@@ -864,7 +864,7 @@ static void vk_mem_image_release(VkMemoryImageHold *hold) {
     if(hold==&cold_native_hold) cold_native_releases++; else readonly_native_releases++;
     hold->live=0;
 }
-static int image_alias_load_current(Tex *entry,const VkImageSubresourceRange *planes,RcRegistryPosition position) {
+static int __attribute__((unused)) image_alias_native_planes_current(Tex *entry,const VkImageSubresourceRange *planes,RcRegistryPosition position) {
     assert(lock_count && (entry==&readonly_entry || entry==&cold_entry || entry==&redirect_entry || entry==&replacement_entry) &&
            planes&&planes->aspectMask==VK_IMAGE_ASPECT_COLOR_BIT);
     if (entry==&cold_entry && rmw_test)

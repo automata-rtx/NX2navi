@@ -105,7 +105,9 @@ typedef struct {int reason;} VkExecPreparationFailure;
 typedef struct {uint64_t buffer;} VkMemSpan;
 typedef struct {int id;} VkMemSpanCapture;
 typedef struct {const uint8_t *data;} PoolIndexReadback;
-typedef struct {int id; uint64_t buffer;} PoolIndexSnapshot;
+typedef struct {int id; uint64_t buffer, host_bytes;} PoolIndexSnapshot;
+static void *pool_host_snapshot_bindings;
+static void pool_host_snapshot_binding_selected(PoolIndexSnapshot *snapshot) {(void)snapshot;abort();}
 typedef struct {int owned;} RcBudgetTicket;
 typedef struct {int unused;} VkExecGpaSampleScope;
 typedef struct {int mo_ovr_on,sf_mvprev,pb_spoiled,flat3d_pool_ready; VkDescriptorBufferInfo storage_buffers[2];} DrawCtx;
@@ -156,6 +158,7 @@ typedef struct {
 } VkExecPoolIndices;
 typedef struct {
     int finite,held;
+    struct VkSamplerPoolVersion *sampler_version;
     uint32_t index,kinds;
     RcRegistryPosition read;
     ComputePoolIndexInputs *compute_inputs;
@@ -166,6 +169,7 @@ typedef struct {
     uint64_t scene,pool,publication;
     struct ComputePoolQuerySet *compute_query;
 } VkExecPoolGrant;
+static void vk_sampler_pool_version_release(struct VkSamplerPoolVersion *version) {assert(!version);}
 typedef struct {
     VkMemSpan span;
     VkMemSpanCapture *native;
@@ -218,7 +222,7 @@ static VkImageView bound_views[VK_POOL_TEX];
 static struct {uint64_t storage_write_alignment,sbuf_align;} vk_caps={4,4};
 static const p_bind_buf input_binding={.addr=64,.size=sizeof handles}, output_binding={.addr=256,.size=16};
 static VkMemSpanCapture input_native={5}, replica_original={6}, output_native={7};
-static PoolIndexSnapshot replica={.id=1,.buffer=191};
+static PoolIndexSnapshot replica={.id=1,.buffer=191,.host_bytes=0x980000};
 static unsigned queries, captures, refills, whole_calls, snapshot_drops, registered, copied, reports, override_guard;
 static unsigned metadata_count, metadata_fail;
 static RcInterval actual_mapping={.range={11,64,16}};
@@ -312,7 +316,8 @@ static int vk_mem_span_capture_current(const VkMemSpanCapture *capture,const VkM
     return capture && span->buffer && (capture!=&input_native || domain_live);
 }
 static void vk_mem_span_capture_release(VkMemSpanCapture **capture) {*capture=NULL;}
-static int pool_index_storage_capture(VkExec *ex,RcRegistryPosition read,PoolIndexInputs *inputs,PoolIndexInput *input,int required) {
+static int pool_index_storage_capture(VkExec *ex,RcRegistryPosition read,PoolIndexInputs *inputs,PoolIndexInput *input,int required,void *failure) {
+    assert(!failure);
     assert(!required);
     assert(ex && !inputs->count && input->resource==&buffers[0] && !rc_registry_position_compare(read,position));
     captures++;
@@ -380,6 +385,11 @@ static int graphics_pool_identity_locked(const VkExec *ex,const VkExecPoolGrant 
 static int graphics_pool_grant_read_current(const VkExec *ex,const VkExecPoolGrant *grant){
     assert(ex);
     assert(pool_lock && grant && !grant->compute_query);return !rc_registry_position_compare(grant->read,position);
+}
+static int graphics_pool_grant_current_locked(const VkExec *ex,const VkExecPoolGrant *grant,void *failure){
+ assert(!failure);
+ return graphics_pool_identity_locked(ex,grant) && graphics_pool_grant_read_current(ex,grant) &&
+    (!grant->compute_inputs || pool_index_inputs_current(ex,grant->read,&grant->compute_inputs->inputs));
 }
 static int graphics_pool_comparison_feedback(const VkExec *ex,const VkPipeInfo *info,const VkExecPoolGrant *grant) {
     (void)ex;(void)info;(void)grant;return 0;

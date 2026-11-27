@@ -43,7 +43,12 @@ typedef struct {
     RcInterval *mapped;
     uint32_t mapped_count, visible;
 } EffectStorageCapture;
-typedef struct { unsigned token; uint64_t buffer; } PoolIndexSnapshot;
+typedef struct { unsigned token; uint64_t buffer, host_bytes; } PoolIndexSnapshot;
+static int *pool_host_snapshot_bindings;
+static void pool_host_snapshot_binding_selected(PoolIndexSnapshot *snapshot) {
+    assert(snapshot && pool_host_snapshot_bindings);
+    ++*pool_host_snapshot_bindings;
+}
 typedef struct PoolIndexInput {
     const GfxShaderRes *resource;
     struct PoolIndexInput *source;
@@ -317,6 +322,21 @@ int main(void) {
     assert(pool_index_bind_input(&ex,4,1,&shader,&descriptor) && descriptor.buffer==snapshot.buffer &&
            !descriptor.offset && descriptor.range==0x580020 && scene_uses==before_replica+1);
     assert(pool_index_bind_input(&ex,4,1,&shader,&descriptor) && scene_uses==before_replica+1);
+    int selected_for_bind = 0;
+    pool_host_snapshot_bindings = &selected_for_bind;
+    snapshot.host_bytes = 0x580020;
+    assert(pool_index_bind_input(&ex,4,1,&shader,&descriptor) && descriptor.buffer==snapshot.buffer &&
+           selected_for_bind==1 && scene_uses==before_replica+1);
+    const GfxShaderRes alias_shader={.binding=23};
+    inputs.count=2;
+    inputs.values[1]=*input;
+    inputs.values[1].resource=&alias_shader;
+    inputs.values[1].source=input;
+    inputs.values[1].snapshot=NULL;
+    assert(pool_index_bind_input(&ex,4,1,&alias_shader,&descriptor) && descriptor.buffer==snapshot.buffer &&
+           selected_for_bind==2 && scene_uses==before_replica+1);
+    inputs.count=1;
+    pool_host_snapshot_bindings=NULL;
     input->descriptor.buffer=40;
     assert(!pool_index_bind_layout(&ex,&native_layout));
     input->descriptor.buffer=snapshot.buffer;
@@ -332,7 +352,7 @@ int main(void) {
 
 
 def main():
-    draw = (ROOT / "runtime/vk_exec_draw.c").read_text(encoding="utf-8")
+    draw = Path(os.environ.get("SHADER_POOL_CUSTODY_SOURCE", ROOT / "runtime/vk_exec_draw.c")).read_text(encoding="utf-8")
     beginning = draw.index("static int pool_index_scalar_word(")
     draw = draw[beginning:]
     names = ("pool_index_scalar_word", "pool_index_scalar_authority", "pool_index_scalar_current",

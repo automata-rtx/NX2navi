@@ -9884,7 +9884,7 @@ static int preserve_pool_contents_handed(const Tex *e) {
                                                e->alias_full_demand, e->alias_full_count);
 }
 
-static int image_alias_load_current(Tex *, const VkImageSubresourceRange *, RcRegistryPosition);
+static int image_alias_native_planes_current(Tex *, const VkImageSubresourceRange *, RcRegistryPosition);
 
 int vk_texture_attachment_load_ready(const VkTexImage *selected, const VkImageSubresourceRange *planes) {
     if (!selected->preserve_pool_bytes) return 1;
@@ -9892,7 +9892,7 @@ int vk_texture_attachment_load_ready(const VkTexImage *selected, const VkImageSu
     const NativeTextureOutput *owner = nvn_hm_get(&alias_fragment_owners, &selected->image);
     Tex *entry = owner ? owner->entry : NULL;
     int ready = entry && entry->pub.addr == selected->addr && (planes ?
-        image_alias_load_current(entry, planes, vk_exec_resource_position()) : preserve_pool_contents_current(entry));
+        image_alias_native_planes_current(entry, planes, vk_exec_resource_position()) : preserve_pool_contents_current(entry));
     unlock();
     return ready;
 }
@@ -10664,8 +10664,22 @@ static int transfer_input_mapping(const tex_t *t, RcInterval **mapping, uint32_t
     return *count != 0;
 }
 
+static int texture_transfer_resident_covers(VkImage image, const RcInterval *demand, uint32_t count,
+                                            RcRegistryPosition read) {
+    lock();
+    const NativeTextureOutput *owner = nvn_hm_get(&alias_fragment_owners, &image);
+    const Tex *entry = owner ? owner->entry : NULL;
+    // The independent producer keeps its registry holds on the physical image even after a cache detach.
+    const RcRegistryWrite *holds = !owner ? NULL : entry ? entry->image_mapped_holds : owner->holds;
+    const uint32_t held = !owner ? 0 : entry ? entry->image_mapped_hold_count : owner->hold_count;
+    const int current = held && rc_registry_native_image_resident_covers(rc_registry_runtime(),
+        (uintptr_t)image, holds, held, demand, count, read);
+    unlock();
+    return current;
+}
+
 int vk_texture_transfer_input_capture(const tex_t *t, const VkTexImage *shape, VkImageSubresourceLayers layers,
-        const NVNcopyRegion *box, VkTextureTransferInput *input, VkTextureAliasFailure *failure) {
+        const NVNcopyRegion *box, int allow_resident, VkTextureTransferInput *input, VkTextureAliasFailure *failure) {
     const RcRegistryPosition read = vk_exec_resource_position();
     RcRegistry *registry = rc_registry_runtime();
     RcInterval *mapping;
@@ -10689,12 +10703,19 @@ int vk_texture_transfer_input_capture(const tex_t *t, const VkTexImage *shape, V
 
     lock();
     VkTexImage resident = {0};
-    if (shape->image && rc_registry_native_image_covers(registry, (uintptr_t)shape->image, intervals, used, read))
+    const int projected = shape->image &&
+        rc_registry_native_image_covers(registry, (uintptr_t)shape->image, intervals, used, read);
+    const int resident_only = !projected && allow_resident && shape->image && shape->samples == 1 &&
+        texture_transfer_resident_covers(shape->image, intervals, used, read);
+    if (projected || resident_only)
         input->resident = vk_texture_transfer_read_capture(t, &resident);
     if (input->resident && resident.image == shape->image && resident.format == shape->format &&
         resident.width == shape->width && resident.height == shape->height && resident.depth == shape->depth &&
+        resident.type == shape->type && resident.aspect == shape->aspect && resident.samples == shape->samples &&
+        resident.levels == shape->levels && resident.layers == shape->layers && resident.addr == shape->addr &&
         resident.scale == shape->scale) {
         input->image = resident;
+        input->resident_only = resident_only;
         status = 1;
     } else {
         vk_texture_present_release(input->resident);
@@ -10743,9 +10764,12 @@ int vk_texture_transfer_input_current(const VkTextureTransferInput *input) {
     if (rc_registry_position_compare(input->read, vk_exec_resource_position())) return 0;
     if (input->alias) return vk_texture_alias_read_current(input->alias);
     if (!vk_texture_transfer_read_current(input->resident, input->image.image)) return 0;
-    return image_alias_guest_mapping_current(input->image.addr, input->texture->L.size,
-        input->mapping, input->mapping_count) && rc_registry_native_image_covers(rc_registry_runtime(),
-            (uintptr_t)input->image.image, input->demand, input->demand_count, input->read);
+    if (!image_alias_guest_mapping_current(input->image.addr, input->texture->L.size,
+                                           input->mapping, input->mapping_count)) return 0;
+    if (input->resident_only)
+        return texture_transfer_resident_covers(input->image.image, input->demand, input->demand_count, input->read);
+    return rc_registry_native_image_covers(rc_registry_runtime(), (uintptr_t)input->image.image,
+                                           input->demand, input->demand_count, input->read);
 }
 
 int vk_texture_transfer_input_use(const VkTextureTransferInput *input) {
@@ -10922,11 +10946,11 @@ typedef struct {
     VkImageCreateInfo image;
     VmaAllocationCreateInfo placement;
     RcAdmissionVector image_peak, image_reuse, staging, workspace;
-    int grow, must_grow;
+    int grow, must_grow, staging_reuse;
 } AliasReadPlacement;
 
 static VkResult image_alias_placement_plan(VkTextureAliasRead *alias, int required, AliasReadPlacement *plan,
-                                           int *must_grow) {
+                                           int *must_grow, const char **stage) {
     if (!alias->raw_output && !alias->target_hold) {
         const ImgKey *key = &alias->placement;
         plan->image = (VkImageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = key->flags,
@@ -10934,6 +10958,7 @@ static VkResult image_alias_placement_plan(VkTextureAliasRead *alias, int requir
             .mipLevels = key->levels, .arrayLayers = key->layers, .samples = (VkSampleCountFlagBits)key->samples,
             .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = key->usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        *stage = "image-plan";
         RcVmaDependency dependency;
         RcVmaRequest request = {.producer = RC_BUDGET_TEXTURE, .required = required, .dependency = &dependency};
         const VmaAllocationCreateInfo preferred = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
@@ -10943,6 +10968,7 @@ static VkResult image_alias_placement_plan(VkTextureAliasRead *alias, int requir
         plan->image_reuse = dependency.reuse;
     }
     plan->workspace.amount[RC_BUDGET_RAM] = plan->workspace.amount[RC_BUDGET_COMMIT] = alias->workspace_bytes;
+    *stage = "staging-plan";
     return vk_staging_prepare_plan(alias->stage_bytes, &alias->staging, &plan->staging);
 }
 
@@ -10976,9 +11002,9 @@ static int image_alias_cohort_peak(const AliasReadPlacement *plan, uint32_t coun
 
 static VkResult image_alias_cohort_images(VkTextureAliasRead *const *aliases, const AliasReadPlacement *plan,
     uint32_t count, int required, RcBudgetTicket *ticket, RcVmaDependency *dependency,
-    uint32_t *failed) {
+    uint32_t *failed, RcVmaRefusal *refusal) {
     RcVmaRequest request = {.producer = RC_BUDGET_TEXTURE, .required = required, .peak_ticket = ticket,
-                            .dependency = dependency};
+                            .dependency = dependency, .refusal = refusal};
     // Validate the non-growing placements before any placement can add native blocks.
     for (int may_grow = 0; may_grow <= 1; ++may_grow) {
         for (uint32_t i = 0; i < count; ++i) {
@@ -11023,15 +11049,37 @@ static VkTextureAliasStagingProgress image_alias_cohort_staging_supplier(VkTextu
     return selected;
 }
 
+static int image_alias_cohort_staging_reuse(VkTextureAliasRead *const *aliases,
+    AliasReadPlacement *plans, uint32_t count, uint32_t capacity_mask) {
+    int changed = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        VkPreparedStaging *staging = &aliases[i]->staging;
+        if (staging->buffer) continue;
+        const RcAdmissionVector *cost = &plans[i].staging;
+        if (!((capacity_mask & (1u << RC_BUDGET_RAM) && cost->amount[RC_BUDGET_RAM]) ||
+              (capacity_mask & (1u << RC_BUDGET_COMMIT) && cost->amount[RC_BUDGET_COMMIT]))) continue;
+        RcAdmissionVector reuse;
+        if (vk_staging_prepare_replan(staging, 0, &reuse) != VK_SUCCESS) continue;
+        plans[i].staging = reuse;
+        plans[i].staging_reuse = 1;
+        changed = 1;
+    }
+    return changed;
+}
+
 // The per-leg plans and optional large input index outlive each joint admission attempt.
 static VkResult image_alias_prepare_cohort(VkTextureAliasRead *const *aliases, uint32_t count, int required,
-    uint64_t after_upload, VkTextureAliasStagingProgress *upload, RcVmaDependency *native, AliasReadPlacement *plans) {
+    uint64_t after_upload, VkTextureAliasStagingProgress *upload, RcVmaDependency *native,
+    AliasReadPlacement *plans, VkTextureAliasPrepareFailure *failure) {
     int can_try_reuse = 0;
     uint64_t allocation_count = 0;
     for (uint32_t i = 0; i < count; ++i) {
         int must_grow = 0;
-        VkResult result = image_alias_placement_plan(aliases[i], required, &plans[i], &must_grow);
+        const char *stage;
+        VkResult result = image_alias_placement_plan(aliases[i], required, &plans[i], &must_grow, &stage);
         if (result != VK_SUCCESS) {
+            failure->stage = stage;
+            failure->member = i;
             vk_texture_alias_read_unprepare(aliases, i + 1);
             return result;
         }
@@ -11043,22 +11091,32 @@ static VkResult image_alias_prepare_cohort(VkTextureAliasRead *const *aliases, u
 
     RcAdmissionVector peak, without_staging;
     uint32_t failed_stage = count;
-    int tried_reuse = 0;
+    int tried_reuse = 0, tried_staging_reuse = 0;
     RcVmaDependency image_failure = {0};
     VkResult result;
     RcAdmissionStatus admission;
     RcBudgetTicket ticket = {0};
     for (;;) {
         if (!image_alias_cohort_peak(plans, count, &peak, &without_staging)) {
+            failure->stage = "cohort-peak";
             vk_texture_alias_read_unprepare(aliases, count);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
-        admission = resource_core_budget_reserve(RC_BUDGET_TEXTURE, required, &peak, &ticket);
+        failed_stage = count;
+        failure->stage = "cohort-reserve";
+        failure->member = UINT32_MAX;
+        failure->peak = peak;
+        failure->native = (RcVmaRefusal){.memory_type = UINT32_MAX, .memory_heap = UINT32_MAX};
+        admission = resource_core_budget_reserve_report(RC_BUDGET_TEXTURE, required, &peak, &ticket, &failure->budget);
         if (admission != RC_ADMISSION_OK) {
             if (admission == RC_ADMISSION_REFUSED && !tried_reuse && can_try_reuse) {
                 tried_reuse = 1;
                 for (uint32_t i = 0; i < count; ++i) plans[i].grow = plans[i].must_grow;
                 continue;
+            }
+            if (required && admission == RC_ADMISSION_REFUSED && !tried_staging_reuse) {
+                tried_staging_reuse = 1;
+                if (image_alias_cohort_staging_reuse(aliases, plans, count, failure->budget.capacity_mask)) continue;
             }
             result = admission == RC_ADMISSION_REFUSED || admission == RC_ADMISSION_NO_RECORDS
                 ? VK_NOT_READY : VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -11066,36 +11124,56 @@ static VkResult image_alias_prepare_cohort(VkTextureAliasRead *const *aliases, u
         }
 
         uint32_t failed_image = count;
-        result = image_alias_cohort_images(aliases, plans, count, required, &ticket, &image_failure, &failed_image);
-        if (failed_image == count || result != VK_ERROR_OUT_OF_DEVICE_MEMORY || plans[failed_image].grow) break;
-        // A non-growing miss only reclassifies this leg. Cancel the whole attempt before reserving
-        // the adjusted cohort. Each leg can require this reclassification once, without a wait.
-        for (uint32_t i = 0; i < count; ++i) image_alias_drop_unissued_image(aliases[i]);
-        resource_core_budget_cancel(&ticket);
-        plans[failed_image].grow = 1;
-    }
+        failure->stage = "image-allocation";
+        result = image_alias_cohort_images(aliases, plans, count, required, &ticket, &image_failure, &failed_image, &failure->native);
+        if (failed_image < count) failure->member = failed_image;
+        if (result != VK_SUCCESS) {
+            if (failed_image == count || result != VK_ERROR_OUT_OF_DEVICE_MEMORY || plans[failed_image].grow) break;
+            // A compatible-image miss can replan this leg once. Nothing in the cohort has issued.
+            for (uint32_t i = 0; i < count; ++i) image_alias_drop_unissued_image(aliases[i]);
+            resource_core_budget_cancel(&ticket);
+            plans[failed_image].grow = 1;
+            continue;
+        }
 
-    if (result == VK_SUCCESS) {
         image_failure = (RcVmaDependency){0};
         for (uint32_t i = 0; i < count; ++i) {
             if (vk_sync_stopping() || vk_device_is_lost()) {
                 result = VK_NOT_READY;
                 break;
             }
-            result = vk_staging_prepare_allocate(&aliases[i]->staging, &ticket, required);
+            failure->stage = "staging-allocation";
+            result = vk_staging_prepare_allocate_report(&aliases[i]->staging, &ticket, required, &failure->native);
             if (result != VK_SUCCESS) {
+                failure->member = i;
                 failed_stage = i;
                 break;
             }
         }
+        if (failed_stage == count || !plans[failed_stage].staging_reuse ||
+            result != VK_ERROR_OUT_OF_DEVICE_MEMORY || failure->native.stage != RC_VMA_REFUSAL_NATIVE) break;
+        // Existing compatible memory could not fit this buffer. An independent allocation charges its
+        // queried footprint instead of the custom pool's next block. Re-admit the entire cohort before issue.
+        RcAdmissionVector dedicated;
+        if (vk_staging_prepare_replan(&aliases[failed_stage]->staging, 1, &dedicated) != VK_SUCCESS) break;
+        plans[failed_stage].staging = dedicated;
+        plans[failed_stage].staging_reuse = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            image_alias_drop_unissued_image(aliases[i]);
+            vk_staging_prepare_unallocate(&aliases[i]->staging);
+        }
+        resource_core_budget_cancel(&ticket);
     }
     for (uint32_t i = 0; i < count && result == VK_SUCCESS; ++i) {
         VkTextureAliasRead *alias = aliases[i];
+        failure->stage = "workspace-reserve";
+        failure->member = i;
         if (resource_core_budget_split(&ticket, &plans[i].workspace, RC_BUDGET_TEXTURE, &alias->workspace_ticket) != RC_ADMISSION_OK) {
             result = VK_ERROR_OUT_OF_HOST_MEMORY;
             break;
         }
         alias->workspace = malloc(alias->workspace_bytes);
+        failure->stage = alias->workspace ? "workspace-accounting" : "workspace-allocation";
         if (!alias->workspace || resource_core_budget_materialize(&alias->workspace_ticket, &plans[i].workspace) != RC_ADMISSION_OK) {
             free(alias->workspace);
             alias->workspace = NULL;
@@ -11130,12 +11208,14 @@ static int image_alias_compare_addresses(const void *left, const void *right) {
     return a < b ? -1 : a > b;
 }
 
-static VkResult image_alias_plan_storage(uint32_t count, int required, RcBudgetTicket *ticket, AliasReadPlacement **out) {
+static VkResult image_alias_plan_storage(uint32_t count, int required, RcBudgetTicket *ticket,
+                                         AliasReadPlacement **out, VkTextureAliasPrepareFailure *failure) {
     const size_t stride = sizeof(AliasReadPlacement) + sizeof(uintptr_t);
     if (stride > SIZE_MAX / count) return VK_ERROR_OUT_OF_HOST_MEMORY;
     const size_t bytes = stride * count;
     const RcAdmissionVector cost = {.amount = {[RC_BUDGET_RAM] = bytes, [RC_BUDGET_COMMIT] = bytes}};
-    RcAdmissionStatus admitted = resource_core_budget_reserve(RC_BUDGET_TEXTURE, required, &cost, ticket);
+    failure->peak = cost;
+    RcAdmissionStatus admitted = resource_core_budget_reserve_report(RC_BUDGET_TEXTURE, required, &cost, ticket, &failure->budget);
     if (admitted != RC_ADMISSION_OK)
         return admitted == RC_ADMISSION_REFUSED || admitted == RC_ADMISSION_NO_RECORDS
             ? VK_NOT_READY : VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -11158,23 +11238,32 @@ static VkResult image_alias_plan_storage(uint32_t count, int required, RcBudgetT
     return VK_SUCCESS;
 }
 
-VkResult vk_texture_alias_read_prepare(VkTextureAliasRead *const *aliases, uint32_t count, int required,
-    uint64_t after_upload, VkTextureAliasStagingProgress *upload, RcVmaDependency *native) {
+VkResult vk_texture_alias_read_prepare_report(VkTextureAliasRead *const *aliases, uint32_t count, int required,
+    uint64_t after_upload, VkTextureAliasStagingProgress *upload, RcVmaDependency *native,
+    VkTextureAliasPrepareFailure *failure) {
+    VkTextureAliasPrepareFailure ignored;
+    if (!failure) failure = &ignored;
+    *failure = (VkTextureAliasPrepareFailure){.stage = "request", .result = VK_ERROR_INITIALIZATION_FAILED, .result_known = 1,
+        .member = UINT32_MAX, .progress = -1, .native = {.memory_type = UINT32_MAX, .memory_heap = UINT32_MAX}};
     *upload = (VkTextureAliasStagingProgress){0};
     *native = (RcVmaDependency){0};
     if (!aliases || !count) return VK_ERROR_INITIALIZATION_FAILED;
     for (uint32_t i = 0; i < count; ++i) {
         const VkTextureAliasRead *alias = aliases[i];
-        if (!alias || alias->raw_upload || alias->uploaded || alias->allocation || alias->workspace || alias->staging.buffer)
-            return VK_ERROR_INITIALIZATION_FAILED;
+        if (!alias || alias->raw_upload || alias->uploaded || alias->allocation || alias->workspace || alias->staging.buffer) {
+            failure->member = i;
+            return failure->result;
+        }
     }
 
     AliasReadPlacement local[VK_EXEC_ALIAS_READ_LIMIT] = {0};
     AliasReadPlacement *plans = local;
     RcBudgetTicket plan_ticket = {0};
     if (count > VK_EXEC_ALIAS_READ_LIMIT) {
-        VkResult result = image_alias_plan_storage(count, required, &plan_ticket, &plans);
-        if (result != VK_SUCCESS) return result;
+        failure->stage = "plan-storage";
+        VkResult result = image_alias_plan_storage(count, required, &plan_ticket, &plans, failure);
+        if (result != VK_SUCCESS) return failure->result = result;
+        failure->stage = "request";
         // Sort only the validation keys. Preparation and diagnostics retain the caller's exact order.
         uintptr_t *keys = (uintptr_t *)(plans + count);
         for (uint32_t i = 0; i < count; ++i) keys[i] = (uintptr_t)aliases[i];
@@ -11189,13 +11278,96 @@ VkResult vk_texture_alias_read_prepare(VkTextureAliasRead *const *aliases, uint3
                 if (aliases[j] == aliases[i]) return VK_ERROR_INITIALIZATION_FAILED;
     }
 
-    VkResult result = image_alias_prepare_cohort(aliases, count, required, after_upload, upload, native, plans);
+    VkResult result = image_alias_prepare_cohort(aliases, count, required, after_upload, upload, native, plans, failure);
+    failure->result = result;
+    if (result == VK_SUCCESS) failure->stage = NULL;
     if (plans != local) vk_replay_metadata_free(plans, &plan_ticket);
     if (native->can_reuse || native->owner_full) {
         // Ignore capacity returned by all of this attempt's rollback.
         resource_core_vma_dependency_rebase(native, required);
     }
     return result;
+}
+
+VkResult vk_texture_alias_read_prepare(VkTextureAliasRead *const *aliases, uint32_t count, int required,
+    uint64_t after_upload, VkTextureAliasStagingProgress *upload, RcVmaDependency *native) {
+    return vk_texture_alias_read_prepare_report(aliases, count, required, after_upload, upload, native, NULL);
+}
+
+void vk_texture_report_alias_prepare_failure(VkTextureAliasRead *const *aliases, uint32_t count, RcRegistryPosition read,
+    const VkTextureAliasPrepareFailure *failure, const VkTextureAliasStagingProgress *upload,
+    const RcVmaDependency *dependency, uint32_t snapshot_count, uint64_t snapshot_bytes) {
+    const RcBudgetRefusal *budget = failure->native.budget.status != RC_ADMISSION_OK ? &failure->native.budget : &failure->budget;
+    rt_log("vk: alias preparation refused read=%llu/%llu step=%s result=%d result-known=%d members=%u failed-member=%u "
+           "raw-upload=%llu stage-upload=%llu/%llu progress=%d native=%d admission=%d type=%u heap=%u "
+           "capacity-mask=%#x unknown-mask=%#x stale-mask=%#x budget=%d dependency=%d/%d/%d/%u "
+           "exclusive-prefix-snapshots=%u/%llu",
+           (unsigned long long)read.scene, (unsigned long long)read.ordinal,
+           failure->stage ? failure->stage : "unknown", failure->result, failure->result_known, count, failure->member,
+           (unsigned long long)failure->raw_upload, (unsigned long long)(upload ? upload->upload : 0),
+           (unsigned long long)(upload ? upload->size : 0), failure->progress, failure->native.stage, failure->native.admission,
+           failure->native.memory_type, failure->native.memory_heap, budget->capacity_mask, budget->unknown_mask,
+           budget->stale_mask, budget->status, dependency ? dependency->selected : 0, dependency ? dependency->can_reuse : 0,
+           dependency ? dependency->owner_full : 0, dependency ? dependency->memory_type : UINT32_MAX,
+           snapshot_count, (unsigned long long)snapshot_bytes);
+    for (uint32_t d = 0; d < RC_ADMISSION_MAX_DOMAINS; ++d) {
+        if (!failure->peak.amount[d] && !budget->request.amount[d] &&
+            (!dependency || (!dependency->peak.amount[d] && !dependency->reuse.amount[d]))) continue;
+        rt_log("vk: alias preparation budget read=%llu/%llu domain=%u peak=%llu denied=%llu available=%llu "
+               "dependency-peak=%llu reuse=%llu before=%llu",
+               (unsigned long long)read.scene, (unsigned long long)read.ordinal, d,
+               (unsigned long long)failure->peak.amount[d], (unsigned long long)budget->request.amount[d],
+               (unsigned long long)budget->available.amount[d], (unsigned long long)(dependency ? dependency->peak.amount[d] : 0),
+               (unsigned long long)(dependency ? dependency->reuse.amount[d] : 0),
+               (unsigned long long)(dependency ? dependency->before.available.amount[d] : 0));
+    }
+    for (uint32_t i = 0; aliases && i < count; ++i) {
+        if (i >= 3 && i != failure->member) continue;
+        const VkTextureAliasRead *alias = aliases[i];
+        if (!alias) continue;
+        const RcInterval place = alias->mapping_count && alias->receiver_mapping ? alias->receiver_mapping[0] : (RcInterval){0};
+        const VkImageSubresourceRange plane = alias->load_planes;
+        const struct ImageAliasView *view = alias->view_count ? &alias->views[0] : NULL;
+        rt_log("vk: alias preparation receiver read=%llu/%llu member=%u logical=%d registration=%llu address=%#llx "
+               "mapping=%llu/%llu/%#llx/%#llx target-held=%d image=%p views=%u view=%p/%d/%d planes=%#x/%u/%u/%u/%u "
+               "format=%u geometry=%ux%ux%u levels=%u layers=%u layout-planes=%u bytes=%llu/%llu/%llu "
+               "donors=%u raw-fragments=%u layout-fragments=%u",
+               (unsigned long long)read.scene, (unsigned long long)read.ordinal, i, alias->receiver_logical,
+               (unsigned long long)alias->receiver_registration, (unsigned long long)alias->key.addr,
+               (unsigned long long)place.mapping, (unsigned long long)place.range.backing,
+               (unsigned long long)place.range.offset, (unsigned long long)place.range.size, alias->target_hold != NULL,
+               (void *)alias->result.image, alias->view_count, (void *)(view ? view->view : VK_NULL_HANDLE),
+               view ? (int)view->create.viewType : -1, view ? (int)view->create.format : -1,
+               plane.aspectMask, plane.baseMipLevel, plane.levelCount,
+               plane.baseArrayLayer, plane.layerCount, alias->placement.format, alias->placement.w, alias->placement.h,
+               alias->placement.d, alias->placement.levels, alias->placement.layers, alias->receiver_layout.count,
+               (unsigned long long)alias->guest_bytes, (unsigned long long)alias->stage_bytes,
+               (unsigned long long)alias->workspace_bytes, alias->source_count, alias->buffer_count, alias->fragment_count);
+        for (uint32_t j = 0; j < alias->source_count && j < 3; ++j) {
+            const ImageAliasSource *donor = &alias->sources[j];
+            const VkImageSubresourceLayers p = donor->layout.count ? donor->layout.planes[0].copy.imageSubresource :
+                (VkImageSubresourceLayers){0};
+            rt_log("vk: alias preparation donor read=%llu/%llu member=%u donor=%u image=%p held=%d bound=%u "
+                   "format=%u geometry=%ux%ux%u levels=%u layers=%u first-plane=%#x/%u/%u/%u layout-planes=%u bytes=%llu",
+                   (unsigned long long)read.scene, (unsigned long long)read.ordinal, i, j, (void *)donor->image.image,
+                   donor->hold != NULL, donor->bound, donor->image.format, donor->image.width, donor->image.height,
+                   donor->image.depth, donor->image.levels, donor->image.layers, p.aspectMask, p.mipLevel, p.baseArrayLayer,
+                   p.layerCount, donor->layout.count, (unsigned long long)donor->layout.bytes);
+        }
+        for (uint32_t j = 0; j < alias->fragment_count && j < 4; ++j) {
+            const RcRegistryNativeImageSnapshotFragment *fragment = &alias->fragments[j];
+            const RcRegistryNativeImageFragment f = fragment->fragment;
+            rt_log("vk: alias preparation fragment read=%llu/%llu member=%u fragment=%u output=%llu/%llu "
+                   "mapping=%llu/%llu/%#llx/%#llx image=%#llx native=%llu/%llu/%#llx baseline=%u",
+                   (unsigned long long)read.scene, (unsigned long long)read.ordinal, i, j,
+                   (unsigned long long)f.output.scene, (unsigned long long)f.output.ordinal,
+                   (unsigned long long)f.interval.mapping, (unsigned long long)f.interval.range.backing,
+                   (unsigned long long)f.interval.range.offset, (unsigned long long)f.interval.range.size,
+                   (unsigned long long)f.binding.image, (unsigned long long)fragment->native_buffer.allocation,
+                   (unsigned long long)fragment->native_buffer.incarnation,
+                   (unsigned long long)fragment->native_buffer.offset, fragment->baseline);
+        }
+    }
 }
 
 static void image_alias_record_copies(VkTextureAliasRead *alias, VkCommandBuffer cb) {
@@ -11491,6 +11663,22 @@ static int image_alias_load_current(Tex *entry, const VkImageSubresourceRange *p
                                                      demands, count, read);
 }
 
+static int image_alias_attachment_resident_current(Tex *entry, const VkImageSubresourceRange *planes,
+                                                   RcRegistryPosition read) {
+    if (!planes || planes->aspectMask != entry->pub.aspect || !image_alias_source_current(entry)) return 0;
+    uint32_t count = entry->alias_full_count;
+    const RcInterval *demands = count && image_alias_whole_range(&entry->pub, planes) ?
+        entry->alias_full_demand : image_alias_plane_demand(entry, planes, &count);
+    // A LOAD of the selected attachment can use its own resident contents after a preserving write.
+    return image_alias_resident_current(entry, demands, count, read);
+}
+
+static int image_alias_native_planes_current(Tex *entry, const VkImageSubresourceRange *planes,
+                                             RcRegistryPosition read) {
+    // A preserving write carries initialized texels on this VkImage, not guest byte authority.
+    return image_alias_load_current(entry, planes, read) || image_alias_attachment_resident_current(entry, planes, read);
+}
+
 int vk_texture_attachment_base_view(const tex_t *t, const view_t *view) {
     if (!view) return 1;
     // Attachments select one mip. An explicit zero layer count means all
@@ -11535,7 +11723,7 @@ VkTextureStorageSeedResult vk_texture_storage_seed_capture(const VkTexImage *sel
             result = VK_TEXTURE_STORAGE_SEED_UNSUPPORTED;
         } else if (!image_alias_placement_current(entry)) {
             image_alias_refuse(failure, VK_TEXTURE_ALIAS_MAPPING, RC_REGISTRY_STALE, mapped);
-        } else if (image_alias_load_current(entry, &planes, read)) {
+        } else if (image_alias_native_planes_current(entry, &planes, read)) {
             result = VK_TEXTURE_STORAGE_SEED_CURRENT;
         } else if (entry->material || entry->pin_owned || entry->pub.fb_learned) {
             image_alias_refuse(failure, VK_TEXTURE_ALIAS_OWNER, RC_REGISTRY_BLOCKED, mapped);
@@ -11580,7 +11768,7 @@ int vk_texture_alias_target_capture(const tex_t *t, const view_t *view, uint32_t
     make_key(t, &key);
     Tex *e = nvn_hm_get(&by_key, &key);
     if (e && e->t.serial == t->serial && !e->released && !e->superseded && !e->overwritten &&
-        image_alias_load_current(e, &planes, read)) { unlock(); return 0; }
+        image_alias_native_planes_current(e, &planes, read)) { unlock(); return 0; }
     VkMemSpan span;
     RcInterval *intervals = NULL;
     uint32_t count = vk_mem_lookup((uintptr_t)t->mem, t->L.size, &span) ?
@@ -11613,24 +11801,54 @@ int vk_texture_alias_target_capture(const tex_t *t, const view_t *view, uint32_t
     }
     // A used native attachment keeps its earlier physical pixels and its writer ownership until
     // an actual draw issues. A seed for that attachment goes to an independently placed writable image.
-    // A learned depth target can take that path if the replacement inherits its native feedback usage.
-    const VkImageUsageFlags depth_feedback_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    const int learned_depth = e && depth && e->pub.fb_learned && e->pub.fb_usage &&
-        (e->pub.usage & depth_feedback_usage) == depth_feedback_usage &&
-        (e->ik.usage & depth_feedback_usage) == depth_feedback_usage;
-    if (e && ((e->t.serial != t->serial && !e->released) || e->t.L.size != t->L.size ||
-              e->bound_to || e->pin_owned || e->material || (e->pub.fb_learned && !learned_depth) || e->retiring)) {
+    // The replacement must inherit the actual attachment's complete native feedback usage.
+    const VkImageUsageFlags usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    const VkImageUsageFlags feedback_usage = usage | VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const int learned_feedback = e && e->pub.fb_learned && e->pub.fb_usage && e->pub.aspect == planes.aspectMask &&
+        (e->pub.usage & feedback_usage) == feedback_usage && (e->ik.usage & feedback_usage) == feedback_usage;
+    const char *owner_gate = !e ? NULL :
+        e->t.serial != t->serial && !e->released ? "live-owner-serial" :
+        e->t.L.size != t->L.size ? "owner-extent" :
+        e->bound_to ? "pool-bound-owner" :
+        e->pin_owned ? "pinned-owner" :
+        e->material ? "shared-material" :
+        e->pub.fb_learned && !learned_feedback ? "feedback-placement" :
+        e->retiring ? "retiring-owner" : NULL;
+    if (owner_gate) {
+        if (failure) {
+            failure->image = e->pub.image;
+            failure->material_serial = e->t.serial;
+        }
+        if (resource_effects_image_trace_enabled()) {
+            rt_log("vk: attachment LOAD target refusal read=%llu/%llu gate=%s phase=owner status=%u "
+                "address=0x%llx bytes=0x%llx guest-format=%u requested=%llu owner=%llu revision=%llu "
+                "image=%p native-format=%u native-aspect=%#x usage=%#x create-usage=%#x "
+                "planes=%#x/%u/%u/%u/%u last-output=%llu/%llu "
+                "placed=%u bound=%u pinned=%u material=%u learned=%u feedback-capable=%u "
+                "released=%u retiring=%u superseded=%u overwritten=%u gpu-owned=%u preserve=%u "
+                "projected=%u raw=%u mapping=%llu backing=%llu",
+                (unsigned long long)read.scene, (unsigned long long)read.ordinal, owner_gate, (unsigned)RC_REGISTRY_BLOCKED,
+                (unsigned long long)(uintptr_t)t->mem, (unsigned long long)t->L.size, (unsigned)t->d.format,
+                (unsigned long long)t->serial, (unsigned long long)e->t.serial, (unsigned long long)e->content_revision,
+                (void *)e->pub.image, (unsigned)e->pub.format, (unsigned)e->pub.aspect, (unsigned)e->pub.usage,
+                (unsigned)e->ik.usage, (unsigned)planes.aspectMask, planes.baseMipLevel, planes.levelCount,
+                planes.baseArrayLayer, planes.layerCount, (unsigned long long)e->native_write.scene,
+                (unsigned long long)e->native_write.ordinal, !!e->alloc, !!e->bound_to, !!e->pin_owned, !!e->material,
+                (unsigned)e->pub.fb_learned, (unsigned)e->pub.fb_usage, (unsigned)e->released, (unsigned)e->retiring,
+                (unsigned)e->superseded, (unsigned)e->overwritten, (unsigned)e->pub.gpu_owned,
+                (unsigned)e->pub.preserve_pool_bytes, (unsigned)projected, baseline != NULL,
+                (unsigned long long)mapped.mapping, (unsigned long long)mapped.range.backing);
+        }
         vk_mem_image_alias_baseline_release(&baseline);
         unlock();
         return image_alias_refuse(failure, VK_TEXTURE_ALIAS_OWNER, RC_REGISTRY_BLOCKED, mapped);
     }
     int created = !e;
-    int replacement = e && (learned_depth || e->released || e->superseded || e->overwritten || e->pub.gpu_owned ||
+    int replacement = e && (learned_feedback || e->released || e->superseded || e->overwritten || e->pub.gpu_owned ||
                             e->alias_fragment_owner || vk_mem_image_held(e->pub.image));
     if (!e) e = entry_of_mode(t, 1, NULL);
     VkTexImage shape;
-    const VkImageUsageFlags usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     int captured = e && e->pub.image && (e->pub.usage & usage) &&
         (e->pub.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ?
         image_alias_read_capture_locked(t, e, out, &shape, 1, replacement ? 2 : 1, &planes, &baseline, failure) :
@@ -12072,11 +12290,44 @@ int vk_texture_render_target_load_current(VkImage image, uint64_t addr, const Vk
     int current = 0;
     for (Tex *e = nvn_hm_get(&by_addr, &addr); e; e = e->next_at) {
         if (e->pub.image != image) continue;
-        current = image_alias_load_current(e, planes, read);
+        current = image_alias_native_planes_current(e, planes, read);
         break;
     }
     unlock();
     return current;
+}
+
+static void image_preserving_part_release(void *part, void *owner, int known_unhanded) {
+    (void)owner;
+    (void)known_unhanded;
+    texture_use_part_release(part);
+}
+
+static int image_alias_attachment_planes_written_locked(Tex *entry, const VkImageSubresourceRange *planes) {
+    if (image_alias_planes_written_locked(entry, planes)) return 1;
+    const RcRegistryPosition read = vk_exec_resource_position();
+    if (!rc_registry_position_valid(read) || (read.ordinal & 1) ||
+        !image_alias_attachment_resident_current(entry, planes, read)) return 0;
+    TextureUseBatch *part = texture_use_active(read.scene, 1);
+    if (!part) return 0;
+
+    // This LOAD/STORE already issued on the original placement. Preserve previously proved native
+    // contents without supplying bytes to a buffer or to a different image.
+    const uint64_t image = (uint64_t)(uintptr_t)entry->pub.image;
+    const RcRegistryPosition output = {read.scene, read.ordinal + 1};
+    uint32_t preserved = 0;
+    for (uint32_t i = 0; i < entry->image_mapped_hold_count; ++i) {
+        preserved += resource_effects_image_preserved_intervals(image, &entry->image_private_mapping[i],
+            &entry->image_mapped_holds[i], 1, output, 0);
+    }
+    if (preserved) {
+        resource_effects_emitted();
+        resource_effects_retain_part_disposition(texture_use_part_retain(part), texture_use_part_known_unhanded,
+            part, image_preserving_part_release);
+        if (preserved == entry->image_mapped_hold_count)
+            image_alias_plane_result(entry, planes, RESOURCE_IMAGE_TRACE_PLANE_RESIDENT);
+    }
+    return 0;
 }
 
 static int render_target_written(VkImage image, uint64_t addr, int loaded, VkTextureAliasRead *seed,
@@ -12088,7 +12339,7 @@ static int render_target_written(VkImage image, uint64_t addr, int loaded, VkTex
         vk_dlaa_hud_write(image);
         gpu_written_prepared(e);
         if (loaded && planes) {
-            const int projected = image_alias_planes_written_locked(e, planes);
+            const int projected = image_alias_attachment_planes_written_locked(e, planes);
             unlock();
             return projected ? 2 : 1;
         }
@@ -13679,7 +13930,7 @@ static const Tex *texture_projected_sample_report_locked(const TexSlot *slot, in
                 descriptor->d.levels != 1 || descriptor->L.layers != 1 || descriptor->d.samples > 1 ||
                 (record->has_view && record->view.set_dsmode &&
                     record->view.dsmode != NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH)) return NULL;
-            if (!image_alias_load_current(entry, &plane, read)) {
+            if (!image_alias_native_planes_current(entry, &plane, read)) {
                 if (report_depth) *depth_gate = entry->bound_to ? "depth-bound-plane" :
                     image_alias_source_current(entry) ? "depth-private-plane" : "depth-native-placement";
                 return NULL;
@@ -13964,6 +14215,43 @@ void vk_texture_report_retained_compat_sample_locked(const VkTexturePresentSourc
            upload ? upload->uploads : 0, entry ? entry->n_up : 0, source ? source->sample_wgen : 0, wgen);
 }
 
+// Failure-only observation. It never refreshes a binding or consumes CPU write-watch state.
+void vk_texture_report_sample_prefix_locked(int logical, const VkTextureSample *sample,
+    const VkTexturePresentSource *source) {
+    const TextureRegistration *record = NULL;
+    int native;
+    int history = texture_registration_resolve(logical, &record, &native);
+    const TexSlot *slot = native >= 0 && native < ntslots && tslots[native].used ? &tslots[native] : NULL;
+    const Tex *entry = slot ? texture_binding_entry(slot, native) : NULL;
+    if (slot && history == VK_TEXTURE_REGISTRATION_CURRENT) record = slot->registration;
+    const VkImage image = sample->image ? sample->image->image : VK_NULL_HANDLE;
+    view_t view = {0};
+    int has_view = 0;
+    if (entry) slot_result_view(slot, entry, &view, &has_view);
+    const RetainedTextureUpload *upload = source ? source->upload : NULL;
+    const Tex *retained = upload ? upload->entry : NULL;
+    const char *range_gate = upload && retained ? retained_texture_sample_range_gate(source) : NULL;
+    rt_log("vk: sample prefix owner logical=%d history=%d native=%d registration=%llu native-image=%p "
+           "selected-image=%p private=%d source-canonical=%d uploaded=%d retry=%llu upload-sequence=%llu "
+           "proof=%s attached=%d range=%s original=%llu/%llu revision=%llu/%llu upload=%llu/%llu "
+           "current-view=%d format=%d/%d target=%d/%d mip=%d/%u/%u layer=%d/%u/%u",
+           logical, history, native, (unsigned long long)(record ? record->handle.id : 0),
+           (void *)(entry ? entry->pub.image : VK_NULL_HANDLE), (void *)image,
+           entry ? source_private_sample(entry) : 0, entry ? entry->source_canonical : 0,
+           entry ? entry->uploaded : 0, (unsigned long long)(entry ? entry->up_retry : 0),
+           (unsigned long long)(entry ? entry->sample_upload_sequence : 0),
+           upload ? "acquired" : source && source->sample_upload_gate ? source->sample_upload_gate : "unobserved",
+           retained != NULL, upload && retained ? range_gate ? range_gate : "clean" : "unavailable",
+           (unsigned long long)(source ? source->sample_read.scene : 0),
+           (unsigned long long)(source ? source->sample_read.ordinal : 0),
+           (unsigned long long)(upload ? upload->revision : 0),
+           (unsigned long long)(retained ? retained->content_revision : 0),
+           (unsigned long long)(upload ? upload->sequence : 0),
+           (unsigned long long)(retained ? retained->sample_upload_sequence : 0),
+           has_view, view.set_format, view.format, view.set_target, view.target,
+           view.set_levels, view.base_level, view.nlevels, view.set_layers, view.min_layer, view.nlayers);
+}
+
 int vk_texture_resolved_receipt_locked(VkTextureReadKey key, VkImage expected, RcRegistryPosition *next_write) {
     const TexSlot *slot = texture_read_key_slot(key);
     if (!slot) return 0;
@@ -14035,6 +14323,21 @@ static void pool_mapping_read(uint64_t address, uint64_t bytes, const MemBacking
 
 static void pool_mapping_source(const Tex *entry) {
     if (!pool_mapping_proof) return;
+    RcRegistry *registry = rc_registry_runtime();
+    if (rc_registry_read_cohort_active(registry, vk_exec_resource_position())) {
+        uint32_t count;
+        const RcInterval *intervals = image_backing_intervals(entry, &count);
+        if (!count && entry->source_mapping) {
+            intervals = entry->source_mapping->intervals;
+            count = entry->source_mapping->count;
+        }
+        for (uint32_t i = 0; i < count; ++i) rc_registry_read_cohort_range(registry, intervals[i].range);
+        // An opaque GPU provider can lack a normalized extent. Without its range, retain the old
+        // unchanged-global-epoch requirement for this cohort.
+        if (!count && nvn_gpu_only(entry->pub.addr)) rc_registry_read_cohort_range(registry, (RcSourceRange){0});
+        else if (!count) rc_registry_read_cohort_range(registry,
+            (RcSourceRange){RC_GUEST_COMPATIBILITY_BACKING, entry->pub.addr, entry->t.L.size});
+    }
     if (from_storage(entry) && !entry->pub.gpu_owned) {
         const MemBackingCapture *host = entry->source_canonical && entry->source_mapping ?
             entry->source_mapping->lease : NULL;
@@ -14055,10 +14358,12 @@ static int texture_binding_schedule(Tex *e, VkImage expected, RcRegistryPosition
     }
     RcRegistryPosition position = vk_exec_resource_position();
     int kind = source_binding_ordered(e) ? 3 : 4;
+    RcRegistry *registry = rc_registry_runtime();
+    const int cohort = rc_registry_read_cohort_active(registry, position);
     TextureBindingProof key = source_binding_proof(e, position, kind);
-    key.authority = rc_registry_authority_epoch(rc_registry_runtime());
+    key.authority = rc_registry_authority_epoch(registry);
     RcRegistryPosition edge = {0};
-    if (key.authority && source_binding_proof_same(&key, &e->pool_binding_proof) &&
+    if (!cohort && key.authority && source_binding_proof_same(&key, &e->pool_binding_proof) &&
         key.authority == rc_registry_authority_epoch(rc_registry_runtime()) &&
         key.mapping == mem_mapping_serial() && key.protection == mem_protection_serial()) {
         edge = e->pool_schedule_edge;
@@ -14082,10 +14387,14 @@ static int texture_binding_schedule(Tex *e, VkImage expected, RcRegistryPosition
         }
         TextureBindingProof renewed = source_binding_proof(e, position, kind);
         renewed.authority = epoch;
-        if (!epoch || key.authority != epoch || epoch != rc_registry_authority_epoch(rc_registry_runtime()) ||
+        if (!epoch || (!cohort && (key.authority != epoch || epoch != rc_registry_authority_epoch(registry))) ||
             key.mapping != mem_mapping_serial() || key.protection != mem_protection_serial()) return 0;
-        e->pool_binding_proof = renewed;
-        e->pool_schedule_edge = edge;
+        // A scoped schedule gets permission from the aggregate proof. Keep the standalone memo
+        // at its original epoch until it can be renewed independently.
+        if (!cohort) {
+            e->pool_binding_proof = renewed;
+            e->pool_schedule_edge = edge;
+        }
     }
     if (expected != e->pub.image && (e->content_revision || e->material_writable)) {
         if (position.ordinal == UINT64_MAX) return 0;
@@ -14099,7 +14408,13 @@ static int texture_binding_schedule(Tex *e, VkImage expected, RcRegistryPosition
 
 int vk_texture_binding_schedule_locked(int id, VkImage expected, RcRegistryPosition *next_read) {
     int proof = vk_texture_binding_receipt_locked(id, expected, next_read);
-    if (proof != VK_TEXTURE_BINDING_SOURCE) return proof;
+    if (proof != VK_TEXTURE_BINDING_SOURCE) {
+        if (proof && expected && pool_mapping_proof && id >= 0 && id < ntslots) {
+            const Tex *entry = texture_binding_entry(&tslots[id], id);
+            if (entry) pool_mapping_source(entry);
+        }
+        return proof;
+    }
     return texture_binding_schedule(texture_binding_entry(&tslots[id], id), expected, next_read, proof);
 }
 
@@ -14471,29 +14786,29 @@ int vk_texture_alias_sample_selection_current_locked(int logical, VkTextureAlias
         vk_texture_alias_read_raw_progress(alias, vk_exec_resource_position(), &upload);
 }
 
-static void image_alias_pool_member_locked(uint64_t pool, int native, VkAliasPoolMember visit, void *opaque) {
+static int image_alias_pool_member_locked(uint64_t pool, int native, VkAliasPoolMember visit, void *opaque) {
     const int logical = vk_texture_pool_logical_locked(pool, native);
-    if (logical < 0) return;
+    if (logical < 0) return 1;
     const TextureRegistration *history;
     int selected;
     if (texture_registration_resolve(logical, &history, &selected) != VK_TEXTURE_REGISTRATION_CURRENT ||
-        selected != native) return;
+        selected != native) return 1;
     const TexSlot *slot = &tslots[native];
-    if (!slot->registration || slot->finalized) return;
+    if (!slot->registration || slot->finalized) return 1;
     const Tex *entry = image_alias_sample_entry_locked(slot, native);
     VkTextureSample sample = {.registration = slot->registration->handle.id, .native_slot = native};
     ImageAliasReceiver receiver = {0};
-    if (entry && !entry->alias_fragment_owner && !entry->pub.preserve_pool_bytes) return;
+    if (entry && !entry->alias_fragment_owner && !entry->pub.preserve_pool_bytes) return 1;
     if (entry && !image_alias_sample_entry_stale(entry, slot->registration)) {
         sample.image = &entry->pub;
         slot_result_view(slot, entry, &sample.view, &sample.has_view);
     } else {
-        if (image_alias_sample_recipe(slot->registration, &receiver) || !nvn_gpu_only(receiver.image.addr)) return;
+        if (image_alias_sample_recipe(slot->registration, &receiver) || !nvn_gpu_only(receiver.image.addr)) return 1;
         sample.image = &receiver.image;
         sample.view = slot->registration->view;
         sample.has_view = slot->registration->has_view;
     }
-    visit(logical, &sample, opaque);
+    return visit(logical, &sample, opaque);
 }
 
 void vk_texture_alias_pool_members_locked(uint64_t pool, VkAliasPoolMember visit, void *opaque) {
@@ -14507,10 +14822,10 @@ void vk_texture_alias_pool_members_locked(uint64_t pool, VkAliasPoolMember visit
         if (visited[bucket / 64] & bit) continue;
         visited[bucket / 64] |= bit;
         for (int native = bucket_head[bucket]; native >= 0; native = slot_next[native])
-            image_alias_pool_member_locked(pool, native, visit, opaque);
+            if (!image_alias_pool_member_locked(pool, native, visit, opaque)) return;
         for (int group = bucket_ghead[bucket]; group >= 0; group = grp[group].gnext)
             for (int native = grp[group].pub.head; native >= 0; native = slot_next[native])
-                image_alias_pool_member_locked(pool, native, visit, opaque);
+                if (!image_alias_pool_member_locked(pool, native, visit, opaque)) return;
     }
 }
 
@@ -16258,7 +16573,7 @@ int vk_texture_storage_target_load_current(const VkTextureStorageTarget *target,
         else if (target->host_layout)
             current = storage_host_planes_current(entry, target, planes);
         else
-            current = image_alias_load_current(entry, planes, target->read);
+            current = image_alias_native_planes_current(entry, planes, target->read);
     }
     unlock();
     return current;
@@ -16407,7 +16722,7 @@ int vk_texture_storage_target_use(const VkTextureStorageTarget *target, VkTextur
     } else if (target->host_layout) {
         if (!storage_host_initialized(entry, target->read)) return 0;
     } else if (!seed && target->volume_mip.aspectMask &&
-               !image_alias_load_current(entry, &target->volume_mip, target->read)) return 0;
+               !image_alias_native_planes_current(entry, &target->volume_mip, target->read)) return 0;
     TextureUseBatch *batch = texture_use_active(fence, 1);
     if (!batch) return 0;
     if (target->host_pin) texture_use_pin(entry, target->host_pin);
@@ -16437,7 +16752,7 @@ int vk_texture_storage_target_read_use(const VkTextureStorageTarget *target, con
     if (!entry || !planes || fence != target->read.scene || (target->volume_mip.aspectMask &&
         memcmp(planes, &target->volume_mip, sizeof *planes))) return 0;
     if (target->host_layout ? !storage_host_planes_current(entry, target, planes) :
-        !image_alias_load_current(entry, planes, target->read)) return 0;
+        !image_alias_native_planes_current(entry, planes, target->read)) return 0;
     TextureUseBatch *batch = texture_use_active(fence, 1);
     if (!batch) return 0;
     if (target->host_pin) texture_use_pin(entry, target->host_pin);
@@ -16648,12 +16963,6 @@ int vk_texture_storage_target_written(const VkTextureStorageTarget *target, VkTe
     return !defined_planes || image_alias_planes_written_locked(entry, defined_planes);
 }
 
-static void storage_preserving_part_release(void *part, void *owner, int known_unhanded) {
-    (void)owner;
-    (void)known_unhanded;
-    texture_use_part_release(part);
-}
-
 static int storage_target_written_preserving(const VkTextureStorageTarget *target,
     const VkImageSubresourceRange *planes, int selected_descriptor) {
     Tex *entry = storage_target_current_locked(target, 1);
@@ -16683,7 +16992,7 @@ static int storage_target_written_preserving(const VkTextureStorageTarget *targe
     if (initialized) {
         // A split can have handed an earlier prefix while this storage dispatch is still an unhanded tail.
         resource_effects_retain_part_disposition(texture_use_part_retain(part), texture_use_part_known_unhanded,
-            part, storage_preserving_part_release);
+            part, image_preserving_part_release);
         RcRegistryPosition output = target->read;
         output.ordinal |= 1;
         resource_effects_image_preserved_intervals((uint64_t)(uintptr_t)entry->pub.image,
@@ -18720,10 +19029,10 @@ static void sampler_features(VkCtx *c) {
 // across it and leave a speckled fringe (the inventory's character preview). The game's own wrap modes decide: a
 // mirror-clamp one maps to MIRRORED_REPEAT where the device lacks mirror-clamp-to-edge (make_sampler). Caller holds the
 // lock, after sampler_features.
-static int aniso_raised(const samp_par *d) {
+static int aniso_raised(const samp_par *d, float level) {
     int tiled = (d->ws == NVN_WRAP_MODE_REPEAT || d->ws == NVN_WRAP_MODE_MIRRORED_REPEAT) &&
                 (d->wt == NVN_WRAP_MODE_REPEAT || d->wt == NVN_WRAP_MODE_MIRRORED_REPEAT);
-    return sf.aniso > d->aniso && tiled && !d->cmp_mode && d->magf == NVN_MAG_FILTER_LINEAR &&
+    return level > d->aniso && tiled && !d->cmp_mode && d->magf == NVN_MAG_FILTER_LINEAR &&
            (d->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST || d->minf == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR);
 }
 
@@ -18811,7 +19120,7 @@ void vk_sampler_register(int id, const samp_par *s) {
     sslots[id].p = *s;
     sslots[id].s = sslots[id].sp = sslots[id].sc = sslots[id].so = sslots[id].sd[0] = sslots[id].sd[1] = VK_NULL_HANDLE;
     sslots[id].used = 1;
-    samp_gen++;
+    __atomic_add_fetch(&samp_gen, 1, __ATOMIC_RELAXED);
     unlock();
 }
 
@@ -18833,7 +19142,7 @@ void vk_sampler_dlss_bias(float b) {
         dlss_bias = b;
         for (int i = 0; i < nsslots; i++)   // looked up again (the key moves)
             sslots[i].s = sslots[i].sp = sslots[i].sc = sslots[i].so = sslots[i].sd[0] = sslots[i].sd[1] = VK_NULL_HANDLE;
-        samp_gen++;
+        __atomic_add_fetch(&samp_gen, 1, __ATOMIC_RELAXED);
     }
     unlock();
 }
@@ -18855,25 +19164,86 @@ void vk_sampler_aniso_live(void) {
         aniso_log();
         for (int i = 0; i < nsslots; i++)   // looked up again (the key moves)
             sslots[i].s = sslots[i].sp = sslots[i].sc = sslots[i].so = sslots[i].sd[0] = sslots[i].sd[1] = VK_NULL_HANDLE;
-        samp_gen++;
+        __atomic_add_fetch(&samp_gen, 1, __ATOMIC_RELAXED);
     }
     unlock();
 }
 
-// Caller holds the lock.
-static VkSampler sampler_for(VkCtx *c, const samp_par *s) {
-    sampler_features(c);
+// Caller holds the lock. The sampler's effective policy is part of its immutable Vulkan key.
+static VkSampler sampler_for_policy(VkCtx *c, const samp_par *s, float bias, float aniso) {
     samp_par k;
     memset(&k, 0, sizeof k);
     k = *s;
-    if (dlss_bias != 0 && dlss_biased(&k)) k.lod_bias += dlss_bias;   // part of the key: samplers live until shutdown
-    if (aniso_raised(&k)) k.aniso = sf.aniso;                          // likewise
+    if (bias != 0 && dlss_biased(&k)) k.lod_bias += bias;
+    if (aniso_raised(&k, aniso)) k.aniso = aniso;
     VkSampler v = (VkSampler)nvn_hm_get(&samplers, &k);
     if (!v) {
         v = make_sampler(c, &k);
         nvn_hm_put(&samplers, &k, (void *)v);
     }
     return v;
+}
+
+static VkSampler sampler_for(VkCtx *c, const samp_par *s) {
+    sampler_features(c);
+    return sampler_for_policy(c, s, dlss_bias, sf.aniso);
+}
+
+typedef struct {
+    samp_par parameters;
+    VkSampler sampler[2];
+    int registered;
+} VkSamplerPoolVersionSlot;
+
+struct VkSamplerPoolVersion {
+    uint32_t refs, generation;
+    int count, all_compare;
+    float bias, aniso;
+    VkSamplerPoolVersionSlot slots[];
+};
+
+// One shared capture per observed generation. A new registration invalidates the lookup key;
+// existing draw and descriptor owners still have their original slot values and policy.
+static VkSamplerPoolVersion *sampler_pool_version;
+
+VkSamplerPoolVersion *vk_sampler_pool_version_capture(uint32_t *generation) {
+    lock();
+    *generation = vk_sampler_gen();
+    VkSamplerPoolVersion *version = sampler_pool_version;
+    if (!version || version->generation != *generation) {
+        VkCtx *c = vk_ctx();
+        version = c ? calloc(1, sizeof *version + (size_t)nsslots * sizeof version->slots[0]) : NULL;
+        if (version) {
+            sampler_features(c);
+            version->refs = 1; // the cache's own reference
+            version->generation = *generation;
+            version->count = nsslots;
+            version->all_compare = vk_sampler_pool_comparison_locked();
+            version->bias = dlss_bias;
+            version->aniso = sf.aniso;
+            for (int i = 0; i < version->count; i++) {
+                version->slots[i].registered = sslots[i].used;
+                version->slots[i].parameters = sslots[i].p;
+            }
+            vk_sampler_pool_version_release(sampler_pool_version);
+            sampler_pool_version = version;
+        }
+    }
+    vk_sampler_pool_version_retain(version);
+    unlock();
+    return version;
+}
+
+void vk_sampler_pool_version_retain(VkSamplerPoolVersion *version) {
+    if (version) __atomic_add_fetch(&version->refs, 1, __ATOMIC_RELAXED);
+}
+
+void vk_sampler_pool_version_release(VkSamplerPoolVersion *version) {
+    if (version && !__atomic_sub_fetch(&version->refs, 1, __ATOMIC_ACQ_REL)) free(version);
+}
+
+uint32_t vk_sampler_pool_version_generation(const VkSamplerPoolVersion *version) {
+    return version ? version->generation : 0;
 }
 
 VkSampler vk_sampler_for(const samp_par *s) {
@@ -18927,6 +19297,40 @@ VkSampler vk_sampler_compare_by_id_locked(int id) {
     return vk_sampler_pool_by_id_locked(id, 1);
 }
 
+static samp_par sampler_pool_parameters(samp_par parameters, int comparison) {
+    if (!!parameters.cmp_mode != comparison) {
+        parameters.cmp_mode = comparison;
+        if (comparison && (parameters.cmp_func < NVN_COMPARE_FUNC_NEVER ||
+                           parameters.cmp_func > NVN_COMPARE_FUNC_ALWAYS))
+            parameters.cmp_func = NVN_COMPARE_FUNC_LEQUAL;
+    }
+    return parameters;
+}
+
+int vk_sampler_pool_version_slot_mode(const VkSamplerPoolVersion *version, int id) {
+    if (!version || id < 0 || id >= version->count || !version->slots[id].registered) return -1;
+    return !!version->slots[id].parameters.cmp_mode;
+}
+
+int vk_sampler_pool_version_all_compare(const VkSamplerPoolVersion *version) {
+    return version && version->all_compare;
+}
+
+VkSampler vk_sampler_pool_version_by_id_locked(VkSamplerPoolVersion *version, int id, int comparison) {
+    VkCtx *c = vk_ctx();
+    const int authored = vk_sampler_pool_version_slot_mode(version, id);
+    if (!c || authored < 0) return VK_NULL_HANDLE;
+    if (comparison < 0) comparison = authored;
+    // The version's authored state is immutable. Native objects are filled under the same lock as the live cache.
+    VkSamplerPoolVersionSlot *slot = &version->slots[id];
+    VkSampler *native = &slot->sampler[!!comparison];
+    if (!*native) {
+        const samp_par parameters = sampler_pool_parameters(slot->parameters, !!comparison);
+        *native = sampler_for_policy(c, &parameters, version->bias, version->aniso);
+    }
+    return *native;
+}
+
 VkSampler vk_sampler_pool_by_id_locked(int id, int comparison) {
     VkCtx *c = vk_ctx();
     if (!c || !vk_sampler_slot_registered_locked(id)) return VK_NULL_HANDLE;
@@ -18934,10 +19338,7 @@ VkSampler vk_sampler_pool_by_id_locked(int id, int comparison) {
     if (!!s->p.cmp_mode == comparison) return vk_sampler_by_id_locked(id);
     VkSampler *variant = comparison ? &s->sc : &s->so;
     if (!*variant) {
-        samp_par k = s->p;
-        k.cmp_mode = comparison;
-        if (comparison && (k.cmp_func < NVN_COMPARE_FUNC_NEVER || k.cmp_func > NVN_COMPARE_FUNC_ALWAYS))
-            k.cmp_func = NVN_COMPARE_FUNC_LEQUAL;
+        const samp_par k = sampler_pool_parameters(s->p, comparison);
         *variant = sampler_for(c, &k);
     }
     return *variant;
@@ -19160,6 +19561,8 @@ void vk_texture_shutdown(void) {
     if (bound_alias_owners.n) rt_fatal("vk: native bound texture owners remain at shutdown");
     free(bound_alias_owners.keys), free(bound_alias_owners.vals);
     bound_alias_owners = (nvn_hmap){.klen = sizeof(VkImage)};
+    vk_sampler_pool_version_release(sampler_pool_version);
+    sampler_pool_version = NULL;
     for (uint32_t i = 0; i < samplers.cap; i++)
         if (samplers.vals[i] && c) vkDestroySampler(c->device, (VkSampler)samplers.vals[i], NULL);
     free(by_key.keys), free(by_key.vals), free(by_addr.keys), free(by_addr.vals), free(samplers.keys), free(samplers.vals);

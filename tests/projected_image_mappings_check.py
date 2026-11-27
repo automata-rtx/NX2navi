@@ -61,7 +61,11 @@ def fixture(runtime):
         "image_alias_placement_current", "image_alias_whole_range", "image_alias_plane_demand",
         *trace, "image_alias_private_planes_written_locked", "image_alias_planes_written_locked",
         "vk_texture_alias_clear_written", "image_alias_load_current", "storage_volume_shape",
-        "storage_volume_mip", "storage_target_volume_view",
+        "storage_volume_mip", "storage_target_volume_view", "image_alias_resident_current",
+        "image_alias_attachment_resident_current",
+        ("image_alias_native_planes_current" if "image_alias_native_planes_current(" in texture else
+         "image_alias_attachment_load_current"),
+        "image_preserving_part_release", "image_alias_attachment_planes_written_locked",
     ))
     replay = read("vk_exec.c")
     clear = function(replay, "clear_color")
@@ -127,6 +131,7 @@ def main():
     parser.add_argument("--runtime", type=Path, default=RUNTIME)
     parser.add_argument("--host-volume", action="store_true")
     parser.add_argument("--host-color", action="store_true")
+    parser.add_argument("--depth-resident", action="store_true")
     args = parser.parse_args()
     compiler = Path(os.environ["CC"])
     env = dict(os.environ, PATH=str(compiler.parent) + os.pathsep + os.environ.get("PATH", ""))
@@ -142,7 +147,8 @@ def main():
              str(args.runtime / "tex_deswizzle.c"), str(args.runtime / "nvn_tex.c"), "-o", str(exe)],
             env=env, check=True,
         )
-        mode = ["--host-color"] if args.host_color else ["--host-volume"] if args.host_volume else []
+        mode = ["--depth-resident"] if args.depth_resident else ["--host-color"] if args.host_color else (
+            ["--host-volume"] if args.host_volume else [])
         return subprocess.run([str(exe), *mode], env=env).returncode
 
 

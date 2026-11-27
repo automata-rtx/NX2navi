@@ -35,5 +35,6 @@ with tempfile.TemporaryDirectory(prefix="resource-core-", dir=work) as temporary
                         "-fsanitize=undefined", "-fsanitize-trap=all", f"-DRC_EFFECT_RECIPES={recipes}",
                         str(source), "-o", str(exe)], env=env, check=True)
         subprocess.run([str(exe)], env=env, check=True)
-for fixture in ("texture_registration_history_check.py", "registration_record_cutoff_check.py"):
+for fixture in ("texture_registration_history_check.py", "registration_record_cutoff_check.py",
+                "command_part_ownership_check.py", "pool_host_snapshot_lifetime_check.py", "sampler_pool_version_check.py"):
     subprocess.run([sys.executable, str(ROOT / "tests" / fixture)], env=env, check=True)

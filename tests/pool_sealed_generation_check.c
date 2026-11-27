@@ -24,7 +24,7 @@ typedef struct {
 static struct {
     int cur, nsets, sealed, ready, retry, layout, publication_exhausted, registration_bound, registration_refresh;
     uint32_t kinds, gen, epoch, sgen;
-    uint64_t cur_fence, set_fence[2], set_synced[2], completed_generation, logn, frame, frame_ns, sync_ns, catch_ns, waits;
+    uint64_t cur_fence, set_fence[2], set_synced[2], completed_generation, logn, frame, frame_ns, sync_ns, catch_ns, waits, dirty_pos;
     VkDescriptorSet set, sets[2];
     TextureImagePublication *publication[2];
     int publication_dirty[2], set_rebuild[2], wanted_reconcile, image[1], publication_updates;
@@ -33,9 +33,16 @@ static struct {
     uint32_t registration_gone_count, set_registration_gone[2];
     uint8_t registration_gone[VK_POOL_TEX], set_registration_missing[2], set_prefix_complete[2];
     uint32_t set_prepare_refs[2];
+    uint8_t set_comparison_sampler0[2];
     uint64_t set_generation[2];
 } PL;
-typedef struct { int target_set; } GraphicsPoolRestore;
+typedef struct { int refused; } PoolAliases;
+typedef struct {
+    int target_set, order_refused;
+    const void *indices;
+    PoolAliases *aliases, *comparison_aliases;
+} GraphicsPoolRestore;
+static struct { uint64_t generation; } pool_frontier_state;
 static GraphicsPoolRestore *graphics_pool_restore;
 static const TextureImagePublication *pool_transfer_images;
 static const TextureImagePublication *pool_member_installed_images(void) { return PL.publication[PL.cur]; }
@@ -55,9 +62,11 @@ static _Noreturn void rt_fatal(const char *s, ...) {
 static uint32_t vk_pool_kinds_used, gen, ep, sg;
 static struct { uint64_t frames; } gfx_counters;
 static unsigned refreshes, catches, fence_waits;
+static int refuse_during_refresh, refuse_during_order;
 static const TextureImagePublication *expected_transfer;
 typedef struct { uint64_t (*fence_done)(void); void (*fence_wait)(uint64_t, uint64_t); } GfxBackend;
 static uint64_t fence_done(void) { return 100; }
+static uint64_t vk_sync_fence_done(void) { return fence_done(); }
 static void fence_wait(uint64_t f, uint64_t timeout) {
     assert(pool_ready_generation == 0 && f > 100 && timeout == UINT64_MAX);
     fence_waits++;
@@ -87,6 +96,12 @@ static int rc_registry_position_compare(RcRegistryPosition a,RcRegistryPosition 
 static uint64_t mem_mapping_serial(void) {return mapping;}
 static uint64_t mem_protection_serial(void) {return protection;}
 static void pool_order_publish(void) {
+    if (refuse_during_order) {
+        assert(graphics_pool_restore && graphics_pool_restore->aliases);
+        graphics_pool_restore->aliases->refused = 1;
+        pool_order.scene = 0;
+        return;
+    }
     pool_order.scene=position.scene;pool_order.ordinal=position.ordinal;
     pool_order.next_scene=pool_order.next_ordinal=0;
     pool_order.authority=authority;pool_order.mapping=mapping;pool_order.protection=protection;
@@ -108,6 +123,13 @@ static void pool_sync_entries(VkExec *ex) {
     (void)ex;
     assert(!pool_ready_generation && !PL.sealed);
     refreshes++;
+    if (refuse_during_refresh) {
+        assert(graphics_pool_restore && graphics_pool_restore->aliases);
+        // A real earlier cell wrote a native descriptor. The rejected later cell publishes no owner.
+        PL.logn += 1;
+        graphics_pool_restore->aliases->refused = 1;
+        return;
+    }
     PL.wanted_reconcile = 0;
     PL.registration_refresh = 0;
     PL.authority = authority;
@@ -247,6 +269,30 @@ int main(void) {
     pool_sync(&ex); assert(!vk_exec_pool_generation() && PL.publication_exhausted);
     reset(); PL.publication_exhausted = 1;
     pool_sync(&ex); assert(!vk_exec_pool_generation() && PL.publication_exhausted);
-    puts("Sealed pool generation: unchanged publication preserved; all current-state invalidators, ring waits, unsealed path, zero/mismatch/max/exhaustion passed");
+    // Reject the refresh after an earlier descriptor write. Complete the physical catch-up, but keep
+    // the original publication unavailable; a next exact or otherwise justified refresh can reconcile.
+    reset(); ex.fence=9; PL.logn=1; PL.dirty_pos=8; pool_frontier_state.generation=9;
+    earlier=PL.publication[0]; expected_transfer=earlier;
+    PoolAliases rejected={0};
+    GraphicsPoolRestore request={.target_set=1,.aliases=&rejected};
+    graphics_pool_restore=&request; refuse_during_refresh=1;
+    pool_sync(&ex);
+    assert(rejected.refused&&!request.order_refused&&PL.publication[0]==earlier);
+    assert(PL.cur==1&&PL.set_synced[1]==PL.logn&&PL.logn==2&&refreshes==1&&catches==1);
+    assert(!pool_ready_generation&&PL.wanted_reconcile&&!PL.dirty_pos&&!pool_frontier_state.generation&&!pool_takes);
+    assert(PL.completed_generation==10&&!pool_transfer_images);
+    refuse_during_refresh=0; expected_transfer=NULL; rejected.refused=0;
+    pool_sync(&ex);
+    assert(!PL.wanted_reconcile&&vk_exec_pool_generation()==11&&refreshes==2&&catches==1);
+    graphics_pool_restore=NULL;
+
+    // A refusal first discovered during installed-owner proof also cannot publish a generation.
+    reset(); ex.fence=9; request=(GraphicsPoolRestore){.target_set=1,.aliases=&rejected};
+    graphics_pool_restore=&request; refuse_during_order=1;
+    pool_sync(&ex);
+    assert(rejected.refused&&request.order_refused&&PL.set_synced[1]==PL.logn&&catches==1);
+    assert(!pool_ready_generation&&PL.completed_generation==10&&PL.wanted_reconcile&&!pool_takes);
+    refuse_during_order=0; graphics_pool_restore=NULL;
+    puts("Sealed pool generation: native catch-up, aborted partial writes, reuse, and order refusal passed");
     return 0;
 }

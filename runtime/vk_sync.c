@@ -17,6 +17,7 @@
 #include "host.h"
 #include "nvn_api.h"
 #include "vk.h"
+#include "vk_pool_fallback_trace.h"
 #include "resource_core_vma.h"
 #include "vk_texture_lifetime.h"
 #include "replay_phase_trace.h"
@@ -107,6 +108,23 @@ enum { RESULT_BATCH = 64 };
 static _Thread_local struct { uint64_t fence; int n, cap; Pending *items; } recording_results;
 static void publish_recording_results(void);
 static void cancel_recording_results(void);
+
+// Each owner names its actual native command buffer. The scene keeps one final
+// callback for everything that has not already retired at a completed prefix.
+typedef struct {
+    Pending pending;
+    VkCommandBuffer cb;
+    uint64_t reclaim_bytes;
+    enum { PART_RECORDED, PART_ATTEMPTED, PART_HANDED } state;
+} PartOwner;
+typedef struct { uint64_t scene; PartOwner *items; size_t count, capacity; } PartOwners;
+static PartOwners *part_owners; // st_lock; only the current recording scene attaches owners
+static _Thread_local struct { VkCommandBuffer cb; uint64_t scene; } part_worker;
+static void part_owners_submit(const VkSubmitInfo2 *submit);
+static void part_owners_handoff(int handed);
+static void part_owners_prefix_complete(uint64_t scene);
+static void part_owners_close(void);
+static int part_owners_handed(uint64_t scene);
 
 // ---- submit batching
 // Every game submission used to be its own vkQueueSubmit2, about 150 a frame, each a trip into the driver on the render
@@ -1194,10 +1212,16 @@ VkCommandBuffer vk_sync_worker_begin(int w) {
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(s->cb, &bi);
+    part_worker.cb = s->cb;
+    part_worker.scene = s->fence;
     return s->cb;
 }
 
-void vk_sync_worker_end(VkCommandBuffer cb) { vkEndCommandBuffer(cb); }
+void vk_sync_worker_end(VkCommandBuffer cb) {
+    vkEndCommandBuffer(cb);
+    part_worker.cb = VK_NULL_HANDLE;
+    part_worker.scene = 0;
+}
 
 static int progress_stopped(void) { return vk_sync_stopping() || vk_device_is_lost(); }
 
@@ -1212,10 +1236,14 @@ static VkCommandBuffer split_part(int exec, uint64_t progress, uint64_t keep_ope
     vk_gpu_passes_part(cb, 1);
     ts_end(cb, cur_fence);
     gfx_tl_note('X', 0, 1, cur_fence);
+    VK_POOL_FALLBACK_EVENT("prefix-recorder-end", 0, 0, progress, 0, NULL);
     if (!rec_end_cb(cb, 0, 0)) vkEndCommandBuffer(cb);   // every command of the part is in cb, ended by its recorder
+    VK_POOL_FALLBACK_EVENT("prefix-recorder-end", 1, 0, progress, 0, NULL);
     gfx_tl_note('Y', 0, 1, cur_fence);
     gfx_tl_note('X', 0, 2, cur_fence);
+    VK_POOL_FALLBACK_EVENT("prefix-upload-flush", 0, 0, progress, 0, NULL);
     vk_upload_flush(0);   // the uploads this part asked for precede it in queue order
+    VK_POOL_FALLBACK_EVENT("prefix-upload-flush", 1, 0, progress, 0, NULL);
     gfx_tl_note('Y', 0, 2, cur_fence);
     if (keep_open_ordinal && progress_stopped()) return VK_NULL_HANDLE;
     gfx_tl_note('X', 0, 3, cur_fence);
@@ -1243,7 +1271,11 @@ static VkCommandBuffer split_part(int exec, uint64_t progress, uint64_t keep_ope
     TextureUseBatch *uses = vk_texture_uses_seal(cur_fence, upload_submitted);
     if (keep_open_ordinal) vk_exec_resource_handoff_before(cur_fence, keep_open_ordinal);
     else vk_exec_resource_handoff(cur_fence);
+    part_owners_submit(&si);
+    VK_POOL_FALLBACK_EVENT("prefix-queue-handoff", 0, 0, progress, 0, NULL);
     int handed = queue_submit(c, &si, 0, cur_fence, uses, keep_open_ordinal != 0);
+    VK_POOL_FALLBACK_EVENT("prefix-queue-handoff", 1, handed, progress, 0, NULL);
+    part_owners_handoff(handed);
     if (keep_open_ordinal && !handed) return VK_NULL_HANDLE;
     if (!exec && !progress && !vk_device_is_lost() &&
         cur_fence == __atomic_load_n(&handed_scene_v, __ATOMIC_ACQUIRE))
@@ -1303,37 +1335,52 @@ static VkSyncProgressResult progress_split(struct VkExec *ex, VkCommandBuffer *r
     *resume = VK_NULL_HANDLE;
     if (progress_stopped()) return VK_SYNC_PROGRESS_STOPPED;
     if (!ex || !recording_scene || !progress_tl || progress_next == UINT64_MAX) return VK_SYNC_PROGRESS_UNAVAILABLE;
-    if (empty_tail && (npart_cbs || ordinary_parts == covered_ordinary_parts ||
+    if (empty_tail && (npart_cbs ||
+                       (ordinary_parts == covered_ordinary_parts && !part_owners_handed(recording_scene)) ||
                        recording_scene != __atomic_load_n(&handed_scene_v, __ATOMIC_ACQUIRE)))
         return VK_SYNC_PROGRESS_UNAVAILABLE;
     uint64_t value = ++progress_next;
     VkCtx *c = vk_ctx();
+    VK_POOL_FALLBACK_EVENT("queue-prefix-submit", 0, 0, value, 0, NULL);
     if (empty_tail) progress_marker(c, value);
     else {
         *resume = split_part(0, value, keep_open_ordinal);
-        if (!*resume) return VK_SYNC_PROGRESS_STOPPED;
+        if (!*resume) {
+            VK_POOL_FALLBACK_EVENT("queue-prefix-submit", 1, VK_SYNC_PROGRESS_STOPPED, value, 0, NULL);
+            return VK_SYNC_PROGRESS_STOPPED;
+        }
     }
+    VK_POOL_FALLBACK_EVENT("queue-prefix-submit", 1, 0, value, 0, NULL);
     uint64_t scene = recorder_park();
+    VK_POOL_FALLBACK_EVENT("queue-prefix-wait", 0, 0, value, 0, NULL);
     VkSemaphoreWaitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
                                 .pSemaphores = &progress_tl, .pValues = &value};
     VkSyncProgressResult result = empty_tail ? VK_SYNC_PROGRESS_STOPPED : VK_SYNC_PROGRESS_STOPPED_AFTER_CUT;
+    int wait_proved = 0;
     while (!progress_stopped()) {
         VkResult status = vkWaitSemaphores(c->device, &wait, UINT64_C(100000000));
         if (status == VK_SUCCESS) {
+            wait_proved = 1;
+            VK_POOL_FALLBACK_EVENT("queue-prefix-wait", 1, status, value, 0, NULL);
+            VK_POOL_FALLBACK_EVENT("prefix-retirement", 0, 0, value, 0, NULL);
             vk_device_lost_poll();
             if (!progress_stopped()) {
                 covered_ordinary_parts = ordinary_parts;
                 vk_exec_draw_update_prefix_completed(ex, scene);
                 vk_exec_pool_registration_prefix_complete(scene);
+                part_owners_prefix_complete(scene);
                 result = VK_SYNC_PROGRESS_COMPLETE;
             }
+            VK_POOL_FALLBACK_EVENT("prefix-retirement", 1, result, value, 0, NULL);
             break;
         }
         if (status != VK_TIMEOUT) {
+            VK_POOL_FALLBACK_EVENT("queue-prefix-wait", 1, status, value, 0, "vulkan-error");
             vk_device_lost_check(status, "waiting for the actual replay prefix");
             rt_fatal("vk: replay prefix completion wait failed (%d)", (int)status);
         }
     }
+    if (!wait_proved) VK_POOL_FALLBACK_EVENT("queue-prefix-wait", 1, result, value, 0, "stopped");
     recorder_resume(scene);
     return result;
 }
@@ -1572,6 +1619,7 @@ static uint64_t submit(const uint64_t *handles, int n, VkReplayCaptureBundle *pr
         // The sealed prefixes stay with their actual handover state. The active batch and part list belong
         // only to this unhanded tail. Generic Pending owners are disposed after retirement proof at shutdown.
         vk_texture_uses_cancel(fence);
+        part_owners_close();
         npart_cbs = 0;
         s->fence = 0;
         plat_mutex_unlock(&sub_lock);
@@ -1616,6 +1664,8 @@ static uint64_t submit(const uint64_t *handles, int n, VkReplayCaptureBundle *pr
     if (!recorded) vk_texture_uses_cancel(fence);
     TextureUseBatch *uses = vk_texture_uses_seal(fence, upload_submitted);
     vk_exec_resource_handoff(fence);
+    part_owners_submit(&si);
+    part_owners_close();
     queue_submit(c, &si, fence, fence, uses, 0);   // held or handed to the queue (submit batching)
     vk_mem_lazy_handed();
     s->fence = recorded ? fence : 0;
@@ -1677,6 +1727,161 @@ static void pending_push(Pending **q, int *head, int *n, int *cap, Pending p) {
         }
     }
     (*q)[*head + (*n)++] = p;
+}
+
+// Called only by the scene's existing completion/shutdown callback queue, after
+// the recorder has closed the active owner list.
+static void part_owners_finish(PartOwners *owners, int completed, int may_have_executed) {
+    for (size_t i = 0; i < owners->count; ++i) {
+        PartOwner *p = &owners->items[i];
+        if (completed && p->state != PART_RECORDED) p->pending.fn(p->pending.arg);
+        else p->pending.cancel(p->pending.arg, may_have_executed && p->state != PART_RECORDED);
+    }
+    free(owners->items);
+    free(owners);
+}
+
+static void part_owners_done(void *arg) { part_owners_finish(arg, 1, 0); }
+static void part_owners_cancel(void *arg, int may_have_executed) { part_owners_finish(arg, 0, may_have_executed); }
+
+static int part_primary(uint64_t scene, VkCommandBuffer cb) {
+    return scene && scene == recording_scene && cb && cb == slots[cur_slot].cb;
+}
+
+int vk_completion_add_part_owned(uint64_t scene, VkCommandBuffer cb, void (*fn)(void *),
+                                 void (*cancel)(void *, int), void *arg, uint64_t reclaim_bytes) {
+    if (!fn || !cancel || !scene || !cb || progress_stopped() ||
+        !(part_worker.cb ? cb == part_worker.cb && scene == part_worker.scene : part_primary(scene, cb)))
+        return VK_SYNC_PART_UNAVAILABLE;
+    plat_mutex_lock(&st_lock);
+    PartOwners *owners = part_owners;
+    if (!owners) {
+        owners = calloc(1, sizeof *owners);
+        if (!owners) rt_fatal("vk: out of memory (command part owners)");
+        owners->scene = scene;
+        part_owners = owners;
+        pending_push(&queue, &qhead, &qn, &qcap,
+                     (Pending){scene, part_owners_done, owners, part_owners_cancel});
+    }
+    if (owners->scene != scene) rt_fatal("vk: command part owner belongs to another scene");
+    for (size_t i = owners->count; i;) {
+        const PartOwner *p = &owners->items[--i];
+        if (p->state == PART_RECORDED && p->cb == cb && p->pending.fn == fn &&
+            p->pending.cancel == cancel && p->pending.arg == arg) {
+            plat_mutex_unlock(&st_lock);
+            return VK_SYNC_PART_ALREADY_OWNED;
+        }
+    }
+    if (owners->count == owners->capacity) {
+        size_t capacity = owners->capacity ? owners->capacity * 2 : 16;
+        PartOwner *items = realloc(owners->items, capacity * sizeof *items);
+        if (!items) rt_fatal("vk: out of memory (command part owner list)");
+        owners->items = items;
+        owners->capacity = capacity;
+    }
+    owners->items[owners->count++] = (PartOwner){.pending = {scene, fn, arg, cancel},
+        .cb = cb, .reclaim_bytes = reclaim_bytes, .state = PART_RECORDED};
+    plat_mutex_unlock(&st_lock);
+    return VK_SYNC_PART_OWNED;
+}
+
+// Called before the driver can see this submission. A real driver error can
+// leave execution ambiguous. Those owners stay attached to final disposition.
+static void part_owners_submit(const VkSubmitInfo2 *submit) {
+    plat_mutex_lock(&st_lock);
+    PartOwners *owners = part_owners;
+    for (size_t i = 0; owners && i < owners->count; ++i) {
+        PartOwner *p = &owners->items[i];
+        if (p->state != PART_RECORDED) continue;
+        for (uint32_t j = 0; j < submit->commandBufferInfoCount; ++j) {
+            if (p->cb == submit->pCommandBufferInfos[j].commandBuffer) {
+                p->state = PART_ATTEMPTED;
+                break;
+            }
+        }
+    }
+    plat_mutex_unlock(&st_lock);
+}
+
+// Split submits bypass the hold queue. A normal false result is a known
+// pre-submit stop; failures with ambiguous driver acceptance never return here.
+static void part_owners_handoff(int handed) {
+    plat_mutex_lock(&st_lock);
+    PartOwners *owners = part_owners;
+    for (size_t i = 0; owners && i < owners->count; ++i) {
+        PartOwner *p = &owners->items[i];
+        if (p->state == PART_ATTEMPTED) p->state = handed ? PART_HANDED : PART_RECORDED;
+    }
+    plat_mutex_unlock(&st_lock);
+}
+
+static int part_owners_handed(uint64_t scene) {
+    int handed = 0;
+    plat_mutex_lock(&st_lock);
+    PartOwners *owners = part_owners;
+    for (size_t i = 0; owners && owners->scene == scene && i < owners->count && !handed; ++i)
+        handed = owners->items[i].state == PART_HANDED;
+    plat_mutex_unlock(&st_lock);
+    return handed;
+}
+
+// The recorder is parked and this wait has proved all handed parts up to its
+// marker. Protect the list from any worker additions and run callbacks unlocked.
+static void part_owners_prefix_complete(uint64_t scene) {
+    size_t at = 0;
+    plat_mutex_lock(&st_lock);
+    PartOwners *owners = part_owners;
+    if (owners && owners->scene == scene) {
+        while (at < owners->count) {
+            Pending batch[16];
+            size_t count = 0;
+            while (at < owners->count && count < sizeof batch / sizeof batch[0]) {
+                PartOwner *p = &owners->items[at++];
+                if (p->state == PART_HANDED) {
+                    batch[count++] = p->pending;
+                    p->pending.fn = NULL;
+                }
+            }
+            plat_mutex_unlock(&st_lock);
+            for (size_t i = 0; i < count; ++i) batch[i].fn(batch[i].arg);
+            plat_mutex_lock(&st_lock);
+        }
+        size_t remaining = 0;
+        for (size_t i = 0; i < owners->count; ++i)
+            if (owners->items[i].pending.fn) owners->items[remaining++] = owners->items[i];
+        owners->count = remaining;
+    }
+    plat_mutex_unlock(&st_lock);
+}
+
+static void part_owners_close(void) {
+    plat_mutex_lock(&st_lock);
+    part_owners = NULL;
+    plat_mutex_unlock(&st_lock);
+}
+
+uint64_t vk_completion_part_reclaim_bytes(uint64_t scene, VkCommandBuffer cb, int empty_tail,
+                                          void (*completed)(void *), int (*eligible)(void *, void *),
+                                          void *context, uint32_t *count) {
+    if (count) *count = 0;
+    if (!part_primary(scene, cb) || part_worker.cb || !progress_tl || progress_stopped() ||
+        progress_next == UINT64_MAX || (empty_tail && npart_cbs)) return 0;
+    uint64_t bytes = 0;
+    plat_mutex_lock(&st_lock);
+    PartOwners *owners = part_owners;
+    for (size_t i = 0; owners && owners->scene == scene && i < owners->count; ++i) {
+        const PartOwner *p = &owners->items[i];
+        if (!p->reclaim_bytes || p->pending.fn != completed) continue;
+        int covered = p->state == PART_HANDED || (!empty_tail && p->state == PART_RECORDED && p->cb == cb);
+        for (int j = 0; !empty_tail && p->state == PART_RECORDED && !covered && j < npart_cbs; ++j)
+            covered = p->cb == part_cbs[j];
+        if (covered && (!eligible || eligible(p->pending.arg, context))) {
+            bytes += p->reclaim_bytes <= UINT64_MAX - bytes ? p->reclaim_bytes : UINT64_MAX - bytes;
+            if (count && *count < UINT32_MAX) ++*count;
+        }
+    }
+    plat_mutex_unlock(&st_lock);
+    return bytes;
 }
 
 void vk_completion_add_owned(uint64_t fence, void (*fn)(void *), void (*cancel)(void *, int), void *arg) {

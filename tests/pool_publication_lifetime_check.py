@@ -109,11 +109,12 @@ static struct {
  uint64_t switches,waits,catchup,written,rewrites,writes;
 } PL;
 typedef struct {struct {VkImage image;} image;VkTextureAliasRead *read;} PoolAliasMember;
-typedef struct {int target_set;PoolAliasMember *aliases;} GraphicsPoolRestore;
+typedef struct {int target_set, order_refused;PoolAliasMember *aliases;} GraphicsPoolRestore;
 static PoolAliasMember *pool_alias_member(PoolAliasMember *member,uint32_t id) {
  (void)id;return member;
 }
 static GraphicsPoolRestore *graphics_pool_restore;
+static int pool_whole_image_refused(const GraphicsPoolRestore *request){(void)request;return 0;}
 enum {POOL_SOURCE_REFUSED=2};
 static VkWriteDescriptorSet pool_w[POOL_WBATCH];
 static VkDescriptorImageInfo pool_ii[POOL_WBATCH];

@@ -23,7 +23,18 @@ typedef struct {VkImage image; uint32_t levels;} VkTexImage;
 typedef struct {uint32_t base;} view_t;
 typedef struct {VkImage image;uint32_t level0,levels,layer0,layers;} ViewKey;
 typedef struct {VkImage image;uint32_t l0,l1,a0,a1;} SubRange;
-typedef struct {const VkTexImage *image;view_t view;int has_view,historical;} VkTextureSample;
+typedef struct {VkImage image,bc_backing;} Target;
+typedef struct {
+    Target color[8],depth;
+    uint32_t pass_ncolor;
+    int feedback_count;
+    VkImage feedback_images[9];
+} VkExecGraphicsPassShape;
+#if TEST_RETAINED_UPLOAD
+static const VkExecGraphicsPassShape *vk_exec_graphics_pass_shape(const VkExecGraphicsPassShape *pass) { return pass; }
+#endif
+typedef struct {const VkTexImage *image;view_t view;int has_view,historical,canonical,projected;
+                uint64_t registration;} VkTextureSample;
 typedef struct {unsigned used;} VkTextureAliasRead;
 typedef struct {
    const GfxShader *shader;
@@ -45,6 +56,7 @@ typedef struct {
 } VkExecPreparationFailure;
 typedef struct {
    RcRegistryPosition read_position;
+   const VkExecGraphicsPassShape *pass;
    VkExecPreparationFailure failure;
    void *attachment_seeds[9];
    uint32_t opcode;
@@ -55,7 +67,9 @@ typedef struct {
    uint32_t sample_count;
    GraphicsSample *samples;
 } VkExecGraphicsDraw;
-typedef struct {uint64_t fence;VkImage attachment;uint32_t level;} VkExec;
+typedef struct {uint32_t n_storage_writes; Target storage_writes[2];} DrawCtx;
+typedef struct {uint64_t fence;VkImage attachment;uint32_t level;int nfbl,in_pass;uint32_t pass_ncolor;
+                Target color[8],depth;DrawCtx *dc;} VkExec;
 static VkExecGraphicsDraw *graphics_current;
 static RcRegistryPosition read_position={44,9};
 #if TEST_QUERY_GEOMETRY
@@ -99,9 +113,17 @@ static void vk_exec_required_graphics_unavailable(VkExec *ex,uint32_t opcode,con
     refusals++;
 }
 static int retained_original;
-static int retained_compat_sample_current(const VkExec *ex,const GraphicsSample *sample) {
-    assert(ex && sample && lock_count);
-    return retained_original && sample->hold && !sample->alias;
+static int in_fbl(const VkExec *ex,VkImage image) { return ex->attachment == image; }
+static int vk_texture_retained_compat_sample_current_locked(const VkTexturePresentSource *owner,
+    uint64_t registration,VkImage image) {
+    assert(lock_count);
+    return retained_original && owner->live && !registration && image==81;
+}
+static void graphics_log_sample(const VkExecGraphicsDraw *draw,const GraphicsSample *sample,const char *reason) {
+    assert(draw && sample && reason && lock_count);
+}
+static int graphics_sample_selection_current(const GraphicsSample *sample) {
+    return graphics_sample_shape_current(sample);
 }
 static void retained_sample_refusal(VkExec *ex,const GraphicsSample *sample,RcRegistryPosition read,
     uint32_t opcode,int stage,const char *reason) {
@@ -130,7 +152,8 @@ int main(void) {
     const GfxShader fragment={1}, changed_shader={2};
     const GfxShaderRes color={.type=3,.slot=8}, absent={.type=3,.slot=9}, alias_res={.type=3,.slot=10};
     VkTextureAliasRead alias;
-    VkExec ex={44,81,3};
+    DrawCtx dc={0};
+    VkExec ex={.fence=44,.attachment=81,.level=3,.dc=&dc};
     VkExecGraphicsDraw draw={.read_position=read_position,.failure={.owner=7},.opcode=26,.feedback_selected=1,
                             .sample_count=3,.samples=calloc(3,sizeof *draw.samples)};
     assert(draw.samples);
@@ -183,6 +206,36 @@ int main(void) {
     assert(graphics_sample(&ex,NVN_STAGE_FS,0,&color,17,&bound,&used,&owner)==1&&owner==&original);
     retained_original=0;
     assert(graphics_prepared_feedback(&ex,&fragment,&color,0,17,&range)&&refusals==2);
+
+    // The same selected FS view and owner reach both the ordinary prefix and final bind.
+    draw.compatibility=0;
+    draw.sample_count=1;
+    retained_original=1;
+    assert(PREFIX_CURRENT(&ex,&draw));
+    assert(graphics_sample(&ex,NVN_STAGE_FS,0,&color,17,&bound,&used,&owner)==1 && owner==&original &&
+           bound.image->image==81 && bound.has_view && bound.view.base==3);
+    VkExecGraphicsPassShape planned={.pass_ncolor=1,.color={{.bc_backing=81}}};
+    draw.pass=&planned;
+    assert(!PREFIX_CURRENT(&ex,&draw)); // Prospective pass feedback, even before its native pass opens.
+    draw.pass=NULL;
+    ex.in_pass=1;
+    ex.depth.image=81;
+    assert(!PREFIX_CURRENT(&ex,&draw));
+    ex.in_pass=0;
+    dc.n_storage_writes=1;
+    dc.storage_writes[0].image=81;
+    assert(!PREFIX_CURRENT(&ex,&draw));
+    dc.n_storage_writes=0;
+    read_position.ordinal++;
+    assert(!PREFIX_CURRENT(&ex,&draw));
+    read_position=draw.read_position;
+    draw.samples[0].sample.canonical=1;
+    assert(!PREFIX_CURRENT(&ex,&draw));
+    draw.samples[0].sample.canonical=0;
+    retained_original=0;
+    assert(!PREFIX_CURRENT(&ex,&draw));
+    assert(graphics_sample(&ex,NVN_STAGE_FS,0,&color,17,&bound,&used,&owner)==-1&&refusals==3);
+    draw.sample_count=3;
     vk_texture_unlock();
     vk_exec_graphics_draw_release_gpa_inputs(&draw);
     vk_exec_graphics_draw_release_gpa_inputs(&draw);
@@ -209,8 +262,12 @@ def main():
     args = parser.parse_args()
     source = args.draw_source.read_text(encoding="utf-8")
     geometry = "static void graphics_drop_geometry_samples(" in source
-    sections = ["graphics_samples_active", "graphics_prepared_sample_current",
-                "graphics_prepared_feedback", "graphics_sample"]
+    shared = "static int graphics_sample_retained_upload_current(" in source
+    sections = ["retained_compat_sample_current"]
+    if shared:
+        sections += ["graphics_sample_retained_upload_current", "graphics_sample_ready"]
+    sections += ["graphics_stale_sample", "graphics_sample_prefix_current", "graphics_samples_active",
+                 "graphics_prepared_sample_current", "graphics_prepared_feedback", "graphics_sample"]
     if geometry:
         sections.append("graphics_drop_geometry_samples")
     sections.append("graphics_compatibility_begin")
@@ -219,7 +276,9 @@ def main():
         assert declaration, name
         return function(source[declaration.start():], name)
 
-    code = f"#define TEST_QUERY_GEOMETRY {int(geometry)}\n" + PREFIX + \
+    prefix = "graphics_sample_prefix_current(ex,draw)" if shared else "graphics_sample_prefix_current(draw)"
+    code = (f"#define TEST_QUERY_GEOMETRY {int(geometry)}\n#define TEST_RETAINED_UPLOAD {int(shared)}\n"
+            f"#define PREFIX_CURRENT(ex,draw) {prefix}\n") + PREFIX + \
         "\n".join(definition(name) for name in sections) + MAIN
     assert "graphics_prepared_feedback(ex, fs, &res[r], k, h, &selected)" in function(source, "feedback_scan")
     assert "graphics_compatibility_begin(draw)" in function(source, "vk_exec_graphics_draw_prepare")

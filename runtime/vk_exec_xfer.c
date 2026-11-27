@@ -1382,7 +1382,35 @@ int vk_exec_transfer_image_input_capture(uint32_t opcode, const void *payload, V
             box.height = (int)max1(shape.height >> source.level);
         }
     }
-    return vk_texture_transfer_input_capture(texture, &shape, sub_layers(&source), &box, input, failure);
+    const VkImageSubresourceLayers layers = sub_layers(&source);
+    const int captured = vk_texture_transfer_input_capture(texture, &shape, layers, &box, t2t != NULL, input, failure);
+    if (captured < 0 && t2t && failure) {
+        const RcRegistryPosition read = vk_exec_resource_position();
+        const RcRegistryNativeImageFailure *coverage = &failure->coverage;
+        const RcInterval mapped = failure->receiver;
+        rt_log("vk: image transfer source refused read=%llu/%llu opcode=%u src=%#llx serial=%llu guest-format=%u "
+               "image=%p format=%u aspect=%#x mip=%u layers=%u+%u native=%ux%ux%u samples=%u "
+               "box=%d,%d,%d+%d,%d,%d dst=%#llx dst-format=%u flags=%#x phase=%u registry=%u layout=%s "
+               "mapping=%llu backing=%llu range=%#llx+%#llx gate=%u cause=%u winner=%llu/%llu "
+               "blocker=%llu/%u output=%llu/%llu raw-attempted=%u raw-status=%u",
+               (unsigned long long)read.scene, (unsigned long long)read.ordinal, opcode,
+               (unsigned long long)(uintptr_t)texture->mem, (unsigned long long)texture->serial,
+               (unsigned)texture->d.format, (void *)shape.image, (unsigned)shape.format,
+               (unsigned)layers.aspectMask, layers.mipLevel, layers.baseArrayLayer, layers.layerCount,
+               shape.width, shape.height, shape.depth, shape.samples, box.xoffset, box.yoffset, box.zoffset,
+               box.width, box.height, box.depth, (unsigned long long)(uintptr_t)(t2t->dst ? t2t->dst->mem : NULL),
+               t2t->dst ? (unsigned)t2t->dst->d.format : 0, (unsigned)t2t->flags, (unsigned)failure->phase,
+               (unsigned)failure->status, failure->layout_gate ? failure->layout_gate : "none",
+               (unsigned long long)mapped.mapping, (unsigned long long)mapped.range.backing,
+               (unsigned long long)mapped.range.offset, (unsigned long long)mapped.range.size,
+               (unsigned)coverage->gate, (unsigned)coverage->cause, (unsigned long long)coverage->selected_output.scene,
+               (unsigned long long)coverage->selected_output.ordinal, (unsigned long long)coverage->blocker.id,
+               coverage->blocker.index, (unsigned long long)coverage->blocking_output.scene,
+               (unsigned long long)coverage->blocking_output.ordinal, (unsigned)failure->raw_attempted,
+               (unsigned)failure->raw_status);
+        resource_effects_image_trace_blocker(read, coverage);
+    }
+    return captured;
 }
 
 

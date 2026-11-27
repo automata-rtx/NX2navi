@@ -95,7 +95,7 @@ typedef enum {
     RESOURCE_IMAGE_TRACE_NO_PROJECTION_NOTE, RESOURCE_IMAGE_TRACE_LEGACY_WRITE,
     RESOURCE_IMAGE_TRACE_PLANE_UNSUPPORTED, RESOURCE_IMAGE_TRACE_PLANE_PLACEMENT,
     RESOURCE_IMAGE_TRACE_PLANE_DEMAND, RESOURCE_IMAGE_TRACE_PLANE_PUBLICATION,
-    RESOURCE_IMAGE_TRACE_PLANE_PUBLISHED,
+    RESOURCE_IMAGE_TRACE_PLANE_PUBLISHED, RESOURCE_IMAGE_TRACE_PLANE_RESIDENT,
 } ResourceImageTraceProjection;
 typedef enum {
     RESOURCE_IMAGE_TRACE_BASELINE_UNOBSERVED, RESOURCE_IMAGE_TRACE_FULL_OVERWRITE,
@@ -132,6 +132,7 @@ typedef struct {
 void resource_effects_trace_buffer_issued(ResourceCommandEffects *, const RcInterval *, uint32_t,
                                           ResourceBufferIssueTrace);
 void resource_effects_image_trace_blocker(RcRegistryPosition read, const RcRegistryNativeImageFailure *);
+void resource_effects_image_trace_load(RcRegistryPosition read, const RcRegistryNativeImageFailure *);
 // The optional recorder-part witness outlives this command's effects. Settlement precedes the owner callback.
 void resource_effects_retain_part_disposition(void *part, int (*known_unhanded)(const void *),
     void *owner, void (*release)(void *part, void *owner, int known_unhanded));

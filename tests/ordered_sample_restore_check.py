@@ -35,11 +35,12 @@ typedef struct { uint32_t width; } VkExtent2D;
 typedef struct { int id; } GfxShader;
 typedef struct { int pool, slot, count, exact, type; unsigned binding; } GfxShaderRes;
 typedef struct { GfxShader *vs,*ts,*fs; uint8_t feedback; } VkPipeState;
-typedef struct { VkImage image; } VkExecTarget;
+typedef struct { VkImage image, bc_backing; } VkExecTarget;
 typedef struct {
     VkExecTarget color[8], depth;
     uint32_t pass_ncolor, feedback_dirty, fbl_mask;
-    int in_pass;
+    int in_pass, feedback_count;
+    VkImage feedback_images[9];
     VkExtent2D tonemap_extent;
 } VkExecGraphicsPassShape;
 typedef struct { uint32_t sampled, layouts, dirty; int restart; } GraphicsFeedback;
@@ -56,6 +57,10 @@ typedef struct { unsigned id; } VkExecGpaSampleScope;
 typedef struct { int live; } VkExecGraphicsPass, VkExecGraphicsScratch, VkGraphicsPipelineWait;
 typedef uintptr_t VkImageView;
 typedef struct { int live; } VkTextureAliasRead;
+typedef struct {
+    int set_format, format, set_target, target, set_levels, set_layers;
+    uint32_t base_level, nlevels, min_layer, nlayers;
+} view_t;
 enum { VK_EXEC_ALIAS_READ_LIMIT = 8 };
 #if REAL_DRAW_POOL
 typedef struct { int held, current; } VkExecPoolGrant;
@@ -67,7 +72,8 @@ typedef struct { unsigned logical; } VkTextureRestore;
 typedef struct { uint64_t registration; int native_slot, canonical, unbacked, projected; } VkTextureReadKey;
 typedef struct {
     const VkTexImage *image;
-    int view, has_view, native_slot, historical, canonical, projected;
+    view_t view;
+    int has_view, native_slot, historical, canonical, projected;
     uint64_t registration;
     void *query_image;
 } VkTextureSample;
@@ -387,7 +393,7 @@ static VkExecRestoreResult vk_exec_prepare_alias_texture_read(VkExec *ex, VkText
     out[0]=&alias_image;
     return VK_EXEC_RESTORE_READY;
 }
-static VkImageView alias_sample_view_locked(VkTextureAliasRead *alias, const VkTexImage *image, const int *view,
+static VkImageView alias_sample_view_locked(VkTextureAliasRead *alias, const VkTexImage *image, const view_t *view,
     int has_view, uint16_t type) {
     assert(locked && alias==&captured_alias && image->image==alias_image.image && view && !has_view && !type);
     return 1;
@@ -437,7 +443,7 @@ static int gfx_shader_resources(const GfxShader *shader,int kind,const GfxShader
     assert(shader && kind==GFX_RES_TEX);*out=resources;return 1;
 }
 static int res_view_type(int type) { return type; }
-static int texture_view_key(const VkTexImage *image,const int *view,int has_view,int type,int storage,ViewKey *key) {
+static int texture_view_key(const VkTexImage *image,const view_t *view,int has_view,int type,int storage,ViewKey *key) {
     (void)view;(void)has_view;(void)type;
     assert(context.feedback && !storage);
     *key=(ViewKey){.image=image->image,.levels=1,.layers=1};
@@ -461,6 +467,25 @@ static GraphicsFeedback feedback_plan_shape(const VkExecTarget *color,const VkEx
 static void rt_fatal(const char *msg) { assert(msg); abort(); }
 static int rt_knob(const char *key,const char *fallback) { assert(key && fallback); return 0; }
 static void rt_log(const char *fmt,...) { assert(fmt); }
+static void retain_compat_sample(GraphicsSample *sample) { (void)sample; }
+#if SHARED_PREFIX || PREFIX_TRACE
+static const VkExecGraphicsPassShape *vk_exec_graphics_pass_shape(const VkExecGraphicsPass *pass) {
+    static const VkExecGraphicsPassShape shape;
+    assert(pass && pass->live);
+    return &shape;
+}
+#endif
+#if SHARED_PREFIX
+static int retained_compat_sample_current(const VkExec *ex,const GraphicsSample *sample) {
+    assert(ex && sample && locked);
+    return 0; // This cohort proves an alias restore and a canonical sibling.
+}
+#endif
+#if PREFIX_TRACE
+static int resource_effects_image_trace_enabled(void) { return 0; }
+static void vk_texture_report_sample_prefix_locked(int logical,const VkTextureSample *sample,
+    const VkTexturePresentSource *hold) { (void)logical; (void)sample; (void)hold; abort(); }
+#endif
 '''
 
 CASES = r'''
@@ -705,7 +730,7 @@ static void test_active_depth_feedback(void) {
     VkExec ex={0};
     ex.tex[NVN_STAGE_FS][0]=1;
     const unsigned depth_slot=1u<<8;
-    VkExecGraphicsPassShape shape={.pass_ncolor=1,.depth={images[0].image},
+    VkExecGraphicsPassShape shape={.pass_ncolor=1,.depth={.image=images[0].image},
         .in_pass=1,.feedback_dirty=depth_slot};
     VkExecGraphicsDraw draw={.state.fs=&shader,.read_position=position,.program_serial=918};
     VkTextureAliasRead seed={.live=1};
@@ -778,7 +803,12 @@ names = ["graphics_sample_shape_current", "graphics_sample_admit"]
 real_replan = "int vk_exec_graphics_draw_replan(" in DRAW
 if real_replan:
     names += ["graphics_log_sample"]
-names += ["graphics_sample_selection_current", "graphics_stale_sample", "graphics_sample_prefix_current", "graphics_sample_release"]
+shared = "static int graphics_sample_retained_upload_current(" in DRAW
+trace = "vk_texture_report_sample_prefix_locked(" in DRAW
+names += ["graphics_sample_selection_current"]
+if shared:
+    names += ["graphics_sample_retained_upload_current", "graphics_sample_ready"]
+names += ["graphics_stale_sample", "graphics_sample_prefix_current", "graphics_sample_release"]
 if real_replan:
     names += ["graphics_prune_samples", "vk_exec_graphics_draw_replan"]
 names += ["image_alias_preparation_reason", "graphics_sample_failure"]
@@ -792,9 +822,11 @@ names += ["graphics_keep_sample", "graphics_alias_samples_current", "graphics_pr
           "graphics_stage_samples", "graphics_direct_samples_select", "graphics_feedback_select"]
 real_draw_pool = "VkExecPoolGrant *pool_grant;" in DRAW
 real_vertex_input = "static int graphics_vertices_record(" in DRAW
-source = (f"#define REAL_REPLAN {int(real_replan)}\n#define REAL_DRAW_POOL {int(real_draw_pool)}\n"
+alias_scope = next((line for line in DRAW.splitlines() if line.endswith("} GraphicsAliasSampleScope;")), "")
+source = (f"#define SHARED_PREFIX {int(shared)}\n#define PREFIX_TRACE {int(trace)}\n"
+          f"#define REAL_REPLAN {int(real_replan)}\n#define REAL_DRAW_POOL {int(real_draw_pool)}\n"
           f"#define REAL_VERTEX_INPUT {int(real_vertex_input)}\n"
-          f"#define REAL_INDEXED_SNAPSHOT {int('indexed_draw_snapshot_release(draw)' in DRAW)}\n") + PREFIX + "\n".join(function(DRAW, name) for name in names) + CASES
+          f"#define REAL_INDEXED_SNAPSHOT {int('indexed_draw_snapshot_release(draw)' in DRAW)}\n") + PREFIX + alias_scope + "\n" + "\n".join(function(DRAW, name) for name in names) + CASES
 layout = (Path(__file__).resolve().parents[1] / "runtime/vk_texture_alias_bytes.h").read_text()
 view_test = r"""
 #include <assert.h>

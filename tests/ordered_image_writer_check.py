@@ -68,6 +68,7 @@ def fixture(root):
     return r"""
 #include <assert.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include "vk_exec.h"
 #include "nvn_hmap.h"
 #include "resource_image_write.h"
@@ -77,11 +78,12 @@ def fixture(root):
 enum { VK_TEXTURE_ALIAS_MAX_BYTES = 1024*1024 };
 int nvn_fmt_bpb(int f, int *w, int *h) {
     *w = *h = 1;
-    return f == NVN_FORMAT_R8 ? 1 : f == NVN_FORMAT_R32UI ? 4 : 0;
+    return f == NVN_FORMAT_R8 ? 1 : f == NVN_FORMAT_R32UI || f == NVN_FORMAT_R11G11B10F ? 4 : 0;
 }
 int tex_vk_format(int f, TexVkFormat *format) {
-    if (f != NVN_FORMAT_R8 && f != NVN_FORMAT_R32UI) return 0;
-    *format = (TexVkFormat){.vk = f == NVN_FORMAT_R8 ? VK_FORMAT_R8_UNORM : VK_FORMAT_R32_UINT};
+    if (f != NVN_FORMAT_R8 && f != NVN_FORMAT_R32UI && f != NVN_FORMAT_R11G11B10F) return 0;
+    *format = (TexVkFormat){.vk = f == NVN_FORMAT_R8 ? VK_FORMAT_R8_UNORM :
+        f == NVN_FORMAT_R32UI ? VK_FORMAT_R32_UINT : VK_FORMAT_B10G11R11_UFLOAT_PACK32};
     format->ideal = format->vk;
     return 1;
 }
@@ -100,6 +102,7 @@ typedef struct Tex {
     VkTexImage pub;
     VmaAllocation alloc;
     uint64_t bytes, content_revision, bound_to;
+    RcRegistryPosition native_write;
     int released, superseded, overwritten, retiring, pin_owned;
     void *material, *alias_fragment_owner;
     ImgKey ik;
@@ -125,9 +128,11 @@ struct VkTextureAliasRead {
 };
 static nvn_hmap by_key = {.klen = sizeof(TexKey)};
 static int locked, original_current, output_current, gpu_emitted, ownership_replacements, image_retired, prepared;
-static int native_depth_current, depth_sources_ready, depth_source_captures;
-static VkTextureAliasRead depth_seed;
-static const RcInterval depth_mapping = {
+static int native_current, sources_ready, source_captures;
+static VkImageAspectFlags capture_aspect;
+static VkTextureAliasRead captured_seed;
+static const char *capture_gate;
+static const RcInterval capture_mapping = {
     .address = 0x8000000000, .mapping = 17, .range = {18, 0x400, 8192}
 };
 static int part_owner, part_releases, alias_retains, alias_releases, discarded;
@@ -210,40 +215,49 @@ static void settle_replacement(int known_unhanded) {
     assert(callback&&owner);callback(&part_owner,owner,known_unhanded);
 }
 void rt_fatal(const char *fmt, ...) { (void)fmt; abort(); }
+int resource_effects_image_trace_enabled(void) { return 1; }
+void rt_log(const char *format, ...) {
+    assert(locked && strstr(format,"vk: attachment LOAD target refusal")==format);
+    va_list args;
+    va_start(args,format);
+    assert(va_arg(args,unsigned long long)==2 && va_arg(args,unsigned long long)==8);
+    capture_gate=va_arg(args,const char *);
+    va_end(args);
+}
 static void make_key(const tex_t *t, TexKey *key) {
     *key = (TexKey){.addr=(uintptr_t)t->mem,.d=t->d};
 }
-static int image_alias_load_current(Tex *entry, const VkImageSubresourceRange *planes, RcRegistryPosition read) {
-    assert(locked && entry->pub.fb_learned && planes->aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
+static int image_alias_native_planes_current(Tex *entry, const VkImageSubresourceRange *planes, RcRegistryPosition read) {
+    assert(locked && entry->pub.fb_learned && planes->aspectMask == capture_aspect);
     assert(read.scene == 2 && read.ordinal == 8);
-    return native_depth_current;
+    return native_current;
 }
 int vk_mem_lookup(uint64_t address, uint64_t size, VkMemSpan *span) {
-    assert(locked && address == depth_mapping.address && size == depth_mapping.range.size && span);
+    assert(locked && address == capture_mapping.address && size == capture_mapping.range.size && span);
     return 1;
 }
 uint32_t vk_mem_device_intervals(const VkMemSpan *span, uint64_t address, uint64_t size, RcInterval **out) {
-    assert(locked && span && address == depth_mapping.address && size == depth_mapping.range.size);
+    assert(locked && span && address == capture_mapping.address && size == capture_mapping.range.size);
     *out = malloc(sizeof **out);
     assert(*out);
-    **out = depth_mapping;
+    **out = capture_mapping;
     return 1;
 }
 RcRegistry *rc_registry_runtime(void) { return HANDLE(RcRegistry *, 1); }
 int rc_registry_native_image_has_prior_projection(RcRegistry *registry, const RcInterval *mapping,
     uint32_t count, RcRegistryPosition read) {
     assert(locked && registry == rc_registry_runtime() && count == 1 &&
-           mapping->mapping == depth_mapping.mapping && read.scene == 2 && read.ordinal == 8);
+           mapping->mapping == capture_mapping.mapping && read.scene == 2 && read.ordinal == 8);
     return 1;
 }
 static int image_alias_single_color_view(const tex_t *t, const view_t *view) {
     (void)t; (void)view;
-    abort(); // This fixture selects only depth planes.
+    abort(); // Independent projection already establishes relevance.
 }
 int rc_registry_native_image_has_prior_bound_projection(RcRegistry *registry, const RcInterval *mapping,
     uint32_t count, RcRegistryPosition read) {
     (void)registry; (void)mapping; (void)count; (void)read;
-    abort(); // The earlier independent depth producer already establishes relevance.
+    abort(); // The earlier independent projection already establishes relevance.
 }
 RcRegistryResult vk_mem_image_alias_baseline_capture(uint64_t address, uint64_t bytes, const RcInterval *mapping,
     uint32_t count, RcRegistryPosition read, VkMemImageAliasBaseline **out) {
@@ -260,23 +274,25 @@ enum { DROP_REPLACED };
 static void drop_tex(Tex *entry, int why) { (void)entry; (void)why; abort(); }
 static int image_alias_refuse(VkTextureAliasFailure *failure, VkTextureAliasPhase phase,
     RcRegistryResult status, RcInterval receiver) {
-    *failure = (VkTextureAliasFailure){.phase=phase,.status=status,.receiver=receiver};
+    failure->phase=phase;
+    failure->status=status;
+    failure->receiver=receiver;
     return -1;
 }
 static int image_alias_read_capture_locked(const tex_t *t, const Tex *entry, VkTextureAliasRead **out,
     VkTexImage *shape, int force, int target, const VkImageSubresourceRange *planes,
     VkMemImageAliasBaseline **baseline, VkTextureAliasFailure *failure) {
     assert(locked && t->serial == entry->t.serial && entry->pub.image && force && target == 2 && !*baseline);
-    assert(planes->aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT && planes->baseMipLevel == 0 &&
+    assert(planes->aspectMask == capture_aspect && planes->baseMipLevel == 0 &&
            planes->levelCount == 1 && planes->baseArrayLayer == 0 && planes->layerCount == 1);
-    ++depth_source_captures;
-    if (!depth_sources_ready)
-        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_COVERAGE, RC_REGISTRY_BLOCKED, depth_mapping);
+    ++source_captures;
+    if (!sources_ready)
+        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_COVERAGE, RC_REGISTRY_BLOCKED, capture_mapping);
     *shape = entry->pub;
     shape->image = VK_NULL_HANDLE;
-    depth_seed = (VkTextureAliasRead){.receiver=t,.result=*shape,.predecessor=entry->pub.image,
+    captured_seed = (VkTextureAliasRead){.receiver=t,.result=*shape,.predecessor=entry->pub.image,
         .predecessor_serial=t->serial,.predecessor_revision=entry->content_revision,.load_planes=*planes};
-    *out = &depth_seed;
+    *out = &captured_seed;
     return 1;
 }
 """ + functions(tex, 'image_alias_whole_range', 'image_alias_predecessor_matches', 'vk_texture_alias_target_current',
@@ -372,38 +388,58 @@ static void check_attachment_peers(VkTextureAliasRead *pending) {
     assert(why.reason == VK_EXEC_PREPARATION_ATTACHMENT && why.detail == 8 && why.peer.mapping == 38);
     pending->receiver_mapping = original;
 }
-static void check_learned_depth_load(void) {
-    const tex_t tex = {.mem=HANDLE(uint8_t *,depth_mapping.address),.serial=48,.L={.size=8192,.layers=1},
-        .d={.format=NVN_FORMAT_DEPTH32F,.target=NVN_TEXTURE_TARGET_2D,.width=16,.height=16,.levels=1,.samples=1}};
-    const VkImageUsageFlags usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+static void check_learned_attachment_load(int depth) {
+    const int slot = depth ? 8 : 0;
+    capture_aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    sources_ready=source_captures=0;
+    const tex_t tex = {.mem=HANDLE(uint8_t *,capture_mapping.address),.serial=48,.L={.size=8192,.layers=1},
+        .d={.format=depth ? NVN_FORMAT_DEPTH32F : NVN_FORMAT_R11G11B10F,.target=NVN_TEXTURE_TARGET_2D,
+            .width=16,.height=16,.levels=1,.samples=1}};
+    const VkImageUsageFlags attachment_usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT :
+                                                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    const VkImageUsageFlags usage = attachment_usage | VK_IMAGE_USAGE_SAMPLED_BIT |
         VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     const VkImage preceding = HANDLE(VkImage,65);
-    Tex old = {.t=tex,.pub={.image=preceding,.aspect=VK_IMAGE_ASPECT_DEPTH_BIT,.levels=1,.layers=1,
+    Tex old = {.t=tex,.pub={.image=preceding,.aspect=capture_aspect,.levels=1,.layers=1,
                              .fb_learned=1,.fb_usage=1,.usage=usage},
-               .content_revision=7,.ik={.usage=usage}};
+               .content_revision=7,.ik={.usage=usage},.alloc=HANDLE(VmaAllocation,64)};
     make_key(&tex,&old.key);
     assert(!nvn_hm_put(&by_key,&old.key,&old));
     VkTextureAliasRead *seed = NULL;
     VkTextureAliasFailure why = {0};
-    native_depth_current = 1;
+    native_current = 1;
     assert(vk_texture_alias_target_capture(&tex,NULL,1,&seed,1,&why) == 0 && !seed);
-    native_depth_current = 0;
+    native_current = 0;
     assert(vk_texture_alias_target_capture(&tex,NULL,1,&seed,0,&why) == 2 && !seed);
-    assert(depth_source_captures == 0);
+    assert(source_captures == 0);
     old.ik.usage &= ~VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     assert(vk_texture_alias_target_capture(&tex,NULL,1,&seed,1,&why) < 0 && !seed);
-    assert(why.phase == VK_TEXTURE_ALIAS_OWNER && !depth_source_captures);
+    assert(why.phase == VK_TEXTURE_ALIAS_OWNER && !source_captures);
+    assert(why.image==preceding&&why.material_serial==tex.serial&&!strcmp(capture_gate,"feedback-placement"));
     old.ik.usage = usage;
     old.pub.fb_usage = 0;
     assert(vk_texture_alias_target_capture(&tex,NULL,1,&seed,1,&why) < 0 && !seed);
-    assert(why.phase == VK_TEXTURE_ALIAS_OWNER && !depth_source_captures);
+    assert(why.phase == VK_TEXTURE_ALIAS_OWNER && !source_captures);
+    assert(!strcmp(capture_gate,"feedback-placement"));
     old.pub.fb_usage = 1;
+    old.bound_to = 1;
     assert(vk_texture_alias_target_capture(&tex,NULL,1,&seed,1,&why) < 0 && !seed);
-    assert(why.phase == VK_TEXTURE_ALIAS_COVERAGE && depth_source_captures == 1);
-    depth_sources_ready = 1;
+    assert(why.phase == VK_TEXTURE_ALIAS_OWNER && !source_captures&&!strcmp(capture_gate,"pool-bound-owner"));
+    old.bound_to=0;
+    old.pin_owned=1;
+    assert(vk_texture_alias_target_capture(&tex,NULL,1,&seed,1,&why) < 0 && !seed);
+    assert(why.phase == VK_TEXTURE_ALIAS_OWNER && !source_captures&&!strcmp(capture_gate,"pinned-owner"));
+    old.pin_owned=0;
+    old.material=&old;
+    assert(vk_texture_alias_target_capture(&tex,NULL,1,&seed,1,&why) < 0 && !seed);
+    assert(why.phase == VK_TEXTURE_ALIAS_OWNER && !source_captures&&!strcmp(capture_gate,"shared-material"));
+    old.material=NULL;
+    assert(vk_texture_alias_target_capture(&tex,NULL,1,&seed,1,&why) < 0 && !seed);
+    assert(why.phase == VK_TEXTURE_ALIAS_COVERAGE && source_captures == 1);
+    sources_ready = 1;
     why = (VkTextureAliasFailure){0};
-    assert(vk_texture_alias_target_capture(&tex,NULL,1,&seed,1,&why) == 1 && seed == &depth_seed);
-    assert(depth_source_captures == 2 && !seed->result.image && seed->result.fb_learned &&
+    assert(vk_texture_alias_target_capture(&tex,NULL,1,&seed,1,&why) == 1 && seed == &captured_seed);
+    assert(source_captures == 2 && !seed->result.image && seed->result.fb_learned &&
            seed->result.fb_usage && seed->result.usage == usage && !seed->target_created);
     assert(old.pub.image == preceding && image_alias_predecessor_matches(seed,&old) && old.content_revision == 7);
 
@@ -412,17 +448,20 @@ static void check_learned_depth_load(void) {
     seed->uploaded = original_current = 1;
     assert(vk_texture_alias_target_read_prior(seed,seed->result.image,preceding,0));
     assert(!vk_texture_alias_target_read_prior(seed,seed->result.image,preceding,1));
-    VkExecGraphicsPassShape shape = {.depth={.image=seed->result.image,.img=&seed->result}};
+    VkExecGraphicsPassShape shape = {0};
+    VkExecTarget *selected = depth ? &shape.depth : &shape.color[0];
+    *selected=(VkExecTarget){.image=seed->result.image,.img=&seed->result};
     graphics_pass_feedback(&shape);
-    assert(shape.fbl_mask == (1u << 8) && shape.feedback_count == 1 &&
-           shape.feedback_images[0] == seed->result.image && shape.feedback_aspects[0] == VK_IMAGE_ASPECT_DEPTH_BIT);
+    assert(shape.fbl_mask == (1u << slot) && shape.feedback_count == 1 &&
+           shape.feedback_images[0] == seed->result.image && shape.feedback_aspects[0] == capture_aspect);
     assert(old.pub.image == preceding && old.pub.fb_learned && !gpu_emitted);
     // Free the fixture's local association while preserving the existing generic fates below.
     assert(nvn_hm_del(&by_key,&old.key));
 }
 
 int main(void) {
-    check_learned_depth_load();
+    check_learned_attachment_load(1);
+    check_learned_attachment_load(0);
     tex_t gpu = {.mem=HANDLE(uint8_t*,0x8000000000), .serial=5, .L.size=8192,
         .d={.width=128,.height=64,.target=NVN_TEXTURE_TARGET_2D,.levels=1,.samples=1,.format=NVN_FORMAT_R32UI}};
     tex_t cpu = gpu;
@@ -541,7 +580,7 @@ int main(void) {
     settle_replacement(1);
     assert(discarded==1 && old.pub.gone && part_releases==3 && alias_releases==alias_retains);
     free(by_key.vals); free(by_key.keys);
-    puts("Ordered image writers: exact transfer eligibility, mixed LOAD disjoint peers, learned D32 independent LOAD and feedback, predecessor preserved until issue");
+    puts("Ordered image writers: exact transfer eligibility, mixed LOAD disjoint peers, learned D32 and packed color independent LOAD and feedback, predecessor preserved until issue");
 }
 """
 

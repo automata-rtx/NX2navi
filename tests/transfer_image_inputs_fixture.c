@@ -46,6 +46,23 @@ static VkExecTextureBufferWrite *buffer_tail;
 static int locked, remap;
 static struct VkTexturePresentSource hold;
 static struct VkTextureAliasRead assembled;
+typedef struct {
+    const RcRegistryWrite *image_mapped_holds;
+    uint32_t image_mapped_hold_count;
+} Tex;
+typedef struct {
+    const Tex *entry;
+    const RcRegistryWrite *holds;
+    uint32_t hold_count;
+} NativeTextureOutput;
+static NativeTextureOutput published_owner;
+static Tex active_entry;
+static const int alias_fragment_owners;
+static const NativeTextureOutput *nvn_hm_get(const int *map, const VkImage *image) {
+    assert(locked && map == &alias_fragment_owners);
+    return (published_owner.entry || published_owner.hold_count) && *image == OLD ? &published_owner : NULL;
+}
+
 
 #define rc_registry_runtime fixture_registry
 static RcRegistry *fixture_registry(void) { return registry; }
@@ -138,6 +155,10 @@ void vk_texture_alias_transfer_written(const tex_t *t,VkImage i,const view_t *v,
 }
 int rt_knob(const char *name,const char *value) { assert(name&&value); return 0; }
 void rt_log(const char *s,...) { assert(s); }
+void resource_effects_image_trace_blocker(RcRegistryPosition at,const RcRegistryNativeImageFailure *failure) {
+    assert(!rc_registry_position_compare(at, read) && failure);
+}
+
 
 static void copy_image(VkCommandBuffer cb,VkImage source,VkImageLayout sl,VkImage dest,VkImageLayout dl,
                        uint32_t count,const VkImageCopy *r) {
@@ -168,8 +189,10 @@ static int image_alias_read_prepare_locked(const ImageAliasReceiver *r,const voi
     RcRegistryBufferSpan baseline={r->mapping[0],{54,1,0}};
     RcRegistryNativeImageSnapshotFragment fragments[8];
     uint32_t count;
-    OK(rc_registry_native_image_snapshot_mixed(registry,r->transfer_demand,r->transfer_demand_count,&baseline,1,
-                                               read,fragments,8,&count,NULL));
+    RcRegistryResult result = rc_registry_native_image_snapshot_mixed(registry, r->transfer_demand,
+        r->transfer_demand_count, &baseline, 1, read, fragments, 8, &count, &failure->coverage);
+    if (result != RC_REGISTRY_OK)
+        return image_alias_refuse(failure, VK_TEXTURE_ALIAS_COVERAGE, result, failure->coverage.interval);
     VkTextureAliasSlice slices[8];
     const VkTextureAliasBytes bytes[]={{before,BASE,64},{newer,BASE,64},{raw,0,64}};
     for(uint32_t i=0;i<count;i++) {
@@ -330,16 +353,19 @@ static void emit_buffer(const p_copy_b2t *op,VkTextureTransferInput *input,int r
 }
 
 
-static void put_image(VkImage image,RcSourceRange extent,RcRegistryPosition output) {
+static RcRegistryImageBinding put_image(VkImage image,RcSourceRange extent,RcRegistryPosition output) {
     RcInterval owner={BASE,27,{9,OFFSET,origin.L.size}};
     RcRegistryWrite hold, author;
     OK(rc_registry_image_hold_begin_extents(registry,(uintptr_t)image,&owner,1,&hold));
     OK(rc_registry_write_begin_at(registry,owner.range,RC_REGISTRY_IMAGE,output,&author));
     OK(rc_registry_image_producer_add(registry,author,output));
     OK(rc_registry_declare_through(registry,output));
+    const RcRegistryImageBinding binding = {(uintptr_t)image, hold};
+    assert(rc_registry_image_hold_recorded(registry, author, binding, output, 1));
     const RcRegistryNativeImageWrite pieces={{.interval=owner,.hold=hold},&extent,1};
     OK(rc_registry_native_image_write_fragments(registry,(uintptr_t)image,&pieces,1,output));
-    OK(rc_registry_image_producer_resolve(registry,author,output,&(RcRegistryImageBinding){(uintptr_t)image,hold},0));
+    OK(rc_registry_image_producer_resolve(registry,author,output,&binding,0));
+    return binding;
 }
 
 static void transfer(int volume,int replaced,int need_refusal) {
@@ -395,6 +421,74 @@ static void transfer(int volume,int replaced,int need_refusal) {
     rc_registry_destroy(registry);
 }
 
+static void native_only_transfer(int overlapping_writer) {
+    const RcInterval mapped = {BASE, 27, {9, OFFSET, origin.L.size}};
+    registry = rc_registry_create((RcRegistryConfig){32,32,8});
+    assert(registry && resident.image == OLD && !resident.skip);
+    destination = resident;
+    destination.image = DST;
+    destination.addr = (uintptr_t)target.mem;
+    destination.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    memset(outbytes, 0xa7, sizeof outbytes);
+    const RcRegistryImageBinding original = put_image(OLD, mapped.range, (RcRegistryPosition){1,3});
+    const RcRegistryPosition output = {1,5};
+    RcRegistryWrite successor;
+    OK(rc_registry_write_begin_at(registry, mapped.range, RC_REGISTRY_IMAGE, output, &successor));
+    OK(rc_registry_image_producer_add(registry, successor, output));
+    OK(rc_registry_declare_through(registry, output));
+    assert(rc_registry_image_hold_preserved(registry, successor, original, output, 0));
+    OK(rc_registry_image_producer_resolve(registry, successor, output, &original, 0));
+    before[9] = before[17] = 249;
+    RcRegistryWrite overlap = {0};
+    if (overlapping_writer)
+        OK(rc_registry_write_begin_at(registry, (RcSourceRange){9,OFFSET+10,1}, RC_REGISTRY_BUFFER,
+                                      (RcRegistryPosition){1,7}, &overlap));
+    OK(rc_registry_declare_through(registry, read));
+    active_entry = (Tex){&original.hold, 1};
+    published_owner = (NativeTextureOutput){.entry = &active_entry};
+    const p_copy_t2t op = {.src = &origin, .dst = &target, .sr = {1,1,0,4,2,1}, .dr = {1,1,0,4,2,1}};
+    VkTextureAliasFailure failure = {0};
+    VkTextureTransferInput input = {0};
+    const unsigned attempted = native_commits, borrowed = uses, rebuilt = assemblies;
+    if (overlapping_writer) {
+        assert(vk_exec_transfer_image_input_capture(OP_COPY_T2T,&op,&input,&failure) < 0);
+        assert(failure.phase == VK_TEXTURE_ALIAS_COVERAGE && failure.status == RC_REGISTRY_BLOCKED);
+        assert(!input.resident && !input.alias && hold.selected == VK_NULL_HANDLE);
+        OK(rc_registry_write_cancel(registry, overlap));
+    } else {
+        assert(vk_exec_transfer_image_input_capture(OP_COPY_T2T,&op,&input,&failure) == 1);
+        assert(input.resident && !input.alias && input.image.image == OLD);
+        // The authorized earlier native image remains exact even after its old cache entry detaches.
+        published_owner = (NativeTextureOutput){.holds = &original.hold, .hold_count = 1};
+        remap = 1;
+        assert(!vk_texture_transfer_input_current(&input));
+        remap = 0;
+        RcRegistryWrite recycled = original.hold;
+        recycled.id++;
+        published_owner.holds = &recycled;
+        assert(!vk_texture_transfer_input_current(&input));
+        published_owner.holds = &original.hold;
+        const RcRegistryPosition original_read = read;
+        read.ordinal += 2;
+        assert(!vk_texture_transfer_input_current(&input));
+        read = original_read;
+        VkExec ex = {.cb = (VkCommandBuffer)(uintptr_t)1};
+        vk_exec_texture_to_texture_compat(&ex, &op, &input);
+        assert(native_commits == attempted + 1 && uses == borrowed + 1);
+        for (unsigned i = 0; i < sizeof outbytes; ++i)
+            assert(outbytes[i] == ((i >= 9 && i < 13) || (i >= 17 && i < 21) ? before[i] : 0xa7));
+        vk_texture_transfer_input_cancel(&input);
+        assert(hold.selected == VK_NULL_HANDLE);
+        const p_copy_b2t t2b = {.tex = &origin, .r = op.sr, .src = OUTPUT};
+        assert(vk_exec_transfer_image_input_capture(OP_COPY_T2B,&t2b,&input,&failure) < 0);
+        assert(failure.phase == VK_TEXTURE_ALIAS_COVERAGE && failure.status == RC_REGISTRY_BLOCKED);
+        assert(!input.resident && !input.alias);
+    }
+    assert(assemblies == rebuilt);
+    published_owner = (NativeTextureOutput){0};
+    rc_registry_destroy(registry);
+}
+
 int main(void) {
     transfer(0,0,0);
     transfer(0,1,0);
@@ -418,5 +512,8 @@ int main(void) {
     OK(rc_registry_declare_through(registry,read));
     assert(!vk_exec_transfer_image_input_capture(OP_COPY_T2B,&t2b,&none,&failure) && !none.texture && assemblies==6);
     rc_registry_destroy(registry);
+    native_only_transfer(0);
+    native_only_transfer(1);
+    puts("Resident T2T consumed its exact changed and preserved pixels; export, changed mapping, cut and hold stayed guarded.");
     puts("Ordered T2T and T2B emitters used the retained source: old and replaced images, raw pitch gaps, 3D, overlap and stale mapping.");
 }

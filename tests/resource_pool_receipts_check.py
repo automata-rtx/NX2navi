@@ -7,7 +7,7 @@ ROOT=Path(__file__).resolve().parents[1]
 CC=Path(os.environ["CC"])
 source=Path(os.getenv("POOL_PUBLICATION_DRAW_SOURCE", ROOT/"runtime/vk_exec_draw.c")).read_text()
 def extract(name):
-    m=re.search(r"^(?:static )?(?:void|int|unsigned|uint32_t|uint64_t|VkImageView) "+name+r"\([^;{]*\)\s*\{",source,re.M)
+    m=re.search(r"^(?:static )?(?:void|int|unsigned|uint32_t|uint64_t|VkImageView|const PoolGrantCell \*)\s*"+name+r"\([^;{]*\)\s*\{",source,re.M)
     assert m,name
     return function(source[m.start():],name)
 prefix=r'''
@@ -62,6 +62,8 @@ typedef struct {int owner,result,detail;VkExecPreparationReason reason;uint32_t 
     const char *stage;uint64_t registration,material_serial;VkImage image;RcRegistryNativeImageFailure coverage;
     struct {VkTextureAliasFailure alias;uint64_t registration;RcRegistryPosition read;} sampled;} VkExecPreparationFailure;
 typedef struct {VkImage images[8],native[8];VkTextureAliasRead *aliases[8];} TextureImagePublication;
+typedef struct {uint32_t descriptor;uint64_t token;VkImage image;VkImageView view;VkTextureReadKey selected;} PoolGrantCell;
+typedef struct {TextureImagePublication *image_publication;uint32_t cell_count;uint64_t pool;PoolGrantCell *cells;} VkExecPoolGrant;
 typedef struct {
     struct {uint32_t slot,kinds;} entries[VK_POOL_TEX];
     uint32_t count;
@@ -69,17 +71,18 @@ typedef struct {
 } VkExecPoolIndices;
 typedef struct PoolAliases PoolAliases;
 typedef struct {uint32_t kinds;const VkExecPoolIndices *indices;const VkExec *ex;PoolAliases *aliases;
-    RcRegistryPosition read;} GraphicsPoolRestore;
+    RcRegistryPosition read;uint32_t alias_selections;} GraphicsPoolRestore;
 static GraphicsPoolRestore *graphics_pool_restore;
+static int pool_whole_image_refused(const GraphicsPoolRestore *request){(void)request;return 0;}
 static int pool_domain_comparison_supported(GraphicsPoolRestore *request,uint32_t id,uint32_t k,const ViewKey *key,uint64_t reg) {
  (void)request;(void)id;(void)k;(void)key;(void)reg;return 1;
 }
 static PoolSlot selected_slots[VK_POOL_TEX];
-static struct {VkImage image[8];VkImageView view[8];uint32_t kinds;uint64_t registration_scope,registration_pool;
+static struct {VkImage image[8];VkImageView view[8];uint32_t kinds,sgen;uint64_t registration_scope,registration_pool;
                int cur,wanted_reconcile,finite_reconcile;uint8_t set_registration_gone[2],registration_gone[VK_POOL_TEX],set_rebuild[2];
                PoolSlot *ps;uint64_t tok[VK_POOL_TEX],set_synced[2],logn,registration_target,registration_publication;
                TextureImagePublication *publication[2];uint32_t publication_updates;}
-    PL={.kinds=1,.ps=selected_slots};
+    PL={.kinds=1,.sgen=1,.ps=selected_slots};
 enum {POOL_SOURCE_REFUSED=2};
 enum { VK_TEXTURE_REGISTRATION_CURRENT=0, VK_TEXTURE_REGISTRATION_EXACT=1, VK_TEXTURE_REGISTRATION_GONE=-2,
            VK_TEXTURE_REGISTRATION_ABSENT=-1 };
@@ -225,7 +228,8 @@ static unsigned dirty_bits;static int dirty_overflow;
 static int proof_type[4]={2,2,2,2};
 static int extra_proof_type[4]={1,1,1,1};
 static uint64_t vk_texture_slot_token(int id){return tokens[id];}
-static int pool_native_slot(int id){return id+(PL.registration_pool?12:0);}
+static int vk_texture_pool_slot_locked(uint64_t pool,int id){return id+(pool?12:0);}
+static int pool_native_slot(int id){return vk_texture_pool_slot_locked(PL.registration_pool,id);}
 static int vk_texture_pool_logical_locked(uint64_t pool,int native){
  assert(pool==PL.registration_pool);return native-(pool?12:0);
 }
@@ -298,7 +302,7 @@ start=source.index("typedef struct {\n    uint64_t generation,authority,token,le
 end=source.index("static void pool_order_publish(",start)
 order_declaration=re.search(r"static struct \{[^\n]+\} pool_order;",source).group(0)
 selected_start=source.index("enum {\n    POOL_EXACT_READY")
-selected_end=source.index("static unsigned pool_selected_member_status(",selected_start)
+selected_end=source.index("static unsigned pool_selected_member_status_exact(",selected_start)
 member_source=source[start:end]
 for helper in ("pool_domain_comparison_supported", "pool_comparison_format", "pool_alias_depth_before_draw",
                "pool_alias_depth_required", "pool_alias_depth_select_locked"):
@@ -308,7 +312,7 @@ member_source=member_source.replace(
     "static int pool_prepare_depth_alias_locked(GraphicsPoolRestore *r,uint32_t id,uint32_t kinds,const VkTextureSample *s)"
     "{(void)r;(void)id;(void)kinds;(void)s;return 0;}"
 )
-member=prefix+order_declaration+extract("pool_request_kinds")+member_source+extract("pool_association_current")+extract("pool_association_member")+extract("pool_order_publish")+extract("pool_order_current_for")+extract("pool_order_current")+extract("pool_required_previous_kinds")+source[selected_start:selected_end]+extract("pool_selected_member_status")+r'''
+member=prefix+order_declaration+extract("pool_request_kinds")+member_source+extract("pool_association_current")+extract("pool_association_member")+extract("pool_order_publish")+extract("pool_order_current_for_generation")+extract("pool_order_current_for")+extract("pool_order_current")+extract("pool_required_previous_kinds")+source[selected_start:selected_end]+extract("pool_grant_cell")+extract("pool_selected_member_status_exact")+extract("pool_selected_member_status")+r'''
 static uint64_t pool_ready_generation,pool_ready_authority;
 '''+extract("vk_exec_pool_generation")+r'''
 static void publish_order(void){pool_order_publish();pool_ready_authority=rc_registry_authority_epoch(NULL);}
@@ -411,6 +415,15 @@ static void exact_selected_members(void) {
  physical.aliases[idx]=&reconstructed;reconstructed.proved=1;
  assert(pool_keep_selected(1,2));
  reconstructed.proved=0;assert(!pool_keep_selected(1,2));
+ // The exact source checker must use the earlier set's recorded image, indexed alias and view.
+ PoolGrantCell cell={.descriptor=idx,.token=PL.tok[1],.image=202,.view=301};
+ VkExecPoolGrant retained={.image_publication=&physical,.cell_count=1,.cells=&cell};
+ PL.image[idx]=909;PL.view[idx]=910;
+ reconstructed.proved=1;
+ assert(pool_selected_member_status_exact(&ex,1,2,0,&failed,&retained)==POOL_EXACT_READY);
+ reconstructed.proved=0;
+ assert(pool_selected_member_status_exact(&ex,1,2,0,&failed,&retained)==POOL_EXACT_NATIVE&&failed==1);
+ PL.image[idx]=202;PL.view[idx]=301;
  physical.aliases[idx]=NULL;
  pool_transfer_images=NULL;
  PL.ps[1]=(PoolSlot){0};
@@ -788,7 +801,7 @@ int main(void){
  memset(pool_legacy_members,0,sizeof pool_legacy_members);
  pool_legacy_count=pool_legacy_total=0;
  memset(&pool_frontier_state,0,sizeof pool_frontier_state);
- memset(&PL,0,sizeof PL);
+ memset(&PL,0,sizeof PL);PL.sgen=samplers;
  memset(selected_slots,0,sizeof selected_slots);
  PL.ps=selected_slots;
  PL.kinds=vk_pool_kinds_used=1;
@@ -857,7 +870,8 @@ base=base.replace("static int vk_texture_pool_fresh_locked(void){return slot_cou
 base=base.replace("VkSampler samp; } Z={1}", "VkSampler samp,samp_shadow; } Z={.samp=1,.samp_shadow=2}")
 base=base.replace("static VkSampler vk_sampler_by_id_locked", "#define VK_POOL_COMPARISON_BINDING 18\nstatic VkSampler vk_sampler_pool_by_id_locked(int id,int comparing){(void)id;(void)comparing;abort();}\nstatic VkSampler vk_sampler_by_id_locked")
 base=base.replace("static int pool_fill(VkExec *ex", "static int slot_current[VK_POOL_TEX],persistent_failed[VK_POOL_TEX];\nstatic int pool_fill(VkExec *ex")
-base=base.replace("fills[id]++;", "fills[id]++;slot_current[id]=!persistent_failed[id];")
+base=base.replace("fills[id]++;", "fills[id]++;if(refused_provider(id))return 0;slot_current[id]=!persistent_failed[id];")
+base=base.replace("static int pool_fill(VkExec *ex", "static int refused_provider(uint32_t id);\nstatic int pool_fill(VkExec *ex")
 base+=r'''
 #define RT_TRACE_PERF 1
 static unsigned rt_trace;
@@ -891,7 +905,7 @@ static int pool_association_refresh(VkExec *ex,int group,uint32_t kinds,int coun
 static int pool_association_install_existing(uint32_t id,uint32_t kinds){(void)id;(void)kinds;return 0;}
 static void *rc_registry_runtime(void){return NULL;}
 static uint64_t rc_registry_authority_epoch(void *r){(void)r;return 1;}
-static int pool_order_current_for(uint32_t kinds){(void)kinds;return 0;}
+static int pool_order_current_for_generation(uint32_t kinds,uint32_t generation){(void)kinds;(void)generation;return 0;}
 static int pool_slot_binding_current(uint32_t id,uint32_t kinds){(void)kinds;return slot_current[id];}
 #include "vk_pool_frontier.h"
 typedef struct {uint64_t scene,ordinal;} RcRegistryPosition;
@@ -913,8 +927,22 @@ typedef struct {
     uint32_t count;
     uint8_t domain;
 } VkExecPoolIndices;
-typedef struct {const VkExecPoolIndices *indices;VkExec *ex;uint32_t kinds;} GraphicsPoolRestore;
+typedef struct { uint32_t generation; } VkSamplerPoolVersion;
+static uint32_t vk_sampler_pool_version_generation(const VkSamplerPoolVersion *version) {return version->generation;}
+static VkSampler vk_sampler_pool_version_by_id_locked(VkSamplerPoolVersion *version,int id,int comparison) {
+ (void)version;(void)id;(void)comparison;return 0;
+}
+typedef struct {const VkExecPoolIndices *indices;VkExec *ex;uint32_t kinds;
+ VkSamplerPoolVersion *sampler_version;int refused;} GraphicsPoolRestore;
 static GraphicsPoolRestore *graphics_pool_restore;
+static int inject_refusal;
+static int pool_whole_image_refused(const GraphicsPoolRestore *request){
+ return request&&!request->indices&&request->refused;
+}
+static int refused_provider(uint32_t id){
+ if (!inject_refusal||id!=1||!graphics_pool_restore) return 0;
+ return graphics_pool_restore->refused=1;
+}
 static int pool_need_restore(uint32_t id,uint32_t kinds){(void)id;(void)kinds;return 0;}
 static uint32_t pool_incompatible_comparison_kinds(uint32_t id,uint32_t kinds){(void)id;(void)kinds;return 0;}
 typedef struct {uint64_t image;} VkTexImage;
@@ -1014,6 +1042,17 @@ int main(void){
  assert(!PL.wanted_reconcile && alias_plans==2 && selected_resolves==1 && selected_installs==1);
  graphics_pool_restore=NULL;
  (void)pool_sync_calls;(void)lock_calls;(void)unresolved_calls;
+ // A definitive failure on one required entry stops all later provider lookups on this refresh.
+ GraphicsPoolRestore broad={.ex=&ex,.kinds=1};graphics_pool_restore=&broad;inject_refusal=1;
+ PL.ready=1;PL.finite_reconcile=PL.wanted_reconcile=PL.registration_refresh=0;
+ PL.kinds=PL.epoch=PL.sgen=1;PL.gen=gen-1;PL.dirty_pos=1;PL.registration_pool=0;
+ PL.registration_live=slot_count=VK_POOL_TEX;
+ memset(fills,0,sizeof fills);memset(&pool_retry,0,sizeof pool_retry);
+ for(int id=0;id<VK_POOL_TEX;id++) {slot_current[id]=1;selected_ready[id]=0;tokens[id]++;vk_pool_retry_add(&pool_retry,(uint32_t)id);}
+ PL.retry=1;ndirty=0;walk_ok=1;
+ pool_sync_entries(&ex);
+ assert(broad.refused&&fills[1]==1&&!fills[0]&&!fills[2]&&!fills[3]&&budget==-1);
+ graphics_pool_restore=NULL;inject_refusal=0;
  puts("pool refresh: logical boundary refills only the expired member without global dependency traversal");
 }
 '''

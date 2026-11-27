@@ -748,6 +748,28 @@ uint32_t rc_registry_collect(RcRegistry *, uint32_t visit_budget);
 RcRegistryStats rc_registry_stats(RcRegistry *);
 // Compatibility memo guard while callers migrate to per-resource captures. Zero disables reuse after exhaustion.
 uint64_t rc_registry_authority_epoch(RcRegistry *);
+// A synchronous cohort of source queries at one original read. Ranges discovered by those
+// queries are collected while live. No registry lock spans an adapter call or mapping query.
+typedef struct {
+    RcSourceRange *ranges;
+    uint32_t capacity, count;
+    int incomplete;
+    RcRegistry *registry;
+    RcRegistryPosition read;
+    uint64_t epoch;
+} RcRegistryReadCohort;
+int rc_registry_read_cohort_begin(RcRegistry *, RcRegistryPosition, RcRegistryReadCohort *);
+int rc_registry_read_cohort_active(RcRegistry *, RcRegistryPosition);
+void rc_registry_read_cohort_range(RcRegistry *, RcSourceRange);
+typedef enum {
+    RC_COHORT_READ_CLOSED = 1, RC_COHORT_RANGES_INCOMPLETE, RC_COHORT_HISTORY_LOST, RC_COHORT_CHANGED_RANGE
+} RcRegistryReadCohortReason;
+typedef struct {
+    RcRegistryReadCohortReason reason;
+    uint64_t epoch;
+    RcSourceRange changed, dependency;
+} RcRegistryReadCohortFailure;
+uint64_t rc_registry_read_cohort_end(RcRegistryReadCohort *, RcRegistryReadCohortFailure *);
 // Changes that can invalidate a finite ordered proof. Future declarations/cancellation beyond or within its
 // captured sealed prefix do not advance this epoch; unpositioned authority, actual writes and identities do.
 // The legacy authority epoch above keeps its original all-transition semantics.

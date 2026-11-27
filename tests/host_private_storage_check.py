@@ -308,7 +308,7 @@ static Tex *storage_target_current_locked(const VkTextureStorageTarget *target, 
 static VkImage vk_texture_storage_target_image(const VkTextureStorageTarget *target, const VkTextureAliasRead *seed) {
     return target && !seed ? target->image : VK_NULL_HANDLE;
 }
-static int image_alias_load_current(Tex *entry, const VkImageSubresourceRange *planes, RcRegistryPosition read) {
+static int __attribute__((unused)) image_alias_native_planes_current(Tex *entry, const VkImageSubresourceRange *planes, RcRegistryPosition read) {
     (void)entry; (void)planes; (void)read; assert(0); return 0;
 }
 static void texture_use_pin(Tex *entry, void *pin) {

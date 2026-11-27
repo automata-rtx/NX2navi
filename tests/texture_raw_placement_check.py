@@ -145,7 +145,7 @@ static RcRegistryPosition vk_exec_resource_position(void) {
 }
 static int rc_registry_position_valid(RcRegistryPosition read) { return read.scene && read.ordinal; }
 static int image_alias_ordinary_color(const Tex *entry) { (void)entry; abort(); } // Fixture exercises raw placement.
-static int image_alias_load_current(Tex *, const VkImageSubresourceRange *, RcRegistryPosition);
+static int image_alias_native_planes_current(Tex *, const VkImageSubresourceRange *, RcRegistryPosition);
 static int rc_registry_native_image_covers(int registry, uint64_t image, const RcInterval *demands,
     unsigned count, RcRegistryPosition read) {
     assert(registry == 88 && image == 17 && demands && count == 1 && read.scene == 7 && read.ordinal == 14);
@@ -196,7 +196,7 @@ typedef struct {VkExecTargetBinding bindings[9];} VkExecGraphicsPass;
 typedef struct {unsigned pass_ncolor, pass_layers; VkExecTarget color[8], depth;} VkExec;
 
 ''' + function(replay, "attachment_load_planes") + r'''
-static int image_alias_load_current(Tex *e, const VkImageSubresourceRange *planes, RcRegistryPosition read) {
+static int image_alias_native_planes_current(Tex *e, const VkImageSubresourceRange *planes, RcRegistryPosition read) {
     return planes && planes->aspectMask && rc_registry_position_valid(read) && preserve_pool_contents_current(e);
 }
 
@@ -206,7 +206,7 @@ static int vk_texture_alias_target_load_current(const VkTextureAliasRead *seed, 
 }
 static int vk_texture_render_target_load_current(VkImage image, uint64_t address, const VkImageSubresourceRange *planes) {
     return owner && owner->pub.image == image && owner->pub.addr == address &&
-        image_alias_load_current(owner, planes, vk_exec_resource_position());
+        image_alias_native_planes_current(owner, planes, vk_exec_resource_position());
 }
 static void vk_exec_required_graphics_unavailable(VkExec *ex, unsigned opcode, const char *reason) {
     assert(ex && !opcode && reason);

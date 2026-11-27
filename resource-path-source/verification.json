@@ -1,0 +1,50 @@
+{
+  "artifact": "f570764f978ea9c2f9b73d18c09ea05792a3e5e0a7c581e545ed81b2e29ff006",
+  "git_base": "3404fc6d636fdbdc60a8e93f49a6b3bcd1f284c6",
+  "source_manifest_sha256": "74c9a2aab9ea0e9c6c024ddc4570e4148c2ad35c89ed7b0d103fffc36e024129",
+  "application_files": 1005,
+  "normal_runtime_objects": 182,
+  "packaged_git_staged_content_check": "passed in isolated Git index",
+  "hydrated_changed_file_content_check": "passed",
+  "hydration_exact_source_pin_validation": "passed",
+  "short_save_checks": {
+    "field": {
+      "passed": true,
+      "receipt_sha256": "39658b6ba9d3aab007a818a41ff77fd0ff8f74263988cc3ce31de42bfea28623"
+    },
+    "kokiri": {
+      "passed": true,
+      "receipt_sha256": "8e31a1f4f73ae0836274ad84837e4111ffd61b5a510220ab779c646f81111288"
+    }
+  },
+  "runtime_header_regeneration": {
+    "compiled_shaders_validated": 23,
+    "exact_header_matches": 28,
+    "portable_packages": {
+      "glslang-16.6.0-1": {
+        "sha256": "74742908b850637e4f0710cd9630f511b0def5b0f18d653cf9657197758bda82",
+        "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-glslang-16.6.0-1-any.pkg.tar.zst"
+      },
+      "shaderc-2026.4-1": {
+        "sha256": "a4ad271f76acd2307ed67738770b30d6486bd3c7acff63ba83dd13e56ce9ab82",
+        "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-shaderc-2026.4-1-any.pkg.tar.zst"
+      },
+      "spirv-tools-3~1.4.363.0-1": {
+        "sha256": "d31d67fe918aeee21d1e930fd96360856a60146d23094e4ae8baf071a4049aaa",
+        "url": "https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-spirv-tools-3~1.4.363.0-1-any.pkg.tar.zst"
+      }
+    },
+    "verification_sha256": "2a7c2ad9255578b77b05313f0e77afc548859c29d0ad03668057974c76181729",
+    "verified_checkpoint": "0d29167f245c0521eac69a28c7f4d2df72b203af76169666ef4e5b496f5577eb",
+    "same_shader_sources_and_generated_header_hashes": true
+  },
+  "payload_files": {
+    "application-01.patch": "ffa1517eaf8f859e13b19d7389ab7461804f8d874271fa855ba08025d45951cb",
+    "application-02.patch": "26e1394e8a1ec84d5890ad0b411e14bf4489b8ca6d070a117f9ba3e05f04d345",
+    "application-03.patch": "8400f4852cb3401ebfa5e7e9761dfdc4ab41636e6600179d9cc69741da1b9f7f",
+    "application-04.patch": "9670967e0a96f6e4af0898cf88cff5f21b22e05f790d52a9a7f471ca28a7587f",
+    "materialize.py": "22fae0b2f760bb69ee450c136597b5e7a843d894f362bb5e4573d5745c07b0a9",
+    "README.md": "991e1fcc841f7fe43f63a36b6185e49ec120d85bb01de4682aff91165e314fbb",
+    "source-kit.json": "74c9a2aab9ea0e9c6c024ddc4570e4148c2ad35c89ed7b0d103fffc36e024129"
+  }
+}

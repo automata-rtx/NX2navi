@@ -34,13 +34,14 @@ GROUPS = {
 }
 
 
-def extract(runtime, expect_blocked):
+def extract(runtime, expect_blocked, expect_resident_blocked=False, texture_path=None):
     source = {
-        "texture": (runtime / "vk_texture.c").read_text(encoding="utf-8"),
+        "texture": (texture_path or runtime / "vk_texture.c").read_text(encoding="utf-8"),
         "draw": (runtime / "vk_exec_draw.c").read_text(encoding="utf-8"),
     }
     geometry = "static int graphics_try_geometry_sample(" in source["draw"]
-    code = f"#define TEST_QUERY_GEOMETRY {int(geometry)}\n" + TESTS.joinpath(
+    shared = "static int graphics_sample_retained_upload_current(" in source["draw"]
+    code = f"#define EXPECT_RESIDENT_BLOCKED {int(expect_resident_blocked)}\n" + f"#define TEST_QUERY_GEOMETRY {int(geometry)}\n#define SHARED_PREFIX {int(shared)}\n" + TESTS.joinpath(
         "retained_projected_sample_fixture.c").read_text(encoding="utf-8")
     for group, (unit, names) in GROUPS.items():
         marker = f"/* Extract {group} */"
@@ -55,14 +56,24 @@ def extract(runtime, expect_blocked):
                                            "texture_projected_color_current"} and name not in source[unit]):
                 continue
             definitions.append(function(source[unit], name))
+        if group == "projected" and "image_alias_native_planes_current(" in source[unit]:
+            at = next(i for i, name in enumerate(names) if name == "texture_projected_color_current")
+            definitions[at:at] = [function(source[unit], helper) for helper in (
+                "image_alias_attachment_resident_current", "image_alias_native_planes_current")]
         code = code.replace(marker, "\n".join(definitions))
-    return code
+    storage = ("vk_texture_storage_target_load_current", "vk_texture_storage_target_read_use")
+    return code.replace("/* Extract storage */", "\n".join(function(source["texture"], name) for name in storage))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expect-blocked", action="store_true",
                         help="Verify the exact refusal on a baseline without selected-plane admission")
+    parser.add_argument("--expect-resident-blocked", action="store_true",
+                        help="Verify the exact same-native consumer refusal before shared proof")
+    parser.add_argument("--runtime", type=Path, default=RUNTIME)
+    parser.add_argument("--texture-source", type=Path)
+    parser.add_argument("--test-headers", type=Path, default=TESTS)
     args = parser.parse_args()
     compiler = os.environ.get("CC") or shutil.which("clang")
     if not compiler:
@@ -73,10 +84,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="retained-projected-sample-") as tmp:
         source = Path(tmp) / "check.c"
         exe = Path(tmp) / ("check.exe" if os.name == "nt" else "check")
-        source.write_text(extract(RUNTIME, args.expect_blocked), encoding="utf-8")
+        source.write_text(extract(args.runtime, args.expect_blocked, args.expect_resident_blocked, args.texture_source), encoding="utf-8")
         subprocess.run([str(cc), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-                        "-fsanitize=undefined", "-fsanitize-trap=all", f"-I{RUNTIME}", f"-I{TESTS}", f"-I{vma}",
-                        str(source), str(RUNTIME / "nvn_tex.c"), str(RUNTIME / "tex_deswizzle.c"), "-o", str(exe)],
+                        "-fsanitize=undefined", "-fsanitize-trap=all", f"-I{args.runtime}", f"-I{TESTS}", f"-I{args.test_headers}", f"-I{vma}",
+                        str(source), str(args.runtime / "nvn_tex.c"), str(args.runtime / "tex_deswizzle.c"), "-o", str(exe)],
                        check=True, timeout=60, env=env)
         if args.expect_blocked:
             result = subprocess.run([str(exe)], timeout=20, env=env)
