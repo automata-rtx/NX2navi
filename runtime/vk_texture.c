@@ -1976,6 +1976,9 @@ const VkTexImage *vk_texture_flat3d_locked(const VkTexImage *img, uint32_t layer
 typedef struct { uint64_t kh, addr, frame; uint32_t format, flags, w, h; uint8_t why, mirrored, released; } DropRec;
 static DropRec drops[DROPS_N];
 static uint64_t ndrops;
+#ifdef AREA_HISTORY_DIAGNOSTIC
+static uint64_t ad_drop_total; // Independent of the optional verbose origin-history ring.
+#endif
 static uint64_t n_drop_by[DROP_N];   // entries destroyed since the last perf line, by reason
 static const char *const drop_names[DROP_N] = {
     "", "past RELEASED_MAX released entries", "past the released entries' size cap", "under commit pressure",
@@ -2092,6 +2095,9 @@ static void drop_tex(Tex *e, int why) {
         else if (wb_wanted(e)) write_back_n(&e, 1), n_drop_wb++;
     }
     n_drop_by[why]++;
+#ifdef AREA_HISTORY_DIAGNOSTIC
+    ad_drop_total++;
+#endif
     if (rt_trace & RT_TRACE_PERF)
         drops[ndrops++ % DROPS_N] = (DropRec){key_hash(&e->key), e->key.addr, frames_now(), (uint32_t)e->t.d.format,
                                               (uint32_t)e->t.d.flags, e->t.d.width, e->t.d.height, (uint8_t)why,
@@ -5651,6 +5657,18 @@ void vk_texture_stats(uint64_t *images, uint64_t *uploads, uint64_t *reuploads) 
     if (reuploads) *reuploads = n_reuploads;
     unlock();
 }
+
+#ifdef AREA_HISTORY_DIAGNOSTIC
+// Only sampled at unscored phase boundaries. No census walk or GPU synchronization.
+void area_diag_texture_counts(uint64_t out[12]) {
+    lock();
+    uint64_t v[12] = {by_key.n, (uint64_t)nreleased, rel_bytes, (uint64_t)nretiring,
+                     retiring_bytes, n_uploads, n_reuploads, ad_drop_total, holds.n, reuse.n,
+                     (uint64_t)pool_slots, (uint64_t)submit_epoch};
+    memcpy(out, v, sizeof v);
+    unlock();
+}
+#endif
 
 void vk_texture_census(VkTexCensus *s) {
     VkCtx *c = vk_ctx();

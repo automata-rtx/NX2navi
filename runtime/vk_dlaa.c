@@ -1097,6 +1097,10 @@ static void fg_camera(const float *v, const double m[16]) {
     if (!(c->znear > 0)) c->znear = 0.1f, c->zfar = VK_DLAA_FAR_INFINITE, c->infinite = 1;   // until a projection gives them
     proj_planes(P, c);
     D.fg_cam_ok = 1;
+#ifdef AREA_HISTORY_DIAGNOSTIC
+    extern void area_diag_camera(const float pos[3], const float forward[3]);
+    area_diag_camera(c->pos, c->fwd);
+#endif
     // NX2NAVI_MOUSE_TRACE=1 (test runs, mouse_direct.c): the camera's direction each frame
     static int trace = -1;
     if (trace < 0) {

@@ -405,6 +405,11 @@ static void start_dump(void) {
     if (!plat_thread_spawn(dump_main, j, "flight dump", 0)) rt_log("flight: cannot start the dump thread"), free(j->ev), free(j);
 }
 
+#ifdef AREA_HISTORY_DIAGNOSTIC
+static int ad_flight_request;
+void area_diag_flight_trigger(void) { __atomic_store_n(&ad_flight_request, 1, __ATOMIC_RELEASE); }
+#endif
+
 static void trigger(uint64_t frame, uint64_t interval_ns, const char *why) {
     if (dump_at) return;   // one dump pending at a time; its window covers this frame
     trig_frame = frame;
@@ -449,6 +454,9 @@ void flight_frame(uint64_t frame, uint64_t now_ns, uint64_t interval_ns, const u
     static int key_was;
     int key = input_flight_key();
     if (key && !key_was) trigger(frame, interval_ns, "F8");
+#ifdef AREA_HISTORY_DIAGNOSTIC
+    if (__atomic_exchange_n(&ad_flight_request, 0, __ATOMIC_ACQ_REL)) trigger(frame, interval_ns, "area-diag-route-end");
+#endif
     key_was = key;
     for (int i = 0; i < n_at; i++)
         if (at_frames[i] == frame) trigger(frame, interval_ns, "NX2NAVI_FLIGHT_AT");

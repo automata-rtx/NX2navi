@@ -46,6 +46,10 @@
 #include "host.h"
 #include "layout.h"
 #include "platform/platform.h"
+#include "area_diagnostic.h"
+#ifdef AREA_HISTORY_DIAGNOSTIC
+static void area_diag_tick(void);
+#endif
 
 int dbg_supported(void) { return RT_V111; }
 
@@ -1128,6 +1132,9 @@ void dbg_tick(Cpu *c) {
     tick++;
     test_script(tick);
     warp_tick(c, tick);
+#ifdef AREA_HISTORY_DIAGNOSTIC
+    area_diag_tick();
+#endif
     static Req todo[Q_MAX];
     int n;
     plat_mutex_lock(&q_lock);
@@ -1148,3 +1155,7 @@ void dbg_tick(Cpu *c) {
         }
     }
 }
+
+#ifdef AREA_HISTORY_DIAGNOSTIC
+#include "area_diagnostic.inc"
+#endif

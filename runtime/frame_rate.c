@@ -515,6 +515,10 @@ static uint32_t whole_frames(uint64_t at, float amount) {
 // the whole ones, the counter being the seconds of the day at +0x3c of the object in x19.
 // NX2NAVI_TRACE=perf: every 10 s, the game seconds the day was given beside those the cut alone would have given.
 void frame_rate_day_host(Cpu *c) {
+#ifdef AREA_HISTORY_DIAGNOSTIC
+    extern void area_diag_day(Cpu *c);
+    area_diag_day(c);
+#endif
     uint32_t bits = (uint32_t)c->v[0];
     float secs;
     memcpy(&secs, &bits, 4);
